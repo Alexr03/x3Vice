@@ -6,7 +6,7 @@
 
 [![Rust 2024](https://img.shields.io/badge/Rust-2024_Edition-f74c00?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![DirectX 12](https://img.shields.io/badge/DirectX_12-Native_Swapchain-00d4ff?style=for-the-badge&logo=windows&logoColor=white)](docs/INSTALL.md)
-[![Schema v11.0](https://img.shields.io/badge/External_Schema-v11.0_(190_RVAs)-ff2e9f?style=for-the-badge)](config/rvas.example.json)
+[![Schema v12.0](https://img.shields.io/badge/External_Schema-v12.0_(208_RVAs)-ff2e9f?style=for-the-badge)](config/rvas.example.json)
 [![Zero Overhead](https://img.shields.io/badge/Closed_Cost-0.00ms_GPU-00e676?style=for-the-badge)](#-architecture)
 [![License: MIT](https://img.shields.io/badge/License-MIT-7c4dff?style=for-the-badge)](LICENSE)
 
@@ -27,7 +27,7 @@
 <table>
   <tr>
     <td align="center" width="16.6%"><h3><code>0.00 ms</code></h3><sub>Closed GPU Cost</sub></td>
-    <td align="center" width="16.6%"><h3><code>190</code></h3><sub>External Schema RVAs</sub></td>
+    <td align="center" width="16.6%"><h3><code>208</code></h3><sub>External Schema RVAs</sub></td>
     <td align="center" width="16.6%"><h3><code>18</code></h3><sub>Live 3D Fun Guns</sub></td>
     <td align="center" width="16.6%"><h3><code>69</code></h3><sub>Native Explosion Tags</sub></td>
     <td align="center" width="16.6%"><h3><code>16</code></h3><sub>Built-In Themes</sub></td>
@@ -81,7 +81,7 @@ Every image below shows **pure UI output** rendered directly by Menyoo DX12's na
 | **Wanted & Heat Control** | **True 6-Star Wanted Scale (`0..=6`)** raising native max cap, **Never Wanted**, **Wipe All Crime Heat & ID** (clears wanted, bounty, vehicle heat & blood/dirt), **CCTV / Surveillance Shield**, **No Open-Carry Panic**, **Heat Shield (No Witnesses)**. |
 | **Powers & Camera** | **Live Vertical Camera FOV Override (`45°–120°`)**, **FreeCam / No-Clip Flight**, **Breathe Fire**, **Ghost Rider Mode**, **Forcefield Repulse Aura**, **Player Scale (`0.5x–2.0x`)**, **Player Opacity (`0–255`)**, **Super Run / Super Jump / Super Swim**, **Sky-Launch Parachute**, **Scuba / Infinite Breath**, **Drunk Mode**, **Max All Stats**. |
 | **Survival & Proofs** | **Invincibility (God Mode)**, granular **Damage Proofs** (Bullet, Fire, Collision, Melee, Explosion, Projectile), **No Ragdoll**, **Seatbelt**, **Ignored By Everyone**, **Infinite Cores / Stamina / Special / Eagle Eye**, **One-Shot NPCs**, **Never Drown**, **Bulletproof Inside Vehicles**. |
-| **Wardrobe, Emotes & Cash** | **Animations, Emotes, Moods & Walking Styles**, **6 Per-Slot Wardrobe / Grooming Dials**, Deterministic Outfit Seeds (`0..255`), **Saved Outfits (`menyooStuff/Outfits/*.json`)**, and **Pocket / Wallet / Bank Cash Editor**. |
+| **Wardrobe, Emotes & Cash** | **Animations, Emotes, Moods & Walking Styles**, **Live `MetaPed` Story Mode Outfit Scanner & Streamed Outfit Swapper**, Random & Deterministic Outfit Presets, **Saved Outfits (`menyooStuff/Outfits/*.json`)**, and **Direct Pocket / Wallet / Bank Cash Editor**. |
 
 </details>
 
@@ -103,7 +103,7 @@ Every image below shows **pure UI output** rendered directly by Menyoo DX12's na
 
 | System | Capabilities |
 | :--- | :--- |
-| **Arsenal & Maintenance** | **Balanced Multi-Class Loadout**, **Give All Weapons** (batched hitch-free grant), **Reserve Ammo Refill**, **Weapon Strip**, **Live Weapon Attachments & Optics Scanner + Direct Equip**, **Tactical Flashlight / Laser Toggle**, **3-Channel Soot / Dirt / Rust Wear Sliders**, **No Weapon Degradation Hardware Lock**, **Auto-Grant Alternate Ammo Cycling**. |
+| **Arsenal & Maintenance** | **Balanced Multi-Class Loadout** + **Resolved Loadout Catalog**, **Give All Weapons** (batched hitch-free grant), **Full Clip + Reserve Ammo Refill**, **Weapon Strip**, **Physical 3D Weapon Component Mount/Unmount (`CWeaponComponentInfo`) + Catalog Attachments**, **Tactical Flashlight / Laser Toggle**, **3-Channel Soot / Dirt / Rust Wear Sliders**, **No Weapon Degradation Hardware Lock**, **Auto-Grant Alternate Ammo Cycling**. |
 | **Combat Hax** | **Infinite Ammo**, **No Reload**, **Fast Reload**, **One-Hit Kill**, **Damage Multiplier**, **Explosive Ammo**, **Fire Ammo**, **Explosive Melee**, **Rapid-Fire (`4–25 Hz`)**, **Soft-Lock Aimbot (`RMB+LMB`)**, **Triggerbot**, **Tranquilizer / Freeze Rounds**, and **Custom Crosshairs**. |
 | **18 Camera-Ray Fun Guns** | `Teleport` · `Explosive` · `Delete` · `Vehicle Launcher` · `Gravity / Magnet` · `Airstrike Barrage` · `Slingshot Launch` · `Bodyguard Spawner` · `Attacker Spawner` · `Flame Stream` · `Grapple Hook` · `Freeze Entity` · `Vehicle Hijack` · `Soul-Switch` · `Revive Gun` · `Rope / Tow Tether` · `Paintball Gun` · `Lightning Strike`. |
 
@@ -117,7 +117,7 @@ Every image below shows **pure UI output** rendered directly by Menyoo DX12's na
 | :--- | :--- |
 | **Armed Squads & Pets** | **Summon Armed Defending Bodyguards** & **Armed Attacking Hitmen** (live combat tasks & relationship groups), **Bodyguard Escort Car**, **3v3 Gang War**, **Clone Player (Friendly / Evil Twin)**, **Tamed Pet Companion**, **Ride Nearest Ped (Mount)**, **Warp Into Nearest Train**, **Ped Riot Mode**. |
 | **3D Object Spooner** | Camera-aligned 3D Free-Cam, **Crosshair Ray Entity Picker (`Grab Aimed Entity`)**, **Entity Database** (`Teleport To`, `Bring Here`, `Clone`, `Freeze`, `God Mode`, `Per-Entity Alpha / Scale / Collision`, `5 Ped Task Sequences`, `Delete`), **9-Slot Attach Bone Selector**, **6-DOF Menya-Car Attachment** (`Player`, `Vehicle`, or `Prev Entity` with XYZ + Pitch/Roll/Yaw), **Teleporter Portals (`Portal A ↔ Portal B`)**, and **Full Attached Scene JSON Save/Load (`menyooStuff/Spooner/*.json`)**. |
-| **World, Weather & Post-FX** | **69-Type Native Explosion Tag Selector** (incl. **Lightning Strike** & **6-Burst Firework Show**), **Native Weather / Wind Intensity**, **Native Engine Night Vision & Thermal FX**, Live Weather Catalog + Lock, World Clock + Pause + Game Speed / Bullet Time, **31 World Landmarks**, Moon Gravity, Anti-Gravity & Rainbow Traffic, Black Hole Vortex, Meteor Shower, **16 Built-In Themes + Custom Theme Save/Load**, Cinematic `2.39:1` Letterbox, and **Procedural WinMM PCM Audio**. |
+| **World, Weather & Post-FX** | **Live Map/GPS Waypoint Setter & Clearer** + **31 World Landmarks**, **69-Type Native Explosion Tag Selector** (incl. **Lightning Strike** & **6-Burst Firework Show**), **Native Weather / Wind Intensity**, **Native Engine Night Vision & Thermal FX**, Live Weather Catalog + Lock, World Clock + Pause + Game Speed / Bullet Time, Moon Gravity, Anti-Gravity & Rainbow Traffic, Black Hole Vortex, Meteor Shower, **16 Built-In Themes + Custom Theme Save/Load**, Cinematic `2.39:1` Letterbox, and **Procedural WinMM PCM Audio**. |
 
 </details>
 
@@ -131,7 +131,7 @@ Every image below shows **pure UI output** rendered directly by Menyoo DX12's na
 
 - **Zero External UI Dependencies:** Custom anti-aliased GDI text + premultiplied-BGRA vector rasterizer (`render.rs`) with auto-fitting section headers, animated glare, rank-globe toggle orbs, and color swatches.
 - **0.00 ms Closed Overhead:** `has_overlay_to_draw()` checks a single relaxed `AtomicBool` (~0.5 ns) before touching any DirectX 12 command list.
-- **External Cleanroom Schema (`rvas.json`):** Zero hardcoded binary offsets in Rust. All 190 runtime globals, offsets, and functions load from an external JSON schema ([`config/rvas.example.json`](config/rvas.example.json)) with **`Ctrl + F7` live hot-reload** and O(1) pool liveness validation (`is_entity_live_in_pool`).
+- **External Cleanroom Schema (`rvas.json`):** Zero hardcoded binary offsets in Rust. All 208 runtime globals, hooks, and functions (plus 46 struct offsets) load from an external JSON schema ([`config/rvas.example.json`](config/rvas.example.json)) with **`Ctrl + F7` live hot-reload** and O(1) pool liveness validation (`is_entity_live_in_pool`).
 
 ---
 
@@ -179,7 +179,7 @@ if menyoo_dx12::has_overlay_to_draw() {
 }
 ```
 
-> 📖 See **[docs/INSTALL.md](docs/INSTALL.md)** for environment variables (`MENYOO_DX12`, `MENYOO_DX12_DIR`, `MENYOO_DX12_LIVE_HOOKS`), custom `.wav` sounds, and Schema v11.0 hot-reload instructions.
+> 📖 See **[docs/INSTALL.md](docs/INSTALL.md)** for environment variables (`MENYOO_DX12`, `MENYOO_DX12_DIR`, `MENYOO_DX12_LIVE_HOOKS`), custom `.wav` sounds, and Schema v12.0 hot-reload instructions.
 
 ---
 
@@ -205,7 +205,7 @@ cargo test
 ```
 
 - `hook::tests::five_byte_callsite_hook_executes_and_restores_cleanly` — Live x64 executable callsite trampoline install, execution & byte-exact restore
-- `trainer::tests::custom_vehicle_and_spooner_scene_roundtrip` — Full Schema v11.0 vehicle & attached 3D Spooner JSON persistence
+- `trainer::tests::custom_vehicle_and_spooner_scene_roundtrip` — Full Schema v12.0 vehicle, outfit & attached 3D Spooner JSON persistence
 - `trainer::tests::weapon_categories_and_balanced_loadout` — Multi-class weapon classification & balanced wheel loadout
 - `tests::renders_menyoo_main_postfx_banners_and_mouse_cleanly` — Full 1080p UI rasterization, banners, Post-FX & mouse hit-testing
 - `previews::tests::png_encode_decode_and_preview_cache_roundtrip` — Pure-Rust `zlib-rs` PNG codec

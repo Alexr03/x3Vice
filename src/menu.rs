@@ -18,9 +18,9 @@ use super::previews::{
 };
 use super::sound::{self, MenuSound};
 use super::trainer::{
-    self, CheatVehicleEntry, MemScanner, PedCatalogEntry, PropCatalogEntry, RvaTable, ScanFilter,
-    ScanType, WEAPON_CATEGORIES, WeaponAttachmentEntry, WeaponCatalogEntry, WeatherCatalogEntry,
-    WorldTelemetry,
+    self, CheatVehicleEntry, MemScanner, OutfitCatalogEntry, PedCatalogEntry, PropCatalogEntry,
+    RvaTable, ScanFilter, ScanType, WEAPON_CATEGORIES, WeaponAttachmentEntry, WeaponCatalogEntry,
+    WeatherCatalogEntry, WorldTelemetry,
 };
 
 /// Original MenyooSP viewport scroll constants (`Menu.h` lines 45-47).
@@ -651,6 +651,14 @@ pub enum Action {
     AdjustWeaponRust,
     ScanLiveAttachments,
     EquipLiveAttachment(usize),
+    RemoveLiveAttachment(usize),
+    // Schema v12.0 Live Waypoint Setter/Clearer & Real MetaPed Outfits
+    SetWaypointAhead,
+    SetWaypointPreset(usize),
+    ClearWaypoint,
+    ScanLiveOutfits,
+    ApplyLiveOutfit(usize),
+    CycleLiveOutfit,
     AdjustWeatherIntensity,
     ToggleNativeNightVision,
     ToggleNativeThermalVision,
@@ -1360,6 +1368,10 @@ pub struct MenyooState {
     pub wep_rust: f32,
     pub live_attachments: Vec<WeaponAttachmentEntry>,
     pub live_attachments_scanned: bool,
+    pub last_equipped_att_hash: u32,
+    pub live_outfits: Vec<OutfitCatalogEntry>,
+    pub live_outfits_scanned: bool,
+    pub active_outfit_idx: usize,
     pub weather_intensity: f32,
     pub native_nightvision: bool,
     pub native_thermalvision: bool,
@@ -1619,6 +1631,10 @@ impl MenyooState {
             wep_rust: 0.0,
             live_attachments: Vec::new(),
             live_attachments_scanned: false,
+            last_equipped_att_hash: 0,
+            live_outfits: Vec::new(),
+            live_outfits_scanned: false,
+            active_outfit_idx: 0,
             weather_intensity: 0.5,
             native_nightvision: false,
             native_thermalvision: false,
@@ -1912,6 +1928,43 @@ impl MenyooState {
                             "Armory",
                             "LIVE Attachments",
                             &format!("Discovered {n} weapon attachments & components from RAM!"),
+                            Duration::from_secs(4),
+                            n > 0,
+                        );
+                    }
+                    s.dirty = true;
+                });
+            });
+    }
+
+    fn rescan_live_outfits(&mut self, silent: bool) {
+        let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
+        if base == 0 {
+            if !silent {
+                self.push_toast("Wardrobe", "Preview Mode", "Launch game to scan live MetaPed Story outfits.", Duration::from_secs(3), false);
+            }
+            return;
+        }
+        static OUTFIT_SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+        if OUTFIT_SCAN_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.live_outfits_scanned = true;
+        let rvas = self.rvas.clone();
+        let _ = std::thread::Builder::new()
+            .name("menyoo-dx12-outfit-scan".into())
+            .spawn(move || {
+                let scanned = trainer::scan_live_player_outfits(base, &rvas);
+                let n = scanned.len();
+                OUTFIT_SCAN_IN_FLIGHT.store(false, Ordering::Release);
+                super::with_state_mut(|s| {
+                    s.live_outfits = scanned;
+                    s.live_outfits_scanned = n > 0;
+                    if !silent {
+                        s.push_toast(
+                            "Wardrobe",
+                            "MetaPed Outfits",
+                            &format!("Discovered {n} live Story Mode outfits from g_MetaPedOutfitStore!"),
                             Duration::from_secs(4),
                             n > 0,
                         );
@@ -2518,9 +2571,14 @@ impl MenyooState {
                 }
             }
             TextPromptKind::SaveOutfit => {
+                let outfit_handle = self
+                    .live_outfits
+                    .get(self.active_outfit_idx)
+                    .map_or(0, |o| o.handle);
                 let outfit = trainer::SavedOutfit {
                     name: val.to_owned(),
                     seed: self.wardrobe_seed,
+                    outfit_handle,
                 };
                 match trainer::save_outfit(&self.stuff_dir, &outfit) {
                     Ok(()) => {
@@ -2796,6 +2854,9 @@ impl MenyooState {
                 }
                 if w.ped_ptr != 0 && hook_ready && !self.live_attachments_scanned {
                     self.rescan_live_attachments(true);
+                }
+                if w.ped_ptr != 0 && hook_ready && !self.live_outfits_scanned {
+                    self.rescan_live_outfits(true);
                 }
                 self.dirty = true;
             }
@@ -3219,21 +3280,50 @@ impl MenyooState {
                 items.push(MenuItem::option("Add $100,000 Cash", Action::AddStoryCash { amount: 100_000, bank: false }, "Adds +$100,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
                 items.push(MenuItem::option("Add $1,000,000 Cash", Action::AddStoryCash { amount: 1_000_000, bank: false }, "Adds +$1,000,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
                 items.push(MenuItem::option("Add $10,000,000 Cash", Action::AddStoryCash { amount: 10_000_000, bank: false }, "Adds +$10,000,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
+                items.push(MenuItem::sep("---Direct Bank Deposits (LIVE)---"));
+                items.push(MenuItem::option("Deposit $100,000 to Bank", Action::AddStoryCash { amount: 100_000, bank: true }, "Deposits +$100,000 directly into live Story Mode Bank account slot!", true));
+                items.push(MenuItem::option("Deposit $1,000,000 to Bank", Action::AddStoryCash { amount: 1_000_000, bank: true }, "Deposits +$1,000,000 directly into live Story Mode Bank account slot!", true));
             }
 
             SubmenuId::WardrobeOutfits => {
                 let ped_spec = PreviewSpec {
                     kind: PreviewKind::Ped,
                     title: format!("Outfit Reroll #{}", self.wardrobe_seed),
-                    subtitle: "Native Ped Variation Randomizer".into(),
+                    subtitle: "Native MetaPed & Variation Controls".into(),
                     badge: "WARDROBE".into(),
                     exact_slug: format!("outfit_seed_{}", self.wardrobe_seed),
                     hash_hex: String::new(),
                     category_slug: "metro_npc".into(),
                 };
-                items.push(MenuItem::option("Randomize Outfit (Full Reroll)", Action::RandomizeWardrobe, "Calls native SetPedRandomVariation(ped, 0, 0) live on local player ped!", true).with_preview_spec(ped_spec.clone()));
-                items.push(MenuItem::slider("Variation Flag Mode", format!("Mode #{}", self.wardrobe_seed), Action::AdjustWardrobeSeed, "Steps native SetPedRandomVariation(ped, flag, 0) live (0 = standard reroll)!", true).with_preview_spec(ped_spec.clone()));
-                items.push(MenuItem::option("Re-Apply Outfit Variation", Action::ApplyWardrobeSeed, "Triggers live native outfit variation reroll with current mode", true).with_preview_spec(ped_spec));
+                items.push(MenuItem::sep(&format!("---Story Mode Outfits ({} Live)---", self.live_outfits.len())));
+                let scan_o_lbl = if self.live_outfits.is_empty() {
+                    "Scan Live Story Outfits (MetaPed)".into()
+                } else {
+                    format!("Rescan Story Outfits ({} Found)", self.live_outfits.len())
+                };
+                items.push(MenuItem::option(&scan_o_lbl, Action::ScanLiveOutfits, "Walks g_MetaPedOutfitStore to list all real Story Mode outfits for your active character!", true));
+                if !self.live_outfits.is_empty() {
+                    let cur_o = &self.live_outfits[self.active_outfit_idx % self.live_outfits.len()];
+                    items.push(MenuItem::slider(
+                        "Story Outfit Preset",
+                        cur_o.name.clone(),
+                        Action::CycleLiveOutfit,
+                        "Streams & applies real Story Mode MetaPed outfits live on your active character!",
+                        true,
+                    ));
+                    for (idx, o) in self.live_outfits.iter().enumerate() {
+                        items.push(MenuItem::option(
+                            &o.name,
+                            Action::ApplyLiveOutfit(idx),
+                            &format!("Stream & apply live MetaPed outfit 0x{:08X} (preset #{})", o.handle, o.preset_idx),
+                            true,
+                        ));
+                    }
+                }
+                items.push(MenuItem::sep("---Variation Randomizer---"));
+                items.push(MenuItem::option("Randomize Outfit (Full Reroll)", Action::RandomizeWardrobe, "Streams & applies a random valid Story Mode MetaPed outfit live on your character!", true).with_preview_spec(ped_spec.clone()));
+                items.push(MenuItem::slider("Wardrobe Preset Index", format!("Preset #{}", self.wardrobe_seed), Action::AdjustWardrobeSeed, "Steps deterministically across live Story Mode MetaPed outfit presets!", true).with_preview_spec(ped_spec.clone()));
+                items.push(MenuItem::option("Re-Apply Outfit Variation", Action::ApplyWardrobeSeed, "Applies the selected deterministic Story Mode MetaPed outfit preset live!", true).with_preview_spec(ped_spec));
                 items.push(MenuItem::sep("---Quick Actions & Saved---"));
                 items.push(MenuItem::option("Save Outfit Entry... (.json)", Action::OpenTextPrompt(TextPromptKind::SaveOutfit), "Saves current wardrobe mode entry to menyooStuff/Outfits/<name>.json", true));
                 items.push(MenuItem::sep(&format!("---Saved Outfits ({})---", self.saved_outfits.len())));
@@ -3765,6 +3855,9 @@ impl MenyooState {
                     None => "LIVE Teleport to active Metro map waypoint (or GPS objective)".into(),
                 };
                 items.push(MenuItem::option("Waypoint", Action::TeleportWaypoint, &wp_desc, true));
+                items.push(MenuItem::option("Drop Waypoint Ahead (+120m)", Action::SetWaypointAhead, "Plots a live map & GPS waypoint 120m ahead of your heading via native set_new_waypoint!", true));
+                items.push(MenuItem::option("Drop Waypoint: Oceanfront Beach", Action::SetWaypointPreset(4), "Plots a live GPS route to Oceanfront Beach on the map & radar!", true));
+                items.push(MenuItem::option("Clear Active Waypoint", Action::ClearWaypoint, "Clears the active map & GPS waypoint via native set_waypoint_off!", true));
                 items.push(MenuItem::option("Into Nearest Vehicle", Action::TeleportNearestVehicle, "Finds closest live CVehicle* and warps you straight into the driver's seat!", true));
                 items.push(MenuItem::toggle("Display Coords (XYZH)", self.cfg.display_xyzh, Action::ToggleDisplayXyzh, "Show live X / Y / Z / Heading HUD in top-right", true));
                 items.push(MenuItem::sep("---Ready To Go---"));
@@ -3929,16 +4022,25 @@ impl MenyooState {
                 } else {
                     format!("Rescan Live Attachments ({} Found)", self.live_attachments.len())
                 };
-                items.push(MenuItem::option(&scan_lbl, Action::ScanLiveAttachments, "Walks CInventoryItemCatalog for live Scopes, Suppressors, Grips & Mags!", true));
+                items.push(MenuItem::option(&scan_lbl, Action::ScanLiveAttachments, "Scans g_WeaponComponentInfoTable (3D physical parts) + CInventoryItemCatalog!", true));
+                if self.last_equipped_att_hash != 0 {
+                    items.push(MenuItem::option(
+                        &format!("Remove Last 3D Component (0x{:08X})", self.last_equipped_att_hash),
+                        Action::RemoveLiveAttachment(usize::MAX),
+                        "Detaches the last mounted physical 3D weapon component live via wep_comp_list_remove + wep_comp_apply!",
+                        true,
+                    ));
+                }
                 items.push(MenuItem::sep(&format!("---Discovered Attachments ({})---", self.live_attachments.len())));
                 if self.live_attachments.is_empty() {
                     items.push(MenuItem::tag("No Attachments Scanned Yet", "Scan Above".into(), "Press Select on 'Scan Live Weapon Attachments' while in Story Mode!", true));
                 } else {
                     for (idx, att) in self.live_attachments.iter().enumerate() {
+                        let tag = if att.is_physical_comp { "3D" } else { "Mod" };
                         items.push(MenuItem::option(
-                            &format!("{} [{}]", att.name, att.slot_kind),
+                            &format!("{} [{} | {}]", att.name, tag, att.slot_kind),
                             Action::EquipLiveAttachment(idx),
-                            &format!("Install attachment 0x{:08X} (slot 0x{:08X}) via inv_add_item_direct_slot!", att.item_hash32, att.cat_hash32),
+                            &format!("Mount 0x{:08X} ({}) live on active firearm!", att.item_hash32, if att.is_physical_comp { "3D physical component" } else { "catalog attachment" }),
                             true,
                         ));
                     }
@@ -4851,11 +4953,15 @@ impl MenyooState {
                     && let Some(o) = trainer::load_outfit(&self.stuff_dir, &name)
                 {
                     self.wardrobe_seed = o.seed;
-                    let _ = hook::enqueue(MainThreadCmd::SetPedWardrobeSeed(o.seed));
+                    if o.outfit_handle != 0 {
+                        let _ = hook::enqueue(MainThreadCmd::ApplyPedOutfitHandle(o.outfit_handle));
+                    } else {
+                        let _ = hook::enqueue(MainThreadCmd::SetPedWardrobeSeed(o.seed));
+                    }
                     self.push_toast(
                         "Wardrobe",
                         "Loaded Outfit",
-                        &format!("Applied \"{}\" (Seed #{})!", o.name, o.seed),
+                        &format!("Applied \"{}\"!", o.name),
                         Duration::from_secs(3),
                         true,
                     );
@@ -7442,12 +7548,73 @@ impl MenyooState {
             }
             Action::EquipLiveAttachment(idx) => {
                 if let Some(att) = self.live_attachments.get(idx).cloned() {
+                    self.last_equipped_att_hash = att.item_hash32;
                     if hook::enqueue(MainThreadCmd::EquipWeaponAttachment {
                         item_hash32: att.item_hash32,
                         cat_hash32: att.cat_hash32,
                     }) {
-                        self.push_toast("Armory", "Attachment Installed", &format!("Equipped {} [{}]!", att.name, att.slot_kind), Duration::from_secs(3), true);
+                        let kind = if att.is_physical_comp { "3D Physical Mount" } else { "Catalog Mod" };
+                        self.push_toast("Armory", kind, &format!("Equipped {} [{}]!", att.name, att.slot_kind), Duration::from_secs(3), true);
                     }
+                }
+            }
+            Action::RemoveLiveAttachment(idx) => {
+                let target_hash = if idx == usize::MAX {
+                    self.last_equipped_att_hash
+                } else {
+                    self.live_attachments.get(idx).map_or(0, |a| a.item_hash32)
+                };
+                if target_hash != 0 && hook::enqueue(MainThreadCmd::RemoveWeaponAttachment { item_hash32: target_hash }) {
+                    self.push_toast("Armory", "3D Component Detached", &format!("Detached component 0x{target_hash:08X} from active weapon!"), Duration::from_secs(3), true);
+                }
+            }
+            Action::SetWaypointAhead => {
+                if let Some(pos) = self.world.player_xyz {
+                    let [fx, fy] = self.world.forward_xy.unwrap_or([0.0, 0.0]);
+                    let len = fx.hypot(fy);
+                    let (dx, dy) = if len > 0.01 {
+                        (fx / len, fy / len)
+                    } else {
+                        let rad = self.world.heading_deg.to_radians();
+                        (-rad.sin(), rad.cos())
+                    };
+                    let target = [pos[0] + dx * 120.0, pos[1] + dy * 120.0, pos[2]];
+                    if hook::enqueue(MainThreadCmd::SetNewWaypoint(target)) {
+                        self.push_toast("Metro GPS", "Waypoint Set", &format!("Plotted GPS marker at ({:.0}, {:.0})!", target[0], target[1]), Duration::from_secs(3), true);
+                    }
+                } else {
+                    self.push_toast("Metro GPS", "Preview", "Waiting for live player coordinates.", Duration::from_secs(3), false);
+                }
+            }
+            Action::SetWaypointPreset(idx) => {
+                if let Some((name, c)) = METRO_LOCATIONS.get(idx) {
+                    if hook::enqueue(MainThreadCmd::SetNewWaypoint(*c)) {
+                        self.push_toast("Metro GPS", "Waypoint Set", &format!("Plotted GPS route to {name}!"), Duration::from_secs(3), true);
+                    }
+                }
+            }
+            Action::ClearWaypoint => {
+                if hook::enqueue(MainThreadCmd::ClearWaypoint) {
+                    self.push_toast("Metro GPS", "Waypoint Cleared", "Cleared active map/GPS waypoint.", Duration::from_secs(3), false);
+                }
+            }
+            Action::ScanLiveOutfits => {
+                self.rescan_live_outfits(false);
+            }
+            Action::ApplyLiveOutfit(idx) => {
+                if let Some(o) = self.live_outfits.get(idx).cloned() {
+                    self.active_outfit_idx = idx;
+                    if hook::enqueue(MainThreadCmd::ApplyPedOutfitHandle(o.handle)) {
+                        self.push_toast("Wardrobe", "MetaPed Outfit", &format!("Applied {} (0x{:08X})!", o.name, o.handle), Duration::from_secs(3), true);
+                    }
+                }
+            }
+            Action::CycleLiveOutfit => {
+                if !self.live_outfits.is_empty() {
+                    let len = self.live_outfits.len() as i32;
+                    self.active_outfit_idx = ((self.active_outfit_idx as i32 + step_dir).rem_euclid(len)) as usize;
+                    let o = self.live_outfits[self.active_outfit_idx].clone();
+                    let _ = hook::enqueue(MainThreadCmd::ApplyPedOutfitHandle(o.handle));
                 }
             }
             Action::AdjustWeatherIntensity => {
