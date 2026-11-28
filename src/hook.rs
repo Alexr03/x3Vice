@@ -1,0 +1,10702 @@
+//! Cleanroom, self-validating 5-byte `CALL rel32` main-thread tick dispatcher for Menyoo PC.
+//!
+//! Why a call-site hook instead of a 14-byte prologue detour?
+//! - ZERO stolen instructions & ZERO RIP-relative instruction relocation bugs!
+//! - Verifies the exact `0xE8` opcode + original `rel32` target before patching.
+//! - Allocates a tiny 33-byte Win64-aligned executable stub within ±1.8 GB of the call site:
+//!     `sub rsp, 0x28; mov rax, orig; call rax; mov rax, rust_tick; call rax; add rsp, 0x28; ret`
+//! - Drains Menyoo's thread-safe command queue directly on the title's own main simulation
+//!   thread (with valid engine TLS), handles async model-streaming vehicle spawn retries,
+//!   and runs all active trainer loops with ~10 ns idle overhead.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
+
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+    VirtualProtect,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+use super::menu::BRIDGE;
+use super::trainer::{self, RvaTable};
+
+/// Bitmask flags for continuous per-frame / periodic main-thread trainer loops.
+pub const LOOP_PLAYER_GOD: u64 = 1 << 0;
+pub const LOOP_NEVER_WANTED: u64 = 1 << 1;
+pub const LOOP_VEH_AUTO_REPAIR: u64 = 1 << 2;
+pub const LOOP_VEH_GOD: u64 = 1 << 3;
+pub const LOOP_VEH_RAINBOW: u64 = 1 << 4;
+pub const LOOP_EXPLOSIVE_AMMO: u64 = 1 << 5;
+pub const LOOP_FIRE_AMMO: u64 = 1 << 6;
+pub const LOOP_EXPLOSIVE_MELEE: u64 = 1 << 7;
+pub const LOOP_SUPER_JUMP: u64 = 1 << 8;
+pub const LOOP_NO_RAGDOLL: u64 = 1 << 9;
+pub const LOOP_FREECAM_NOCLIP: u64 = 1 << 10;
+pub const LOOP_SUPER_RUN: u64 = 1 << 11;
+pub const LOOP_VEH_HORN_BOOST: u64 = 1 << 12;
+pub const LOOP_VEH_FLY: u64 = 1 << 13;
+pub const LOOP_AUTO_CLEAN: u64 = 1 << 14;
+pub const LOOP_JUMP_AROUND: u64 = 1 << 15;
+pub const LOOP_INVISIBLE: u64 = 1 << 16;
+pub const LOOP_SEATBELT: u64 = 1 << 17;
+pub const LOOP_IGNORED_BY_ALL: u64 = 1 << 18;
+pub const LOOP_INF_AMMO: u64 = 1 << 19;
+pub const LOOP_NO_RELOAD: u64 = 1 << 20;
+pub const LOOP_ONE_HIT_KILL: u64 = 1 << 21;
+pub const LOOP_DAMAGE_MULT: u64 = 1 << 22;
+pub const LOOP_METEOR_SHOWER: u64 = 1 << 23;
+pub const LOOP_SPOONER_MODE: u64 = 1 << 24;
+pub const LOOP_INF_STAMINA: u64 = 1 << 25;
+pub const LOOP_VEH_WEAPONS: u64 = 1 << 26;
+pub const LOOP_VEH_POWER: u64 = 1 << 27;
+pub const LOOP_FUN_GUN: u64 = 1 << 28;
+pub const LOOP_BODYGUARD_FOLLOW: u64 = 1 << 29;
+pub const LOOP_SPOONER_ATTACH: u64 = 1 << 30;
+// Schema v8.0 GTA & Classic Menyoo loops
+pub const LOOP_INF_CORES_SPECIAL: u64 = 1 << 31;
+pub const LOOP_VEH_INF_FUEL: u64 = 1 << 32;
+pub const LOOP_NO_WITNESSES: u64 = 1 << 33;
+pub const LOOP_ONE_SHOT_NPCS: u64 = 1 << 34;
+pub const LOOP_NO_WEP_DEGRADATION: u64 = 1 << 35;
+pub const LOOP_NEVER_DROWN: u64 = 1 << 36;
+pub const LOOP_BULLETPROOF_IN_VEH: u64 = 1 << 37;
+pub const LOOP_VEH_CAR_JUMP: u64 = 1 << 38;
+pub const LOOP_VEH_SUPER_BRAKE: u64 = 1 << 39;
+pub const LOOP_VEH_STICKY_TIRES: u64 = 1 << 40;
+// Schema v9.0 Full Menyoo Remake loops
+pub const LOOP_VEH_RAINBOW_NEON: u64 = 1 << 41;
+pub const LOOP_VEH_AUTO_FLIP: u64 = 1 << 42;
+pub const LOOP_VEH_INVISIBLE: u64 = 1 << 43;
+pub const LOOP_PED_SQUAD_AI: u64 = 1 << 44;
+pub const LOOP_PED_RIOT: u64 = 1 << 45;
+pub const LOOP_BLACK_HOLE: u64 = 1 << 46;
+// Schema v10.0 Full MenyooSP + GTA Complete Parity loops
+pub const LOOP_VEH_DRIVE_ON_WATER: u64 = 1 << 47;
+pub const LOOP_VEH_SUPER_DOWNFORCE: u64 = 1 << 48;
+pub const LOOP_VEH_RAMP_PLOW: u64 = 1 << 49;
+pub const LOOP_AIMBOT: u64 = 1 << 50;
+pub const LOOP_DRUNK_MODE: u64 = 1 << 51;
+pub const LOOP_SUPER_SWIM: u64 = 1 << 52;
+pub const LOOP_ANTI_GRAV_TRAFFIC: u64 = 1 << 53;
+pub const LOOP_RAINBOW_TRAFFIC: u64 = 1 << 54;
+
+// Schema v11.0 Extended Loop Mask (`LOOP_MASK_EX`) — unlimited room for all remaining MenyooSP & GTA loops!
+pub const LOOP_EX_BREATHE_FIRE: u64 = 1 << 0;
+pub const LOOP_EX_GHOST_RIDER: u64 = 1 << 1;
+pub const LOOP_EX_FORCEFIELD: u64 = 1 << 2;
+pub const LOOP_EX_PARACHUTE_GLIDE: u64 = 1 << 3;
+pub const LOOP_EX_SCUBA_DIVE: u64 = 1 << 4;
+pub const LOOP_EX_EAGLE_EYE: u64 = 1 << 5;
+pub const LOOP_EX_ANIMAL_RIDE: u64 = 1 << 6;
+pub const LOOP_EX_CARRY_PED: u64 = 1 << 7;
+pub const LOOP_EX_VEH_TOW_MAGNET: u64 = 1 << 8;
+pub const LOOP_EX_VEH_SLAM_STANCE: u64 = 1 << 9;
+pub const LOOP_EX_TRIGGERBOT: u64 = 1 << 10;
+pub const LOOP_EX_TRANQ_ROUNDS: u64 = 1 << 11;
+pub const LOOP_EX_PTFX_HAND_FLAME: u64 = 1 << 12;
+pub const LOOP_EX_PTFX_WHEEL_FIRE: u64 = 1 << 13;
+pub const LOOP_EX_PORTAL_TELEPORT: u64 = 1 << 14;
+pub const LOOP_EX_CAM_FOV_LOCK: u64 = 1 << 15;
+pub const LOOP_EX_ROPE_TETHER: u64 = 1 << 16;
+pub const LOOP_EX_SPOONER_TASK_SEQ: u64 = 1 << 17;
+pub const LOOP_EX_VEH_SLIPSTREAM: u64 = 1 << 18;
+pub const LOOP_EX_NO_OPEN_CARRY_PANIC: u64 = 1 << 19;
+pub const LOOP_EX_SIX_STAR_LOCK: u64 = 1 << 20;
+
+/// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
+const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
+
+/// Engine action queued from Menyoo UI/Hotkeys and executed safely on the main simulation thread.
+#[derive(Clone, Copy, Debug)]
+pub enum MainThreadCmd {
+    ReplenishAndRepair,
+    PedReplenishSilent,
+    VehicleRepairSilent,
+    SetPlayerGodMode(bool),
+    SetVehicleGodMode(bool),
+    SetVehicleCustomRgb([u8; 3]),
+    SetPedNoRagdoll(bool),
+    SetEntityFrozen(bool),
+    SetPedDensity(f32),
+    SetVehDensity(f32),
+    WantedUp,
+    WantedDown,
+    SetWantedLevel(i32),
+    CycleWeather,
+    ForceWeather { prev: i32, next: i32, interp: f32, lock: bool },
+    SpawnVehicleHash64 { hash64: u64, keep_prev: bool, warp_inside: bool },
+    SetClockTime { hour: i32, minute: i32, second: i32 },
+    SetClockPaused(bool),
+    SetClockMsPerMinute(u32),
+    ToggleBuiltInCheatFlag(usize),
+    // Schema v5 live trainer actions
+    Teleport([f32; 3]),
+    SetPlayerInvisible(bool),
+    SetSeatbelt(bool),
+    SetIgnoredByAll(bool),
+    GiveWeapon { hash32: u32, award_hash32: u32, ammo_award_hash32: u32, equip: bool },
+    GiveLoadout(u32),
+    SetWeaponInfAmmo(bool),
+    SetWeaponNoReload(bool),
+    SetDamageMult(f32),
+    SpawnExplosionAhead { tag: i32 },
+    SpoonerSpawnProp { hash64: u64, dynamic: bool, invincible: bool },
+    SpoonerSelectDelta(i32),
+    SpoonerGrabNearest,
+    SpoonerNudge { dx: f32, dy: f32, dz: f32, dyaw_deg: f32 },
+    SpoonerToggleFreeze,
+    SpoonerToggleGod,
+    SpoonerDeleteSelected,
+    SpoonerClearAll,
+    // Schema v6 Wave 1-3 live trainer actions
+    SetWorldGravity(f32),
+    RemoveAllWeapons,
+    RefillAllAmmo,
+    ClearArea { vehicles: bool, peds: bool, props: bool, radius: f32 },
+    ExplodeNearbyVehicles { radius: f32 },
+    LaunchNearbyPeds { radius: f32 },
+    TeleportIntoNearestVehicle,
+    WarpIntoLastSpawnedVehicle,
+    FlipVehicleUpright,
+    DeleteCurrentVehicle,
+    SetVehicleSecondaryRgb([u8; 3]),
+    SetVehicleDirtLevel(f32),
+    SetVehicleModKit(u32),
+    ToggleVehicleEngine,
+    VehicleDoors { mode: u8, door_idx: i32 },
+    SetPlayerDamageProofFlag { flag: u32, enable: bool },
+    ForcePlayerSkyfall,
+    RandomizePlayerWardrobe,
+    SpawnPed { hash64: u64, bodyguard: bool, add_to_spooner: bool },
+    ClearBodyguards,
+    SpoonerRotate3D { dpitch_deg: f32, droll_deg: f32, dyaw_deg: f32 },
+    SpoonerCloneSelected,
+    SpoonerToggleAttachPlayer,
+    SpoonerTrackLastVehicle,
+    SpoonerSpawnPlacedProp {
+        hash64: u64,
+        pos: [f32; 3],
+        right: [f32; 3],
+        forward: [f32; 3],
+        up: [f32; 3],
+        frozen: bool,
+        invincible: bool,
+        attach_target: u32,
+        attach_bone: u8,
+        attach_offset: [f32; 3],
+        attach_rot: [f32; 3],
+        alpha: u8,
+        scale: f32,
+        collision: bool,
+    },
+    // Schema v7.0 Ultimate GTA live actions
+    AddStoryCash { amount: i64, bank: bool },
+    RefreshCashBalances,
+    SetPedWardrobeSeed(u32),
+    SetVehicleNeonRgb([u8; 3]),
+    SetVehicleNeonEnabled(bool),
+    SpoonerGrabAimed,
+    // Schema v8.0 Survival & Cores, Vehicle Fuel/Lights/Mods & Weapon Maintenance
+    ReplenishAllCores,
+    CleanPedDamage,
+    ClearBountyAndHeat,
+    SetPedConfigFlag { flag: u32, enable: bool },
+    RefillVehicleFuel,
+    SuperWashVehicle,
+    SetVehicleHeadlights(bool),
+    SetVehicleHighBeams(bool),
+    SetVehicleAuxLights(bool),
+    SetVehicleSiren(bool),
+    SetVehicleLightMult(f32),
+    SetVehicleLightMode(u32),
+    SetVehicleModBit { bit: u32, enable: bool },
+    SetVehicleTireSmokeRgb([u8; 3]),
+    VehicleHopNow,
+    VehicleInstantStop,
+    CleanActiveWeapon,
+    CycleWeaponAmmoType,
+    // Schema v9.0 Full Menyoo Remake: Armed Defending/Attacking Peds, Gang Wars, Vehicle Wheel/Stunt, World Chaos & Spooner DB
+    SpawnPedEx {
+        hash64: u64,
+        /// 0 = Neutral, 1 = Armed Defending Bodyguard, 2 = Armed Hostile Attacker
+        role: u8,
+        weapon_hash32: u32,
+        invincible: bool,
+        add_to_spooner: bool,
+    },
+    ClonePlayerPed {
+        role: u8,
+        weapon_hash32: u32,
+        invincible: bool,
+    },
+    SpawnGangWarSquad {
+        hash64: u64,
+        weapon_hash32: u32,
+        defenders: u8,
+        attackers: u8,
+    },
+    CommandDefenders {
+        /// 0 = Attack Nearest Threat, 1 = Follow Player, 2 = Guard Current Position, 3 = Hands Up
+        mode: u8,
+    },
+    ArmAllBodyguards {
+        weapon_hash32: u32,
+    },
+    ClearAttackers,
+    ForcePlayerRagdoll,
+    ClearPlayerTasks,
+    SetVehicleInvisible(bool),
+    SetVehicleFrozen(bool),
+    SetVehicleBulletproofTires(bool),
+    SetVehicleDriftMode(bool),
+    SetVehicleGripMult(f32),
+    VehicleStunt {
+        /// 0 = Nitro Forward, 1 = Reverse Slam, 2 = Sky Launch, 3 = Spinout Kick
+        kind: u8,
+    },
+    ForcePushShockwave {
+        radius: f32,
+        strength: f32,
+    },
+    FreezeNearbyVehicles {
+        radius: f32,
+        freeze: bool,
+    },
+    FreezeNearbyPeds {
+        radius: f32,
+        freeze: bool,
+    },
+    LaunchNearbyVehicles {
+        radius: f32,
+        upward: f32,
+    },
+    MakeNearbyPedsSurrender {
+        radius: f32,
+    },
+    SpoonerSelectIndex(usize),
+    SpoonerTeleportToSelected,
+    SpoonerBringSelected,
+    SpoonerTaskSelectedPed {
+        role: u8,
+        weapon_hash32: u32,
+    },
+    SpoonerAdjustAttachOffset {
+        dx: f32,
+        dy: f32,
+        dz: f32,
+    },
+    // Schema v10.0 Complete MenyooSP + GTA Parity commands
+    AutoPilotDriveToWaypoint,
+    AutoPilotDriveWander,
+    AutoPilotStop,
+    UseNearestScenario,
+    SpawnEscortConvoy {
+        veh_hash64: u64,
+        ped_hash64: u64,
+        weapon_hash32: u32,
+    },
+    SetVehicleGloss(f32),
+    SetVehicleLivery(u8),
+    SetVehicleToggleModNative(u32),
+    SetVehicleFuelRate(f32),
+    MaxUpgradeVehicle,
+    SetWeaponFlashlight(bool),
+    SetWeaponNeverDegrade(bool),
+    SpoonerSetAttachTarget(u32),
+    SpoonerAdjustAttachRot {
+        dpitch_deg: f32,
+        droll_deg: f32,
+        dyaw_deg: f32,
+    },
+    SpoonerResetAttachTransform,
+    // Schema v11.0 Complete Master Edition commands (6-Star, Crime-ID/Heat, Player Powers, Wardrobe, Animations,
+    // Wildlife/Pet, Animal Riding, Deep Vehicle Customs/Extras/Neon/Gravity/Locks/Handling/Tow,
+    // Weapon Attachments & 3-Channel Wear, Weather/Waves/Native FX/FOV/Fireworks, Spooner Advanced/Portals/Seq)
+    WipeAllCrimeHeat,
+    SetCctvStealthShield(bool),
+    SetPlayerAlpha(u8),
+    SetPlayerScale(f32),
+    IgniteSelfOrNearby { nearby: bool },
+    SkyLaunchParachute,
+    MaxAllPlayerStats,
+    SetPedWardrobeSlot { slot: u8, delta: i32 },
+    PlayerEmoteAction(u8),
+    RestrainNearestPed,
+    ToggleCarryNearestPed,
+    SummonPetCompanion { ped_hash64: u64 },
+    ToggleRideNearestPed,
+    WarpToNearestTrain,
+    SetVehicleNeonChannels([bool; 4]),
+    SetVehicleExtra { extra_id: u32, enable: bool },
+    SetVehicleGravityFloat(f32),
+    SetVehicleLockState(bool),
+    SetVehicleEnginePower(bool),
+    TriggerVehicleAlarm(bool),
+    SetVehicleRadioMute(bool),
+    SetVehicleTintParam(f32),
+    SetVehicleAlpha(u8),
+    SetVehiclePrimaryRgbNative([u8; 3]),
+    VehicleDoorLatch { door_idx: i32, open: bool },
+    IgniteVehicleEngine,
+    ToggleVehicleTowMagnet,
+    EquipWeaponAttachment { item_hash32: u32, cat_hash32: u32 },
+    SetWeaponWearChannels { soot: f32, dirt: f32, rust: f32 },
+    SetWeatherIntensity(f32),
+    SetNativeVisionFx { kind: u8, enable: bool },
+    LaunchFireworkShow,
+    SetCameraFov(f32),
+    SpoonerSetAttachBone(u8),
+    SpoonerSetSelectedAlpha(u8),
+    SpoonerSetSelectedScale(f32),
+    SpoonerToggleSelectedCollision,
+    SpoonerDropPortal(u8),
+    SpoonerStartPedTaskSequence(u8),
+    /// Opt-in photo-booth staging helper: poses last spawned vehicle/ped/prop or player in front of live 3D camera.
+    PhotoBoothStage { kind: u8, dist: f32, z_off: f32, yaw_deg: f32, freeze: bool },
+    /// Refreshes read-only live component pointers & inventory/weapon diagnostics for probe audit.
+    ProbeRefreshDiag { check_weapon_hash: u32 },
+}
+
+/// Live Object Spooner HUD telemetry read by `render.rs` without stalling gameplay.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpoonerHudInfo {
+    pub total_count: usize,
+    pub selected_idx: usize,
+    pub selected_ptr: u64,
+    pub selected_hash64: u64,
+    pub selected_pos: [f32; 3],
+    pub frozen: bool,
+    pub invincible: bool,
+    pub attached: bool,
+    pub pending_spawn: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SpoonerEntity {
+    kind: u8, // 0=Prop, 1=Vehicle, 2=Ped
+    ptr: u64,
+    hash64: u64,
+    frozen: bool,
+    invincible: bool,
+    attached: bool,
+    attach_target: u32,
+    attach_bone: u8,
+    attach_offset: [f32; 3],
+    attach_rot: [f32; 3],
+    alpha: u8,
+    scale: f32,
+    collision: bool,
+}
+
+#[derive(Default)]
+struct SpoonerState {
+    entities: Vec<SpoonerEntity>,
+    selected: usize,
+    hud: SpoonerHudInfo,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingPropSpawn {
+    hash64: u64,
+    token: u32,
+    dynamic: bool,
+    invincible: bool,
+    retries_left: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingPropLocate {
+    hash64: u64,
+    spawn_pos: [f32; 3],
+    dynamic: bool,
+    invincible: bool,
+    retries_left: u32,
+}
+
+struct ActiveHook {
+    callsite: usize,
+    orig_rel32: i32,
+    stub_mem: *mut u8,
+    base: u64,
+    rvas: RvaTable,
+}
+
+// SAFETY: `stub_mem` is process-wide executable memory managed solely under `HOOK_STATE`.
+unsafe impl Send for ActiveHook {}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingSpawn {
+    hash64: u64,
+    token: u32,
+    prev_handle: u32,
+    keep_prev: bool,
+    warp_inside: bool,
+    retries_left: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingVehDrop {
+    prev_handle: u32,
+    keep_prev: bool,
+    warp_inside: bool,
+    ticks_left: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingPedSpawn {
+    hash64: u64,
+    token: u32,
+    role: u8,
+    weapon_hash32: u32,
+    invincible: bool,
+    add_to_spooner: bool,
+    offset_override: Option<[f32; 3]>,
+    escort_seat: Option<(u64, i32)>,
+    retries_left: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct QueuedPedSpawn {
+    hash64: u64,
+    role: u8,
+    weapon_hash32: u32,
+    invincible: bool,
+    add_to_spooner: bool,
+    offset_override: Option<[f32; 3]>,
+    escort_seat: Option<(u64, i32)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingEscortConvoy {
+    prev_veh_ptr: u64,
+    ped_hash64: u64,
+    weapon_hash32: u32,
+    ticks_left: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingWeaponEquip {
+    hashes: [u32; 8],
+    count: usize,
+    ticks_left: u32,
+}
+
+struct TextResolveRequest {
+    hashes: Vec<u32>,
+    reply: mpsc::SyncSender<HashMap<u32, String>>,
+}
+
+static HOOK_STATE: Mutex<Option<ActiveHook>> = Mutex::new(None);
+static CMD_QUEUE: Mutex<VecDeque<MainThreadCmd>> = Mutex::new(VecDeque::new());
+static PENDING_SPAWN: Mutex<Option<PendingSpawn>> = Mutex::new(None);
+static PENDING_VEH_DROP: Mutex<Option<PendingVehDrop>> = Mutex::new(None);
+static PENDING_WEP_EQUIP: Mutex<Option<PendingWeaponEquip>> = Mutex::new(None);
+static PENDING_PROP_SPAWN: Mutex<Option<PendingPropSpawn>> = Mutex::new(None);
+static PENDING_PROP_LOCATE: Mutex<Option<PendingPropLocate>> = Mutex::new(None);
+static PENDING_PED_SPAWN: Mutex<Option<PendingPedSpawn>> = Mutex::new(None);
+static PED_SPAWN_QUEUE: Mutex<VecDeque<QueuedPedSpawn>> = Mutex::new(VecDeque::new());
+static HAS_PED_SPAWN_QUEUE: AtomicBool = AtomicBool::new(false);
+static PENDING_ESCORT: Mutex<Option<PendingEscortConvoy>> = Mutex::new(None);
+static HAS_PENDING_ESCORT: AtomicBool = AtomicBool::new(false);
+static BODYGUARDS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static ATTACKERS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static DEFAULT_PED_WEAPON_HASH: AtomicU32 = AtomicU32::new(0);
+static DEFAULT_PED_MODEL_HASH: AtomicU64 = AtomicU64::new(0);
+static SPOONER_ATTACH_X_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static SPOONER_ATTACH_Y_BITS: AtomicU32 = AtomicU32::new(2.2f32.to_bits());
+static SPOONER_ATTACH_Z_BITS: AtomicU32 = AtomicU32::new(0.6f32.to_bits());
+static SPOONER_ATTACH_PITCH_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static SPOONER_ATTACH_ROLL_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static SPOONER_ATTACH_YAW_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static SPOONER_ATTACH_TARGET: AtomicU32 = AtomicU32::new(1); // 0=Detach, 1=Player, 2=CurrentVeh, 3=PrevSpooner
+static WATER_PLANE_Z_BITS: AtomicU32 = AtomicU32::new(0.45f32.to_bits());
+static AUTOPILOT_SPEED_BITS: AtomicU32 = AtomicU32::new(28.0f32.to_bits());
+static AUTOPILOT_STYLE: AtomicU32 = AtomicU32::new(0);
+static RAINBOW_NEON_HUE_BITS: AtomicU32 = AtomicU32::new(120.0f32.to_bits());
+static RAINBOW_TRAFFIC_HUE_BITS: AtomicU32 = AtomicU32::new(210.0f32.to_bits());
+static WEAPON_GIVE_QUEUE: Mutex<VecDeque<(u32, u32, u32)>> = Mutex::new(VecDeque::new());
+static WEAPON_EQUIP_CANDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static TEXT_RESOLVE_REQ: Mutex<Option<TextResolveRequest>> = Mutex::new(None);
+static HAS_TEXT_RESOLVE: AtomicBool = AtomicBool::new(false);
+static SPOONER_STATE: Mutex<SpoonerState> = Mutex::new(SpoonerState {
+    entities: Vec::new(),
+    selected: 0,
+    hud: SpoonerHudInfo {
+        total_count: 0,
+        selected_idx: 0,
+        selected_ptr: 0,
+        selected_hash64: 0,
+        selected_pos: [0.0; 3],
+        frozen: false,
+        invincible: false,
+        attached: false,
+        pending_spawn: false,
+    },
+});
+
+static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static HAS_PENDING_SPAWN: AtomicBool = AtomicBool::new(false);
+static HAS_PENDING_VEH_DROP: AtomicBool = AtomicBool::new(false);
+static HAS_PENDING_WEP_EQUIP: AtomicBool = AtomicBool::new(false);
+static HAS_PENDING_PROP: AtomicBool = AtomicBool::new(false);
+static HAS_PENDING_PROP_LOCATE: AtomicBool = AtomicBool::new(false);
+static HAS_PENDING_PED: AtomicBool = AtomicBool::new(false);
+static HAS_WEAPON_QUEUE: AtomicBool = AtomicBool::new(false);
+static LOOP_MASK: AtomicU64 = AtomicU64::new(0);
+static LOOP_MASK_EX: AtomicU64 = AtomicU64::new(0);
+static EXPLOSION_TAG: AtomicU32 = AtomicU32::new(4); // Default EXP_TAG_HI_OCTANE=4 (selectable across all 69 tags!)
+static CAM_FOV_OVERRIDE_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static VEH_MAX_SPEED_BITS: AtomicU32 = AtomicU32::new(90.0f32.to_bits());
+static VEH_SLAM_Z_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static SPOONER_ATTACH_BONE: AtomicU32 = AtomicU32::new(0);
+static SPOONER_TASK_SEQ_MODE: AtomicU32 = AtomicU32::new(0);
+static CARRIED_PED_PTR: AtomicU64 = AtomicU64::new(0);
+static RIDDEN_PED_PTR: AtomicU64 = AtomicU64::new(0);
+static TOWED_VEH_PTR: AtomicU64 = AtomicU64::new(0);
+static ROPE_TETHER_A: AtomicU64 = AtomicU64::new(0);
+static ROPE_TETHER_B: AtomicU64 = AtomicU64::new(0);
+static PORTAL_A: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+static PORTAL_B: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+static PORTAL_COOLDOWN: AtomicU32 = AtomicU32::new(0);
+static WARDROBE_SLOTS: Mutex<[u32; 6]> = Mutex::new([0; 6]);
+static NOCLIP_SPEED_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static WEP_DAMAGE_MULT_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static VEH_POWER_MULT_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static FUN_GUN_MODE: AtomicU32 = AtomicU32::new(0);
+static PED_DENSITY_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static VEH_DENSITY_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static RAINBOW_HUE_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static METEOR_SEED: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+static MAIN_TICKS: AtomicU64 = AtomicU64::new(0);
+static CMDS_EXECUTED: AtomicU64 = AtomicU64::new(0);
+static SPAWN_SUCCESSES: AtomicU64 = AtomicU64::new(0);
+static PROP_SPAWN_SUCCESSES: AtomicU64 = AtomicU64::new(0);
+static PED_SPAWN_SUCCESSES: AtomicU64 = AtomicU64::new(0);
+static CLEAR_AREA_DELETED: AtomicU64 = AtomicU64::new(0);
+static WEAPONS_GIVEN: AtomicU64 = AtomicU64::new(0);
+static METEORS_DROPPED: AtomicU64 = AtomicU64::new(0);
+static PREV_DEL_KEY: AtomicBool = AtomicBool::new(false);
+static PREV_FIRE_KEY: AtomicBool = AtomicBool::new(false);
+static PREV_VEH_FIRE_KEY: AtomicBool = AtomicBool::new(false);
+static PREV_CAR_JUMP_KEY: AtomicBool = AtomicBool::new(false);
+static PROP_TOKEN_SEQ: AtomicU32 = AtomicU32::new(1);
+
+// Live readback diagnostics for `probe.rs` (zero overhead when idle).
+static DIAG_DAMAGE_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_CONFIG_FLAGS_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_NET_PLAYER: AtomicU64 = AtomicU64::new(0);
+static DIAG_WANTED_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_PLAYER_INFO: AtomicU64 = AtomicU64::new(0);
+static DIAG_RAGDOLL_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_INV_PTR: AtomicU64 = AtomicU64::new(0);
+static DIAG_INV_ITEM_COUNT: AtomicU32 = AtomicU32::new(0);
+static DIAG_HAS_WEP_HITS: AtomicU32 = AtomicU32::new(0);
+static DIAG_WEP_MGR: AtomicU64 = AtomicU64::new(0);
+static DIAG_CUR_WEP: AtomicU64 = AtomicU64::new(0);
+static DIAG_CUR_CLIP: AtomicU32 = AtomicU32::new(0);
+static DIAG_MAX_CLIP: AtomicU32 = AtomicU32::new(0);
+static DIAG_AMMO_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_LAST_GIVE_TX: AtomicU32 = AtomicU32::new(0);
+static DIAG_LAST_PROP_REQ: AtomicU32 = AtomicU32::new(u32::MAX);
+static DIAG_LAST_PROP_MODEL_ID: AtomicU32 = AtomicU32::new(0x3F_FFFF);
+static DIAG_LAST_PROP_LOADED: AtomicU32 = AtomicU32::new(0);
+static DIAG_LAST_VEH_LOADED: AtomicU32 = AtomicU32::new(0);
+static DIAG_LAST_VEH_MODEL_ID: AtomicU32 = AtomicU32::new(0x3F_FFFF);
+static DIAG_LAST_SPAWNED_VEH: AtomicU64 = AtomicU64::new(0);
+static DIAG_VEH_FX_PTR: AtomicU64 = AtomicU64::new(0);
+static DIAG_PED_PROOF_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_VEH_PROOF_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_INV_ID: AtomicU32 = AtomicU32::new(0);
+static DIAG_INV_INNER_PTR70: AtomicU64 = AtomicU64::new(0);
+static DIAG_INV_SYS_STATE: AtomicU32 = AtomicU32::new(u32::MAX);
+static DIAG_LAST_BATCH_PTR: AtomicU64 = AtomicU64::new(0);
+static DIAG_LAST_BATCH_CNT: AtomicU32 = AtomicU32::new(0);
+static DIAG_LAST_WEP_ADD_TX: AtomicU32 = AtomicU32::new(0);
+static DIAG_LAST_WEP_ADD_MODE: AtomicU32 = AtomicU32::new(0);
+static DIAG_LAST_DIRECT_SLOT_TX: AtomicU32 = AtomicU32::new(0);
+static DIAG_LAST_AMMO_ADD_TX: AtomicU32 = AtomicU32::new(0);
+static DIAG_TP_IMM_X: AtomicU32 = AtomicU32::new(0);
+static DIAG_TP_IMM_Y: AtomicU32 = AtomicU32::new(0);
+static DIAG_TP_IMM_Z: AtomicU32 = AtomicU32::new(0);
+static DIAG_VEH_DIRT_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_VEH_ENGINE_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_VEH_VAR_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_LAST_SPAWNED_PED: AtomicU64 = AtomicU64::new(0);
+static DIAG_WARP_CALLS: AtomicU32 = AtomicU32::new(0);
+static DIAG_REMOVE_WEPS_CALLS: AtomicU32 = AtomicU32::new(0);
+static DIAG_LAST_REMOVE_TX: AtomicU32 = AtomicU32::new(0);
+static DIAG_CASH_WALLET: AtomicI64 = AtomicI64::new(0);
+static DIAG_CASH_BANK: AtomicI64 = AtomicI64::new(0);
+static DIAG_CASH_POCKET: AtomicI64 = AtomicI64::new(0);
+static DIAG_LAST_CASH_TX: AtomicU32 = AtomicU32::new(0);
+static DIAG_LAST_NEON_APPLIED: AtomicU32 = AtomicU32::new(0);
+static DIAG_LAST_WARDROBE_SEED: AtomicU32 = AtomicU32::new(0);
+static DIAG_VEH_FUEL_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_VEH_FUEL_CUR_BITS: AtomicU32 = AtomicU32::new(0);
+static DIAG_VEH_FUEL_MAX_BITS: AtomicU32 = AtomicU32::new(0);
+static DIAG_VEH_EXTRA_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_WEP_DEG_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_WEP_AMMO_TYPE_IDX: AtomicU32 = AtomicU32::new(0);
+static DIAG_WEP_AMMO_TYPE_CNT: AtomicU32 = AtomicU32::new(0);
+static DIAG_PED_CORES_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_PED_STAMINA_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_PED_SPECIAL_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_PED_METAB_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_REFILL_CLIPS_FILLED: AtomicU32 = AtomicU32::new(0);
+static DIAG_REMOVED_WEP_ITEMS: AtomicU32 = AtomicU32::new(0);
+static DIAG_PED_TASK_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_LAST_DEFENDER_PTR: AtomicU64 = AtomicU64::new(0);
+static DIAG_LAST_ATTACKER_PTR: AtomicU64 = AtomicU64::new(0);
+static DIAG_LAST_PED_ARMED_OK: AtomicU32 = AtomicU32::new(0);
+static DIAG_COMBAT_TASKS_ISSUED: AtomicU32 = AtomicU32::new(0);
+static DIAG_VEH_WHEEL_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_AUTOPILOT_TASKS: AtomicU32 = AtomicU32::new(0);
+static DIAG_SCENARIO_TASKS: AtomicU32 = AtomicU32::new(0);
+static DIAG_VEH_GLOSS_APPLIED: AtomicU32 = AtomicU32::new(0);
+static DIAG_VEH_LIVERY_BYTE: AtomicU32 = AtomicU32::new(0);
+static DIAG_VEH_FUEL_RATE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static DIAG_WEP_FLASHLIGHT_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_ESCORT_SPAWNED: AtomicU32 = AtomicU32::new(0);
+static DIAG_SPOONER_ATTACH_MODE: AtomicU32 = AtomicU32::new(1);
+// Schema v11 live verification diagnostics
+static DIAG_MAX_WANTED_CAP: AtomicU32 = AtomicU32::new(5);
+static DIAG_CAM_FOV_READBACK_BITS: AtomicU32 = AtomicU32::new(0);
+static DIAG_NEON_CHANNELS_MASK: AtomicU32 = AtomicU32::new(0);
+static DIAG_VEH_EXTRAS_APPLIED: AtomicU32 = AtomicU32::new(0);
+static DIAG_VEH_GRAVITY_BITS: AtomicU32 = AtomicU32::new(9.8f32.to_bits());
+static DIAG_VEH_LOCK_APPLIED: AtomicU32 = AtomicU32::new(0);
+static DIAG_WEP_WEAR_APPLIED: AtomicU32 = AtomicU32::new(0);
+static DIAG_WEP_ATTACH_TX: AtomicU32 = AtomicU32::new(0);
+static DIAG_WEATHER_INTENSITY_BITS: AtomicU32 = AtomicU32::new(0);
+static DIAG_NATIVE_FX_APPLIED: AtomicU32 = AtomicU32::new(0);
+static DIAG_FIREWORKS_LAUNCHED: AtomicU32 = AtomicU32::new(0);
+static DIAG_SPOONER_BONE: AtomicU32 = AtomicU32::new(0);
+static DIAG_SPOONER_ALPHA: AtomicU32 = AtomicU32::new(255);
+static DIAG_PORTALS_ACTIVE: AtomicU32 = AtomicU32::new(0);
+static DIAG_CRIME_HEAT_WIPED: AtomicU32 = AtomicU32::new(0);
+static DIAG_PET_SPAWNED: AtomicU32 = AtomicU32::new(0);
+static VEH_GRIP_MULT_OVERRIDE_BITS: AtomicU32 = AtomicU32::new(0);
+static GRAVITY_GUN_TARGET: AtomicU64 = AtomicU64::new(0);
+static GRANTED_WEP_HASHES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Snapshot of live component pointers & counters recorded by main-thread actions.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LiveDiagSnapshot {
+    pub damage_comp: u64,
+    pub config_flags_comp: u64,
+    pub net_player: u64,
+    pub wanted_comp: u64,
+    pub player_info: u64,
+    pub ragdoll_comp: u64,
+    pub inv_ptr: u64,
+    pub inv_item_count: u32,
+    pub has_wep_hits: u32,
+    pub wep_mgr: u64,
+    pub cur_wep: u64,
+    pub cur_clip: i32,
+    pub max_clip: i32,
+    pub ammo_comp: u64,
+    pub last_give_tx: u32,
+    pub last_prop_req: i32,
+    pub last_prop_model_id: u32,
+    pub last_prop_loaded: u32,
+    pub last_veh_loaded: u32,
+    pub last_veh_model_id: u32,
+    pub last_spawned_veh: u64,
+    pub veh_fx_ptr: u64,
+    pub ped_proof_comp: u64,
+    pub veh_proof_comp: u64,
+    pub inv_id: u32,
+    pub inv_inner_ptr70: u64,
+    pub inv_sys_state: u32,
+    pub last_batch_ptr: u64,
+    pub last_batch_cnt: u32,
+    pub last_wep_add_tx: u32,
+    pub last_wep_add_mode: u32,
+    pub last_direct_slot_tx: u32,
+    pub last_ammo_add_tx: u32,
+    pub tp_immediate_xyz: [f32; 3],
+    pub veh_dirt_comp: u64,
+    pub veh_engine_comp: u64,
+    pub veh_var_comp: u64,
+    pub last_spawned_ped: u64,
+    pub warp_calls: u32,
+    pub remove_weps_calls: u32,
+    pub last_remove_tx: u32,
+    pub cash_wallet: i64,
+    pub cash_bank: i64,
+    pub cash_pocket: i64,
+    pub last_cash_tx: u32,
+    pub last_neon_applied: u32,
+    pub last_wardrobe_seed: u32,
+    pub veh_fuel_comp: u64,
+    pub veh_fuel_cur: f32,
+    pub veh_fuel_max: f32,
+    pub veh_extra_comp: u64,
+    pub wep_deg_comp: u64,
+    pub wep_ammo_type_idx: u32,
+    pub wep_ammo_type_count: u32,
+    pub ped_cores_comp: u64,
+    pub ped_stamina_comp: u64,
+    pub ped_special_comp: u64,
+    pub ped_metab_comp: u64,
+    pub refill_clips_filled: u32,
+    pub removed_wep_items: u32,
+    pub ped_task_comp: u64,
+    pub last_defender_ptr: u64,
+    pub last_attacker_ptr: u64,
+    pub last_ped_armed_ok: u32,
+    pub combat_tasks_issued: u32,
+    pub veh_wheel_comp: u64,
+    pub autopilot_tasks: u32,
+    pub scenario_tasks: u32,
+    pub veh_gloss_applied: u32,
+    pub veh_livery_byte: u32,
+    pub veh_fuel_rate: f32,
+    pub wep_flashlight_comp: u64,
+    pub escort_spawned: u32,
+    pub spooner_attach_mode: u32,
+    pub max_wanted_cap: u32,
+    pub cam_fov_readback: f32,
+    pub neon_channels_mask: u32,
+    pub veh_extras_applied: u32,
+    pub veh_gravity: f32,
+    pub veh_lock_applied: u32,
+    pub wep_wear_applied: u32,
+    pub wep_attach_tx: u32,
+    pub weather_intensity: f32,
+    pub native_fx_applied: u32,
+    pub fireworks_launched: u32,
+    pub spooner_bone: u32,
+    pub spooner_alpha: u32,
+    pub portals_active: u32,
+    pub crime_heat_wiped: u32,
+    pub pet_spawned: u32,
+}
+
+pub fn live_diag_snapshot() -> LiveDiagSnapshot {
+    LiveDiagSnapshot {
+        damage_comp: DIAG_DAMAGE_COMP.load(Ordering::Relaxed),
+        config_flags_comp: DIAG_CONFIG_FLAGS_COMP.load(Ordering::Relaxed),
+        net_player: DIAG_NET_PLAYER.load(Ordering::Relaxed),
+        wanted_comp: DIAG_WANTED_COMP.load(Ordering::Relaxed),
+        player_info: DIAG_PLAYER_INFO.load(Ordering::Relaxed),
+        ragdoll_comp: DIAG_RAGDOLL_COMP.load(Ordering::Relaxed),
+        inv_ptr: DIAG_INV_PTR.load(Ordering::Relaxed),
+        inv_item_count: DIAG_INV_ITEM_COUNT.load(Ordering::Relaxed),
+        has_wep_hits: DIAG_HAS_WEP_HITS.load(Ordering::Relaxed),
+        wep_mgr: DIAG_WEP_MGR.load(Ordering::Relaxed),
+        cur_wep: DIAG_CUR_WEP.load(Ordering::Relaxed),
+        cur_clip: DIAG_CUR_CLIP.load(Ordering::Relaxed) as i32,
+        max_clip: DIAG_MAX_CLIP.load(Ordering::Relaxed) as i32,
+        ammo_comp: DIAG_AMMO_COMP.load(Ordering::Relaxed),
+        last_give_tx: DIAG_LAST_GIVE_TX.load(Ordering::Relaxed),
+        last_prop_req: DIAG_LAST_PROP_REQ.load(Ordering::Relaxed) as i32,
+        last_prop_model_id: DIAG_LAST_PROP_MODEL_ID.load(Ordering::Relaxed),
+        last_prop_loaded: DIAG_LAST_PROP_LOADED.load(Ordering::Relaxed),
+        last_veh_loaded: DIAG_LAST_VEH_LOADED.load(Ordering::Relaxed),
+        last_veh_model_id: DIAG_LAST_VEH_MODEL_ID.load(Ordering::Relaxed),
+        last_spawned_veh: DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed),
+        veh_fx_ptr: DIAG_VEH_FX_PTR.load(Ordering::Relaxed),
+        ped_proof_comp: DIAG_PED_PROOF_COMP.load(Ordering::Relaxed),
+        veh_proof_comp: DIAG_VEH_PROOF_COMP.load(Ordering::Relaxed),
+        inv_id: DIAG_INV_ID.load(Ordering::Relaxed),
+        inv_inner_ptr70: DIAG_INV_INNER_PTR70.load(Ordering::Relaxed),
+        inv_sys_state: DIAG_INV_SYS_STATE.load(Ordering::Relaxed),
+        last_batch_ptr: DIAG_LAST_BATCH_PTR.load(Ordering::Relaxed),
+        last_batch_cnt: DIAG_LAST_BATCH_CNT.load(Ordering::Relaxed),
+        last_wep_add_tx: DIAG_LAST_WEP_ADD_TX.load(Ordering::Relaxed),
+        last_wep_add_mode: DIAG_LAST_WEP_ADD_MODE.load(Ordering::Relaxed),
+        last_direct_slot_tx: DIAG_LAST_DIRECT_SLOT_TX.load(Ordering::Relaxed),
+        last_ammo_add_tx: DIAG_LAST_AMMO_ADD_TX.load(Ordering::Relaxed),
+        tp_immediate_xyz: [
+            f32::from_bits(DIAG_TP_IMM_X.load(Ordering::Relaxed)),
+            f32::from_bits(DIAG_TP_IMM_Y.load(Ordering::Relaxed)),
+            f32::from_bits(DIAG_TP_IMM_Z.load(Ordering::Relaxed)),
+        ],
+        veh_dirt_comp: DIAG_VEH_DIRT_COMP.load(Ordering::Relaxed),
+        veh_engine_comp: DIAG_VEH_ENGINE_COMP.load(Ordering::Relaxed),
+        veh_var_comp: DIAG_VEH_VAR_COMP.load(Ordering::Relaxed),
+        last_spawned_ped: DIAG_LAST_SPAWNED_PED.load(Ordering::Relaxed),
+        warp_calls: DIAG_WARP_CALLS.load(Ordering::Relaxed),
+        remove_weps_calls: DIAG_REMOVE_WEPS_CALLS.load(Ordering::Relaxed),
+        last_remove_tx: DIAG_LAST_REMOVE_TX.load(Ordering::Relaxed),
+        cash_wallet: DIAG_CASH_WALLET.load(Ordering::Relaxed),
+        cash_bank: DIAG_CASH_BANK.load(Ordering::Relaxed),
+        cash_pocket: DIAG_CASH_POCKET.load(Ordering::Relaxed),
+        last_cash_tx: DIAG_LAST_CASH_TX.load(Ordering::Relaxed),
+        last_neon_applied: DIAG_LAST_NEON_APPLIED.load(Ordering::Relaxed),
+        last_wardrobe_seed: DIAG_LAST_WARDROBE_SEED.load(Ordering::Relaxed),
+        veh_fuel_comp: DIAG_VEH_FUEL_COMP.load(Ordering::Relaxed),
+        veh_fuel_cur: f32::from_bits(DIAG_VEH_FUEL_CUR_BITS.load(Ordering::Relaxed)),
+        veh_fuel_max: f32::from_bits(DIAG_VEH_FUEL_MAX_BITS.load(Ordering::Relaxed)),
+        veh_extra_comp: DIAG_VEH_EXTRA_COMP.load(Ordering::Relaxed),
+        wep_deg_comp: DIAG_WEP_DEG_COMP.load(Ordering::Relaxed),
+        wep_ammo_type_idx: DIAG_WEP_AMMO_TYPE_IDX.load(Ordering::Relaxed),
+        wep_ammo_type_count: DIAG_WEP_AMMO_TYPE_CNT.load(Ordering::Relaxed),
+        ped_cores_comp: DIAG_PED_CORES_COMP.load(Ordering::Relaxed),
+        ped_stamina_comp: DIAG_PED_STAMINA_COMP.load(Ordering::Relaxed),
+        ped_special_comp: DIAG_PED_SPECIAL_COMP.load(Ordering::Relaxed),
+        ped_metab_comp: DIAG_PED_METAB_COMP.load(Ordering::Relaxed),
+        refill_clips_filled: DIAG_REFILL_CLIPS_FILLED.load(Ordering::Relaxed),
+        removed_wep_items: DIAG_REMOVED_WEP_ITEMS.load(Ordering::Relaxed),
+        ped_task_comp: DIAG_PED_TASK_COMP.load(Ordering::Relaxed),
+        last_defender_ptr: DIAG_LAST_DEFENDER_PTR.load(Ordering::Relaxed),
+        last_attacker_ptr: DIAG_LAST_ATTACKER_PTR.load(Ordering::Relaxed),
+        last_ped_armed_ok: DIAG_LAST_PED_ARMED_OK.load(Ordering::Relaxed),
+        combat_tasks_issued: DIAG_COMBAT_TASKS_ISSUED.load(Ordering::Relaxed),
+        veh_wheel_comp: DIAG_VEH_WHEEL_COMP.load(Ordering::Relaxed),
+        autopilot_tasks: DIAG_AUTOPILOT_TASKS.load(Ordering::Relaxed),
+        scenario_tasks: DIAG_SCENARIO_TASKS.load(Ordering::Relaxed),
+        veh_gloss_applied: DIAG_VEH_GLOSS_APPLIED.load(Ordering::Relaxed),
+        veh_livery_byte: DIAG_VEH_LIVERY_BYTE.load(Ordering::Relaxed),
+        veh_fuel_rate: f32::from_bits(DIAG_VEH_FUEL_RATE_BITS.load(Ordering::Relaxed)),
+        wep_flashlight_comp: DIAG_WEP_FLASHLIGHT_COMP.load(Ordering::Relaxed),
+        escort_spawned: DIAG_ESCORT_SPAWNED.load(Ordering::Relaxed),
+        spooner_attach_mode: DIAG_SPOONER_ATTACH_MODE.load(Ordering::Relaxed),
+        max_wanted_cap: DIAG_MAX_WANTED_CAP.load(Ordering::Relaxed),
+        cam_fov_readback: f32::from_bits(DIAG_CAM_FOV_READBACK_BITS.load(Ordering::Relaxed)),
+        neon_channels_mask: DIAG_NEON_CHANNELS_MASK.load(Ordering::Relaxed),
+        veh_extras_applied: DIAG_VEH_EXTRAS_APPLIED.load(Ordering::Relaxed),
+        veh_gravity: f32::from_bits(DIAG_VEH_GRAVITY_BITS.load(Ordering::Relaxed)),
+        veh_lock_applied: DIAG_VEH_LOCK_APPLIED.load(Ordering::Relaxed),
+        wep_wear_applied: DIAG_WEP_WEAR_APPLIED.load(Ordering::Relaxed),
+        wep_attach_tx: DIAG_WEP_ATTACH_TX.load(Ordering::Relaxed),
+        weather_intensity: f32::from_bits(DIAG_WEATHER_INTENSITY_BITS.load(Ordering::Relaxed)),
+        native_fx_applied: DIAG_NATIVE_FX_APPLIED.load(Ordering::Relaxed),
+        fireworks_launched: DIAG_FIREWORKS_LAUNCHED.load(Ordering::Relaxed),
+        spooner_bone: DIAG_SPOONER_BONE.load(Ordering::Relaxed),
+        spooner_alpha: DIAG_SPOONER_ALPHA.load(Ordering::Relaxed),
+        portals_active: DIAG_PORTALS_ACTIVE.load(Ordering::Relaxed),
+        crime_heat_wiped: DIAG_CRIME_HEAT_WIPED.load(Ordering::Relaxed),
+        pet_spawned: DIAG_PET_SPAWNED.load(Ordering::Relaxed),
+    }
+}
+
+/// Opt-in auto-install flag: `MENYOO_DX12_LIVE_HOOKS=1` (also installable live from Menyoo UI).
+pub fn auto_install_env() -> bool {
+    std::env::var("MENYOO_DX12_LIVE_HOOKS")
+        .ok()
+        .is_some_and(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+        })
+}
+
+pub fn is_installed() -> bool {
+    HOOK_INSTALLED.load(Ordering::Acquire)
+}
+
+pub fn tick_count() -> u64 {
+    MAIN_TICKS.load(Ordering::Relaxed)
+}
+
+pub fn executed_count() -> u64 {
+    CMDS_EXECUTED.load(Ordering::Relaxed)
+}
+
+pub fn spawn_success_count() -> u64 {
+    SPAWN_SUCCESSES.load(Ordering::Relaxed)
+}
+
+pub fn has_pending_spawn() -> bool {
+    HAS_PENDING_SPAWN.load(Ordering::Relaxed) || HAS_PENDING_VEH_DROP.load(Ordering::Relaxed)
+}
+
+pub fn active_loop_mask() -> u64 {
+    LOOP_MASK.load(Ordering::Relaxed)
+}
+
+pub fn set_loop_mask(mask: u64) {
+    LOOP_MASK.store(mask, Ordering::Release);
+}
+
+pub fn set_loop_mask_ex(mask: u64) {
+    LOOP_MASK_EX.store(mask, Ordering::Release);
+}
+
+pub fn active_loop_mask_ex() -> u64 {
+    LOOP_MASK_EX.load(Ordering::Relaxed)
+}
+
+pub fn set_explosion_tag(tag: i32) {
+    EXPLOSION_TAG.store(tag.clamp(0, 67) as u32, Ordering::Relaxed);
+}
+
+pub fn set_veh_max_speed(mps: f32) {
+    VEH_MAX_SPEED_BITS.store(mps.clamp(20.0, 220.0).to_bits(), Ordering::Relaxed);
+}
+
+pub fn set_veh_slam_z(dz: f32) {
+    VEH_SLAM_Z_BITS.store(dz.clamp(-0.35, 0.35).to_bits(), Ordering::Relaxed);
+}
+
+pub fn spooner_attach_bone() -> u8 {
+    SPOONER_ATTACH_BONE.load(Ordering::Relaxed) as u8
+}
+
+pub fn portals_active_count() -> u32 {
+    DIAG_PORTALS_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn set_noclip_speed(speed: f32) {
+    NOCLIP_SPEED_BITS.store(speed.clamp(0.2, 6.0).to_bits(), Ordering::Relaxed);
+}
+
+pub fn set_weapon_damage_mult(mult: f32) {
+    WEP_DAMAGE_MULT_BITS.store(mult.clamp(0.1, 100.0).to_bits(), Ordering::Relaxed);
+}
+
+pub fn set_veh_power_mult(mult: f32) {
+    VEH_POWER_MULT_BITS.store(mult.clamp(0.5, 10.0).to_bits(), Ordering::Relaxed);
+}
+
+pub fn set_fun_gun_mode(mode: u32) {
+    if mode != 5 {
+        GRAVITY_GUN_TARGET.store(0, Ordering::Relaxed);
+    }
+    FUN_GUN_MODE.store(mode.min(17), Ordering::Relaxed);
+}
+
+pub fn set_water_plane_z(z: f32) {
+    WATER_PLANE_Z_BITS.store(z.clamp(-5.0, 25.0).to_bits(), Ordering::Relaxed);
+}
+
+pub fn set_autopilot_speed(speed: f32) {
+    AUTOPILOT_SPEED_BITS.store(speed.clamp(12.0, 85.0).to_bits(), Ordering::Relaxed);
+}
+
+pub fn set_autopilot_style(style_idx: u32) {
+    AUTOPILOT_STYLE.store(style_idx.min(3), Ordering::Relaxed);
+}
+
+pub fn spooner_attach_target() -> u32 {
+    SPOONER_ATTACH_TARGET.load(Ordering::Relaxed)
+}
+
+pub fn spooner_attach_rot() -> [f32; 3] {
+    [
+        f32::from_bits(SPOONER_ATTACH_PITCH_BITS.load(Ordering::Relaxed)),
+        f32::from_bits(SPOONER_ATTACH_ROLL_BITS.load(Ordering::Relaxed)),
+        f32::from_bits(SPOONER_ATTACH_YAW_BITS.load(Ordering::Relaxed)),
+    ]
+}
+
+pub fn set_default_ped_weapon(hash32: u32) {
+    DEFAULT_PED_WEAPON_HASH.store(hash32, Ordering::Relaxed);
+}
+
+pub fn set_default_ped_model(hash64: u64) {
+    DEFAULT_PED_MODEL_HASH.store(hash64, Ordering::Relaxed);
+}
+
+pub fn attacker_count() -> usize {
+    ATTACKERS.try_lock().map(|v| v.len()).unwrap_or(0)
+}
+
+pub fn spooner_attach_offset() -> [f32; 3] {
+    [
+        f32::from_bits(SPOONER_ATTACH_X_BITS.load(Ordering::Relaxed)),
+        f32::from_bits(SPOONER_ATTACH_Y_BITS.load(Ordering::Relaxed)),
+        f32::from_bits(SPOONER_ATTACH_Z_BITS.load(Ordering::Relaxed)),
+    ]
+}
+
+/// Read-only snapshot of all entities tracked in the Object Spooner Database:
+/// `(idx, kind /* 0=Prop,1=Veh,2=Ped */, ptr, hash64, frozen, invincible, attached)`.
+pub fn spooner_database_snapshot() -> Vec<(usize, u8, u64, u64, bool, bool, bool)> {
+    SPOONER_STATE
+        .try_lock()
+        .map(|s| {
+            s.entities
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (i, e.kind, e.ptr, e.hash64, e.frozen, e.invincible, e.attached))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn prop_spawn_success_count() -> u64 {
+    PROP_SPAWN_SUCCESSES.load(Ordering::Relaxed)
+}
+
+pub fn ped_spawn_success_count() -> u64 {
+    PED_SPAWN_SUCCESSES.load(Ordering::Relaxed)
+}
+
+pub fn clear_area_deleted_count() -> u64 {
+    CLEAR_AREA_DELETED.load(Ordering::Relaxed)
+}
+
+pub fn bodyguard_count() -> usize {
+    BODYGUARDS.try_lock().map(|v| v.len()).unwrap_or(0)
+}
+
+/// Captures all currently tracked Spooner entities into a saveable `SavedSpoonerScene`.
+pub fn export_spooner_scene(name: &str, rvas: &RvaTable) -> trainer::SavedSpoonerScene {
+    let mut entities = Vec::new();
+    if let Ok(s) = SPOONER_STATE.lock() {
+        for e in &s.entities {
+            if let Some((right, forward, up, pos)) = trainer::read_entity_basis_and_pos(e.ptr, rvas)
+            {
+                let h = if e.hash64 != 0 {
+                    e.hash64
+                } else if let Some(mi) = trainer::safe_read::<u64>((e.ptr + 0x20) as usize)
+                    && mi > 0x10000
+                {
+                    trainer::safe_read::<u64>((mi + 0x60) as usize).unwrap_or(0)
+                } else {
+                    0
+                };
+                if h != 0 {
+                    entities.push(trainer::SavedSpoonerEntity {
+                        kind: e.kind,
+                        hash64: h,
+                        pos,
+                        right,
+                        forward,
+                        up,
+                        frozen: e.frozen,
+                        invincible: e.invincible,
+                        attach_target: if e.attached { e.attach_target } else { 0 },
+                        attach_bone: e.attach_bone,
+                        attach_offset: e.attach_offset,
+                        attach_rot: e.attach_rot,
+                        alpha: e.alpha,
+                        scale: e.scale,
+                        collision: e.collision,
+                    });
+                }
+            }
+        }
+    }
+    trainer::SavedSpoonerScene {
+        name: name.to_owned(),
+        entities,
+    }
+}
+
+pub fn weapons_given_count() -> u64 {
+    WEAPONS_GIVEN.load(Ordering::Relaxed)
+}
+
+pub fn meteors_dropped_count() -> u64 {
+    METEORS_DROPPED.load(Ordering::Relaxed)
+}
+
+pub fn spooner_hud_snapshot() -> SpoonerHudInfo {
+    SPOONER_STATE
+        .try_lock()
+        .map(|s| s.hud)
+        .unwrap_or_default()
+}
+
+/// Queues a batch of `(weapon_hash32, award_hash32, ammo_award_hash32)` triples to be granted smoothly (4 per main-thread tick).
+pub fn enqueue_give_weapon_list(items: &[(u32, u32, u32)]) -> bool {
+    if !is_installed() || items.is_empty() {
+        return false;
+    }
+    let mut q = WEAPON_GIVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    for &(h, aw, ammo_aw) in items.iter().take(160) {
+        if h != 0 && q.len() < 200 {
+            q.push_back((h, aw, ammo_aw));
+        }
+    }
+    if !q.is_empty() {
+        HAS_WEAPON_QUEUE.store(true, Ordering::Release);
+    }
+    true
+}
+
+/// Refreshes the cached `RvaTable` inside the active hook (e.g. after `Ctrl+F7` hot-reload).
+pub fn refresh_rvas(rvas: &RvaTable) {
+    if let Ok(mut g) = HOOK_STATE.lock()
+        && let Some(h) = g.as_mut()
+    {
+        h.rvas = rvas.clone();
+    }
+}
+
+/// Pushes a command to execute on the very next main-thread game tick.
+/// Returns `true` if the hook is installed (will execute immediately on next frame).
+pub fn enqueue(cmd: MainThreadCmd) -> bool {
+    if !is_installed() {
+        return false;
+    }
+    let mut q = CMD_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() < 64 {
+        q.push_back(cmd);
+    }
+    true
+}
+
+/// Safely resolves a batch of 32-bit localization text hashes on the title's main simulation
+/// thread via `theText::GetByHash(hash, 0)` (zero TLS risk, capped at 4096 hashes/call).
+pub fn resolve_text_hashes_blocking(hashes: &[u32]) -> HashMap<u32, String> {
+    if !is_installed() || hashes.is_empty() {
+        return HashMap::new();
+    }
+    let mut dedup: Vec<u32> = Vec::with_capacity(hashes.len().min(4096));
+    let mut seen = std::collections::HashSet::<u32>::with_capacity(hashes.len().min(4096));
+    for &h in hashes {
+        if h != 0 && seen.insert(h) {
+            dedup.push(h);
+            if dedup.len() >= 4096 {
+                break;
+            }
+        }
+    }
+    if dedup.is_empty() {
+        return HashMap::new();
+    }
+    let (tx, rx) = mpsc::sync_channel::<HashMap<u32, String>>(1);
+    if let Ok(mut slot) = TEXT_RESOLVE_REQ.lock() {
+        *slot = Some(TextResolveRequest {
+            hashes: dedup,
+            reply: tx,
+        });
+        HAS_TEXT_RESOLVE.store(true, Ordering::Release);
+    } else {
+        return HashMap::new();
+    }
+    rx.recv_timeout(Duration::from_millis(1500))
+        .unwrap_or_default()
+}
+
+fn process_pending_text_resolve(base: u64, rvas: &RvaTable) {
+    let req = match TEXT_RESOLVE_REQ.try_lock() {
+        Ok(mut g) => {
+            HAS_TEXT_RESOLVE.store(false, Ordering::Relaxed);
+            g.take()
+        }
+        Err(_) => return,
+    };
+    let Some(req) = req else {
+        return;
+    };
+    let mut out = HashMap::<u32, String>::new();
+    if rvas.fn_get_text_by_hash != 0 {
+        // SAFETY: verified 2-arg mutex-guarded `theText::GetByHash(u32 hash, u8 allow_fallback=0) -> *const u8`
+        // returning NULL on miss, executed strictly on the main simulation thread.
+        let get_text: extern "system" fn(u32, u8) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_text_by_hash) as usize) };
+        for h in req.hashes {
+            let ptr = get_text(h, 0);
+            if ptr > 0x10000
+                && let Some(clean) = trainer::read_clean_cstr_name(ptr)
+            {
+                out.insert(h, clean);
+            }
+        }
+    }
+    let _ = req.reply.send(out);
+}
+
+/// Allocates a 4 KiB RWX page within signed 32-bit RIP-relative reach of `anchor`.
+fn alloc_near(anchor: usize) -> Option<*mut u8> {
+    const STEP: usize = 0x10_0000; // 1 MiB strides
+    const MAX_DIST: usize = 0x7000_0000; // 1.75 GiB (safely within ±2 GiB)
+    let aligned = anchor & !0xFFFF;
+    let mut dist = STEP;
+    while dist <= MAX_DIST {
+        for cand in [aligned.saturating_sub(dist), aligned.saturating_add(dist)] {
+            if cand < 0x10000 {
+                continue;
+            }
+            // SAFETY: requesting a new uncommitted executable page at hint `cand`.
+            let ptr = unsafe {
+                VirtualAlloc(
+                    cand as *const _,
+                    4096,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_EXECUTE_READWRITE,
+                )
+            };
+            if !ptr.is_null() {
+                let p = ptr as usize;
+                let rel = (p as isize) - ((anchor + 5) as isize);
+                if i32::try_from(rel).is_ok() {
+                    return Some(ptr.cast::<u8>());
+                }
+                // Too far after OS rounding; release and keep probing.
+                unsafe {
+                    let _ = VirtualFree(ptr, 0, MEM_RELEASE);
+                }
+            }
+        }
+        dist += STEP;
+    }
+    None
+}
+
+/// Writes the 33-byte Win64-aligned stub:
+/// ```asm
+/// sub rsp, 0x28
+/// mov rax, orig_target
+/// call rax
+/// mov rax, callback
+/// call rax
+/// add rsp, 0x28
+/// ret
+/// ```
+fn write_stub(dst: *mut u8, orig_target: usize, callback: usize) {
+    let mut code = [0u8; 33];
+    // sub rsp, 0x28
+    code[0..4].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+    // mov rax, orig_target
+    code[4..6].copy_from_slice(&[0x48, 0xB8]);
+    code[6..14].copy_from_slice(&(orig_target as u64).to_le_bytes());
+    // call rax
+    code[14..16].copy_from_slice(&[0xFF, 0xD0]);
+    // mov rax, callback
+    code[16..18].copy_from_slice(&[0x48, 0xB8]);
+    code[18..26].copy_from_slice(&(callback as u64).to_le_bytes());
+    // call rax
+    code[26..28].copy_from_slice(&[0xFF, 0xD0]);
+    // add rsp, 0x28
+    code[28..32].copy_from_slice(&[0x48, 0x83, 0xC4, 0x28]);
+    // ret
+    code[32] = 0xC3;
+
+    // SAFETY: `dst` points to a fresh 4 KiB RWX page from `VirtualAlloc`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+        let _ = FlushInstructionCache(GetCurrentProcess(), dst.cast(), code.len());
+    }
+}
+
+/// Installs the self-validating 5-byte `CALL rel32` main-thread hook using RVAs from `rvas.json`.
+pub fn install(base: u64, rvas: &RvaTable) -> Result<(), &'static str> {
+    if base == 0 {
+        return Err("Offline preview mode (launch title to install hook)");
+    }
+    if !rvas.loaded || rvas.main_tick_callsite == 0 || rvas.main_tick_orig_target == 0 {
+        return Err("main_tick_callsite / main_tick_orig_target missing in rvas.json");
+    }
+    let mut guard = HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_some() {
+        return Ok(());
+    }
+
+    let callsite = (base + rvas.main_tick_callsite) as usize;
+    let expected_target = (base + rvas.main_tick_orig_target) as usize;
+
+    // 1. Validate exact 5-byte `E8 rel32` instruction before touching anything!
+    let opcode = trainer::safe_read::<u8>(callsite).ok_or("Callsite page unreadable")?;
+    if opcode != 0xE8 {
+        return Err("Callsite byte is not CALL rel32 (0xE8) — build mismatch");
+    }
+    let orig_rel32 = trainer::safe_read::<i32>(callsite + 1).ok_or("Callsite rel32 unreadable")?;
+    let actual_target = ((callsite + 5) as isize + orig_rel32 as isize) as usize;
+    if actual_target != expected_target {
+        return Err("Callsite target does not match rvas.json — aborted for safety");
+    }
+
+    install_raw_callsite(
+        callsite,
+        orig_rel32,
+        expected_target,
+        base,
+        rvas.clone(),
+        menyoo_main_tick_trampoline as *const () as usize,
+        &mut guard,
+    )
+}
+
+fn install_raw_callsite(
+    callsite: usize,
+    orig_rel32: i32,
+    orig_target: usize,
+    base: u64,
+    rvas: RvaTable,
+    callback: usize,
+    guard: &mut Option<ActiveHook>,
+) -> Result<(), &'static str> {
+    let stub_mem = alloc_near(callsite).ok_or("Failed to allocate near ±2 GB executable stub")?;
+    write_stub(stub_mem, orig_target, callback);
+
+    let new_rel = (stub_mem as isize) - ((callsite + 5) as isize);
+    let Ok(new_rel32) = i32::try_from(new_rel) else {
+        unsafe {
+            let _ = VirtualFree(stub_mem.cast(), 0, MEM_RELEASE);
+        }
+        return Err("Stub out of rel32 range");
+    };
+
+    let mut old_prot = 0u32;
+    // SAFETY: temporarily making the 5-byte callsite page RWX to atomically patch `rel32`.
+    let patched = unsafe {
+        if VirtualProtect(callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
+            false
+        } else {
+            std::ptr::write_unaligned((callsite + 1) as *mut i32, new_rel32);
+            let mut tmp = 0u32;
+            let _ = VirtualProtect(callsite as *const _, 5, old_prot, &mut tmp);
+            let _ = FlushInstructionCache(GetCurrentProcess(), callsite as *const _, 5);
+            true
+        }
+    };
+    if !patched {
+        unsafe {
+            let _ = VirtualFree(stub_mem.cast(), 0, MEM_RELEASE);
+        }
+        return Err("VirtualProtect on callsite failed");
+    }
+
+    *guard = Some(ActiveHook {
+        callsite,
+        orig_rel32,
+        stub_mem,
+        base,
+        rvas,
+    });
+    HOOK_INSTALLED.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Restores the exact original 4-byte `rel32` displacement cleanly.
+pub fn uninstall() -> Result<(), &'static str> {
+    let mut guard = HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(h) = guard.take() else {
+        return Ok(());
+    };
+    HOOK_INSTALLED.store(false, Ordering::Release);
+    HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
+    HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
+    HAS_PENDING_WEP_EQUIP.store(false, Ordering::Relaxed);
+    HAS_PENDING_PROP.store(false, Ordering::Relaxed);
+    HAS_PENDING_PROP_LOCATE.store(false, Ordering::Relaxed);
+    HAS_PENDING_PED.store(false, Ordering::Relaxed);
+    HAS_WEAPON_QUEUE.store(false, Ordering::Relaxed);
+    HAS_TEXT_RESOLVE.store(false, Ordering::Relaxed);
+    if let Ok(mut p) = PENDING_SPAWN.lock() {
+        *p = None;
+    }
+    if let Ok(mut p) = PENDING_VEH_DROP.lock() {
+        *p = None;
+    }
+    if let Ok(mut p) = PENDING_WEP_EQUIP.lock() {
+        *p = None;
+    }
+    if let Ok(mut p) = PENDING_PROP_SPAWN.lock() {
+        *p = None;
+    }
+    if let Ok(mut p) = PENDING_PROP_LOCATE.lock() {
+        *p = None;
+    }
+    if let Ok(mut p) = PENDING_PED_SPAWN.lock() {
+        *p = None;
+    }
+    if let Ok(mut q) = PED_SPAWN_QUEUE.lock() {
+        q.clear();
+        HAS_PED_SPAWN_QUEUE.store(false, Ordering::Relaxed);
+    }
+    if let Ok(mut e) = PENDING_ESCORT.lock() {
+        *e = None;
+        HAS_PENDING_ESCORT.store(false, Ordering::Relaxed);
+    }
+    if let Ok(mut q) = WEAPON_GIVE_QUEUE.lock() {
+        q.clear();
+    }
+    if let Ok(mut c) = WEAPON_EQUIP_CANDS.lock() {
+        c.clear();
+    }
+    if let Ok(mut t) = TEXT_RESOLVE_REQ.lock() {
+        *t = None;
+    }
+    let mut old_prot = 0u32;
+    // SAFETY: restoring the exact original 4-byte displacement saved at install time.
+    unsafe {
+        if VirtualProtect(h.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
+            std::ptr::write_unaligned((h.callsite + 1) as *mut i32, h.orig_rel32);
+            let mut tmp = 0u32;
+            let _ = VirtualProtect(h.callsite as *const _, 5, old_prot, &mut tmp);
+            let _ = FlushInstructionCache(GetCurrentProcess(), h.callsite as *const _, 5);
+        }
+        let _ = h.stub_mem;
+    }
+    Ok(())
+}
+
+#[inline]
+fn key_down(vk: i32) -> bool {
+    // SAFETY: plain Win32 async key state query.
+    unsafe { GetAsyncKeyState(vk) < 0 }
+}
+
+/// Executes directly on the title's main simulation thread once per unpaused gameplay frame!
+extern "system" fn menyoo_main_tick_trampoline() {
+    let tick = MAIN_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+
+    let loops = LOOP_MASK.load(Ordering::Relaxed);
+    let pending_spawn = HAS_PENDING_SPAWN.load(Ordering::Relaxed);
+    let pending_veh_drop = HAS_PENDING_VEH_DROP.load(Ordering::Relaxed);
+    let pending_wep_equip = HAS_PENDING_WEP_EQUIP.load(Ordering::Relaxed);
+    let pending_prop = HAS_PENDING_PROP.load(Ordering::Relaxed);
+    let pending_locate = HAS_PENDING_PROP_LOCATE.load(Ordering::Relaxed);
+    let pending_ped = HAS_PENDING_PED.load(Ordering::Relaxed);
+    let pending_ped_q = HAS_PED_SPAWN_QUEUE.load(Ordering::Relaxed);
+    let pending_escort = HAS_PENDING_ESCORT.load(Ordering::Relaxed);
+    let pending_weps = HAS_WEAPON_QUEUE.load(Ordering::Relaxed);
+    let pending_text = HAS_TEXT_RESOLVE.load(Ordering::Relaxed);
+
+    let mut batch: Vec<MainThreadCmd> = Vec::new();
+    if let Ok(mut q) = CMD_QUEUE.try_lock() {
+        while let Some(c) = q.pop_front() {
+            batch.push(c);
+        }
+    }
+
+    const PER_TICK_MASK: u64 = LOOP_EXPLOSIVE_AMMO
+        | LOOP_FIRE_AMMO
+        | LOOP_EXPLOSIVE_MELEE
+        | LOOP_SUPER_JUMP
+        | LOOP_FREECAM_NOCLIP
+        | LOOP_SUPER_RUN
+        | LOOP_VEH_HORN_BOOST
+        | LOOP_VEH_FLY
+        | LOOP_SPOONER_MODE
+        | LOOP_VEH_WEAPONS
+        | LOOP_VEH_POWER
+        | LOOP_FUN_GUN
+        | LOOP_SPOONER_ATTACH
+        | LOOP_VEH_CAR_JUMP
+        | LOOP_VEH_SUPER_BRAKE
+        | LOOP_VEH_STICKY_TIRES
+        | LOOP_BLACK_HOLE
+        | LOOP_VEH_DRIVE_ON_WATER
+        | LOOP_VEH_SUPER_DOWNFORCE
+        | LOOP_VEH_RAMP_PLOW
+        | LOOP_AIMBOT
+        | LOOP_DRUNK_MODE
+        | LOOP_SUPER_SWIM;
+    const TWO_TICK_MASK: u64 = LOOP_VEH_RAINBOW | LOOP_VEH_RAINBOW_NEON;
+    const FOUR_TICK_MASK: u64 = LOOP_NO_RELOAD | LOOP_ANTI_GRAV_TRAFFIC | LOOP_RAINBOW_TRAFFIC;
+    const PERIODIC_MASK: u64 = LOOP_PLAYER_GOD
+        | LOOP_NEVER_WANTED
+        | LOOP_VEH_AUTO_REPAIR
+        | LOOP_VEH_GOD
+        | LOOP_NO_RAGDOLL
+        | LOOP_AUTO_CLEAN
+        | LOOP_JUMP_AROUND
+        | LOOP_INVISIBLE
+        | LOOP_SEATBELT
+        | LOOP_IGNORED_BY_ALL
+        | LOOP_INF_AMMO
+        | LOOP_ONE_HIT_KILL
+        | LOOP_DAMAGE_MULT
+        | LOOP_SPOONER_MODE
+        | LOOP_INF_STAMINA
+        | LOOP_BODYGUARD_FOLLOW
+        | LOOP_INF_CORES_SPECIAL
+        | LOOP_VEH_INF_FUEL
+        | LOOP_NO_WITNESSES
+        | LOOP_ONE_SHOT_NPCS
+        | LOOP_NO_WEP_DEGRADATION
+        | LOOP_NEVER_DROWN
+        | LOOP_BULLETPROOF_IN_VEH
+        | LOOP_VEH_AUTO_FLIP
+        | LOOP_VEH_INVISIBLE
+        | LOOP_PED_SQUAD_AI
+        | LOOP_PED_RIOT
+        | LOOP_SUPER_SWIM;
+
+    let ped_dens_bits = PED_DENSITY_BITS.load(Ordering::Relaxed);
+    let veh_dens_bits = VEH_DENSITY_BITS.load(Ordering::Relaxed);
+    let one_bits = 1.0f32.to_bits();
+    let need_density = ped_dens_bits != one_bits || veh_dens_bits != one_bits;
+    let loops_ex = LOOP_MASK_EX.load(Ordering::Acquire);
+    let need_ex = loops_ex != 0;
+    let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
+
+    let need_per_tick = (loops & PER_TICK_MASK) != 0 || need_density || need_ex || need_custom_grip;
+    let need_two_tick = (loops & TWO_TICK_MASK) != 0 && (tick % 2 == 0);
+    let need_four_tick = (loops & FOUR_TICK_MASK) != 0 && (tick % 4 == 0);
+    let need_periodic = (loops & PERIODIC_MASK) != 0 && (tick % 15 == 0);
+    let need_meteor = (loops & LOOP_METEOR_SHOWER) != 0 && (tick % 22 == 0);
+    let need_spawn_retry = pending_spawn && (tick % 5 == 0);
+    let need_veh_drop = pending_veh_drop;
+    let need_wep_equip = pending_wep_equip && (tick % 2 == 0);
+    let need_prop_retry = pending_prop && (tick % 5 == 0);
+    let need_prop_locate = pending_locate && (tick % 4 == 0);
+    let need_ped_retry = pending_ped && (tick % 5 == 0);
+    let need_ped_queue = pending_ped_q && !pending_ped && (tick % 6 == 0);
+    let need_escort = pending_escort && (tick % 4 == 0);
+
+    // Ultra-fast idle path (~10 ns) when no commands, no pending spawns, and no active loops.
+    if batch.is_empty()
+        && !need_per_tick
+        && !need_two_tick
+        && !need_four_tick
+        && !need_periodic
+        && !need_meteor
+        && !need_spawn_retry
+        && !need_veh_drop
+        && !need_wep_equip
+        && !need_prop_retry
+        && !need_prop_locate
+        && !need_ped_retry
+        && !need_ped_queue
+        && !need_escort
+        && !pending_weps
+        && !pending_text
+    {
+        return;
+    }
+
+    let (base, rvas) = match HOOK_STATE.try_lock() {
+        Ok(g) => match g.as_ref() {
+            Some(h) => (h.base, h.rvas.clone()),
+            None => return,
+        },
+        Err(_) => return,
+    };
+
+    // 0a. Main-thread batch localization lookup (`theText::GetByHash`, 100% TLS-safe!).
+    if pending_text {
+        process_pending_text_resolve(base, &rvas);
+    }
+
+    // 0. Per-tick population density enforcement (GTA resets ped density globals every frame!).
+    if ped_dens_bits != one_bits {
+        let _ = trainer::direct_set_ped_density(base, &rvas, f32::from_bits(ped_dens_bits));
+    }
+    if veh_dens_bits != one_bits {
+        let _ = trainer::direct_set_veh_density(base, &rvas, f32::from_bits(veh_dens_bits));
+    }
+
+    // 1. Drain one-shot queued commands first.
+    for cmd in batch {
+        run_cmd_on_main_thread(base, &rvas, cmd);
+        CMDS_EXECUTED.fetch_add(1, Ordering::Relaxed);
+    }
+    // Reload loop masks AFTER one-shot commands (e.g. `WipeAllCrimeHeat` clearing `LOOP_EX_SIX_STAR_LOCK`)
+    // so a cleared lock NEVER runs with a stale mask on the very same tick!
+    let loops = LOOP_MASK.load(Ordering::Acquire);
+    let loops_ex = LOOP_MASK_EX.load(Ordering::Acquire);
+
+    // 1b. Drain batched Give All Weapons queue smoothly (4 weapons/tick = zero frame hitch!).
+    if pending_weps {
+        step_weapon_give_queue(base, &rvas);
+    }
+    if need_wep_equip {
+        step_pending_weapon_equip(base, &rvas);
+    }
+
+    // 2. Async streaming vehicle & prop spawner retries + ground-drop vehicle placement.
+    if need_spawn_retry {
+        step_pending_vehicle_spawn(base, &rvas);
+    }
+    if need_veh_drop {
+        step_pending_veh_drop(base, &rvas);
+    }
+    if need_prop_retry {
+        step_pending_prop_spawn(base, &rvas);
+    }
+    if need_prop_locate {
+        step_pending_prop_locate(base, &rvas);
+    }
+    if need_ped_retry {
+        step_pending_ped_spawn(base, &rvas);
+    }
+    if need_ped_queue {
+        step_ped_spawn_queue(base, &rvas);
+    }
+    if need_escort {
+        step_pending_escort_convoy(base, &rvas);
+    }
+
+    // 3. Per-tick `CPlayerInfo + 0x14` reset flags (Explosive Ammo / Fire Ammo / Explosive Melee / Super Jump).
+    let mut reset_bits = 0u8;
+    if (loops & LOOP_EXPLOSIVE_AMMO) != 0 {
+        reset_bits |= 0x01; // PLAYER_RESET_FLAG_EXPLOSIVE_AMMO_ON
+    }
+    if (loops & LOOP_FIRE_AMMO) != 0 {
+        reset_bits |= 0x02; // PLAYER_RESET_FLAG_FIRE_AMMO_ON
+    }
+    if (loops & LOOP_EXPLOSIVE_MELEE) != 0 {
+        reset_bits |= 0x04; // PLAYER_RESET_FLAG_EXPLOSIVE_MELEE_ON
+    }
+    if (loops & LOOP_SUPER_JUMP) != 0 {
+        reset_bits |= 0x08; // PLAYER_RESET_FLAG_SUPER_JUMP_ON
+    }
+    if reset_bits != 0 {
+        apply_player_reset_flags(base, &rvas, reset_bits);
+    }
+
+    // 4. Per-tick 3D physics, movement & Spooner keyboard manipulation (only when menu closed!).
+    let menu_open = BRIDGE.menu_open.load(Ordering::Relaxed);
+    if (loops & LOOP_FREECAM_NOCLIP) != 0 {
+        step_noclip_flight(base, &rvas, menu_open);
+    } else if !menu_open {
+        if (loops & LOOP_SUPER_RUN) != 0 {
+            step_super_run(base, &rvas);
+        }
+        if (loops & LOOP_VEH_HORN_BOOST) != 0 {
+            step_veh_horn_boost(base, &rvas);
+        }
+        if (loops & LOOP_VEH_FLY) != 0 {
+            step_veh_fly(base, &rvas);
+        }
+        if (loops & LOOP_VEH_POWER) != 0 {
+            step_veh_power_boost(base, &rvas);
+        }
+        if (loops & LOOP_VEH_WEAPONS) != 0 {
+            step_veh_weapons(base, &rvas);
+        }
+        if (loops & LOOP_FUN_GUN) != 0 {
+            step_fun_gun(base, &rvas);
+        }
+        if (loops & LOOP_VEH_CAR_JUMP) != 0 {
+            step_veh_car_jump(base, &rvas);
+        }
+        if (loops & LOOP_VEH_SUPER_BRAKE) != 0 {
+            step_veh_super_brake(base, &rvas);
+        }
+        if (loops & LOOP_VEH_STICKY_TIRES) != 0 {
+            step_veh_sticky_tires(base, &rvas);
+        }
+        if (loops & LOOP_VEH_SUPER_DOWNFORCE) != 0 {
+            step_veh_super_downforce(base, &rvas);
+        }
+        if (loops & LOOP_AIMBOT) != 0 {
+            step_soft_aimbot(base, &rvas);
+        }
+        if (loops & LOOP_DRUNK_MODE) != 0 && tick % 4 == 0 {
+            step_drunk_mode(base, &rvas, tick);
+        }
+        if (loops & LOOP_SUPER_SWIM) != 0 {
+            step_super_swim(base, &rvas);
+        }
+    }
+    if (loops & LOOP_VEH_DRIVE_ON_WATER) != 0 {
+        step_veh_drive_on_water(base, &rvas);
+    }
+    if (loops & LOOP_VEH_RAMP_PLOW) != 0 && tick % 2 == 0 {
+        step_veh_ramp_plow(base, &rvas);
+    }
+    if (loops & LOOP_BLACK_HOLE) != 0 && tick % 2 == 0 {
+        step_black_hole_vortex(base, &rvas, tick);
+    }
+    if (loops & LOOP_SPOONER_ATTACH) != 0 {
+        step_spooner_attached(base, &rvas);
+    }
+    if (loops & LOOP_SPOONER_MODE) != 0 && !menu_open {
+        step_spooner_hotkeys(base, &rvas);
+    }
+
+    // 4b. Native No-Reload & 4-tick Traffic Chaos loops.
+    if need_four_tick && (loops & LOOP_NO_RELOAD) != 0 {
+        apply_weapon_no_reload(base, &rvas, true);
+    }
+    if need_four_tick && (loops & LOOP_ANTI_GRAV_TRAFFIC) != 0 {
+        step_anti_grav_traffic(base, &rvas);
+    }
+    if need_four_tick && (loops & LOOP_RAINBOW_TRAFFIC) != 0 {
+        step_rainbow_traffic(base, &rvas);
+    }
+
+    // 5. Smooth 30 Hz Rainbow Vehicle Paint & Rainbow Underglow Neon cycles!
+    if need_two_tick && (loops & LOOP_VEH_RAINBOW) != 0 {
+        let mut hue = f32::from_bits(RAINBOW_HUE_BITS.load(Ordering::Relaxed));
+        hue = (hue + 2.8) % 360.0;
+        RAINBOW_HUE_BITS.store(hue.to_bits(), Ordering::Relaxed);
+        let rgb = trainer::hsv_to_rgb_f32(hue, 1.0, 1.0);
+        apply_vehicle_rgb_f32(base, &rvas, rgb);
+    }
+    if need_two_tick && (loops & LOOP_VEH_RAINBOW_NEON) != 0 {
+        let mut hue = f32::from_bits(RAINBOW_NEON_HUE_BITS.load(Ordering::Relaxed));
+        hue = (hue + 3.4) % 360.0;
+        RAINBOW_NEON_HUE_BITS.store(hue.to_bits(), Ordering::Relaxed);
+        let rgb = trainer::hsv_to_rgb_f32(hue, 1.0, 1.0);
+        apply_vehicle_neon_rgb(base, &rvas, rgb);
+    }
+
+    // 5b. Live Meteor Shower fireball rain!
+    if need_meteor {
+        step_meteor_shower(base, &rvas, tick);
+    }
+
+    // 5c. Schema v11.0 Extended Loops (Player Powers, Eagle Eye, Animal Ride, Carry, Tow, Slam, Triggerbot,
+    //     Tranq Rounds, PTFX Flame/Wheel Trails, Teleporter Portals, Live FOV Lock, Rope Tether, Task Seq)!
+    if loops_ex != 0 {
+        step_extended_loops_v11(base, &rvas, loops_ex, tick, menu_open);
+    }
+    // 5d. Maintain custom vehicle tire grip multiplier across physics ticks when active (`!= 1.0x`)!
+    // Uses pure SEH-safe `CVehicleWheelComp` axle writes (never resolves script handles on every tick).
+    let custom_grip_bits = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed);
+    if custom_grip_bits != 0
+        && let Some(veh) = active_or_last_vehicle(base, &rvas)
+    {
+        let mult = f32::from_bits(custom_grip_bits);
+        let wc = record_veh_wheel_comp(base, &rvas, veh);
+        write_vehicle_axle_grip(wc, mult);
+    }
+
+    // 6. Periodic (~0.25s) protection, weapon & maintenance loops.
+    if need_periodic {
+        if (loops & LOOP_PLAYER_GOD) != 0 {
+            apply_player_god_mode(base, &rvas, true);
+        }
+        if (loops & LOOP_NEVER_WANTED) != 0 {
+            run_cmd_on_main_thread(base, &rvas, MainThreadCmd::SetWantedLevel(0));
+        }
+        if (loops & LOOP_VEH_GOD) != 0 {
+            apply_vehicle_god_mode(base, &rvas, true);
+        }
+        if (loops & LOOP_VEH_AUTO_REPAIR) != 0 || ((loops & LOOP_AUTO_CLEAN) != 0 && tick % 30 == 0) {
+            run_cmd_on_main_thread(base, &rvas, MainThreadCmd::VehicleRepairSilent);
+        }
+        if (loops & LOOP_AUTO_CLEAN) != 0 && tick % 30 == 0 {
+            apply_ped_clean_damage(base, &rvas);
+        }
+        if (loops & LOOP_NO_RAGDOLL) != 0 {
+            apply_ped_no_ragdoll(base, &rvas, true);
+        }
+        if (loops & LOOP_INVISIBLE) != 0 {
+            apply_player_invisible(base, &rvas, true);
+        }
+        if (loops & LOOP_SEATBELT) != 0 {
+            apply_seatbelt(base, &rvas, true, loops);
+        }
+        if (loops & LOOP_IGNORED_BY_ALL) != 0 {
+            apply_ignored_by_all(base, &rvas, true);
+        }
+        if (loops & LOOP_INF_AMMO) != 0 {
+            apply_weapon_inf_ammo(base, &rvas, true);
+        }
+        if (loops & LOOP_ONE_HIT_KILL) != 0 {
+            apply_weapon_damage_mult(base, &rvas, 100.0);
+        } else if (loops & LOOP_DAMAGE_MULT) != 0 {
+            let m = f32::from_bits(WEP_DAMAGE_MULT_BITS.load(Ordering::Relaxed));
+            apply_weapon_damage_mult(base, &rvas, m);
+        }
+        if (loops & LOOP_SPOONER_MODE) != 0 {
+            refresh_spooner_hud(rvas.ped_pos_packed);
+        }
+        if (loops & LOOP_JUMP_AROUND) != 0 && tick % 30 == 0 {
+            step_jump_around(base, &rvas);
+        }
+        if (loops & LOOP_INF_STAMINA) != 0 {
+            apply_ped_replenish_stamina_only(base, &rvas);
+        }
+        if (loops & LOOP_INF_CORES_SPECIAL) != 0 {
+            apply_ped_replenish_all_cores(base, &rvas);
+        }
+        if (loops & LOOP_VEH_INF_FUEL) != 0 {
+            apply_refill_vehicle_fuel(base, &rvas);
+        }
+        if (loops & LOOP_NO_WITNESSES) != 0 && tick % 30 == 0 {
+            step_no_witnesses(base, &rvas);
+        }
+        if (loops & LOOP_ONE_SHOT_NPCS) != 0 && tick % 30 == 0 {
+            step_one_shot_npcs(base, &rvas);
+        }
+        if (loops & LOOP_NO_WEP_DEGRADATION) != 0 {
+            if let Some(ped) = read_local_ped(base, &rvas) {
+                set_ped_config_flag(base, &rvas, ped, 294, true);
+            }
+            if tick % 45 == 0 {
+                apply_clean_active_weapon(base, &rvas);
+            }
+        }
+        if ((loops & LOOP_NEVER_DROWN) != 0 || (loops & LOOP_SUPER_SWIM) != 0)
+            && let Some(ped) = read_local_ped(base, &rvas)
+        {
+            set_ped_config_flag(base, &rvas, ped, 211, false);
+            set_ped_config_flag(base, &rvas, ped, 213, false);
+        }
+        if (loops & LOOP_BULLETPROOF_IN_VEH) != 0
+            && let Some(ped) = read_local_ped(base, &rvas)
+        {
+            set_ped_config_flag(base, &rvas, ped, 216, false);
+        }
+        if (loops & LOOP_BODYGUARD_FOLLOW) != 0 && tick % 45 == 0 {
+            step_bodyguards_follow(base, &rvas);
+        }
+        if (loops & LOOP_PED_SQUAD_AI) != 0 && tick % 90 == 0 {
+            step_ped_squad_ai(base, &rvas, (loops & LOOP_BODYGUARD_FOLLOW) != 0);
+        }
+        if (loops & LOOP_PED_RIOT) != 0 && tick % 90 == 0 {
+            step_ped_riot(base, &rvas);
+        }
+        if (loops & LOOP_VEH_AUTO_FLIP) != 0 && tick % 30 == 0 {
+            step_veh_auto_flip(base, &rvas);
+        }
+        if (loops & LOOP_VEH_INVISIBLE) != 0 && tick % 30 == 0 {
+            apply_vehicle_invisible(base, &rvas, true);
+        }
+    }
+}
+
+fn read_local_ped(base: u64, rvas: &RvaTable) -> Option<u64> {
+    if rvas.local_player_ped == 0 {
+        return None;
+    }
+    let ped = trainer::safe_read::<u64>((base + rvas.local_player_ped) as usize)?;
+    (ped > 0x10000).then_some(ped)
+}
+
+fn read_current_vehicle(base: u64, rvas: &RvaTable) -> Option<u64> {
+    if rvas.current_vehicle == 0 {
+        return None;
+    }
+    let veh = trainer::safe_read::<u64>((base + rvas.current_vehicle) as usize)?;
+    (veh > 0x10000).then_some(veh)
+}
+
+/// Universal ECS `CDamageProofComponent` setter — works safely on `CPed*`, `CVehicle*`, AND `CObject*`.
+/// Lazily allocates the entity's DamageProof component when enabling, null-checks it before writing,
+/// and toggles the 6 core `eDamageProofFlags` bits (Bullets=0, Flames=1, Collisions=2, Melee=3,
+/// NotDamagedByAnything=4, IgnoresExplosions=6) at `[comp + 0x10]`.
+fn call_damage_proof(base: u64, rvas: &RvaTable, entity: u64, enable: bool) -> u64 {
+    if entity < 0x10000 {
+        return 0;
+    }
+    const GOD_PROOF_FLAGS: [u32; 6] = [0, 1, 2, 3, DPF_NOT_DAMAGED_BY_ANYTHING, 6];
+    if rvas.fn_set_damage_proof_comp_flag != 0
+        && rvas.fn_get_damage_proof_comp != 0
+        && rvas.fn_get_or_create_damage_proof_comp != 0
+    {
+        let comp = if enable {
+            // SAFETY: verified 1-arg `GetOrCreateDamageProofComp(CEntity*) -> CDamageProofComponent*`.
+            let get_or_create: extern "system" fn(u64) -> u64 = unsafe {
+                std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize)
+            };
+            get_or_create(entity)
+        } else {
+            let Some(ent_id) = trainer::safe_read::<u32>((entity + rvas.ped_entity_id) as usize)
+            else {
+                return 0;
+            };
+            // SAFETY: verified 1-arg `GetDamageProofComp(u32 ent_id) -> CDamageProofComponent*`.
+            let get_existing: extern "system" fn(u32) -> u64 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_damage_proof_comp) as usize) };
+            get_existing(ent_id)
+        };
+        if comp > 0x10000 {
+            // SAFETY: verified 3-arg `CDamageProofComponent::SetFlag(comp, flag_idx, enable)`.
+            let set_flag: extern "system" fn(u64, u32, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_damage_proof_comp_flag) as usize) };
+            for flag in GOD_PROOF_FLAGS {
+                set_flag(comp, flag, u8::from(enable));
+            }
+            return comp;
+        }
+        return 0;
+    }
+    if rvas.fn_set_entity_damage_proof != 0 {
+        // Fallback: verified 3-arg `CEntity::SetDamageProofFlag(CEntity*, eDamageProofFlags, bool)`.
+        let f: extern "system" fn(u64, u32, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_damage_proof) as usize) };
+        for flag in GOD_PROOF_FLAGS {
+            f(entity, flag, u8::from(enable));
+        }
+    }
+    0
+}
+
+fn apply_player_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let comp = call_damage_proof(base, rvas, ped, enable);
+    if comp > 0x10000 {
+        DIAG_PED_PROOF_COMP.store(comp, Ordering::Relaxed);
+    }
+    if enable {
+        if rvas.fn_ped_replenish_silent != 0 {
+            let f: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_silent) as usize) };
+            f(ped);
+        }
+        if rvas.fn_ped_replenish_armor != 0 {
+            let f: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_armor) as usize) };
+            f(ped);
+        }
+    }
+}
+
+fn apply_vehicle_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let comp = call_damage_proof(base, rvas, veh, enable);
+    if comp > 0x10000 {
+        DIAG_VEH_PROOF_COMP.store(comp, Ordering::Relaxed);
+    }
+    if enable && rvas.fn_vehicle_repair_silent != 0 {
+        let f: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_vehicle_repair_silent) as usize) };
+        f(veh);
+    }
+}
+
+fn apply_vehicle_rgb_f32(base: u64, rvas: &RvaTable, rgb: [f32; 3]) {
+    apply_vehicle_rgb_slot_f32(base, rvas, rgb, false);
+}
+
+fn apply_player_reset_flags(base: u64, rvas: &RvaTable, mask: u8) {
+    if rvas.fn_get_player_info == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let get_pi: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_player_info) as usize) };
+    let pi = get_pi(ped);
+    if pi < 0x10000 {
+        return;
+    }
+    DIAG_PLAYER_INFO.store(pi, Ordering::Relaxed);
+    let addr = (pi + rvas.player_info_reset_flags) as usize;
+    if let Some(cur) = trainer::safe_read::<u8>(addr) {
+        let _ = trainer::safe_write::<u8>(addr, cur | mask);
+    }
+}
+
+fn apply_ped_no_ragdoll(base: u64, rvas: &RvaTable, no_ragdoll: bool) {
+    if rvas.fn_get_ped_ragdoll_comp == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let get_comp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_ragdoll_comp) as usize) };
+    let comp = get_comp(ent_id);
+    if comp < 0x10000 {
+        return;
+    }
+    DIAG_RAGDOLL_COMP.store(comp, Ordering::Relaxed);
+    let addr = (comp + 0x238) as usize;
+    if let Some(cur) = trainer::safe_read::<u32>(addr) {
+        // Bit 29 = `can_ragdoll` flag on ped ragdoll component.
+        let next = if no_ragdoll {
+            cur & !(1u32 << 29)
+        } else {
+            cur | (1u32 << 29)
+        };
+        let _ = trainer::safe_write::<u32>(addr, next);
+    }
+}
+
+fn apply_entity_freeze(base: u64, rvas: &RvaTable, freeze: bool) {
+    let fn_rva = if freeze {
+        rvas.fn_phys_freeze
+    } else {
+        rvas.fn_phys_unfreeze
+    };
+    if fn_rva == 0 {
+        return;
+    }
+    let f: extern "system" fn(u64) = unsafe { std::mem::transmute((base + fn_rva) as usize) };
+    if let Some(veh) = read_current_vehicle(base, rvas) {
+        f(veh);
+    }
+    if let Some(ped) = read_local_ped(base, rvas) {
+        f(ped);
+    }
+}
+
+/// Sets an entity's 3D physics velocity via `CPhysical::SetVelocity`.
+fn set_entity_velocity_native(base: u64, rvas: &RvaTable, ent: u64, vel: [f32; 3]) {
+    if rvas.fn_set_entity_velocity == 0 || ent < 0x10000 {
+        return;
+    }
+    let Some(ph_inst) = trainer::safe_read::<u64>((ent + rvas.entity_ph_inst) as usize) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((ent + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    if ph_inst < 0x10000 {
+        return;
+    }
+    let v = trainer::Vec4A([vel[0], vel[1], vel[2], 0.0]);
+    // SAFETY: verified 4-arg `SetEntityVelocity(ph_inst, ent_id, &Vec4A, 1)` on main simulation thread.
+    let f: extern "system" fn(u64, u32, *const trainer::Vec4A, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_entity_velocity) as usize) };
+    f(ph_inst, ent_id, &v, 1);
+}
+
+/// Teleports any `CEntity*` (`CPed*`, `CVehicle*`, `CObject*`) cleanly via the engine's own
+/// virtual `CEntity::SetMatrix(ent, &Mat34V, bUpdatePhysics=1, bWarp=1, 0)`
+/// + `CEntity::UpdateWorldPosition` so physics & portals stay 100% synced (no snap-back!).
+fn teleport_entity_native(
+    base: u64,
+    rvas: &RvaTable,
+    ent: u64,
+    pos: [f32; 3],
+    basis_override: Option<([f32; 3], [f32; 3])>,
+    reset_vel: bool,
+) -> bool {
+    if ent < 0x10000 || !pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
+        return false;
+    }
+    let Some((orig_r, orig_f, orig_u, _)) = trainer::read_entity_basis_and_pos(ent, rvas) else {
+        return false;
+    };
+    let (r, f, u) = if let Some((br, bf)) = basis_override {
+        let cu = [
+            br[1] * bf[2] - br[2] * bf[1],
+            br[2] * bf[0] - br[0] * bf[2],
+            br[0] * bf[1] - br[1] * bf[0],
+        ];
+        let ulen = (cu[0] * cu[0] + cu[1] * cu[1] + cu[2] * cu[2]).sqrt();
+        if ulen > 0.001 {
+            (br, bf, [cu[0] / ulen, cu[1] / ulen, cu[2] / ulen])
+        } else {
+            (br, bf, orig_u)
+        }
+    } else {
+        (orig_r, orig_f, orig_u)
+    };
+    let mat = trainer::Mat34V {
+        right: [r[0], r[1], r[2], 0.0],
+        forward: [f[0], f[1], f[2], 0.0],
+        up: [u[0], u[1], u[2], 0.0],
+        pos_packed: trainer::pack_sector_pos(pos),
+    };
+    let ent_type = trainer::safe_read::<u8>((ent + rvas.entity_type) as usize).unwrap_or(0);
+    let mut called_vtable = false;
+    let mut used_ped_teleport = false;
+    if ent_type == 3 && rvas.fn_ped_teleport != 0 {
+        // Native `CPed::TeleportInner(ped, &Vec4A, heading_rad, set_heading, bWarp=1, bFlag6=1, bResetCamPortal=1)`:
+        // clears ped motion/IK/ragdoll/task anchors, updates matrix + heading + SetPosition + portal tracker
+        // so on-foot peds move immediately and never snap back!
+        let world_pos = trainer::Vec4A([pos[0], pos[1], pos[2], 0.0]);
+        let (heading_rad, set_heading) = if let Some((_, fwd_ov)) = basis_override {
+            ((-fwd_ov[0]).atan2(fwd_ov[1]), 1u8)
+        } else {
+            (0.0f32, 0u8)
+        };
+        // SAFETY: verified 7-arg `CPed::TeleportInner(CPed*, &Vec4A, f32, u8, u8, u8, u8)` on main thread.
+        let ped_tp: extern "system" fn(u64, *const trainer::Vec4A, f32, u8, u8, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_ped_teleport) as usize) };
+        ped_tp(ent, &world_pos, heading_rad, set_heading, 1, 1, 1);
+        called_vtable = true;
+        used_ped_teleport = true;
+    } else if let Some(vtable) = trainer::safe_read::<u64>(ent as usize)
+        && vtable > 0x10000
+    {
+        if ent_type == 3 {
+            if basis_override.is_some()
+                && let Some(set_mat_addr) = trainer::safe_read::<u64>((vtable + 0x170) as usize)
+                && set_mat_addr > 0x10000
+            {
+                let set_mat: extern "system" fn(u64, *const trainer::Mat34V, u8, u8, u8) =
+                    unsafe { std::mem::transmute(set_mat_addr as usize) };
+                set_mat(ent, &mat, 1, 1, 1);
+            }
+            if let Some(set_pos_addr) = trainer::safe_read::<u64>((vtable + 0x178) as usize)
+                && set_pos_addr > 0x10000
+            {
+                let world_pos = trainer::Vec4A([pos[0], pos[1], pos[2], 0.0]);
+                // SAFETY: verified 5-arg virtual `CEntity::SetPosition(ent, &Vec4A, bUpdatePhys=1, bUpdateWorld=1, bWarp=1)`.
+                let set_pos: extern "system" fn(u64, *const trainer::Vec4A, u8, u8, u8) =
+                    unsafe { std::mem::transmute(set_pos_addr as usize) };
+                set_pos(ent, &world_pos, 1, 1, 1);
+                called_vtable = true;
+            }
+        } else if let Some(set_mat_addr) = trainer::safe_read::<u64>((vtable + 0x170) as usize)
+            && set_mat_addr > 0x10000
+        {
+            // SAFETY: verified virtual `CEntity::SetMatrix(ent, &Mat34V, bUpdatePhys=1, bWarp=1, bClearTasks=1)`.
+            let set_mat: extern "system" fn(u64, *const trainer::Mat34V, u8, u8, u8) =
+                unsafe { std::mem::transmute(set_mat_addr as usize) };
+            set_mat(ent, &mat, 1, 1, 1);
+            called_vtable = true;
+        }
+    }
+    if !called_vtable {
+        let _ = trainer::safe_write::<[u32; 4]>((ent + rvas.ped_pos_packed) as usize, mat.pos_packed);
+    }
+    if ent_type == 3
+        && let Some(raw_now) = trainer::safe_read::<[u32; 4]>((ent + rvas.ped_pos_packed) as usize)
+    {
+        let imm = trainer::unpack_sector_pos(raw_now);
+        DIAG_TP_IMM_X.store(imm[0].to_bits(), Ordering::Relaxed);
+        DIAG_TP_IMM_Y.store(imm[1].to_bits(), Ordering::Relaxed);
+        DIAG_TP_IMM_Z.store(imm[2].to_bits(), Ordering::Relaxed);
+    }
+    // Match native `SET_ENTITY_*`: sync physics capsule/collider for `CVehicle=2, CObject=4` (and CPed fallback).
+    if !used_ped_teleport
+        && (2..=4).contains(&ent_type)
+        && rvas.fn_get_phys_sync_comp != 0
+        && rvas.fn_commit_phys_sync != 0
+        && let Some(ent_id) = trainer::safe_read::<u32>((ent + rvas.ped_entity_id) as usize)
+    {
+        let get_sync: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_phys_sync_comp) as usize) };
+        let sync_comp = get_sync(ent_id);
+        if sync_comp > 0x10000 {
+            let commit: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_commit_phys_sync) as usize) };
+            commit(sync_comp);
+        }
+    }
+    if reset_vel && !used_ped_teleport {
+        set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
+    }
+    called_vtable
+}
+
+fn write_entity_pos(base: u64, rvas: &RvaTable, pos: [f32; 3], reset_vel: bool) {
+    if let Some(veh) = read_current_vehicle(base, rvas) {
+        let _ = teleport_entity_native(base, rvas, veh, pos, None, false);
+        let freecam = (LOOP_MASK.load(Ordering::Relaxed) & LOOP_FREECAM_NOCLIP) != 0;
+        if !freecam {
+            if rvas.fn_phys_unfreeze != 0 {
+                let unfreeze: extern "system" fn(u64) =
+                    unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+                unfreeze(veh);
+            }
+            // Gentle downward settle velocity ensures vehicles drop smoothly onto ground instead of floating!
+            if reset_vel {
+                set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -0.8]);
+            }
+        } else if reset_vel {
+            set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, 0.0]);
+        }
+    } else if let Some(ped) = read_local_ped(base, rvas) {
+        let _ = teleport_entity_native(base, rvas, ped, pos, None, reset_vel);
+    }
+}
+
+fn step_noclip_flight(base: u64, rvas: &RvaTable, menu_open: bool) {
+    let target = read_current_vehicle(base, rvas).or_else(|| read_local_ped(base, rvas));
+    let Some(ent) = target else { return };
+    let Some((ent_r, ent_f, _up, mut pos)) = trainer::read_entity_basis_and_pos(ent, rvas) else {
+        return;
+    };
+    // Prefer full 3D rendered camera look vectors (`cam_mat_base`) for classic Free-Cam flight!
+    let (right, fwd, cam_3d) = if let Some((cr, cf, _cu, _cp)) = trainer::read_camera_mat34(base, rvas) {
+        (cr, cf, true)
+    } else {
+        (ent_r, ent_f, false)
+    };
+    // Always kill gravity velocity while floating in No-Clip!
+    set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
+    if !menu_open {
+        let mut speed = 0.65 * f32::from_bits(NOCLIP_SPEED_BITS.load(Ordering::Relaxed));
+        if key_down(0x10) {
+            // Shift = 4x turbo flight
+            speed *= 4.0;
+        }
+        let mut dx = 0.0f32;
+        let mut dy = 0.0f32;
+        let mut dz = 0.0f32;
+        if key_down(0x57) {
+            // W = forward along 3D camera aim
+            dx += fwd[0] * speed;
+            dy += fwd[1] * speed;
+            if cam_3d {
+                dz += fwd[2] * speed;
+            }
+        }
+        if key_down(0x53) {
+            // S = backward along 3D camera aim
+            dx -= fwd[0] * speed;
+            dy -= fwd[1] * speed;
+            if cam_3d {
+                dz -= fwd[2] * speed;
+            }
+        }
+        if key_down(0x44) {
+            // D = right
+            dx += right[0] * speed;
+            dy += right[1] * speed;
+        }
+        if key_down(0x41) {
+            // A = left
+            dx -= right[0] * speed;
+            dy -= right[1] * speed;
+        }
+        if key_down(0x20) || key_down(0x45) {
+            // Space / E = ascend
+            dz += speed * 0.75;
+        }
+        if key_down(0x11) || key_down(0x51) {
+            // Ctrl / Q = descend
+            dz -= speed * 0.75;
+        }
+        if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+            pos[0] += dx;
+            pos[1] += dy;
+            pos[2] += dz;
+            let _ = teleport_entity_native(base, rvas, ent, pos, None, true);
+        }
+    }
+}
+
+fn step_super_run(base: u64, rvas: &RvaTable) {
+    if read_current_vehicle(base, rvas).is_some() {
+        return;
+    }
+    if !(key_down(0x57) && key_down(0x10)) {
+        return; // Requires W + Shift held
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_right, fwd, _up, mut pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let len = fwd[0].hypot(fwd[1]);
+    if len > 0.1 {
+        let nx = fwd[0] / len;
+        let ny = fwd[1] / len;
+        pos[0] += nx * 0.34;
+        pos[1] += ny * 0.34;
+        let _ = teleport_entity_native(base, rvas, ped, pos, None, false);
+        set_entity_velocity_native(base, rvas, ped, [nx * 14.0, ny * 14.0, 0.0]);
+    }
+}
+
+fn step_veh_horn_boost(base: u64, rvas: &RvaTable) {
+    let pad = BRIDGE.pad_buttons.load(Ordering::Relaxed);
+    let horn = key_down(0x45) || (pad & 0x2000 != 0); // E key or Gamepad L3
+    if !horn {
+        return;
+    }
+    let Some(veh) = read_current_vehicle(base, rvas) else {
+        return;
+    };
+    let Some((_right, fwd, _up, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return;
+    };
+    let len = fwd[0].hypot(fwd[1]);
+    if len > 0.1 {
+        let nx = fwd[0] / len;
+        let ny = fwd[1] / len;
+        let nz = fwd[2].clamp(-0.35, 0.35);
+        pos[0] += nx * 0.9;
+        pos[1] += ny * 0.9;
+        pos[2] += nz * 0.9;
+        let _ = teleport_entity_native(base, rvas, veh, pos, None, false);
+        set_entity_velocity_native(base, rvas, veh, [nx * 55.0, ny * 55.0, nz * 25.0]);
+    }
+}
+
+fn step_veh_fly(base: u64, rvas: &RvaTable) {
+    let Some(veh) = read_current_vehicle(base, rvas) else {
+        return;
+    };
+    let Some((_right, fwd, _up, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return;
+    };
+    let mut speed = 0.85f32;
+    if key_down(0x10) {
+        speed *= 2.5;
+    }
+    let mut moved = false;
+    if key_down(0x57) {
+        pos[0] += fwd[0] * speed;
+        pos[1] += fwd[1] * speed;
+        moved = true;
+    }
+    if key_down(0x53) {
+        pos[0] -= fwd[0] * speed * 0.6;
+        pos[1] -= fwd[1] * speed * 0.6;
+        moved = true;
+    }
+    if key_down(0x20) {
+        pos[2] += speed * 0.65;
+        moved = true;
+    }
+    if key_down(0x11) {
+        pos[2] -= speed * 0.65;
+        moved = true;
+    }
+    if moved {
+        let _ = teleport_entity_native(base, rvas, veh, pos, None, true);
+    }
+}
+
+fn step_jump_around(base: u64, rvas: &RvaTable) {
+    let Some(veh) = read_current_vehicle(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return;
+    };
+    pos[2] += 0.45;
+    let _ = teleport_entity_native(base, rvas, veh, pos, None, false);
+    set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, 5.5]);
+}
+
+/// Releases an active `strRequest` streaming handle cleanly via `release_model_request`.
+fn release_str_request(base: u64, rvas: &RvaTable, token: &mut u32) {
+    if (*token & 0x3FFF) != 0 && rvas.fn_release_model_request != 0 {
+        let rel: extern "system" fn(*mut u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_release_model_request) as usize) };
+        rel(token);
+        *token = 0;
+    }
+}
+
+/// Resolves a 64-bit model hash to its `fwModelId` (retries with filter bypass flag `1` if needed).
+fn resolve_model_id_any(base: u64, rvas: &RvaTable, hash64: u64) -> u32 {
+    if rvas.fn_get_model_id_from_hash64 == 0 || hash64 == 0 {
+        return 0x3F_FFFF;
+    }
+    let get_id: extern "system" fn(u64, *mut u32, u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_get_model_id_from_hash64) as usize) };
+    let mut model_id: u32 = 0x3F_FFFF;
+    get_id(hash64, &mut model_id, 0);
+    if (model_id & 0x3F_FFFF) == 0x3F_FFFF {
+        get_id(hash64, &mut model_id, 1);
+    }
+    model_id
+}
+
+/// Drops a newly spawned `CVehicle*` cleanly right in front of the player (unfrozen + gentle
+/// downward settle velocity so its tires land solidly on the street instead of floating in midair!).
+fn drop_vehicle_in_front_of_player(base: u64, rvas: &RvaTable, veh: u64) {
+    if veh < 0x10000 {
+        return;
+    }
+    if let Some(ped) = read_local_ped(base, rvas)
+        && let Some((right, fwd, _up, pos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+    {
+        let len = fwd[0].hypot(fwd[1]).max(0.001);
+        let fx = fwd[0] / len;
+        let fy = fwd[1] / len;
+        let rlen = right[0].hypot(right[1]).max(0.001);
+        let rx = right[0] / rlen;
+        let ry = right[1] / rlen;
+        // Place 5.8m right in front of player at ground-drop height (+0.55m above ped feet)
+        // instead of the engine cheat's +2.0m floating sky offset!
+        let drop_pos = [pos[0] + fx * 5.8, pos[1] + fy * 5.8, pos[2] + 0.55];
+        let _ = teleport_entity_native(
+            base,
+            rvas,
+            veh,
+            drop_pos,
+            Some(([rx, ry, 0.0], [fx, fy, 0.0])),
+            false,
+        );
+    }
+    if rvas.fn_phys_unfreeze != 0 {
+        let unfreeze: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+        unfreeze(veh);
+    }
+    // Gentle downward settle impulse ensures immediate ground contact with zero hovering.
+    set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -1.5]);
+}
+
+/// Checks if the async cheat-vehicle callback has written a new valid handle; if so, resolves
+/// `CVehicle*` and drops it right in front of the player!
+fn try_complete_veh_drop(
+    base: u64,
+    rvas: &RvaTable,
+    prev_handle: u32,
+    keep_prev: bool,
+    warp_inside: bool,
+) -> bool {
+    if rvas.cheat_vehicle_handle == 0 {
+        return false;
+    }
+    let handle_addr = (base + rvas.cheat_vehicle_handle) as usize;
+    let after_handle = trainer::safe_read::<u32>(handle_addr).unwrap_or(0x1_FFFF);
+    let spawned =
+        (after_handle & 0x1_FFFF) != 0x1_FFFF && (keep_prev || after_handle != prev_handle);
+    if !spawned {
+        return false;
+    }
+    if rvas.fn_get_entity_from_handle != 0 {
+        let get_ent: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_entity_from_handle) as usize) };
+        let veh = get_ent(after_handle);
+        if veh > 0x10000 {
+            DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Relaxed);
+            drop_vehicle_in_front_of_player(base, rvas, veh);
+            if warp_inside {
+                let _ = warp_local_ped_into_vehicle(base, rvas, veh, 0);
+            }
+        }
+    }
+    SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+fn finish_vehicle_spawn_now(
+    base: u64,
+    rvas: &RvaTable,
+    hash64: u64,
+    prev_handle: u32,
+    keep_prev: bool,
+    warp_inside: bool,
+) -> bool {
+    if keep_prev {
+        let _ = trainer::detach_last_spawned_vehicle(base, rvas);
+    }
+    DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
+    let f: extern "system" fn(u64) =
+        unsafe { std::mem::transmute((base + rvas.fn_spawn_cheat_vehicle) as usize) };
+    f(hash64);
+    if rvas.cheat_vehicle_handle == 0 {
+        SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    if try_complete_veh_drop(base, rvas, prev_handle, keep_prev, warp_inside) {
+        return true;
+    }
+    // `spawn_cheat_vehicle` spawns asynchronously via completion callback; poll up to 60 ticks
+    // so we catch the spawned `CVehicle*` as soon as it materializes and drop it cleanly ahead!
+    if let Ok(mut d) = PENDING_VEH_DROP.try_lock() {
+        *d = Some(PendingVehDrop {
+            prev_handle,
+            keep_prev,
+            warp_inside,
+            ticks_left: 60,
+        });
+        HAS_PENDING_VEH_DROP.store(true, Ordering::Release);
+    }
+    false
+}
+
+fn step_pending_veh_drop(base: u64, rvas: &RvaTable) {
+    let mut job = match PENDING_VEH_DROP.try_lock() {
+        Ok(mut g) => match g.take() {
+            Some(j) => j,
+            None => {
+                HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
+                return;
+            }
+        },
+        Err(_) => return,
+    };
+    if try_complete_veh_drop(base, rvas, job.prev_handle, job.keep_prev, job.warp_inside) {
+        HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
+        return;
+    }
+    if job.ticks_left > 1 {
+        job.ticks_left -= 1;
+        if let Ok(mut g) = PENDING_VEH_DROP.try_lock() {
+            *g = Some(job);
+        } else {
+            HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
+        }
+    } else {
+        HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
+    }
+}
+
+fn start_vehicle_spawn(
+    base: u64,
+    rvas: &RvaTable,
+    hash64: u64,
+    keep_prev: bool,
+    warp_inside: bool,
+) {
+    if rvas.fn_spawn_cheat_vehicle == 0 || hash64 == 0 {
+        return;
+    }
+    // Release any prior pending streaming request token before starting a new one!
+    if let Ok(mut p) = PENDING_SPAWN.try_lock()
+        && let Some(mut old) = p.take()
+    {
+        release_str_request(base, rvas, &mut old.token);
+        HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
+    }
+    if let Ok(mut d) = PENDING_VEH_DROP.try_lock() {
+        *d = None;
+        HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
+    }
+
+    let handle_addr = if rvas.cheat_vehicle_handle != 0 {
+        (base + rvas.cheat_vehicle_handle) as usize
+    } else {
+        0
+    };
+    let prev_handle = if handle_addr != 0 {
+        trainer::safe_read::<u32>(handle_addr).unwrap_or(0x1_FFFF)
+    } else {
+        0x1_FFFF
+    };
+
+    // Pin the vehicle model with a persistent `strRequest` token so it finishes streaming before spawn
+    // (`spawn_cheat_vehicle` aborts immediately if the model isn't already resident in memory).
+    let model_id = resolve_model_id_any(base, rvas, hash64);
+    DIAG_LAST_VEH_MODEL_ID.store(model_id, Ordering::Relaxed);
+    if (model_id & 0x3F_FFFF) == 0x3F_FFFF
+        || rvas.fn_request_model_by_id == 0
+        || rvas.fn_has_model_loaded == 0
+    {
+        let _ = finish_vehicle_spawn_now(base, rvas, hash64, prev_handle, keep_prev, warp_inside);
+        return;
+    }
+
+    let mut token: u32 = 0;
+    let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
+        unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
+    req(&mut token, model_id);
+
+    let has_loaded: extern "system" fn(*const u32) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
+    let loaded = has_loaded(&token);
+    DIAG_LAST_VEH_LOADED.store(u32::from(loaded), Ordering::Relaxed);
+    if loaded != 0 {
+        let _ = finish_vehicle_spawn_now(base, rvas, hash64, prev_handle, keep_prev, warp_inside);
+        release_str_request(base, rvas, &mut token);
+    } else if let Ok(mut p) = PENDING_SPAWN.try_lock() {
+        *p = Some(PendingSpawn {
+            hash64,
+            token,
+            prev_handle,
+            keep_prev,
+            warp_inside,
+            retries_left: 80,
+        });
+        HAS_PENDING_SPAWN.store(true, Ordering::Release);
+    } else {
+        release_str_request(base, rvas, &mut token);
+    }
+}
+
+fn step_pending_vehicle_spawn(base: u64, rvas: &RvaTable) {
+    let mut job = match PENDING_SPAWN.try_lock() {
+        Ok(mut g) => match g.take() {
+            Some(j) => j,
+            None => {
+                HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
+                return;
+            }
+        },
+        Err(_) => return,
+    };
+    if rvas.fn_spawn_cheat_vehicle == 0 || rvas.fn_has_model_loaded == 0 || job.retries_left == 0 {
+        release_str_request(base, rvas, &mut job.token);
+        HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
+        return;
+    }
+
+    // ONLY poll `has_model_loaded(&job.token)` — NEVER re-call `request_model_by_id` (which resets token)!
+    let has_loaded: extern "system" fn(*const u32) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
+    let loaded = has_loaded(&job.token);
+    DIAG_LAST_VEH_LOADED.store(u32::from(loaded), Ordering::Relaxed);
+    if loaded != 0 {
+        let _ = finish_vehicle_spawn_now(
+            base,
+            rvas,
+            job.hash64,
+            job.prev_handle,
+            job.keep_prev,
+            job.warp_inside,
+        );
+        release_str_request(base, rvas, &mut job.token);
+        HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
+    } else {
+        job.retries_left -= 1;
+        if job.retries_left > 0 {
+            if let Ok(mut g) = PENDING_SPAWN.try_lock() {
+                *g = Some(job);
+            } else {
+                release_str_request(base, rvas, &mut job.token);
+                HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
+            }
+        } else {
+            release_str_request(base, rvas, &mut job.token);
+            HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
+    match cmd {
+        MainThreadCmd::ReplenishAndRepair => {
+            if rvas.fn_replenish_and_repair != 0 {
+                // SAFETY: verified 0-arg void built-in cheat handler on main simulation thread.
+                let f: extern "system" fn() =
+                    unsafe { std::mem::transmute((base + rvas.fn_replenish_and_repair) as usize) };
+                f();
+            }
+        }
+        MainThreadCmd::PedReplenishSilent => {
+            if rvas.fn_ped_replenish_silent != 0
+                && let Some(ped) = read_local_ped(base, rvas)
+            {
+                let f: extern "system" fn(u64) =
+                    unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_silent) as usize) };
+                f(ped);
+            }
+        }
+        MainThreadCmd::VehicleRepairSilent => {
+            if rvas.fn_vehicle_repair_silent != 0
+                && let Some(veh) = active_or_last_vehicle(base, rvas)
+            {
+                let f: extern "system" fn(u64) =
+                    unsafe { std::mem::transmute((base + rvas.fn_vehicle_repair_silent) as usize) };
+                f(veh);
+            }
+        }
+        MainThreadCmd::SetPlayerGodMode(on) => apply_player_god_mode(base, rvas, on),
+        MainThreadCmd::SetVehicleGodMode(on) => apply_vehicle_god_mode(base, rvas, on),
+        MainThreadCmd::SetVehicleCustomRgb([r, g, b]) => {
+            apply_vehicle_rgb_f32(
+                base,
+                rvas,
+                [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0],
+            );
+        }
+        MainThreadCmd::SetPedNoRagdoll(on) => apply_ped_no_ragdoll(base, rvas, on),
+        MainThreadCmd::SetEntityFrozen(on) => apply_entity_freeze(base, rvas, on),
+        MainThreadCmd::SetPedDensity(mult) => {
+            let v = mult.clamp(0.0, 2.0);
+            PED_DENSITY_BITS.store(v.to_bits(), Ordering::Relaxed);
+            let _ = trainer::direct_set_ped_density(base, rvas, v);
+        }
+        MainThreadCmd::SetVehDensity(mult) => {
+            let v = mult.clamp(0.0, 2.0);
+            VEH_DENSITY_BITS.store(v.to_bits(), Ordering::Relaxed);
+            let _ = trainer::direct_set_veh_density(base, rvas, v);
+        }
+        MainThreadCmd::WantedUp => {
+            if rvas.fn_cheat_wanted_up != 0 {
+                let f: extern "system" fn() =
+                    unsafe { std::mem::transmute((base + rvas.fn_cheat_wanted_up) as usize) };
+                f();
+            }
+        }
+        MainThreadCmd::WantedDown => {
+            if rvas.fn_cheat_wanted_down != 0 {
+                let f: extern "system" fn() =
+                    unsafe { std::mem::transmute((base + rvas.fn_cheat_wanted_down) as usize) };
+                f();
+            }
+        }
+        MainThreadCmd::SetWantedLevel(stars) => {
+            apply_set_wanted_level_6star(base, rvas, stars);
+        }
+        MainThreadCmd::CycleWeather => {
+            if rvas.fn_cheat_cycle_weather != 0 {
+                let f: extern "system" fn() =
+                    unsafe { std::mem::transmute((base + rvas.fn_cheat_cycle_weather) as usize) };
+                f();
+            }
+        }
+        MainThreadCmd::ForceWeather { prev, next, interp, lock } => {
+            if rvas.fn_force_weather != 0 {
+                let f: extern "system" fn(i32, i32, f32, u8) =
+                    unsafe { std::mem::transmute((base + rvas.fn_force_weather) as usize) };
+                f(prev, next, interp, u8::from(lock));
+            }
+        }
+        MainThreadCmd::SpawnVehicleHash64 {
+            hash64,
+            keep_prev,
+            warp_inside,
+        } => {
+            start_vehicle_spawn(base, rvas, hash64, keep_prev, warp_inside);
+        }
+        MainThreadCmd::SetClockTime { hour, minute, second } => {
+            if rvas.fn_clock_set_time != 0 {
+                let f: extern "system" fn(i32, i32, i32) =
+                    unsafe { std::mem::transmute((base + rvas.fn_clock_set_time) as usize) };
+                f(hour.rem_euclid(24), minute.rem_euclid(60), second.rem_euclid(60));
+            } else {
+                let _ = trainer::direct_set_clock_time(base, rvas, hour, minute, second);
+            }
+        }
+        MainThreadCmd::SetClockPaused(paused) => {
+            let _ = trainer::direct_set_clock_paused(base, rvas, paused);
+        }
+        MainThreadCmd::SetClockMsPerMinute(ms) => {
+            if rvas.fn_clock_set_ms_per_minute != 0 && ms > 0 {
+                let f: extern "system" fn(u32) =
+                    unsafe { std::mem::transmute((base + rvas.fn_clock_set_ms_per_minute) as usize) };
+                f(ms);
+            }
+        }
+        MainThreadCmd::ToggleBuiltInCheatFlag(idx) => {
+            if rvas.cheat_flags_base != 0 && idx < 32 {
+                let addr = (base + rvas.cheat_flags_base + idx as u64) as usize;
+                if let Some(cur) = trainer::safe_read::<u8>(addr) {
+                    let _ = trainer::safe_write::<u8>(addr, cur ^ 1);
+                }
+            }
+        }
+        MainThreadCmd::Teleport(pos) => write_entity_pos(base, rvas, pos, true),
+        MainThreadCmd::SetPlayerInvisible(on) => apply_player_invisible(base, rvas, on),
+        MainThreadCmd::SetSeatbelt(on) => {
+            let loops = LOOP_MASK.load(Ordering::Relaxed);
+            apply_seatbelt(base, rvas, on, loops);
+        }
+        MainThreadCmd::SetIgnoredByAll(on) => apply_ignored_by_all(base, rvas, on),
+        MainThreadCmd::GiveWeapon {
+            hash32,
+            award_hash32,
+            ammo_award_hash32,
+            equip,
+        } => {
+            give_single_weapon(base, rvas, hash32, award_hash32, ammo_award_hash32, equip);
+        }
+        MainThreadCmd::GiveLoadout(loadout_hash32) => {
+            give_weapon_loadout(base, rvas, loadout_hash32);
+        }
+        MainThreadCmd::SetWeaponInfAmmo(on) => apply_weapon_inf_ammo(base, rvas, on),
+        MainThreadCmd::SetWeaponNoReload(on) => apply_weapon_no_reload(base, rvas, on),
+        MainThreadCmd::SetDamageMult(mult) => apply_weapon_damage_mult(base, rvas, mult),
+        MainThreadCmd::SpawnExplosionAhead { tag } => {
+            if let Some(ped) = read_local_ped(base, rvas)
+                && let Some((_r, fwd, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+            {
+                let len = fwd[0].hypot(fwd[1]).max(0.001);
+                let target = [
+                    pos[0] + (fwd[0] / len) * 16.0,
+                    pos[1] + (fwd[1] / len) * 16.0,
+                    pos[2] + 0.4,
+                ];
+                spawn_explosion_at(base, rvas, tag, target);
+            }
+        }
+        MainThreadCmd::SpoonerSpawnProp {
+            hash64,
+            dynamic,
+            invincible,
+        } => {
+            start_prop_spawn(base, rvas, hash64, dynamic, invincible);
+        }
+        MainThreadCmd::SpoonerSelectDelta(delta) => spooner_select_delta(rvas, delta),
+        MainThreadCmd::SpoonerGrabNearest => spooner_grab_nearest(base, rvas),
+        MainThreadCmd::SpoonerNudge {
+            dx,
+            dy,
+            dz,
+            dyaw_deg,
+        } => spooner_nudge_selected(base, rvas, dx, dy, dz, dyaw_deg),
+        MainThreadCmd::SpoonerToggleFreeze => spooner_toggle_freeze(base, rvas),
+        MainThreadCmd::SpoonerToggleGod => spooner_toggle_god(base, rvas),
+        MainThreadCmd::SpoonerDeleteSelected => spooner_delete_selected(base, rvas),
+        MainThreadCmd::SpoonerClearAll => spooner_clear_all(base, rvas),
+        MainThreadCmd::SetWorldGravity(scale) => apply_world_gravity(base, rvas, scale),
+        MainThreadCmd::RemoveAllWeapons => apply_remove_all_weapons(base, rvas),
+        MainThreadCmd::RefillAllAmmo => apply_refill_all_ammo(base, rvas),
+        MainThreadCmd::ClearArea {
+            vehicles,
+            peds,
+            props,
+            radius,
+        } => apply_clear_area(base, rvas, vehicles, peds, props, radius),
+        MainThreadCmd::ExplodeNearbyVehicles { radius } => {
+            apply_explode_nearby_vehicles(base, rvas, radius);
+        }
+        MainThreadCmd::LaunchNearbyPeds { radius } => apply_launch_nearby_peds(base, rvas, radius),
+        MainThreadCmd::TeleportIntoNearestVehicle => {
+            apply_teleport_into_nearest_vehicle(base, rvas);
+        }
+        MainThreadCmd::WarpIntoLastSpawnedVehicle => {
+            let veh = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
+            if veh > 0x10000 {
+                let _ = warp_local_ped_into_vehicle(base, rvas, veh, 0);
+            }
+        }
+        MainThreadCmd::FlipVehicleUpright => apply_flip_vehicle_upright(base, rvas),
+        MainThreadCmd::DeleteCurrentVehicle => apply_delete_current_vehicle(base, rvas),
+        MainThreadCmd::SetVehicleSecondaryRgb([r, g, b]) => {
+            apply_vehicle_rgb_slot_f32(
+                base,
+                rvas,
+                [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0],
+                true,
+            );
+        }
+        MainThreadCmd::SetVehicleDirtLevel(dirt) => apply_vehicle_dirt_level(base, rvas, dirt),
+        MainThreadCmd::SetVehicleModKit(kit_id) => apply_vehicle_mod_kit(base, rvas, kit_id),
+        MainThreadCmd::ToggleVehicleEngine => apply_toggle_vehicle_engine(base, rvas),
+        MainThreadCmd::VehicleDoors { mode, door_idx } => {
+            apply_vehicle_doors(base, rvas, mode, door_idx);
+        }
+        MainThreadCmd::SetPlayerDamageProofFlag { flag, enable } => {
+            apply_player_single_proof(base, rvas, flag, enable);
+        }
+        MainThreadCmd::ForcePlayerSkyfall => apply_player_skyfall(base, rvas),
+        MainThreadCmd::RandomizePlayerWardrobe => apply_randomize_player_wardrobe(base, rvas),
+        MainThreadCmd::SpawnPed {
+            hash64,
+            bodyguard,
+            add_to_spooner,
+        } => {
+            let def_wep = DEFAULT_PED_WEAPON_HASH.load(Ordering::Relaxed);
+            start_ped_spawn_ex(
+                base,
+                rvas,
+                hash64,
+                if bodyguard { 1 } else { 0 },
+                if bodyguard { def_wep } else { 0 },
+                bodyguard,
+                add_to_spooner,
+                None,
+            );
+        }
+        MainThreadCmd::SpawnPedEx {
+            hash64,
+            role,
+            weapon_hash32,
+            invincible,
+            add_to_spooner,
+        } => start_ped_spawn_ex(
+            base,
+            rvas,
+            hash64,
+            role,
+            weapon_hash32,
+            invincible,
+            add_to_spooner,
+            None,
+        ),
+        MainThreadCmd::ClonePlayerPed {
+            role,
+            weapon_hash32,
+            invincible,
+        } => apply_clone_player_ped(base, rvas, role, weapon_hash32, invincible),
+        MainThreadCmd::SpawnGangWarSquad {
+            hash64,
+            weapon_hash32,
+            defenders,
+            attackers,
+        } => apply_spawn_gang_war_squad(base, rvas, hash64, weapon_hash32, defenders, attackers),
+        MainThreadCmd::CommandDefenders { mode } => apply_command_defenders(base, rvas, mode),
+        MainThreadCmd::ArmAllBodyguards { weapon_hash32 } => {
+            apply_arm_all_bodyguards(base, rvas, weapon_hash32);
+        }
+        MainThreadCmd::ClearAttackers => apply_clear_attackers(base, rvas),
+        MainThreadCmd::ForcePlayerRagdoll => apply_force_player_ragdoll(base, rvas),
+        MainThreadCmd::ClearPlayerTasks => apply_clear_player_tasks(base, rvas),
+        MainThreadCmd::SetVehicleInvisible(on) => apply_vehicle_invisible(base, rvas, on),
+        MainThreadCmd::SetVehicleFrozen(on) => apply_vehicle_frozen(base, rvas, on),
+        MainThreadCmd::SetVehicleBulletproofTires(on) => {
+            apply_vehicle_bulletproof_tires(base, rvas, on);
+        }
+        MainThreadCmd::SetVehicleDriftMode(on) => apply_vehicle_drift_mode(base, rvas, on),
+        MainThreadCmd::SetVehicleGripMult(mult) => apply_vehicle_grip_mult(base, rvas, mult),
+        MainThreadCmd::VehicleStunt { kind } => apply_vehicle_stunt(base, rvas, kind),
+        MainThreadCmd::ForcePushShockwave { radius, strength } => {
+            apply_force_push_shockwave(base, rvas, radius, strength);
+        }
+        MainThreadCmd::FreezeNearbyVehicles { radius, freeze } => {
+            apply_freeze_nearby_vehicles(base, rvas, radius, freeze);
+        }
+        MainThreadCmd::FreezeNearbyPeds { radius, freeze } => {
+            apply_freeze_nearby_peds(base, rvas, radius, freeze);
+        }
+        MainThreadCmd::LaunchNearbyVehicles { radius, upward } => {
+            apply_launch_nearby_vehicles(base, rvas, radius, upward);
+        }
+        MainThreadCmd::MakeNearbyPedsSurrender { radius } => {
+            apply_make_nearby_peds_surrender(base, rvas, radius);
+        }
+        MainThreadCmd::SpoonerSelectIndex(idx) => spooner_select_index(rvas, idx),
+        MainThreadCmd::SpoonerTeleportToSelected => spooner_teleport_to_selected(base, rvas),
+        MainThreadCmd::SpoonerBringSelected => spooner_bring_selected(base, rvas),
+        MainThreadCmd::SpoonerTaskSelectedPed {
+            role,
+            weapon_hash32,
+        } => spooner_task_selected_ped(base, rvas, role, weapon_hash32),
+        MainThreadCmd::SpoonerAdjustAttachOffset { dx, dy, dz } => {
+            spooner_adjust_attach_offset(dx, dy, dz);
+        }
+        MainThreadCmd::ClearBodyguards => apply_clear_bodyguards(base, rvas),
+        MainThreadCmd::SpoonerRotate3D {
+            dpitch_deg,
+            droll_deg,
+            dyaw_deg,
+        } => spooner_rotate_3d(base, rvas, dpitch_deg, droll_deg, dyaw_deg),
+        MainThreadCmd::SpoonerCloneSelected => spooner_clone_selected(base, rvas),
+        MainThreadCmd::SpoonerToggleAttachPlayer => spooner_toggle_attach_player(rvas),
+        MainThreadCmd::SpoonerTrackLastVehicle => spooner_track_last_vehicle(base, rvas),
+        MainThreadCmd::SpoonerSpawnPlacedProp {
+            hash64,
+            pos,
+            right,
+            forward,
+            up,
+            frozen,
+            invincible,
+            attach_target,
+            attach_bone,
+            attach_offset,
+            attach_rot,
+            alpha,
+            scale,
+            collision,
+        } => {
+            let _ = (right, forward, up);
+            spawn_placed_prop_ex(
+                base,
+                rvas,
+                hash64,
+                pos,
+                !frozen,
+                invincible,
+                attach_target,
+                attach_bone,
+                attach_offset,
+                attach_rot,
+                alpha,
+                scale,
+                collision,
+            );
+        }
+        MainThreadCmd::AddStoryCash { amount, bank } => {
+            apply_add_story_cash(base, rvas, amount, bank);
+        }
+        MainThreadCmd::RefreshCashBalances => {
+            refresh_cash_balances(base, rvas);
+        }
+        MainThreadCmd::SetPedWardrobeSeed(seed) => {
+            apply_ped_wardrobe_seed(base, rvas, seed);
+        }
+        MainThreadCmd::SetVehicleNeonRgb([r, g, b]) => {
+            apply_vehicle_neon_rgb(
+                base,
+                rvas,
+                [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0],
+            );
+        }
+        MainThreadCmd::SetVehicleNeonEnabled(on) => {
+            apply_vehicle_neon_enabled(base, rvas, on);
+        }
+        MainThreadCmd::SpoonerGrabAimed => {
+            spooner_grab_aimed(base, rvas);
+        }
+        MainThreadCmd::ReplenishAllCores => {
+            apply_ped_replenish_all_cores(base, rvas);
+        }
+        MainThreadCmd::CleanPedDamage => {
+            apply_ped_clean_damage(base, rvas);
+        }
+        MainThreadCmd::ClearBountyAndHeat => {
+            apply_clear_bounty_and_heat(base, rvas);
+        }
+        MainThreadCmd::SetPedConfigFlag { flag, enable } => {
+            if let Some(ped) = read_local_ped(base, rvas) {
+                set_ped_config_flag(base, rvas, ped, flag, enable);
+            }
+        }
+        MainThreadCmd::RefillVehicleFuel => {
+            apply_refill_vehicle_fuel(base, rvas);
+        }
+        MainThreadCmd::SuperWashVehicle => {
+            apply_super_wash_vehicle(base, rvas);
+        }
+        MainThreadCmd::SetVehicleHeadlights(on) => {
+            apply_vehicle_light_channel(base, rvas, 0, on);
+        }
+        MainThreadCmd::SetVehicleHighBeams(on) => {
+            apply_vehicle_light_channel(base, rvas, 1, on);
+        }
+        MainThreadCmd::SetVehicleAuxLights(on) => {
+            apply_vehicle_aux_lights(base, rvas, on);
+        }
+        MainThreadCmd::SetVehicleSiren(on) => {
+            apply_vehicle_siren(base, rvas, on);
+        }
+        MainThreadCmd::SetVehicleLightMult(mult) => {
+            apply_vehicle_light_mult(base, rvas, mult);
+        }
+        MainThreadCmd::SetVehicleLightMode(mode) => {
+            apply_vehicle_light_mode(base, rvas, mode);
+        }
+        MainThreadCmd::SetVehicleModBit { bit, enable } => {
+            apply_vehicle_mod_bit(base, rvas, bit, enable);
+        }
+        MainThreadCmd::SetVehicleTireSmokeRgb([r, g, b]) => {
+            apply_vehicle_tire_smoke_rgb(
+                base,
+                rvas,
+                [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0],
+            );
+        }
+        MainThreadCmd::VehicleHopNow => {
+            apply_vehicle_hop_now(base, rvas);
+        }
+        MainThreadCmd::VehicleInstantStop => {
+            apply_vehicle_instant_stop(base, rvas);
+        }
+        MainThreadCmd::CleanActiveWeapon => {
+            apply_clean_active_weapon(base, rvas);
+        }
+        MainThreadCmd::CycleWeaponAmmoType => {
+            apply_cycle_weapon_ammo_type(base, rvas);
+        }
+        MainThreadCmd::AutoPilotDriveToWaypoint => {
+            apply_autopilot_drive_to_waypoint(base, rvas);
+        }
+        MainThreadCmd::AutoPilotDriveWander => {
+            apply_autopilot_drive_wander(base, rvas);
+        }
+        MainThreadCmd::AutoPilotStop => {
+            apply_clear_player_tasks(base, rvas);
+        }
+        MainThreadCmd::UseNearestScenario => {
+            apply_use_nearest_scenario(base, rvas);
+        }
+        MainThreadCmd::SpawnEscortConvoy {
+            veh_hash64,
+            ped_hash64,
+            weapon_hash32,
+        } => {
+            apply_spawn_escort_convoy(base, rvas, veh_hash64, ped_hash64, weapon_hash32);
+        }
+        MainThreadCmd::SetVehicleGloss(level) => {
+            apply_vehicle_gloss(base, rvas, level);
+        }
+        MainThreadCmd::SetVehicleLivery(idx) => {
+            apply_vehicle_livery(base, rvas, idx);
+        }
+        MainThreadCmd::SetVehicleToggleModNative(bit) => {
+            apply_vehicle_toggle_mod_native(base, rvas, bit);
+        }
+        MainThreadCmd::SetVehicleFuelRate(rate) => {
+            apply_vehicle_fuel_rate(base, rvas, rate);
+        }
+        MainThreadCmd::MaxUpgradeVehicle => {
+            apply_max_upgrade_vehicle(base, rvas);
+        }
+        MainThreadCmd::SetWeaponFlashlight(on) => {
+            apply_weapon_flashlight(base, rvas, on);
+        }
+        MainThreadCmd::SetWeaponNeverDegrade(on) => {
+            apply_weapon_never_degrade(base, rvas, on);
+        }
+        MainThreadCmd::SpoonerSetAttachTarget(target) => {
+            spooner_set_attach_target(rvas, target);
+        }
+        MainThreadCmd::SpoonerAdjustAttachRot {
+            dpitch_deg,
+            droll_deg,
+            dyaw_deg,
+        } => {
+            spooner_adjust_attach_rot(dpitch_deg, droll_deg, dyaw_deg);
+        }
+        MainThreadCmd::SpoonerResetAttachTransform => {
+            spooner_reset_attach_transform();
+        }
+        MainThreadCmd::WipeAllCrimeHeat => {
+            apply_wipe_all_crime_heat(base, rvas);
+        }
+        MainThreadCmd::SetCctvStealthShield(on) => {
+            apply_cctv_stealth_shield(base, rvas, on);
+        }
+        MainThreadCmd::SetPlayerAlpha(alpha) => {
+            apply_player_alpha(base, rvas, alpha);
+        }
+        MainThreadCmd::SetPlayerScale(scale) => {
+            apply_player_scale(base, rvas, scale);
+        }
+        MainThreadCmd::IgniteSelfOrNearby { nearby } => {
+            apply_ignite_self_or_nearby(base, rvas, nearby);
+        }
+        MainThreadCmd::SkyLaunchParachute => {
+            apply_sky_launch_parachute(base, rvas);
+        }
+        MainThreadCmd::MaxAllPlayerStats => {
+            apply_max_all_player_stats(base, rvas);
+        }
+        MainThreadCmd::SetPedWardrobeSlot { slot, delta } => {
+            apply_ped_wardrobe_slot(base, rvas, slot, delta);
+        }
+        MainThreadCmd::PlayerEmoteAction(kind) => {
+            apply_player_emote_action(base, rvas, kind);
+        }
+        MainThreadCmd::RestrainNearestPed => {
+            apply_restrain_nearest_ped(base, rvas);
+        }
+        MainThreadCmd::ToggleCarryNearestPed => {
+            apply_toggle_carry_nearest_ped(base, rvas);
+        }
+        MainThreadCmd::SummonPetCompanion { ped_hash64 } => {
+            apply_summon_pet_companion(base, rvas, ped_hash64);
+        }
+        MainThreadCmd::ToggleRideNearestPed => {
+            apply_toggle_ride_nearest_ped(base, rvas);
+        }
+        MainThreadCmd::WarpToNearestTrain => {
+            apply_warp_to_nearest_train(base, rvas);
+        }
+        MainThreadCmd::SetVehicleNeonChannels(ch) => {
+            apply_vehicle_neon_channels(base, rvas, ch);
+        }
+        MainThreadCmd::SetVehicleExtra { extra_id, enable } => {
+            apply_vehicle_extra(base, rvas, extra_id, enable);
+        }
+        MainThreadCmd::SetVehicleGravityFloat(g) => {
+            apply_vehicle_gravity_float(base, rvas, g);
+        }
+        MainThreadCmd::SetVehicleLockState(locked) => {
+            apply_vehicle_lock_state(base, rvas, locked);
+        }
+        MainThreadCmd::SetVehicleEnginePower(on) => {
+            apply_vehicle_engine_power(base, rvas, on);
+        }
+        MainThreadCmd::TriggerVehicleAlarm(on) => {
+            apply_vehicle_alarm(base, rvas, on);
+        }
+        MainThreadCmd::SetVehicleRadioMute(mute) => {
+            apply_vehicle_radio_mute(base, rvas, mute);
+        }
+        MainThreadCmd::SetVehicleTintParam(tint) => {
+            apply_vehicle_tint_param(base, rvas, tint);
+        }
+        MainThreadCmd::SetVehicleAlpha(alpha) => {
+            apply_vehicle_alpha(base, rvas, alpha);
+        }
+        MainThreadCmd::SetVehiclePrimaryRgbNative(rgb) => {
+            apply_vehicle_primary_rgb_native(base, rvas, rgb);
+        }
+        MainThreadCmd::VehicleDoorLatch { door_idx, open } => {
+            apply_vehicle_door_latch(base, rvas, door_idx, open);
+        }
+        MainThreadCmd::IgniteVehicleEngine => {
+            apply_ignite_vehicle_engine(base, rvas);
+        }
+        MainThreadCmd::ToggleVehicleTowMagnet => {
+            apply_toggle_vehicle_tow_magnet(base, rvas);
+        }
+        MainThreadCmd::EquipWeaponAttachment { item_hash32, cat_hash32 } => {
+            apply_equip_weapon_attachment(base, rvas, item_hash32, cat_hash32);
+        }
+        MainThreadCmd::SetWeaponWearChannels { soot, dirt, rust } => {
+            apply_weapon_wear_channels(base, rvas, soot, dirt, rust);
+        }
+        MainThreadCmd::SetWeatherIntensity(val) => {
+            apply_weather_intensity(base, rvas, val);
+        }
+        MainThreadCmd::SetNativeVisionFx { kind, enable } => {
+            apply_native_vision_fx(base, rvas, kind, enable);
+        }
+        MainThreadCmd::LaunchFireworkShow => {
+            apply_launch_firework_show(base, rvas);
+        }
+        MainThreadCmd::SetCameraFov(fov) => {
+            apply_camera_fov(base, rvas, fov);
+        }
+        MainThreadCmd::SpoonerSetAttachBone(bone) => {
+            spooner_set_attach_bone(bone);
+        }
+        MainThreadCmd::SpoonerSetSelectedAlpha(alpha) => {
+            spooner_set_selected_alpha(base, rvas, alpha);
+        }
+        MainThreadCmd::SpoonerSetSelectedScale(scale) => {
+            spooner_set_selected_scale(rvas, scale);
+        }
+        MainThreadCmd::SpoonerToggleSelectedCollision => {
+            spooner_toggle_selected_collision(base, rvas);
+        }
+        MainThreadCmd::SpoonerDropPortal(mode) => {
+            spooner_drop_portal(base, rvas, mode);
+        }
+        MainThreadCmd::SpoonerStartPedTaskSequence(seq) => {
+            spooner_start_ped_task_seq(seq);
+        }
+        MainThreadCmd::PhotoBoothStage {
+            kind,
+            dist,
+            z_off,
+            yaw_deg,
+            freeze,
+        } => {
+            apply_photobooth_stage(base, rvas, kind, dist, z_off, yaw_deg, freeze);
+        }
+        MainThreadCmd::ProbeRefreshDiag { check_weapon_hash } => {
+            refresh_probe_diag(base, rvas, check_weapon_hash);
+        }
+    }
+}
+
+/// Refreshes all read-only component pointers & inventory/weapon counters for `probe.rs`.
+fn refresh_probe_diag(base: u64, rvas: &RvaTable, check_weapon_hash: u32) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    if rvas.fn_get_wanted_comp_ex != 0 {
+        let f: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_wanted_comp_ex) as usize) };
+        let wc = f(ent_id);
+        if wc > 0x10000 {
+            DIAG_WANTED_COMP.store(wc, Ordering::Relaxed);
+        }
+    }
+    if rvas.fn_get_player_info != 0 {
+        let f: extern "system" fn(u64) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_player_info) as usize) };
+        let pi = f(ped);
+        if pi > 0x10000 {
+            DIAG_PLAYER_INFO.store(pi, Ordering::Relaxed);
+        }
+    }
+    if rvas.fn_get_ped_ragdoll_comp != 0 {
+        let f: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_ragdoll_comp) as usize) };
+        let rc = f(ent_id);
+        if rc > 0x10000 {
+            DIAG_RAGDOLL_COMP.store(rc, Ordering::Relaxed);
+        }
+    }
+    if let Some((_p, _id, inv)) = read_local_ped_inventory_alt(base, rvas) {
+        update_inv_item_count_diag(inv);
+    }
+    if let Some((_mgr, cur)) = get_active_weapon_mgr_and_cur(base, rvas)
+        && cur > 0x10000
+    {
+        let _ = read_weapon_clip_counts(cur, rvas);
+    }
+    if check_weapon_hash != 0 && has_ped_got_weapon_native(base, rvas, ped, check_weapon_hash) {
+        DIAG_HAS_WEP_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    refresh_cash_balances(base, rvas);
+}
+
+// ---------------------------------------------------------------------------
+// Schema v5 Main-Thread Trainer Helpers (All 10 New Features)
+// ---------------------------------------------------------------------------
+
+fn apply_player_invisible(base: u64, rvas: &RvaTable, invisible: bool) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if invisible {
+        if rvas.fn_set_entity_alpha != 0 {
+            let f: extern "system" fn(u64, u32, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
+            f(ped, 0, 0);
+        }
+    } else if rvas.fn_reset_entity_alpha != 0 {
+        let f: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
+        f(ped);
+    }
+}
+
+fn set_ped_config_flag(base: u64, rvas: &RvaTable, ped: u64, flag: u32, enable: bool) {
+    if rvas.fn_get_ped_config_flags_comp == 0 || flag >= 1120 {
+        return;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let get_comp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_config_flags_comp) as usize) };
+    let comp = get_comp(ent_id);
+    if comp < 0x10000 {
+        return;
+    }
+    DIAG_CONFIG_FLAGS_COMP.store(comp, Ordering::Relaxed);
+    let word_off = u64::from(flag >> 5) * 4;
+    let bit = 1u32 << (flag & 31);
+    for table_off in [rvas.ped_config_flags_base, rvas.ped_config_flags_override] {
+        let addr = (comp + table_off + word_off) as usize;
+        if let Some(cur) = trainer::safe_read::<u32>(addr) {
+            let next = if enable { cur | bit } else { cur & !bit };
+            let _ = trainer::safe_write::<u32>(addr, next);
+        }
+    }
+}
+
+fn apply_seatbelt(base: u64, rvas: &RvaTable, on: bool, loops: u64) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    // Verified `ePedScriptConfigFlags`:
+    // 3=DontAllowToBeDraggedOutOfVehicle, 21=FallsOutOfVehicleWhenKilled,
+    // 37=CanActivateRagdollWhenVehicleUpsideDown, 90=DisableJumpingFromVehiclesAfterLeader,
+    // 125=DisableDragDamage.
+    set_ped_config_flag(base, rvas, ped, 3, on);
+    set_ped_config_flag(base, rvas, ped, 21, !on);
+    set_ped_config_flag(base, rvas, ped, 37, !on);
+    set_ped_config_flag(base, rvas, ped, 90, on);
+    set_ped_config_flag(base, rvas, ped, 125, on);
+    if on && read_current_vehicle(base, rvas).is_some() {
+        apply_ped_no_ragdoll(base, rvas, true);
+    } else if !on && (loops & LOOP_NO_RAGDOLL) == 0 {
+        apply_ped_no_ragdoll(base, rvas, false);
+    }
+}
+
+fn resolve_local_net_player(base: u64, rvas: &RvaTable) -> u64 {
+    // 1. Primary Story Mode path: `get_ped_net_player(ped_ent_id, 0, 0)` (same helper used by `SetWantedLevel`).
+    if rvas.fn_get_ped_net_player != 0
+        && let Some(ped) = read_local_ped(base, rvas)
+        && let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+    {
+        let f: extern "system" fn(u32, u32, u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_net_player) as usize) };
+        let np = f(ent_id, 0, 0);
+        if np > 0x10000 {
+            return np;
+        }
+    }
+    // 2. Fallback: walk `g_NetPlayerPool` for the active local player entry (`[entry + 0x2b58] == 1`).
+    if let Some(np) = trainer::find_local_net_player_in_pool(base, rvas) {
+        return np;
+    }
+    // 3. Last-resort fallback: `get_net_player(0)`.
+    if rvas.fn_get_net_player != 0 {
+        let get_np: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_net_player) as usize) };
+        let np = get_np(0);
+        if np > 0x10000 {
+            return np;
+        }
+    }
+    0
+}
+
+fn apply_ignored_by_all(base: u64, rvas: &RvaTable, ignore: bool) {
+    let np = resolve_local_net_player(base, rvas);
+    if np > 0x10000 {
+        DIAG_NET_PLAYER.store(np, Ordering::Relaxed);
+        if rvas.fn_set_police_ignore_player != 0 {
+            let f: extern "system" fn(u64, u8) = unsafe {
+                std::mem::transmute((base + rvas.fn_set_police_ignore_player) as usize)
+            };
+            f(np, u8::from(ignore));
+        }
+        if rvas.fn_set_everyone_ignore_player != 0 {
+            let f: extern "system" fn(u64, u8) = unsafe {
+                std::mem::transmute((base + rvas.fn_set_everyone_ignore_player) as usize)
+            };
+            f(np, u8::from(ignore));
+        }
+    }
+    if let Some(ped) = read_local_ped(base, rvas) {
+        // Verified `ePedScriptConfigFlags`: 7=DontInfluenceWantedLevel,
+        // 57=Avoidance_Ignored_by_All, 97=DisablePoliceInvestigatingBody,
+        // 193=DontAttackPlayerWithoutWantedLevel.
+        set_ped_config_flag(base, rvas, ped, 7, ignore);
+        set_ped_config_flag(base, rvas, ped, 57, ignore);
+        set_ped_config_flag(base, rvas, ped, 97, ignore);
+        set_ped_config_flag(base, rvas, ped, 193, ignore);
+        if ignore && rvas.fn_set_wanted_level != 0 {
+            let f: extern "system" fn(u64, i32, u8, u8, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_wanted_level) as usize) };
+            f(ped, 0, 1, 1, 1);
+        }
+    }
+}
+
+/// Counts real occupied `CInventoryItem*` slots inside `[inv + 0x10]`'s SwissTable
+/// (`+0x60` group count, `+0x68` group array, stride `0x190`: 16 control bytes where
+/// `(ctrl & 0x80) == 0` means occupied; `0x80` = empty, `0xfe` = deleted, `0xff` = sentinel).
+fn update_inv_item_count_diag(inv: u64) -> u32 {
+    if inv < 0x10000 {
+        return 0;
+    }
+    let Some(inner) = trainer::safe_read::<u64>((inv + 0x10) as usize) else {
+        return 0;
+    };
+    if inner < 0x10000 {
+        return 0;
+    }
+    let Some(groups) = trainer::safe_read::<u32>((inner + 0x60) as usize) else {
+        return 0;
+    };
+    let Some(table) = trainer::safe_read::<u64>((inner + 0x68) as usize) else {
+        return 0;
+    };
+    if groups == 0 || groups > 4096 || table < 0x10000 {
+        return 0;
+    }
+    let mut occupied = 0u32;
+    for g in 0..u64::from(groups) {
+        let g_addr = table + g * 0x190;
+        let Some(ctrl) = trainer::safe_read::<[u8; 16]>(g_addr as usize) else {
+            break;
+        };
+        for (s, &c) in ctrl.iter().enumerate() {
+            if (c & 0x80) == 0 {
+                let item_ptr_addr = g_addr + 0x10 + (s as u64) * 0x18 + 0x10;
+                if let Some(p) = trainer::safe_read::<u64>(item_ptr_addr as usize)
+                    && p > 0x10000
+                {
+                    occupied += 1;
+                }
+            }
+        }
+    }
+    DIAG_INV_ITEM_COUNT.store(occupied, Ordering::Relaxed);
+    occupied
+}
+
+fn has_ped_got_weapon_native(base: u64, rvas: &RvaTable, ped: u64, hash32: u32) -> bool {
+    if ped < 0x10000 || hash32 == 0 || rvas.fn_has_ped_got_weapon == 0 {
+        return false;
+    }
+    let f: extern "system" fn(u64, u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_has_ped_got_weapon) as usize) };
+    f(ped, hash32) > 0x10000
+}
+
+fn read_local_ped_inventory_alt(base: u64, rvas: &RvaTable) -> Option<(u64, u32, u64)> {
+    let ped = read_local_ped(base, rvas)?;
+    let ent_id = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)?;
+    let fn_rva = if rvas.fn_get_ped_inv_alt != 0 {
+        rvas.fn_get_ped_inv_alt
+    } else {
+        rvas.fn_get_ped_inventory
+    };
+    if fn_rva == 0 {
+        return None;
+    }
+    let get_inv: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + fn_rva) as usize) };
+    let inv = get_inv(ent_id);
+    if inv < 0x10000 {
+        return None;
+    }
+    DIAG_INV_PTR.store(inv, Ordering::Relaxed);
+    let _ = update_inv_item_count_diag(inv);
+    Some((ped, ent_id, inv))
+}
+
+/// Adds a single weapon or ammo item directly into Story Mode `CPedInventory` via `inv_add_item_direct`
+/// (bypassing online shop catalog gating), with `inv_add_item_by_hash` fallback.
+fn add_inventory_item_by_hash(base: u64, rvas: &RvaTable, inv: u64, item_hash32: u32) -> u32 {
+    if item_hash32 == 0 || inv < 0x10000 || rvas.inv_add_item_req_vtable == 0 {
+        return 0;
+    }
+    let mut req = trainer::InvAddItemRequest::default();
+    let vtable_ptr = base + rvas.inv_add_item_req_vtable;
+    req.raw[0x00..0x08].copy_from_slice(&vtable_ptr.to_le_bytes());
+    req.raw[0x10..0x14].copy_from_slice(&rvas.add_item_reason.to_le_bytes());
+    req.raw[0x18..0x20].copy_from_slice(&u64::from(item_hash32).to_le_bytes());
+    let mut out_tx_id: u32 = 0;
+
+    if rvas.fn_inv_add_item_direct != 0 {
+        // SAFETY: verified 4-arg direct Story Mode add `AddItemDirect(inv, &out_tx, &req, flags=2)`.
+        let add_direct: extern "system" fn(u64, *mut u32, *const trainer::InvAddItemRequest, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_inv_add_item_direct) as usize) };
+        add_direct(inv, &mut out_tx_id, &req, 2);
+    } else if rvas.fn_inv_add_item_by_hash != 0 {
+        let zero_cb = trainer::InvZeroCallback::default();
+        let add_fn: extern "system" fn(
+            *mut u32,
+            u64,
+            *const trainer::InvAddItemRequest,
+            *const trainer::InvZeroCallback,
+        ) = unsafe { std::mem::transmute((base + rvas.fn_inv_add_item_by_hash) as usize) };
+        add_fn(&mut out_tx_id, inv, &req, &zero_cb);
+    }
+    if out_tx_id != 0 {
+        DIAG_LAST_GIVE_TX.store(out_tx_id, Ordering::Relaxed);
+    }
+    let _ = update_inv_item_count_diag(inv);
+    out_tx_id
+}
+
+fn force_equip_weapon_in_hand(base: u64, rvas: &RvaTable, ped: u64, hash32: u32) -> bool {
+    if ped < 0x10000 || hash32 == 0 || rvas.fn_equip_ped_weapon == 0 {
+        return false;
+    }
+    if !has_ped_got_weapon_native(base, rvas, ped, hash32) {
+        return false;
+    }
+    DIAG_HAS_WEP_HITS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: verified 7-arg `EquipPedWeapon(ped, hash32, bEquipNow=1, attachPoint=0, bForceInHand=1, bSkipCheck=1, reason=0)`.
+    let equip_fn: extern "system" fn(u64, u32, u8, i32, u8, u8, u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_equip_ped_weapon) as usize) };
+    equip_fn(ped, hash32, 1, 0, 1, 1, 0);
+    if let Some((_mgr, cur)) = get_active_weapon_mgr_and_cur(base, rvas)
+        && cur > 0x10000
+    {
+        let (cur_clip, max_clip) = read_weapon_clip_counts(cur, rvas);
+        if max_clip > 0 && cur_clip == 0 && rvas.fn_set_ammo_in_clip != 0 {
+            let set_clip: extern "system" fn(u64, i32, i32) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_ammo_in_clip) as usize) };
+            set_clip(cur, max_clip, -1);
+            let _ = read_weapon_clip_counts(cur, rvas);
+        }
+    }
+    true
+}
+
+fn record_inv_diag(base: u64, rvas: &RvaTable, inv: u64) -> u32 {
+    if inv < 0x10000 {
+        return 0;
+    }
+    let mut inv_id = 0u32;
+    if let Some(vt) = trainer::safe_read::<u64>(inv as usize)
+        && vt > 0x10000
+        && let Some(get_id_addr) = trainer::safe_read::<u64>((vt + 8) as usize)
+        && get_id_addr > 0x10000
+    {
+        let get_id: extern "system" fn(u64) -> u32 =
+            unsafe { std::mem::transmute(get_id_addr as usize) };
+        inv_id = get_id(inv);
+        DIAG_INV_ID.store(inv_id, Ordering::Relaxed);
+    }
+    if let Some(inner) = trainer::safe_read::<u64>((inv + 0x10) as usize)
+        && inner > 0x10000
+        && let Some(p70) = trainer::safe_read::<u64>((inner + 0x70) as usize)
+    {
+        DIAG_INV_INNER_PTR70.store(p70, Ordering::Relaxed);
+    }
+    if rvas.inv_system_mgr != 0
+        && let Some(st) = trainer::safe_read::<u32>((base + rvas.inv_system_mgr + 4) as usize)
+    {
+        DIAG_INV_SYS_STATE.store(st, Ordering::Relaxed);
+    }
+    inv_id
+}
+
+/// Directly grants a single weapon + reserve ammo into Story Mode `CPedInventory` using the
+/// title's own `CWeaponInventory::AddWeapon` (populating full `CWeaponItemMetadata` + weapon
+/// wheel slot placement via `desc+0x64` item-info hash, with ordered overflow/table fallbacks)
+/// + `CWeaponInventory::AddWeaponAmmo`.
+fn add_weapon_via_wep_inv(base: u64, rvas: &RvaTable, inv: u64, weapon_hash32: u32) -> u32 {
+    if weapon_hash32 == 0 || inv < 0x10000 || rvas.fn_inv_add_weapon == 0 {
+        return 0;
+    }
+    let inv_id = record_inv_diag(base, rvas, inv);
+    let reason = if rvas.weapon_add_reason != 0 {
+        rvas.weapon_add_reason
+    } else if rvas.give_loadout_reason != 0 {
+        rvas.give_loadout_reason
+    } else {
+        rvas.add_item_reason
+    };
+    let zero_cb = trainer::InvZeroCallback::default();
+    // SAFETY: verified 4-arg `CWeaponInventory::AddWeapon(inv+0x190, &mut out_tx, &desc, &zero_cb)`.
+    let add_wep: extern "system" fn(
+        u64,
+        *mut u32,
+        *const trainer::WeaponAddDesc,
+        *const trainer::InvZeroCallback,
+    ) = unsafe { std::mem::transmute((base + rvas.fn_inv_add_weapon) as usize) };
+
+    // Ordered `WeaponAddDesc` attempts matching native engine callers:
+    //  1: `desc+0x64` (item-info table hash) -> player on-person weapon wheel (`target_inv_id = inv_id`, `bypass = 0`)
+    //  2: `desc+0x64` -> secondary/overflow weapon slots (`target_inv_id = 0`, `bypass = 0`) when holsters are full
+    //  3: `desc+0x64` -> on-person wheel with carry-limit check bypassed (`desc+0x81 = 1`)
+    //  4: `desc+0x64` -> secondary slots with carry-limit check bypassed
+    //  5: `desc+0x60` (weapon-info table hash) -> on-person wheel fallback
+    let attempts: [(u32, usize, u32, u8); 5] = [
+        (1, 0x64, inv_id, 0),
+        (2, 0x64, 0, 0),
+        (3, 0x64, inv_id, 1),
+        (4, 0x64, 0, 1),
+        (5, 0x60, inv_id, 0),
+    ];
+
+    let mut out_tx_id: u32 = 0;
+    let mut matched_mode: u32 = 0;
+    for (mode, hash_off, target_inv_id, bypass_limit) in attempts {
+        let mut desc = trainer::WeaponAddDesc::default();
+        // `+0x28..+0x30 = (1, 1)` (use explicit qty = 1), `+0x60` OR `+0x64 = weapon_hash32`,
+        // `+0x6c = target_inv_id`, `+0x70 = reason`, `+0x74 = 0` (ammo added cleanly via `AddWeaponAmmo`),
+        // `+0x78 = default_slot_hash` (auto-picks free slot), `+0x7c = 2` (allow overflow fallback),
+        // `+0x81 = bypass_limit`.
+        desc.raw[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes());
+        desc.raw[0x2c..0x30].copy_from_slice(&1u32.to_le_bytes());
+        desc.raw[hash_off..hash_off + 4].copy_from_slice(&weapon_hash32.to_le_bytes());
+        desc.raw[0x6c..0x70].copy_from_slice(&target_inv_id.to_le_bytes());
+        desc.raw[0x70..0x74].copy_from_slice(&reason.to_le_bytes());
+        desc.raw[0x78..0x7c].copy_from_slice(&rvas.default_slot_hash.to_le_bytes());
+        desc.raw[0x7c..0x80].copy_from_slice(&2u32.to_le_bytes());
+        desc.raw[0x81] = bypass_limit;
+
+        let mut tx: u32 = 0;
+        add_wep(inv + 0x190, &mut tx, &desc, &zero_cb);
+        if tx != 0 {
+            out_tx_id = tx;
+            matched_mode = mode;
+            break;
+        }
+    }
+    WEAPONS_GIVEN.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut hist) = GRANTED_WEP_HASHES.try_lock()
+        && !hist.contains(&weapon_hash32)
+        && hist.len() < 128
+    {
+        hist.push(weapon_hash32);
+    }
+    if out_tx_id != 0 {
+        DIAG_LAST_WEP_ADD_TX.store(out_tx_id, Ordering::Relaxed);
+        DIAG_LAST_WEP_ADD_MODE.store(matched_mode, Ordering::Relaxed);
+        DIAG_LAST_GIVE_TX.store(out_tx_id, Ordering::Relaxed);
+    }
+
+    if rvas.fn_inv_add_weapon_ammo != 0 {
+        let ammo_reason = if rvas.give_loadout_reason != 0 {
+            rvas.give_loadout_reason
+        } else {
+            reason
+        };
+        let mut ammo_tx_id: u32 = 0;
+        // SAFETY: verified 5-arg `CWeaponInventory::AddWeaponAmmo(inv+0x190, &mut tx, weapon_hash32, 999i64, reason)`.
+        let add_ammo: extern "system" fn(u64, *mut u32, u32, i64, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_inv_add_weapon_ammo) as usize) };
+        add_ammo(inv + 0x190, &mut ammo_tx_id, weapon_hash32, 999, ammo_reason);
+        if ammo_tx_id != 0 {
+            DIAG_LAST_AMMO_ADD_TX.store(ammo_tx_id, Ordering::Relaxed);
+        }
+    }
+    let _ = update_inv_item_count_diag(inv);
+    out_tx_id
+}
+
+/// Directly adds one or more weapons (with max ammo via `flags = 4`) into Story Mode `CPedInventory`
+/// using Engine's own `CInventory::CreateBatchTx` -> `CLoadOutWeapon::AddToTx` -> `CInventory::SubmitBatchTx`
+/// pipeline — completely bypassing `CInventoryAwardDatabase` shop/entitlement gating!
+fn give_weapons_batch_native(base: u64, rvas: &RvaTable, weapon_hashes: &[u32]) -> u32 {
+    if weapon_hashes.is_empty()
+        || rvas.fn_inv_create_batch_tx == 0
+        || rvas.fn_loadout_weapon_add_to_tx == 0
+        || rvas.fn_inv_submit_batch_tx == 0
+    {
+        return 0;
+    }
+    let Some((ped, _ent_id, inv)) = read_local_ped_inventory_alt(base, rvas) else {
+        return 0;
+    };
+    record_inv_diag(base, rvas, inv);
+    let reason = if rvas.give_loadout_reason != 0 {
+        rvas.give_loadout_reason
+    } else {
+        rvas.add_item_reason
+    };
+    // SAFETY: verified 4-arg `CInventory::CreateBatchTx(inv, reason, 0, 0) -> CInventoryBatchTransaction*`.
+    let create_batch: extern "system" fn(u64, u32, u8, u8) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_inv_create_batch_tx) as usize) };
+    let mut batch_tx = create_batch(inv, reason, 0, 0);
+    DIAG_LAST_BATCH_PTR.store(batch_tx, Ordering::Relaxed);
+    if batch_tx < 0x10000 {
+        DIAG_LAST_BATCH_CNT.store(0, Ordering::Relaxed);
+        return 0;
+    }
+    // SAFETY: verified 7-arg `CLoadOutWeapon::AddToTx(&LoadOutWeapon, ped, 0, &mut out_entry, batch_tx, bEquip=1, reason)`.
+    let add_wep: extern "system" fn(
+        *const trainer::LoadOutWeapon,
+        u64,
+        u64,
+        *mut [u8; 0x20],
+        u64,
+        u8,
+        u32,
+    ) = unsafe { std::mem::transmute((base + rvas.fn_loadout_weapon_add_to_tx) as usize) };
+    for &h in weapon_hashes {
+        if h == 0 {
+            continue;
+        }
+        let lo = trainer::LoadOutWeapon {
+            weapon_hash32: h,
+            ammo: 0,
+            flags: 0,
+            ..Default::default()
+        };
+        let mut out_entry = [0u8; 0x20];
+        add_wep(&lo, ped, 0, &mut out_entry, batch_tx, 1, reason);
+        WEAPONS_GIVEN.fetch_add(1, Ordering::Relaxed);
+    }
+    let batch_cnt = trainer::safe_read::<u32>((batch_tx + 0x16c) as usize).unwrap_or(0);
+    DIAG_LAST_BATCH_CNT.store(batch_cnt, Ordering::Relaxed);
+    let mut out_tx_id: u32 = 0;
+    // SAFETY: verified 3-arg `CInventory::SubmitBatchTx(inv, &mut out_tx_id, &mut batch_tx)`.
+    // Automatically frees empty batches cleanly if no items qualified.
+    let submit_batch: extern "system" fn(u64, *mut u32, *mut u64) =
+        unsafe { std::mem::transmute((base + rvas.fn_inv_submit_batch_tx) as usize) };
+    submit_batch(inv, &mut out_tx_id, &mut batch_tx);
+    if out_tx_id != 0 {
+        DIAG_LAST_GIVE_TX.store(out_tx_id, Ordering::Relaxed);
+    }
+    let _ = update_inv_item_count_diag(inv);
+    out_tx_id
+}
+
+fn schedule_deferred_weapon_equip(hashes: &[u32]) {
+    let mut arr = [0u32; 8];
+    let mut count = 0usize;
+    for &h in hashes {
+        if h != 0 && count < arr.len() && !arr[..count].contains(&h) {
+            arr[count] = h;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    if let Ok(mut slot) = PENDING_WEP_EQUIP.try_lock() {
+        *slot = Some(PendingWeaponEquip {
+            hashes: arr,
+            count,
+            ticks_left: 24,
+        });
+        HAS_PENDING_WEP_EQUIP.store(true, Ordering::Release);
+    }
+}
+
+fn step_pending_weapon_equip(base: u64, rvas: &RvaTable) {
+    let mut job = match PENDING_WEP_EQUIP.try_lock() {
+        Ok(mut g) => match g.take() {
+            Some(j) => j,
+            None => {
+                HAS_PENDING_WEP_EQUIP.store(false, Ordering::Relaxed);
+                return;
+            }
+        },
+        Err(_) => return,
+    };
+    let Some(ped) = read_local_ped(base, rvas) else {
+        HAS_PENDING_WEP_EQUIP.store(false, Ordering::Relaxed);
+        return;
+    };
+    for &h in &job.hashes[..job.count] {
+        if force_equip_weapon_in_hand(base, rvas, ped, h) {
+            HAS_PENDING_WEP_EQUIP.store(false, Ordering::Relaxed);
+            return;
+        }
+    }
+    if job.ticks_left > 1 {
+        job.ticks_left -= 1;
+        if let Ok(mut g) = PENDING_WEP_EQUIP.try_lock() {
+            *g = Some(job);
+        } else {
+            HAS_PENDING_WEP_EQUIP.store(false, Ordering::Relaxed);
+        }
+    } else {
+        HAS_PENDING_WEP_EQUIP.store(false, Ordering::Relaxed);
+    }
+}
+
+fn give_single_weapon(
+    base: u64,
+    rvas: &RvaTable,
+    hash32: u32,
+    award_hash32: u32,
+    ammo_award_hash32: u32,
+    equip: bool,
+) {
+    if hash32 == 0 {
+        return;
+    }
+    let Some((ped, _ent_id, inv)) = read_local_ped_inventory_alt(base, rvas) else {
+        return;
+    };
+    if rvas.fn_inv_add_weapon != 0 {
+        let tx = add_weapon_via_wep_inv(base, rvas, inv, hash32);
+        if tx == 0
+            && rvas.fn_loadout_weapon_add_to_tx != 0
+            && rvas.fn_inv_create_batch_tx != 0
+            && rvas.fn_inv_submit_batch_tx != 0
+        {
+            let _ = give_weapons_batch_native(base, rvas, &[hash32]);
+        }
+    } else if rvas.fn_loadout_weapon_add_to_tx != 0
+        && rvas.fn_inv_create_batch_tx != 0
+        && rvas.fn_inv_submit_batch_tx != 0
+    {
+        let _tx = give_weapons_batch_native(base, rvas, &[hash32]);
+    } else {
+        let grant_hash = if award_hash32 != 0 {
+            award_hash32
+        } else {
+            hash32
+        };
+        let _tx = add_inventory_item_by_hash(base, rvas, inv, grant_hash);
+        if ammo_award_hash32 != 0 && ammo_award_hash32 != grant_hash {
+            let _ammo_tx = add_inventory_item_by_hash(base, rvas, inv, ammo_award_hash32);
+        }
+        WEAPONS_GIVEN.fetch_add(1, Ordering::Relaxed);
+    }
+    if equip && !force_equip_weapon_in_hand(base, rvas, ped, hash32) {
+        // Inventory transaction commits asynchronously 1-3 ticks later — retry hand equip smoothly!
+        schedule_deferred_weapon_equip(&[hash32]);
+    }
+}
+
+/// Grants an entire built-in engine weapon loadout from `g_LoadoutTable` via `give_weapon_inner`.
+fn give_weapon_loadout(base: u64, rvas: &RvaTable, loadout_hash32: u32) {
+    if loadout_hash32 == 0 || rvas.fn_give_weapon_inner == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let mut out_tx_id: u32 = 0;
+    let cb1 = [0u64; 8];
+    let cb2 = [0u64; 8];
+    let give_loadout: extern "system" fn(
+        *mut u32,
+        u64,
+        u32,
+        u32,
+        u8,
+        *const [u64; 8],
+        *const [u64; 8],
+    ) = unsafe { std::mem::transmute((base + rvas.fn_give_weapon_inner) as usize) };
+    give_loadout(
+        &mut out_tx_id,
+        ped,
+        loadout_hash32,
+        rvas.give_loadout_reason,
+        0,
+        &cb1,
+        &cb2,
+    );
+    if out_tx_id != 0 {
+        DIAG_LAST_GIVE_TX.store(out_tx_id, Ordering::Relaxed);
+    }
+    WEAPONS_GIVEN.fetch_add(1, Ordering::Relaxed);
+}
+
+fn step_weapon_give_queue(base: u64, rvas: &RvaTable) {
+    let mut batch = [(0u32, 0u32, 0u32); 6];
+    let mut count = 0usize;
+    let now_empty;
+    if let Ok(mut q) = WEAPON_GIVE_QUEUE.try_lock() {
+        while count < batch.len() {
+            if let Some(triple) = q.pop_front() {
+                batch[count] = triple;
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        now_empty = q.is_empty();
+        if now_empty {
+            HAS_WEAPON_QUEUE.store(false, Ordering::Relaxed);
+        }
+    } else {
+        return;
+    }
+    if count == 0 {
+        return;
+    }
+    let mut hashes = [0u32; 6];
+    for i in 0..count {
+        hashes[i] = batch[i].0;
+    }
+    if let Ok(mut cands) = WEAPON_EQUIP_CANDS.try_lock() {
+        for &h in &hashes[..count] {
+            if h != 0 && cands.len() < 8 && !cands.contains(&h) {
+                cands.push(h);
+            }
+        }
+    }
+    if rvas.fn_inv_add_weapon != 0
+        && let Some((_ped, _id, inv)) = read_local_ped_inventory_alt(base, rvas)
+    {
+        let mut any_ok = false;
+        for &h in &hashes[..count] {
+            if add_weapon_via_wep_inv(base, rvas, inv, h) != 0 {
+                any_ok = true;
+            }
+        }
+        if !any_ok
+            && rvas.fn_loadout_weapon_add_to_tx != 0
+            && rvas.fn_inv_create_batch_tx != 0
+            && rvas.fn_inv_submit_batch_tx != 0
+        {
+            let _ = give_weapons_batch_native(base, rvas, &hashes[..1]);
+        }
+    } else if rvas.fn_loadout_weapon_add_to_tx != 0
+        && rvas.fn_inv_create_batch_tx != 0
+        && rvas.fn_inv_submit_batch_tx != 0
+    {
+        let _tx = give_weapons_batch_native(base, rvas, &hashes[..count]);
+    } else {
+        for &(h, aw, ammo_aw) in &batch[..count] {
+            give_single_weapon(base, rvas, h, aw, ammo_aw, false);
+        }
+    }
+    if now_empty {
+        let cands: Vec<u32> = WEAPON_EQUIP_CANDS
+            .try_lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        if !cands.is_empty() {
+            schedule_deferred_weapon_equip(&cands);
+        }
+    }
+}
+
+fn get_active_weapon_mgr_and_cur(base: u64, rvas: &RvaTable) -> Option<(u64, u64)> {
+    if rvas.fn_get_ped_weapon_mgr == 0 {
+        return None;
+    }
+    let ped = read_local_ped(base, rvas)?;
+    let ent_id = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)?;
+    let get_mgr: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_weapon_mgr) as usize) };
+    let mgr = get_mgr(ent_id);
+    if mgr < 0x10000 {
+        return None;
+    }
+    DIAG_WEP_MGR.store(mgr, Ordering::Relaxed);
+    let cur = if rvas.fn_get_current_weapon != 0 {
+        let get_cur: extern "system" fn(u64, u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_current_weapon) as usize) };
+        let w = get_cur(mgr + rvas.wep_mgr_active_slot, 0);
+        if w > 0x10000 { w } else { 0 }
+    } else {
+        0
+    };
+    DIAG_CUR_WEP.store(cur, Ordering::Relaxed);
+    Some((mgr, cur))
+}
+
+/// Collects ALL carried `CWeapon*` instances on the local player (active hand weapon PLUS every
+/// holstered/slung firearm in `CWeaponManager` `[mgr + wep_mgr_array]` via `fn_resolve_wep_from_slot`).
+fn collect_all_carried_weapons(base: u64, rvas: &RvaTable) -> Vec<u64> {
+    let mut out = Vec::with_capacity(8);
+    let Some((mgr, cur)) = get_active_weapon_mgr_and_cur(base, rvas) else {
+        return out;
+    };
+    if cur > 0x10000 {
+        out.push(cur);
+    }
+    if rvas.fn_resolve_wep_from_slot != 0
+        && let (Some(arr_ptr), Some(cnt)) = (
+            trainer::safe_read::<u64>((mgr + rvas.wep_mgr_array) as usize),
+            trainer::safe_read::<u16>((mgr + rvas.wep_mgr_count) as usize),
+        )
+        && arr_ptr > 0x10000
+    {
+        let resolve_slot: extern "system" fn(u64) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_resolve_wep_from_slot) as usize) };
+        for i in 0..usize::from(cnt.min(32)) {
+            if let Some(slot_entry) = trainer::safe_read::<u64>((arr_ptr + (i as u64) * 8) as usize)
+                && slot_entry > 0x10000
+            {
+                let wep = resolve_slot(slot_entry);
+                if wep > 0x10000 && !out.contains(&wep) {
+                    out.push(wep);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reads the live `(cur_clip, max_clip)` counts from a verified `CWeapon*` struct.
+fn read_weapon_clip_counts(cur: u64, rvas: &RvaTable) -> (i32, i32) {
+    if cur < 0x10000 {
+        return (0, 0);
+    }
+    let max_clip = trainer::safe_read::<i32>((cur + rvas.wep_max_clip) as usize)
+        .unwrap_or(0)
+        .clamp(0, 999);
+    let mut cur_clip = 0i32;
+    let flags_b = trainer::safe_read::<u8>((cur + 0x11cb) as usize).unwrap_or(0);
+    if (flags_b & 2) != 0
+        && let (Some(slot_arr), Some(slot_cnt), Some(slot_idx)) = (
+            trainer::safe_read::<u64>((cur + 0x328) as usize),
+            trainer::safe_read::<u16>((cur + 0x330) as usize),
+            trainer::safe_read::<u32>((cur + 0x338) as usize),
+        )
+        && slot_arr > 0x10000
+        && slot_idx < u32::from(slot_cnt)
+    {
+        cur_clip = trainer::safe_read::<i32>((slot_arr + u64::from(slot_idx) * 20 + 0x0c) as usize)
+            .unwrap_or(0);
+    }
+    DIAG_CUR_CLIP.store(cur_clip as u32, Ordering::Relaxed);
+    DIAG_MAX_CLIP.store(max_clip as u32, Ordering::Relaxed);
+    (cur_clip, max_clip)
+}
+
+fn apply_weapon_inf_ammo(base: u64, rvas: &RvaTable, enable: bool) {
+    // 1. Native ped-wide `SET_PED_INFINITE_AMMO` on `CPedInventory->m_AmmoStorage (+0x190)`.
+    if rvas.fn_set_ped_inf_ammo != 0
+        && let Some((_ped, _ent_id, inv)) = read_local_ped_inventory_alt(base, rvas)
+    {
+        let set_ped_inf: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_ped_inf_ammo) as usize) };
+        set_ped_inf(inv + 0x190, u8::from(enable));
+    }
+    // 2. Per-weapon `CWeapon::SetInfiniteAmmo` (bit 4 on `wep_inf_ammo_byte`).
+    if rvas.fn_set_weapon_infinite_ammo == 0 {
+        return;
+    }
+    let Some((mgr, cur)) = get_active_weapon_mgr_and_cur(base, rvas) else {
+        return;
+    };
+    let set_inf: extern "system" fn(u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_weapon_infinite_ammo) as usize) };
+    if cur > 0x10000 {
+        let _ = read_weapon_clip_counts(cur, rvas);
+        set_inf(cur, u8::from(enable));
+    }
+    if rvas.fn_resolve_wep_from_slot != 0
+        && let (Some(arr_ptr), Some(cnt)) = (
+            trainer::safe_read::<u64>((mgr + rvas.wep_mgr_array) as usize),
+            trainer::safe_read::<u16>((mgr + rvas.wep_mgr_count) as usize),
+        )
+        && arr_ptr > 0x10000
+    {
+        // SAFETY: verified 1-arg `ResolveWeaponFromSlot(slot_entry*) -> CWeapon*`.
+        // Elements of `[mgr + wep_mgr_array]` are weapon-slot descriptors, NOT raw `CWeapon*`!
+        let resolve_slot: extern "system" fn(u64) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_resolve_wep_from_slot) as usize) };
+        for i in 0..usize::from(cnt.min(32)) {
+            if let Some(slot_entry) = trainer::safe_read::<u64>((arr_ptr + (i as u64) * 8) as usize)
+                && slot_entry > 0x10000
+            {
+                let wep = resolve_slot(slot_entry);
+                if wep > 0x10000 && wep != cur {
+                    set_inf(wep, u8::from(enable));
+                }
+            }
+        }
+    }
+}
+
+/// Native `SET_PED_INFINITE_AMMO_CLIP` + ped ammo-comp bit 11 + real `CWeapon::SetAmmoInClip`.
+/// Never alters weapon ammo type, so normal reloading remains 100% intact when turned OFF!
+fn apply_weapon_no_reload(base: u64, rvas: &RvaTable, enable: bool) {
+    if let Some((_ped, ent_id, inv)) = read_local_ped_inventory_alt(base, rvas) {
+        if rvas.fn_set_ped_inf_clip != 0 {
+            let set_inf_clip: extern "system" fn(u64, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_ped_inf_clip) as usize) };
+            set_inf_clip(inv + 0x190, u8::from(enable));
+        }
+        if rvas.fn_get_ped_ammo_comp != 0 {
+            let get_comp: extern "system" fn(u32) -> u64 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_ped_ammo_comp) as usize) };
+            let comp = get_comp(ent_id);
+            if comp > 0x10000 {
+                DIAG_AMMO_COMP.store(comp, Ordering::Relaxed);
+                let addr = (comp + 0x15d4) as usize;
+                if let Some(cur_bits) = trainer::safe_read::<u32>(addr) {
+                    let next = if enable {
+                        cur_bits | (1u32 << 11)
+                    } else {
+                        cur_bits & !(1u32 << 11)
+                    };
+                    let _ = trainer::safe_write::<u32>(addr, next);
+                }
+            }
+        }
+    }
+    if !enable {
+        return;
+    }
+    let Some((_mgr, cur)) = get_active_weapon_mgr_and_cur(base, rvas) else {
+        return;
+    };
+    if cur < 0x10000 {
+        return;
+    }
+    let (cur_clip, max_clip) = read_weapon_clip_counts(cur, rvas);
+    if max_clip > 0 && cur_clip < max_clip && rvas.fn_set_ammo_in_clip != 0 {
+        // SAFETY: verified 3-arg `CWeapon::SetAmmoInClip(CWeapon*, i32 count, i32 slot_idx=-1)`.
+        let set_clip: extern "system" fn(u64, i32, i32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_ammo_in_clip) as usize) };
+        set_clip(cur, max_clip, -1);
+        let _ = read_weapon_clip_counts(cur, rvas);
+    }
+}
+
+fn apply_weapon_damage_mult(base: u64, rvas: &RvaTable, mult: f32) {
+    if rvas.fn_get_ped_damage_comp == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let get_comp: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_damage_comp) as usize) };
+    let comp = get_comp(ped);
+    if comp < 0x10000 {
+        return;
+    }
+    DIAG_DAMAGE_COMP.store(comp, Ordering::Relaxed);
+    let v = mult.clamp(0.1, 100.0);
+    let _ = trainer::safe_write::<f32>((comp + rvas.ped_damage_mult_off) as usize, v);
+    let _ = trainer::safe_write::<f32>((comp + rvas.ped_veh_damage_mult_off) as usize, v);
+}
+
+fn spawn_explosion_at(base: u64, rvas: &RvaTable, tag: i32, pos: [f32; 3]) {
+    if rvas.fn_add_explosion == 0 {
+        return;
+    }
+    let mut args = trainer::build_explosion_args(tag, pos, base, rvas);
+    // SAFETY: verified 3-arg `AddExplosion(CExplosionArgs* aligned16, CEntity* opt, u8 force)`.
+    let add_expl: extern "system" fn(*mut trainer::ExplosionArgs, u64, u8) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_add_explosion) as usize) };
+    let _ = add_expl(&mut args, 0, 0);
+    METEORS_DROPPED.fetch_add(1, Ordering::Relaxed);
+}
+
+fn next_rand_u64() -> u64 {
+    let mut s = METEOR_SEED.load(Ordering::Relaxed);
+    s ^= s << 13;
+    s ^= s >> 7;
+    s ^= s << 17;
+    METEOR_SEED.store(s, Ordering::Relaxed);
+    s
+}
+
+fn step_meteor_shower(base: u64, rvas: &RvaTable, tick: u64) {
+    if rvas.fn_add_explosion == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let r1 = next_rand_u64().wrapping_add(tick.wrapping_mul(0x9E37_79B9));
+    let r2 = next_rand_u64();
+    let angle = ((r1 & 0xFFFF) as f32 / 65536.0) * std::f32::consts::TAU;
+    let dist = 14.0 + ((r2 & 0xFFFF) as f32 / 65536.0) * 36.0;
+    let airburst = if (r1 >> 20) & 3 == 0 { 10.0 } else { 0.4 };
+    const METEOR_TAGS: [i32; 5] = [4, 5, 18, 29, 0];
+    let tag = METEOR_TAGS[((r2 >> 16) as usize) % METEOR_TAGS.len()];
+    let impact = [
+        pos[0] + angle.cos() * dist,
+        pos[1] + angle.sin() * dist,
+        pos[2] + airburst,
+    ];
+    spawn_explosion_at(base, rvas, tag, impact);
+}
+
+// ---------------------------------------------------------------------------
+// Object Spooner: Async Streaming Spawn, Manipulation, Freeze, God & Delete
+// ---------------------------------------------------------------------------
+
+fn start_prop_spawn(
+    base: u64,
+    rvas: &RvaTable,
+    hash64: u64,
+    dynamic: bool,
+    invincible: bool,
+) {
+    if hash64 == 0
+        || rvas.fn_get_model_id_from_hash64 == 0
+        || rvas.fn_request_model_by_id == 0
+        || rvas.fn_has_model_loaded == 0
+        || rvas.fn_object_params_init == 0
+        || rvas.fn_create_object_direct == 0
+    {
+        return;
+    }
+    // Release any previous pending prop streaming handle before issuing a new request.
+    if let Ok(mut p) = PENDING_PROP_SPAWN.try_lock()
+        && let Some(mut old) = p.take()
+    {
+        release_str_request(base, rvas, &mut old.token);
+        HAS_PENDING_PROP.store(false, Ordering::Relaxed);
+    }
+
+    let model_id = resolve_model_id_any(base, rvas, hash64);
+    DIAG_LAST_PROP_MODEL_ID.store(model_id, Ordering::Relaxed);
+    if (model_id & 0x3F_FFFF) == 0x3F_FFFF {
+        DIAG_LAST_PROP_LOADED.store(0, Ordering::Relaxed);
+        return;
+    }
+
+    // `create_object_direct` handles its own async object model streaming internally (matching
+    // native `CREATE_OBJECT`, which does NOT gate on `request_model_by_id` first!).
+    DIAG_LAST_PROP_LOADED.store(1, Ordering::Relaxed);
+    finish_prop_spawn(base, rvas, hash64, model_id, dynamic, invincible);
+}
+
+fn step_pending_prop_spawn(base: u64, rvas: &RvaTable) {
+    let mut job = match PENDING_PROP_SPAWN.try_lock() {
+        Ok(mut g) => match g.take() {
+            Some(j) => j,
+            None => {
+                HAS_PENDING_PROP.store(false, Ordering::Relaxed);
+                return;
+            }
+        },
+        Err(_) => return,
+    };
+    if rvas.fn_has_model_loaded == 0 || job.retries_left == 0 {
+        release_str_request(base, rvas, &mut job.token);
+        HAS_PENDING_PROP.store(false, Ordering::Relaxed);
+        if let Ok(mut s) = SPOONER_STATE.try_lock() {
+            s.hud.pending_spawn = false;
+        }
+        return;
+    }
+
+    // ONLY poll `has_model_loaded(&job.token)` — NEVER re-call `request_model_by_id` (which zeros token)!
+    let has_loaded: extern "system" fn(*const u32) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
+    let loaded = has_loaded(&job.token);
+    DIAG_LAST_PROP_LOADED.store(u32::from(loaded), Ordering::Relaxed);
+    if loaded != 0 {
+        HAS_PENDING_PROP.store(false, Ordering::Relaxed);
+        let model_id = resolve_model_id_any(base, rvas, job.hash64);
+        finish_prop_spawn(base, rvas, job.hash64, model_id, job.dynamic, job.invincible);
+        release_str_request(base, rvas, &mut job.token);
+    } else {
+        job.retries_left -= 1;
+        if job.retries_left > 0 {
+            if let Ok(mut g) = PENDING_PROP_SPAWN.try_lock() {
+                *g = Some(job);
+            } else {
+                release_str_request(base, rvas, &mut job.token);
+                HAS_PENDING_PROP.store(false, Ordering::Relaxed);
+            }
+        } else {
+            release_str_request(base, rvas, &mut job.token);
+            HAS_PENDING_PROP.store(false, Ordering::Relaxed);
+            if let Ok(mut s) = SPOONER_STATE.try_lock() {
+                s.hud.pending_spawn = false;
+            }
+        }
+    }
+}
+
+fn finish_prop_spawn(
+    base: u64,
+    rvas: &RvaTable,
+    hash64: u64,
+    model_id: u32,
+    dynamic: bool,
+    invincible: bool,
+) {
+    if rvas.fn_object_params_init == 0 || rvas.fn_create_object_direct == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, fwd, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let spawn_pos = if (LOOP_MASK.load(Ordering::Relaxed) & LOOP_SPOONER_MODE) != 0
+        && let Some((_cr, cf, _cu, cp)) = trainer::read_camera_mat34(base, rvas)
+    {
+        [
+            cp[0] + cf[0] * 6.5,
+            cp[1] + cf[1] * 6.5,
+            (cp[2] + cf[2] * 6.5).max(pos[2] - 0.5),
+        ]
+    } else {
+        let len = fwd[0].hypot(fwd[1]).max(0.001);
+        [
+            pos[0] + (fwd[0] / len) * 3.8,
+            pos[1] + (fwd[1] / len) * 3.8,
+            pos[2] + 0.25,
+        ]
+    };
+
+    // Direct scrThread-free `CObjectCreationParams` + `CObjectPopulation::CreateObject`:
+    // Zero `scrThread` TLS usage, 16-byte-aligned params, valid identity 3x4 basis matrix at
+    // `+0x00..+0x40` (matching native `CREATE_OBJECT`), & zeroed 32-byte callback slots!
+    let mut params = trainer::ObjectCreationParams::default();
+    let init_params: extern "system" fn(*mut trainer::ObjectCreationParams, u64, u32) -> *mut u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_object_params_init) as usize) };
+    let _ = init_params(&mut params, hash64, 5);
+    // Write identity orthonormal basis `[right=(1,0,0,0), fwd=(0,1,0,0), up=(0,0,1,0)]` at `+0x00..+0x30`
+    // and world XYZ at `+0x30..+0x40`, local non-network flag `2` at `+0x40`, and resolved `model_id` at `+0x4c`.
+    let one_b = 1.0f32.to_le_bytes();
+    params.raw[0x00..0x30].fill(0);
+    params.raw[0x00..0x04].copy_from_slice(&one_b);
+    params.raw[0x14..0x18].copy_from_slice(&one_b);
+    params.raw[0x28..0x2c].copy_from_slice(&one_b);
+    params.raw[0x30..0x34].copy_from_slice(&spawn_pos[0].to_le_bytes());
+    params.raw[0x34..0x38].copy_from_slice(&spawn_pos[1].to_le_bytes());
+    params.raw[0x38..0x3c].copy_from_slice(&spawn_pos[2].to_le_bytes());
+    params.raw[0x3c..0x40].copy_from_slice(&0.0f32.to_le_bytes());
+    params.raw[0x40] = 2;
+    if (model_id & 0x3F_FFFF) != 0x3F_FFFF {
+        params.raw[0x4c..0x50].copy_from_slice(&model_id.to_le_bytes());
+    }
+    // Unique non-zero token at `+0x6c`.
+    let tok = PROP_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    params.raw[0x6c..0x70].copy_from_slice(&tok.to_le_bytes());
+    // Set dynamic/physics flag bits at `+0x91`/`+0x92`.
+    params.raw[0x91] |= 1;
+    let mut b92 = params.raw[0x92] & 0xf6;
+    if dynamic {
+        b92 |= 1;
+    }
+    params.raw[0x92] = b92;
+
+    let z0 = [0u64; 4];
+    let z1 = [0u64; 4];
+    let z2 = [0u64; 4];
+    let z3 = [0u64; 4];
+    let create_direct: extern "system" fn(
+        *mut trainer::ObjectCreationParams,
+        *const [u64; 4],
+        *const [u64; 4],
+        *const [u64; 4],
+        *const [u64; 4],
+    ) -> i32 = unsafe { std::mem::transmute((base + rvas.fn_create_object_direct) as usize) };
+    let req_id = create_direct(&mut params, &z0, &z1, &z2, &z3);
+    DIAG_LAST_PROP_REQ.store(req_id as u32, Ordering::Relaxed);
+
+    if req_id != -1 {
+        // Direct async object creation accepted: locate the newly spawned `CObject*` in `g_ObjectPool`!
+        if !try_attach_spawned_prop(base, rvas, hash64, spawn_pos, dynamic, invincible)
+            && let Ok(mut p) = PENDING_PROP_LOCATE.try_lock()
+        {
+            *p = Some(PendingPropLocate {
+                hash64,
+                spawn_pos,
+                dynamic,
+                invincible,
+                retries_left: 20,
+            });
+            HAS_PENDING_PROP_LOCATE.store(true, Ordering::Release);
+        }
+    } else if let Ok(mut s) = SPOONER_STATE.try_lock() {
+        s.hud.pending_spawn = false;
+    }
+}
+
+fn try_attach_spawned_prop(
+    base: u64,
+    rvas: &RvaTable,
+    hash64: u64,
+    spawn_pos: [f32; 3],
+    dynamic: bool,
+    invincible: bool,
+) -> bool {
+    let existing: Vec<u64> = SPOONER_STATE
+        .try_lock()
+        .map(|s| s.entities.iter().map(|e| e.ptr).collect())
+        .unwrap_or_default();
+    let Some(obj_ptr) = trainer::find_nearest_object_in_pool(base, rvas, spawn_pos, 5.5, &existing)
+    else {
+        return false;
+    };
+    PROP_SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
+    if invincible {
+        call_damage_proof(base, rvas, obj_ptr, true);
+    }
+    let frozen = !dynamic;
+    if frozen && rvas.fn_phys_freeze != 0 {
+        let f: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+        f(obj_ptr);
+    }
+    if let Ok(mut s) = SPOONER_STATE.try_lock() {
+        s.entities.push(SpoonerEntity {
+            kind: 0,
+            ptr: obj_ptr,
+            hash64,
+            frozen,
+            invincible,
+            attached: false,
+            attach_target: 0,
+            attach_bone: 0,
+            attach_offset: [0.0, 2.2, 0.6],
+            attach_rot: [0.0; 3],
+            alpha: 255,
+            scale: 1.0,
+            collision: true,
+        });
+        s.selected = s.entities.len() - 1;
+        s.hud.pending_spawn = false;
+        sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    }
+    true
+}
+
+fn step_pending_prop_locate(base: u64, rvas: &RvaTable) {
+    let mut job = match PENDING_PROP_LOCATE.try_lock() {
+        Ok(mut g) => match g.take() {
+            Some(j) => j,
+            None => {
+                HAS_PENDING_PROP_LOCATE.store(false, Ordering::Relaxed);
+                return;
+            }
+        },
+        Err(_) => return,
+    };
+    if try_attach_spawned_prop(
+        base,
+        rvas,
+        job.hash64,
+        job.spawn_pos,
+        job.dynamic,
+        job.invincible,
+    ) {
+        HAS_PENDING_PROP_LOCATE.store(false, Ordering::Relaxed);
+    } else if job.retries_left > 1 {
+        job.retries_left -= 1;
+        if let Ok(mut g) = PENDING_PROP_LOCATE.try_lock() {
+            *g = Some(job);
+        }
+    } else {
+        HAS_PENDING_PROP_LOCATE.store(false, Ordering::Relaxed);
+        if let Ok(mut s) = SPOONER_STATE.try_lock() {
+            s.hud.pending_spawn = false;
+        }
+    }
+}
+
+fn sync_spooner_hud_locked(s: &mut SpoonerState, pos_off: u64) {
+    s.entities
+        .retain(|e| e.ptr > 0x10000 && trainer::safe_read::<u64>(e.ptr as usize).is_some_and(|v| v > 0x10000));
+    if s.entities.is_empty() {
+        s.selected = 0;
+        s.hud.total_count = 0;
+        s.hud.selected_idx = 0;
+        s.hud.selected_ptr = 0;
+        s.hud.selected_hash64 = 0;
+        s.hud.selected_pos = [0.0; 3];
+        s.hud.frozen = false;
+        s.hud.invincible = false;
+        s.hud.attached = false;
+        return;
+    }
+    if s.selected >= s.entities.len() {
+        s.selected = s.entities.len() - 1;
+    }
+    let ent = s.entities[s.selected];
+    let pos = trainer::safe_read::<[u32; 4]>((ent.ptr + pos_off) as usize)
+        .map(trainer::unpack_sector_pos)
+        .unwrap_or([0.0; 3]);
+    s.hud.total_count = s.entities.len();
+    s.hud.selected_idx = s.selected;
+    s.hud.selected_ptr = ent.ptr;
+    s.hud.selected_hash64 = ent.hash64;
+    s.hud.selected_pos = pos;
+    s.hud.frozen = ent.frozen;
+    s.hud.invincible = ent.invincible;
+    s.hud.attached = ent.attached;
+}
+
+fn refresh_spooner_hud(pos_off: u64) {
+    if let Ok(mut s) = SPOONER_STATE.try_lock() {
+        sync_spooner_hud_locked(&mut s, pos_off);
+    }
+}
+
+fn spooner_select_delta(rvas: &RvaTable, delta: i32) {
+    if let Ok(mut s) = SPOONER_STATE.try_lock() {
+        sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+        if !s.entities.is_empty() {
+            let n = s.entities.len() as i32;
+            s.selected = ((s.selected as i32 + delta).rem_euclid(n)) as usize;
+            sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+        }
+    }
+}
+
+fn spooner_grab_nearest(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, fwd, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let len = fwd[0].hypot(fwd[1]).max(0.001);
+    let probe = [
+        pos[0] + (fwd[0] / len) * 3.5,
+        pos[1] + (fwd[1] / len) * 3.5,
+        pos[2],
+    ];
+    let Some(obj_ptr) = trainer::find_nearest_object_in_pool(base, rvas, probe, 14.0, &[]) else {
+        return;
+    };
+    if let Ok(mut s) = SPOONER_STATE.try_lock() {
+        if let Some(pos_idx) = s.entities.iter().position(|e| e.ptr == obj_ptr) {
+            s.selected = pos_idx;
+        } else {
+            s.entities.push(SpoonerEntity {
+                kind: 0,
+                ptr: obj_ptr,
+                hash64: 0,
+                frozen: false,
+                invincible: false,
+                attached: false,
+                attach_target: 0,
+                attach_bone: 0,
+                attach_offset: [0.0, 2.2, 0.6],
+                attach_rot: [0.0; 3],
+                alpha: 255,
+                scale: 1.0,
+                collision: true,
+            });
+            s.selected = s.entities.len() - 1;
+        }
+        sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    }
+}
+
+fn spooner_nudge_selected(
+    base: u64,
+    rvas: &RvaTable,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    dyaw_deg: f32,
+) {
+    let Ok(mut s) = SPOONER_STATE.try_lock() else {
+        return;
+    };
+    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    let Some(&ent) = s.entities.get(s.selected) else {
+        return;
+    };
+    if let Some((right, fwd, _up, mut pos)) = trainer::read_entity_basis_and_pos(ent.ptr, rvas) {
+        pos[0] += dx;
+        pos[1] += dy;
+        pos[2] += dz;
+        let basis = if dyaw_deg.abs() > 0.01 {
+            let rad = dyaw_deg.to_radians();
+            let (sin, cos) = rad.sin_cos();
+            let nr = [right[0] * cos - right[1] * sin, right[0] * sin + right[1] * cos, right[2]];
+            let nf = [fwd[0] * cos - fwd[1] * sin, fwd[0] * sin + fwd[1] * cos, fwd[2]];
+            Some((nr, nf))
+        } else {
+            None
+        };
+        let _ = teleport_entity_native(base, rvas, ent.ptr, pos, basis, true);
+    }
+    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+}
+
+fn spooner_toggle_freeze(base: u64, rvas: &RvaTable) {
+    let Ok(mut s) = SPOONER_STATE.try_lock() else {
+        return;
+    };
+    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    let sel = s.selected;
+    let Some(ent) = s.entities.get_mut(sel) else {
+        return;
+    };
+    ent.frozen = !ent.frozen;
+    let fn_rva = if ent.frozen {
+        rvas.fn_phys_freeze
+    } else {
+        rvas.fn_phys_unfreeze
+    };
+    if fn_rva != 0 {
+        let f: extern "system" fn(u64) = unsafe { std::mem::transmute((base + fn_rva) as usize) };
+        f(ent.ptr);
+    }
+    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+}
+
+fn spooner_toggle_god(base: u64, rvas: &RvaTable) {
+    let Ok(mut s) = SPOONER_STATE.try_lock() else {
+        return;
+    };
+    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    let sel = s.selected;
+    let Some(ent) = s.entities.get_mut(sel) else {
+        return;
+    };
+    ent.invincible = !ent.invincible;
+    call_damage_proof(base, rvas, ent.ptr, ent.invincible);
+    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+}
+
+fn spooner_delete_selected(base: u64, rvas: &RvaTable) {
+    if rvas.fn_destroy_entity == 0 {
+        return;
+    }
+    let Ok(mut s) = SPOONER_STATE.try_lock() else {
+        return;
+    };
+    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    if s.entities.is_empty() {
+        return;
+    }
+    let sel = s.selected;
+    let ent = s.entities.remove(sel);
+    let destroy: extern "system" fn(u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+    destroy(ent.ptr, 0);
+    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+}
+
+fn spooner_clear_all(base: u64, rvas: &RvaTable) {
+    if rvas.fn_destroy_entity == 0 {
+        return;
+    }
+    let Ok(mut s) = SPOONER_STATE.try_lock() else {
+        return;
+    };
+    let destroy: extern "system" fn(u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+    for ent in s.entities.drain(..) {
+        if ent.ptr > 0x10000 && trainer::safe_read::<u64>(ent.ptr as usize).is_some_and(|v| v > 0x10000) {
+            destroy(ent.ptr, 0);
+        }
+    }
+    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+}
+
+/// Live Spooner placement keys when Spooner Mode is ON and menu is closed:
+/// `I/K` forward/back, `J/L` left/right, `U/O` up/down, `N/M` rotate yaw, `Del` delete selected.
+fn step_spooner_hotkeys(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((right, fwd, _up, _pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let step = if key_down(0x10) { 0.35f32 } else { 0.10f32 };
+    let mut dx = 0.0f32;
+    let mut dy = 0.0f32;
+    let mut dz = 0.0f32;
+    let mut dyaw = 0.0f32;
+    if key_down(0x49) {
+        // I = forward
+        dx += fwd[0] * step;
+        dy += fwd[1] * step;
+    }
+    if key_down(0x4B) {
+        // K = back
+        dx -= fwd[0] * step;
+        dy -= fwd[1] * step;
+    }
+    if key_down(0x4C) {
+        // L = right
+        dx += right[0] * step;
+        dy += right[1] * step;
+    }
+    if key_down(0x4A) {
+        // J = left
+        dx -= right[0] * step;
+        dy -= right[1] * step;
+    }
+    if key_down(0x55) {
+        // U = up
+        dz += step;
+    }
+    if key_down(0x4F) {
+        // O = down
+        dz -= step;
+    }
+    if key_down(0x4E) {
+        // N = yaw CCW
+        dyaw += 2.5;
+    }
+    if key_down(0x4D) {
+        // M = yaw CW
+        dyaw -= 2.5;
+    }
+    if dx != 0.0 || dy != 0.0 || dz != 0.0 || dyaw != 0.0 {
+        spooner_nudge_selected(base, rvas, dx, dy, dz, dyaw);
+    }
+    let del = key_down(0x2E); // VK_DELETE
+    if del && !PREV_DEL_KEY.swap(del, Ordering::Relaxed) {
+        spooner_delete_selected(base, rvas);
+    } else if !del {
+        PREV_DEL_KEY.store(false, Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schema v6 Live Execution Helpers (Waves 1, 2 & 3)
+// ---------------------------------------------------------------------------
+
+/// Shared primary (`+veh_shader_rgb`) & secondary (`+veh_shader_rgb2`) vehicle paint writer.
+/// Operates on the current driven vehicle, or falls back to the last spawned vehicle —
+/// ALWAYS O(1)-validated against `vehicle_pool` liveness flags so a deleted/despawned vehicle
+/// can NEVER be dereferenced or passed into native engine functions!
+fn active_or_last_vehicle(base: u64, rvas: &RvaTable) -> Option<u64> {
+    if let Some(v) = read_current_vehicle(base, rvas)
+        && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v)
+    {
+        return Some(v);
+    }
+    let last = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
+    if last > 0x10000 {
+        if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, last) {
+            return Some(last);
+        }
+        // Vehicle was deleted or despawned — clear stale cached pointer immediately!
+        DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
+    }
+    None
+}
+
+fn apply_vehicle_rgb_slot_f32(base: u64, rvas: &RvaTable, rgb: [f32; 3], secondary: bool) {
+    if rvas.fn_get_veh_shader_effect == 0 || rvas.fn_commit_veh_color == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some(draw_handler) =
+        trainer::safe_read::<u64>((veh + rvas.entity_draw_handler) as usize)
+    else {
+        return;
+    };
+    if draw_handler < 0x10000 {
+        return;
+    }
+    let get_fx: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_shader_effect) as usize) };
+    let fx = get_fx(draw_handler);
+    if fx < 0x10000 {
+        return;
+    }
+    DIAG_VEH_FX_PTR.store(fx, Ordering::Relaxed);
+    let off = if secondary {
+        rvas.veh_shader_rgb2
+    } else {
+        rvas.veh_shader_rgb
+    };
+    if off != 0 && trainer::safe_write::<[f32; 3]>((fx + off) as usize, rgb) {
+        let commit: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_commit_veh_color) as usize) };
+        commit(fx);
+    }
+}
+
+fn apply_world_gravity(base: u64, rvas: &RvaTable, scale: f32) {
+    let v = scale.clamp(0.02, 3.0);
+    if rvas.fn_set_world_gravity != 0 {
+        // SAFETY: verified 1-arg `CPhysics::SetGravityScale(f32)` updating global & physics pool.
+        let set_g: extern "system" fn(f32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_world_gravity) as usize) };
+        set_g(v);
+    } else {
+        let _ = trainer::direct_set_world_gravity(base, rvas, v);
+    }
+}
+
+fn apply_remove_all_weapons(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if let Ok(mut hist) = GRANTED_WEP_HASHES.try_lock() {
+        hist.clear();
+    }
+    DIAG_LAST_REMOVE_TX.store(0, Ordering::Relaxed);
+    DIAG_REMOVED_WEP_ITEMS.store(0, Ordering::Relaxed);
+    let reason = if rvas.remove_weapon_reason != 0 {
+        rvas.remove_weapon_reason
+    } else if rvas.give_loadout_reason != 0 {
+        rvas.give_loadout_reason
+    } else {
+        rvas.add_item_reason
+    };
+    let mut tx_out: u32 = 0;
+    let mut removed_items: u32 = 0;
+
+    if let Some((_p, _id, inv)) = read_local_ped_inventory_alt(base, rvas) {
+        // 1. Collect all weapon items from `[inv + 0x10]` SwissTable FIRST (never mutate while iterating!).
+        let mut to_remove: Vec<([u64; 2], u64)> = Vec::new();
+        if let Some(inner) = trainer::safe_read::<u64>((inv + 0x10) as usize)
+            && inner > 0x10000
+            && let (Some(groups), Some(table)) = (
+                trainer::safe_read::<u32>((inner + 0x60) as usize),
+                trainer::safe_read::<u64>((inner + 0x68) as usize),
+            )
+            && groups > 0
+            && groups <= 4096
+            && table > 0x10000
+        {
+            for g in 0..u64::from(groups) {
+                let g_addr = table + g * 0x190;
+                let Some(ctrl) = trainer::safe_read::<[u8; 16]>(g_addr as usize) else {
+                    break;
+                };
+                for (s, &c) in ctrl.iter().enumerate() {
+                    if (c & 0x80) != 0 {
+                        continue;
+                    }
+                    let slot = g_addr + 0x10 + (s as u64) * 0x18;
+                    let (Some(guid_lo), Some(guid_hi), Some(item_ptr)) = (
+                        trainer::safe_read::<u64>(slot as usize),
+                        trainer::safe_read::<u64>((slot + 8) as usize),
+                        trainer::safe_read::<u64>((slot + 0x10) as usize),
+                    ) else {
+                        continue;
+                    };
+                    if item_ptr < 0x10000 {
+                        continue;
+                    }
+                    let mut is_weapon = false;
+                    if let Some(vt) = trainer::safe_read::<u64>(item_ptr as usize)
+                        && vt > 0x10000
+                        && let Some(is_cat_addr) = trainer::safe_read::<u64>(vt as usize)
+                        && is_cat_addr > 0x10000
+                    {
+                        // SAFETY: verified virtual `CInventoryItem::IsInCategory(item_ptr, cat_hash) -> u8`.
+                        let is_cat: extern "system" fn(u64, u32) -> u8 =
+                            unsafe { std::mem::transmute(is_cat_addr as usize) };
+                        if rvas.weapon_category_hash2 != 0
+                            && is_cat(item_ptr, rvas.weapon_category_hash2) != 0
+                        {
+                            is_weapon = true;
+                        } else if rvas.weapon_category_hash != 0
+                            && is_cat(item_ptr, rvas.weapon_category_hash) != 0
+                        {
+                            is_weapon = true;
+                        }
+                    }
+                    if is_weapon && to_remove.len() < 64 {
+                        to_remove.push(([guid_lo, guid_hi], item_ptr));
+                    }
+                }
+            }
+        }
+
+        // 2. Remove every collected weapon item cleanly via `CWeaponInventory::RemoveWeaponItem`
+        //    with `CInventory::RemoveItemByGuid` fallback.
+        for (guid, item_ptr) in &to_remove {
+            let mut item_tx: u32 = 0;
+            if rvas.fn_inv_remove_weapon_item != 0 {
+                // SAFETY: verified 4-arg `CWeaponInventory::RemoveWeaponItem(inv+0x190, &mut tx, item_ptr, reason)`.
+                let rem_wep: extern "system" fn(u64, *mut u32, u64, u32) = unsafe {
+                    std::mem::transmute((base + rvas.fn_inv_remove_weapon_item) as usize)
+                };
+                rem_wep(inv + 0x190, &mut item_tx, *item_ptr, reason);
+            }
+            if item_tx == 0 && rvas.fn_inv_remove_item_by_guid != 0 {
+                // SAFETY: verified 5-arg `CInventory::RemoveItemByGuid(inv, &mut tx, &guid, count, reason)`.
+                let rem_guid: extern "system" fn(u64, *mut u32, *const [u64; 2], i64, u32) = unsafe {
+                    std::mem::transmute((base + rvas.fn_inv_remove_item_by_guid) as usize)
+                };
+                rem_guid(inv, &mut item_tx, guid, 1, reason);
+            }
+            if item_tx != 0 {
+                removed_items += 1;
+                tx_out = item_tx;
+            }
+        }
+
+        // 3. Fallback: invoke category removal if per-item removal matched zero items.
+        if removed_items == 0 && rvas.fn_inv_remove_category != 0 {
+            let rem_cat: extern "system" fn(u64, *mut u32, u32, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_inv_remove_category) as usize) };
+            if rvas.weapon_category_hash2 != 0 {
+                let mut tx2: u32 = 0;
+                rem_cat(inv, &mut tx2, rvas.weapon_category_hash2, reason);
+                if tx2 != 0 {
+                    tx_out = tx2;
+                }
+            }
+            if tx_out == 0 && rvas.weapon_category_hash != 0 {
+                rem_cat(inv, &mut tx_out, rvas.weapon_category_hash, reason);
+            }
+        }
+        DIAG_REMOVED_WEP_ITEMS.store(removed_items, Ordering::Relaxed);
+        DIAG_LAST_REMOVE_TX.store(tx_out, Ordering::Relaxed);
+        DIAG_REMOVE_WEPS_CALLS.fetch_add(1, Ordering::Relaxed);
+        let _ = update_inv_item_count_diag(inv);
+        if removed_items > 0 || tx_out != 0 {
+            return;
+        }
+    }
+    if rvas.fn_remove_all_ped_weapons != 0 {
+        // SAFETY: verified 1-arg `RemoveAllPedWeapons(CPed*)` removing weapon category items.
+        let rem: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_remove_all_ped_weapons) as usize) };
+        rem(ped);
+        DIAG_REMOVE_WEPS_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some((_p, _id, inv)) = read_local_ped_inventory_alt(base, rvas) {
+        let _ = update_inv_item_count_diag(inv);
+    }
+}
+
+fn apply_refill_all_ammo(base: u64, rvas: &RvaTable) {
+    DIAG_LAST_AMMO_ADD_TX.store(0, Ordering::Relaxed);
+    DIAG_REFILL_CLIPS_FILLED.store(0, Ordering::Relaxed);
+    let mut refill_hashes = Vec::<u32>::with_capacity(24);
+    let mut direct_ammo_hashes = Vec::<u32>::with_capacity(16);
+    let collect_weapon_and_ammo = |wep: u64,
+                                   refill_hashes: &mut Vec<u32>,
+                                   direct_ammo_hashes: &mut Vec<u32>| {
+        let (_c, max_clip) = read_weapon_clip_counts(wep, rvas);
+        if max_clip > 0 && rvas.fn_set_ammo_in_clip != 0 {
+            let set_clip: extern "system" fn(u64, i32, i32) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_ammo_in_clip) as usize) };
+            set_clip(wep, max_clip, -1);
+            DIAG_REFILL_CLIPS_FILLED.fetch_add(1, Ordering::Relaxed);
+            let _ = read_weapon_clip_counts(wep, rvas);
+        } else if rvas.fn_refill_weapon_clip != 0 {
+            let refill_clip: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_refill_weapon_clip) as usize) };
+            refill_clip(wep);
+            DIAG_REFILL_CLIPS_FILLED.fetch_add(1, Ordering::Relaxed);
+        }
+        // `[CWeapon* + 0x28]` = `CItemInfo*` (`[+0x20]` = `weapon_hash32`).
+        if let Some(item_info) = trainer::safe_read::<u64>((wep + 0x28) as usize)
+            && item_info > 0x10000
+            && let Some(h32) =
+                trainer::safe_read::<u32>((item_info + rvas.item_info_hash) as usize)
+            && h32 != 0
+            && !refill_hashes.contains(&h32)
+        {
+            refill_hashes.push(h32);
+        }
+        // `CWeapon::GetAmmoInfo(CWeapon*, -1, 0) -> CAmmoInfo*` (`[+0x20]` = `ammo_hash32`).
+        if rvas.fn_get_weapon_ammo_info != 0 {
+            let get_ammo_info: extern "system" fn(u64, i32, u8) -> u64 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_weapon_ammo_info) as usize) };
+            let ammo_info = get_ammo_info(wep, -1, 0);
+            if ammo_info > 0x10000
+                && let Some(ammo_h) =
+                    trainer::safe_read::<u32>((ammo_info + rvas.item_info_hash) as usize)
+                && ammo_h != 0
+                && !direct_ammo_hashes.contains(&ammo_h)
+            {
+                direct_ammo_hashes.push(ammo_h);
+            }
+        }
+    };
+    // 1. Refill active weapon clip immediately to `max_clip`, and resolve carried `CWeapon*` slots safely!
+    if let Some((mgr, cur)) = get_active_weapon_mgr_and_cur(base, rvas) {
+        if cur > 0x10000 {
+            collect_weapon_and_ammo(cur, &mut refill_hashes, &mut direct_ammo_hashes);
+        }
+        if rvas.fn_resolve_wep_from_slot != 0
+            && let (Some(arr_ptr), Some(cnt)) = (
+                trainer::safe_read::<u64>((mgr + rvas.wep_mgr_array) as usize),
+                trainer::safe_read::<u16>((mgr + rvas.wep_mgr_count) as usize),
+            )
+            && arr_ptr > 0x10000
+        {
+            let resolve_slot: extern "system" fn(u64) -> u64 =
+                unsafe { std::mem::transmute((base + rvas.fn_resolve_wep_from_slot) as usize) };
+            for i in 0..usize::from(cnt.min(24)) {
+                if let Some(slot_entry) =
+                    trainer::safe_read::<u64>((arr_ptr + (i as u64) * 8) as usize)
+                    && slot_entry > 0x10000
+                {
+                    let wep = resolve_slot(slot_entry);
+                    if wep > 0x10000 && wep != cur {
+                        collect_weapon_and_ammo(wep, &mut refill_hashes, &mut direct_ammo_hashes);
+                    }
+                }
+            }
+        }
+    }
+    // Also include every recently granted weapon hash still in inventory!
+    if let Ok(hist) = GRANTED_WEP_HASHES.try_lock() {
+        for &h in hist.iter() {
+            if h != 0 && !refill_hashes.contains(&h) && refill_hashes.len() < 48 {
+                refill_hashes.push(h);
+            }
+        }
+    }
+    // 2. Top up reserve ammo for every carried weapon via `CWeaponInventory::AddWeaponAmmo`
+    //    AND direct `CAmmoInfo` item hash into the verified ammo inventory `*(inv + 0x198)`!
+    if (!refill_hashes.is_empty() || !direct_ammo_hashes.is_empty())
+        && let Some((_ped, _id, inv)) = read_local_ped_inventory_alt(base, rvas)
+    {
+        let ammo_inv = trainer::safe_read::<u64>((inv + 0x198) as usize)
+            .filter(|&p| p > 0x10000)
+            .unwrap_or(inv);
+        let reasons = [
+            rvas.give_loadout_reason,
+            rvas.add_item_reason,
+            rvas.weapon_add_reason,
+        ];
+        if rvas.fn_inv_add_weapon_ammo != 0 {
+            let add_ammo: extern "system" fn(u64, *mut u32, u32, i64, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_inv_add_weapon_ammo) as usize) };
+            for &h32 in &refill_hashes {
+                for &reason in &reasons {
+                    if reason == 0 {
+                        continue;
+                    }
+                    let mut tx = 0u32;
+                    add_ammo(inv + 0x190, &mut tx, h32, 999, reason);
+                    if tx != 0 {
+                        DIAG_LAST_AMMO_ADD_TX.store(tx, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+        }
+        if rvas.fn_inv_add_item_direct_slot != 0 {
+            let add_direct_slot: extern "system" fn(u64, *mut u32, u32, i64, u32, *const u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_inv_add_item_direct_slot) as usize) };
+            if rvas.fn_get_weapon_info != 0 {
+                let get_wep_info: extern "system" fn(u32) -> u64 =
+                    unsafe { std::mem::transmute((base + rvas.fn_get_weapon_info) as usize) };
+                for &h32 in &refill_hashes {
+                    let info = get_wep_info(h32);
+                    if info > 0x10000
+                        && trainer::safe_read::<u16>((info + 0x118) as usize).unwrap_or(0) > 0
+                        && let Some(arr) = trainer::safe_read::<u64>((info + 0x110) as usize)
+                        && arr > 0x10000
+                        && let Some(sub) = trainer::safe_read::<u64>(arr as usize)
+                        && sub > 0x10000
+                        && let Some(ammo_info) = trainer::safe_read::<u64>((sub + 0x28) as usize)
+                        && ammo_info > 0x10000
+                        && let Some(ammo_h) = trainer::safe_read::<u32>((ammo_info + 0x20) as usize)
+                        && ammo_h != 0
+                        && !direct_ammo_hashes.contains(&ammo_h)
+                    {
+                        direct_ammo_hashes.push(ammo_h);
+                    }
+                }
+            }
+            let zero_flags = [0u8; 16];
+            for ammo_h in direct_ammo_hashes {
+                for &reason in &reasons {
+                    if reason == 0 {
+                        continue;
+                    }
+                    let mut tx = 0u32;
+                    add_direct_slot(ammo_inv, &mut tx, ammo_h, 999, reason, zero_flags.as_ptr());
+                    if tx == 0 && ammo_inv != inv {
+                        add_direct_slot(inv, &mut tx, ammo_h, 999, reason, zero_flags.as_ptr());
+                    }
+                    if tx != 0 {
+                        DIAG_LAST_DIRECT_SLOT_TX.store(tx, Ordering::Relaxed);
+                        DIAG_LAST_AMMO_ADD_TX.store(tx, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn warp_any_ped_into_vehicle(base: u64, rvas: &RvaTable, ped: u64, veh: u64, seat_idx: i32) -> bool {
+    if ped < 0x10000
+        || veh < 0x10000
+        || rvas.fn_get_ped_seat_warp_comp == 0
+        || rvas.fn_warp_ped_into_vehicle == 0
+    {
+        return false;
+    }
+    // SAFETY: verified 1-arg `GetPedSeatWarpComp(CPed*) -> CPedVehicleSeatComp*`.
+    let get_comp: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_seat_warp_comp) as usize) };
+    let comp = get_comp(ped);
+    if comp < 0x10000 {
+        return false;
+    }
+    // SAFETY: verified 5-arg `WarpPedIntoVehicleDirect(seat_comp, CVehicle*, seat_idx, flags=0x10, arg5=-1.0f)`.
+    let warp: extern "system" fn(u64, u64, i32, u32, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_warp_ped_into_vehicle) as usize) };
+    warp(comp, veh, seat_idx, 0x10, -1.0);
+    DIAG_WARP_CALLS.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+fn warp_local_ped_into_vehicle(base: u64, rvas: &RvaTable, veh: u64, seat_idx: i32) -> bool {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return false;
+    };
+    warp_any_ped_into_vehicle(base, rvas, ped, veh, seat_idx)
+}
+
+fn apply_teleport_into_nearest_vehicle(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let mut excl = Vec::new();
+    if let Some(cur) = read_current_vehicle(base, rvas) {
+        excl.push(cur);
+    }
+    let nearby =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, pos, 140.0, &excl, 4);
+    if let Some(&(_d, veh)) = nearby.first() {
+        let _ = warp_local_ped_into_vehicle(base, rvas, veh, 0);
+    }
+}
+
+fn apply_clear_area(
+    base: u64,
+    rvas: &RvaTable,
+    vehicles: bool,
+    peds: bool,
+    props: bool,
+    radius: f32,
+) {
+    if rvas.fn_destroy_entity == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let mut exclude = vec![ped];
+    if let Some(cur_v) = read_current_vehicle(base, rvas) {
+        exclude.push(cur_v);
+    }
+    if let Ok(bgs) = BODYGUARDS.try_lock() {
+        exclude.extend(bgs.iter().copied());
+    }
+    let destroy: extern "system" fn(u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+    let mut deleted = 0u64;
+    let pools = [
+        (vehicles, rvas.vehicle_pool, 32usize),
+        (peds, rvas.ped_pool, 32usize),
+        (props, rvas.object_pool, 32usize),
+    ];
+    for (enabled, pool_rva, cap) in pools {
+        if !enabled || pool_rva == 0 {
+            continue;
+        }
+        let ents =
+            trainer::find_nearby_entities_in_pool(base, rvas, pool_rva, pos, radius, &exclude, cap);
+        for (_d, ent) in ents {
+            destroy(ent, 0);
+            deleted += 1;
+        }
+    }
+    CLEAR_AREA_DELETED.fetch_add(deleted, Ordering::Relaxed);
+}
+
+fn apply_explode_nearby_vehicles(base: u64, rvas: &RvaTable, radius: f32) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let mut exclude = Vec::new();
+    if let Some(cur_v) = read_current_vehicle(base, rvas) {
+        exclude.push(cur_v);
+    }
+    let vehs =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, pos, radius, &exclude, 10);
+    for (_d, v) in vehs {
+        if let Some((_r, _f, _u, vpos)) = trainer::read_entity_basis_and_pos(v, rvas) {
+            spawn_explosion_at(base, rvas, 4, [vpos[0], vpos[1], vpos[2] + 0.5]);
+        }
+    }
+}
+
+fn apply_launch_nearby_peds(base: u64, rvas: &RvaTable, radius: f32) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let mut exclude = vec![ped];
+    if let Ok(bgs) = BODYGUARDS.try_lock() {
+        exclude.extend(bgs.iter().copied());
+    }
+    let peds =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, radius, &exclude, 12);
+    for (_d, p) in peds {
+        set_entity_velocity_native(base, rvas, p, [0.0, 0.0, 14.0]);
+    }
+}
+
+fn apply_flip_vehicle_upright(base: u64, rvas: &RvaTable) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some((_r, fwd, _u, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return;
+    };
+    let len = fwd[0].hypot(fwd[1]).max(0.001);
+    let fx = fwd[0] / len;
+    let fy = fwd[1] / len;
+    let rx = fy;
+    let ry = -fx;
+    pos[2] += 0.80;
+    let _ = teleport_entity_native(
+        base,
+        rvas,
+        veh,
+        pos,
+        Some(([rx, ry, 0.0], [fx, fy, 0.0])),
+        true,
+    );
+    if rvas.fn_phys_unfreeze != 0 {
+        let unfreeze: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+        unfreeze(veh);
+    }
+    set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -0.5]);
+}
+
+fn apply_delete_current_vehicle(base: u64, rvas: &RvaTable) {
+    if rvas.fn_destroy_entity == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    // If local ped is seated inside `veh`, step ped out safely 2m to the side first!
+    if read_current_vehicle(base, rvas) == Some(veh)
+        && let Some(ped) = read_local_ped(base, rvas)
+        && let Some((right, _f, _u, pos)) = trainer::read_entity_basis_and_pos(veh, rvas)
+    {
+        let exit_pos = [pos[0] - right[0] * 2.4, pos[1] - right[1] * 2.4, pos[2] + 0.5];
+        let _ = teleport_entity_native(base, rvas, ped, exit_pos, None, true);
+    }
+    let destroy: extern "system" fn(u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+    destroy(veh, 0);
+    if DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed) == veh {
+        DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
+    }
+}
+
+fn apply_vehicle_dirt_level(base: u64, rvas: &RvaTable, dirt: f32) {
+    if rvas.fn_get_veh_dirt_comp == 0 || rvas.fn_set_veh_dirt_level == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let get_comp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_dirt_comp) as usize) };
+    let comp = get_comp(ent_id);
+    if comp < 0x10000 {
+        return;
+    }
+    DIAG_VEH_DIRT_COMP.store(comp, Ordering::Relaxed);
+    // SAFETY: verified 6-arg `SetVehDirtLevel(comp, f32 0..1, 2, 0, 1u8, 0u64)`.
+    let set_dirt: extern "system" fn(u64, f32, u32, u32, u8, u64) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_veh_dirt_level) as usize) };
+    set_dirt(comp, dirt.clamp(0.0, 1.0), 2, 0, 1, 0);
+}
+
+fn apply_vehicle_mod_kit(base: u64, rvas: &RvaTable, kit_id: u32) {
+    if rvas.fn_get_veh_variation_comp == 0 || rvas.fn_veh_set_mod_kit == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let get_var: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_variation_comp) as usize) };
+    let var_comp = get_var(veh);
+    if var_comp < 0x10000 {
+        return;
+    }
+    DIAG_VEH_VAR_COMP.store(var_comp, Ordering::Relaxed);
+    let mod_comp = var_comp + rvas.veh_mod_comp_off;
+    // SAFETY: verified 3-arg `CVehicleModComp::SetModKit(mod_comp, kit_id<=0x20, force=0)`.
+    let set_kit: extern "system" fn(u64, u32, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_set_mod_kit) as usize) };
+    set_kit(mod_comp, kit_id.min(32), 0);
+    if rvas.fn_veh_apply_variation != 0 {
+        // SAFETY: verified 2-arg `CVehicleVariationComp::Apply(var_comp, force=1)` immediately after SetModKit.
+        let apply_var: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_apply_variation) as usize) };
+        apply_var(var_comp, 1);
+    }
+}
+
+fn apply_toggle_vehicle_engine(base: u64, rvas: &RvaTable) {
+    if rvas.fn_get_veh_engine_comp == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let get_comp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
+    let comp = get_comp(ent_id);
+    if comp < 0x10000 {
+        return;
+    }
+    DIAG_VEH_ENGINE_COMP.store(comp, Ordering::Relaxed);
+    if let Some(cur_flags) = trainer::safe_read::<u32>((comp + 0x224) as usize) {
+        let next_on = (cur_flags & 2) == 0;
+        if rvas.fn_set_veh_engine_flag != 0 {
+            // SAFETY: verified 2-arg `SetVehEngineFlag(comp, u8 enable)` toggling `[comp+0x224] bit 1`.
+            let set_eng: extern "system" fn(u64, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_veh_engine_flag) as usize) };
+            set_eng(comp, u8::from(next_on));
+        } else {
+            let next = if next_on {
+                cur_flags | 2
+            } else {
+                cur_flags & !2
+            };
+            let _ = trainer::safe_write::<u32>((comp + 0x224) as usize, next);
+        }
+    }
+}
+
+fn apply_vehicle_doors(base: u64, rvas: &RvaTable, mode: u8, door_idx: i32) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let range = if door_idx < 0 {
+        0..=5
+    } else {
+        door_idx..=door_idx
+    };
+    match mode {
+        0 if rvas.fn_veh_door_open != 0 => {
+            let f: extern "system" fn(u64, i32, u8, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_door_open) as usize) };
+            for d in range {
+                f(veh, d, 0, 1);
+            }
+        }
+        1 if rvas.fn_veh_door_shut != 0 => {
+            let f: extern "system" fn(u64, i32, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_door_shut) as usize) };
+            for d in range {
+                f(veh, d, 1);
+            }
+        }
+        2 if rvas.fn_veh_door_break != 0 => {
+            let f: extern "system" fn(u64, i32, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_door_break) as usize) };
+            for d in range {
+                f(veh, d, 0);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn step_veh_power_boost(base: u64, rvas: &RvaTable) {
+    let mult = f32::from_bits(VEH_POWER_MULT_BITS.load(Ordering::Relaxed));
+    if mult <= 1.05 {
+        return;
+    }
+    let pad = BRIDGE.pad_buttons.load(Ordering::Relaxed);
+    let accel = key_down(0x57) || (pad & 0x0200 != 0); // W or RT
+    if !accel {
+        return;
+    }
+    let Some(veh) = read_current_vehicle(base, rvas) else {
+        return;
+    };
+    let Some((_r, fwd, _u, _pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return;
+    };
+    let len = fwd[0].hypot(fwd[1]);
+    if len > 0.1 {
+        let nx = fwd[0] / len;
+        let ny = fwd[1] / len;
+        let max_spd = f32::from_bits(VEH_MAX_SPEED_BITS.load(Ordering::Relaxed)).clamp(20.0, 220.0);
+        let extra = (mult - 1.0).clamp(0.0, 9.0);
+        let speed = (18.0 + extra * 14.0).min(max_spd);
+        set_entity_velocity_native(base, rvas, veh, [nx * speed, ny * speed, 0.0]);
+    }
+}
+
+fn step_veh_weapons(base: u64, rvas: &RvaTable) {
+    let pad = BRIDGE.pad_buttons.load(Ordering::Relaxed);
+    let fire = key_down(0x01) || key_down(0x45) || (pad & 0x2000 != 0);
+    if !fire {
+        PREV_VEH_FIRE_KEY.store(false, Ordering::Relaxed);
+        return;
+    }
+    if PREV_VEH_FIRE_KEY.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let Some(veh) = read_current_vehicle(base, rvas) else {
+        return;
+    };
+    let Some((_r, fwd, _u, pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return;
+    };
+    let len = fwd[0].hypot(fwd[1]).max(0.001);
+    let target = [
+        pos[0] + (fwd[0] / len) * 24.0,
+        pos[1] + (fwd[1] / len) * 24.0,
+        pos[2] + 0.5,
+    ];
+    let tag = EXPLOSION_TAG.load(Ordering::Relaxed) as i32;
+    spawn_explosion_at(base, rvas, tag, target);
+}
+
+fn step_fun_gun(base: u64, rvas: &RvaTable) {
+    let mode = FUN_GUN_MODE.load(Ordering::Relaxed);
+    if mode == 0 || read_current_vehicle(base, rvas).is_some() {
+        PREV_FIRE_KEY.store(false, Ordering::Relaxed);
+        GRAVITY_GUN_TARGET.store(0, Ordering::Relaxed);
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_pr, pfwd, _pu, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    // Use real 3D rendered camera ray (`cam_mat_base`) when live, falling back to ped heading!
+    let (ray_origin, ray_dir) = if let Some((_cr, cf, _cu, cp)) = trainer::read_camera_mat34(base, rvas) {
+        (cp, cf)
+    } else {
+        let len = pfwd[0].hypot(pfwd[1]).max(0.001);
+        ([ppos[0], ppos[1], ppos[2] + 0.65], [pfwd[0] / len, pfwd[1] / len, 0.0])
+    };
+
+    let fire = key_down(0x01); // Left Mouse Button
+
+    // Mode 5: Continuous Hold-and-Launch Gravity / Magnet Gun along live 3D camera ray!
+    if mode == 5 {
+        let mut held = GRAVITY_GUN_TARGET.load(Ordering::Relaxed);
+        if fire {
+            if held == 0 {
+                for pool_rva in [rvas.vehicle_pool, rvas.object_pool, rvas.ped_pool] {
+                    if let Some((_, ent)) = trainer::find_entity_along_ray(
+                        base, rvas, pool_rva, ray_origin, ray_dir, 65.0, 2.2, &[ped],
+                    ) {
+                        held = ent;
+                        GRAVITY_GUN_TARGET.store(ent, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+            if held > 0x10000
+                && trainer::safe_read::<u64>(held as usize).is_some_and(|vt| vt > 0x10000)
+            {
+                let hold_pt = [
+                    ray_origin[0] + ray_dir[0] * 9.0,
+                    ray_origin[1] + ray_dir[1] * 9.0,
+                    (ray_origin[2] + ray_dir[2] * 9.0).max(ppos[2] + 0.8),
+                ];
+                let _ = teleport_entity_native(base, rvas, held, hold_pt, None, true);
+            } else {
+                GRAVITY_GUN_TARGET.store(0, Ordering::Relaxed);
+            }
+        } else if held > 0x10000 {
+            GRAVITY_GUN_TARGET.store(0, Ordering::Relaxed);
+            if trainer::safe_read::<u64>(held as usize).is_some_and(|vt| vt > 0x10000) {
+                if rvas.fn_phys_unfreeze != 0 {
+                    let unfreeze: extern "system" fn(u64) =
+                        unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+                    unfreeze(held);
+                }
+                set_entity_velocity_native(
+                    base,
+                    rvas,
+                    held,
+                    [ray_dir[0] * 42.0, ray_dir[1] * 42.0, (ray_dir[2] * 42.0 + 4.5).clamp(-15.0, 35.0)],
+                );
+            }
+        }
+        PREV_FIRE_KEY.store(fire, Ordering::Relaxed);
+        return;
+    }
+
+    if !fire {
+        PREV_FIRE_KEY.store(false, Ordering::Relaxed);
+        return;
+    }
+    if PREV_FIRE_KEY.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let aim_pt = [
+        ray_origin[0] + ray_dir[0] * 24.0,
+        ray_origin[1] + ray_dir[1] * 24.0,
+        (ray_origin[2] + ray_dir[2] * 24.0).max(ppos[2] - 1.5),
+    ];
+    match mode {
+        1 => {
+            // Teleport Gun: warp cleanly along 3D camera ray!
+            let tp_z = if ray_dir[2].abs() < 0.25 {
+                trainer::probe_ground_z_near_xy(base, rvas, aim_pt[0], aim_pt[1], ppos[2] + 0.5)
+            } else {
+                aim_pt[2].max(ppos[2] - 2.0)
+            };
+            let _ = teleport_entity_native(base, rvas, ped, [aim_pt[0], aim_pt[1], tp_z], None, true);
+        }
+        2 => {
+            // Explosive Impact Gun: uses live selectable 69-tag `eExplosionTag` along 3D crosshair ray!
+            let tag = EXPLOSION_TAG.load(Ordering::Relaxed) as i32;
+            spawn_explosion_at(base, rvas, tag, aim_pt);
+        }
+        3 => {
+            // Delete Gun: true camera-ray entity picker deletes exact entity under crosshair!
+            if rvas.fn_destroy_entity != 0 {
+                let destroy: extern "system" fn(u64, u8) =
+                    unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+                for pool_rva in [rvas.vehicle_pool, rvas.object_pool, rvas.ped_pool] {
+                    if let Some((_, ent)) = trainer::find_entity_along_ray(
+                        base, rvas, pool_rva, ray_origin, ray_dir, 90.0, 2.0, &[ped],
+                    ) {
+                        destroy(ent, 0);
+                        break;
+                    }
+                }
+            }
+        }
+        4 => {
+            // Vehicle Launcher Gun: spawn first built-in vehicle ahead and launch it forward!
+            if let Some(v) = rvas.builtin_vehicles.first() {
+                start_vehicle_spawn(base, rvas, v.hash64, true, false);
+            }
+        }
+        6 => {
+            // Airstrike Gun: 4-bomb barrage along the live 3D camera crosshair ray using selected explosion tag!
+            let tag = EXPLOSION_TAG.load(Ordering::Relaxed) as i32;
+            for i in 0..4 {
+                let d = 18.0 + (i as f32) * 8.5;
+                let pt = [
+                    ray_origin[0] + ray_dir[0] * d,
+                    ray_origin[1] + ray_dir[1] * d,
+                    (ray_origin[2] + ray_dir[2] * d).max(ppos[2] - 0.5),
+                ];
+                spawn_explosion_at(base, rvas, tag, pt);
+            }
+        }
+        7 => {
+            // Slingshot / Launch Gun: rockets aimed vehicle, ped, or prop at 55 m/s!
+            for pool_rva in [rvas.vehicle_pool, rvas.ped_pool, rvas.object_pool] {
+                if let Some((_, ent)) = trainer::find_entity_along_ray(
+                    base, rvas, pool_rva, ray_origin, ray_dir, 95.0, 2.4, &[ped],
+                ) {
+                    if rvas.fn_phys_unfreeze != 0 {
+                        let unfreeze: extern "system" fn(u64) =
+                            unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+                        unfreeze(ent);
+                    }
+                    set_entity_velocity_native(
+                        base,
+                        rvas,
+                        ent,
+                        [
+                            ray_dir[0] * 55.0,
+                            ray_dir[1] * 55.0,
+                            (ray_dir[2] * 55.0 + 12.0).clamp(4.0, 48.0),
+                        ],
+                    );
+                    break;
+                }
+            }
+        }
+        8 | 9 => {
+            // Mode 8 = Armed Defending Bodyguard Spawner Gun, Mode 9 = Armed Attacking Hitman Spawner Gun!
+            let role = if mode == 8 { 1 } else { 2 };
+            let mut ped_h64 = DEFAULT_PED_MODEL_HASH.load(Ordering::Relaxed);
+            if ped_h64 == 0 {
+                ped_h64 = trainer::safe_read::<u64>((ped + 0x20) as usize)
+                    .filter(|&mi| mi > 0x10000)
+                    .and_then(|mi| trainer::safe_read::<u64>((mi + 0x60) as usize))
+                    .unwrap_or(0);
+            }
+            if ped_h64 != 0 {
+                let wep = DEFAULT_PED_WEAPON_HASH.load(Ordering::Relaxed);
+                let spawn_off = [
+                    ray_dir[0] * 12.0,
+                    ray_dir[1] * 12.0,
+                    0.25,
+                ];
+                start_ped_spawn_ex(
+                    base,
+                    rvas,
+                    ped_h64,
+                    role,
+                    wep,
+                    role == 1,
+                    false,
+                    Some(spawn_off),
+                );
+            }
+        }
+        10 => {
+            // Flame / Molotov Stream Gun: fire blasts along crosshair ray!
+            for d in [10.0f32, 16.0, 22.0] {
+                let pt = [
+                    ray_origin[0] + ray_dir[0] * d,
+                    ray_origin[1] + ray_dir[1] * d,
+                    (ray_origin[2] + ray_dir[2] * d).max(ppos[2] - 0.5),
+                ];
+                spawn_explosion_at(base, rvas, 3, pt);
+            }
+        }
+        11 => {
+            // Grapple / Tether Hook Gun: zip player cleanly toward aimed point or entity!
+            let pull_dir = [
+                ray_dir[0] * 28.0,
+                ray_dir[1] * 28.0,
+                (ray_dir[2] * 24.0 + 7.5).clamp(2.5, 22.0),
+            ];
+            set_entity_velocity_native(base, rvas, ped, pull_dir);
+        }
+        12 => {
+            // Freeze / Unfreeze Entity Gun: stops aimed car, ped, or prop in mid-air!
+            if rvas.fn_phys_freeze != 0 {
+                let freeze: extern "system" fn(u64) =
+                    unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+                for pool_rva in [rvas.vehicle_pool, rvas.ped_pool, rvas.object_pool] {
+                    if let Some((_, ent)) = trainer::find_entity_along_ray(
+                        base, rvas, pool_rva, ray_origin, ray_dir, 95.0, 2.2, &[ped],
+                    ) {
+                        freeze(ent);
+                        set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
+                        break;
+                    }
+                }
+            }
+        }
+        13 => {
+            // Vehicle Hijack Gun: instantaneously warps player straight into the driver's seat of any aimed car!
+            if let Some((_, veh)) = trainer::find_entity_along_ray(
+                base,
+                rvas,
+                rvas.vehicle_pool,
+                ray_origin,
+                ray_dir,
+                110.0,
+                2.8,
+                &[ped],
+            ) {
+                let _ = warp_local_ped_into_vehicle(base, rvas, veh, 0);
+            }
+        }
+        14 => {
+            // Soul-Switch Gun: swaps player's position & wardrobe seed with the aimed ped!
+            if let Some((_, target_ped)) = trainer::find_entity_along_ray(
+                base,
+                rvas,
+                rvas.ped_pool,
+                ray_origin,
+                ray_dir,
+                95.0,
+                2.4,
+                &[ped],
+            ) && let Some((_tr, _tf, _tu, tpos)) = trainer::read_entity_basis_and_pos(target_ped, rvas)
+            {
+                let _ = teleport_entity_native(base, rvas, target_ped, ppos, None, true);
+                let _ = teleport_entity_native(base, rvas, ped, tpos, None, true);
+                let seed = ((target_ped >> 4) & 0xFF) as u32;
+                apply_ped_wardrobe_seed(base, rvas, seed);
+            }
+        }
+        15 => {
+            // Revive / Heal Gun: restores health/armor + unfreezes aimed ped, or repairs aimed vehicle!
+            if let Some((_, veh)) = trainer::find_entity_along_ray(
+                base, rvas, rvas.vehicle_pool, ray_origin, ray_dir, 95.0, 2.6, &[ped],
+            ) {
+                if rvas.fn_vehicle_repair_silent != 0 {
+                    let f: extern "system" fn(u64) =
+                        unsafe { std::mem::transmute((base + rvas.fn_vehicle_repair_silent) as usize) };
+                    f(veh);
+                }
+            } else if let Some((_, target_ped)) = trainer::find_entity_along_ray(
+                base, rvas, rvas.ped_pool, ray_origin, ray_dir, 95.0, 2.2, &[ped],
+            ) {
+                if rvas.fn_ped_replenish_silent != 0 {
+                    let f: extern "system" fn(u64) =
+                        unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_silent) as usize) };
+                    f(target_ped);
+                }
+                if rvas.fn_phys_unfreeze != 0 {
+                    let u: extern "system" fn(u64) =
+                        unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+                    u(target_ped);
+                }
+            }
+        }
+        16 => {
+            // Rope / Tow Tether Gun: click entity A then entity B to tether them with live spring physics!
+            let mut hit = 0u64;
+            for pool_rva in [rvas.vehicle_pool, rvas.ped_pool, rvas.object_pool] {
+                if let Some((_, ent)) = trainer::find_entity_along_ray(
+                    base, rvas, pool_rva, ray_origin, ray_dir, 95.0, 2.4, &[ped],
+                ) {
+                    hit = ent;
+                    break;
+                }
+            }
+            if hit > 0x10000 {
+                let a = ROPE_TETHER_A.load(Ordering::Relaxed);
+                if a == 0 || ROPE_TETHER_B.load(Ordering::Relaxed) != 0 {
+                    ROPE_TETHER_A.store(hit, Ordering::Relaxed);
+                    ROPE_TETHER_B.store(0, Ordering::Relaxed);
+                } else if hit != a {
+                    ROPE_TETHER_B.store(hit, Ordering::Relaxed);
+                    let cur = LOOP_MASK_EX.load(Ordering::Relaxed);
+                    LOOP_MASK_EX.store(cur | LOOP_EX_ROPE_TETHER, Ordering::Release);
+                }
+            }
+        }
+        17 => {
+            // Paintball Recolor Gun: splatters vivid random neon RGB onto any vehicle you shoot!
+            if let Some((_, veh)) = trainer::find_entity_along_ray(
+                base, rvas, rvas.vehicle_pool, ray_origin, ray_dir, 110.0, 2.6, &[ped],
+            ) {
+                let s = METEOR_SEED.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+                let hue = ((s >> 16) % 360) as f32;
+                let rgb = trainer::hsv_to_rgb_f32(hue, 1.0, 1.0);
+                if rvas.fn_get_veh_shader_effect != 0
+                    && rvas.fn_commit_veh_color != 0
+                    && let Some(dh) = trainer::safe_read::<u64>((veh + rvas.entity_draw_handler) as usize)
+                    && dh > 0x10000
+                {
+                    let get_fx: extern "system" fn(u64) -> u64 =
+                        unsafe { std::mem::transmute((base + rvas.fn_get_veh_shader_effect) as usize) };
+                    let commit: extern "system" fn(u64) =
+                        unsafe { std::mem::transmute((base + rvas.fn_commit_veh_color) as usize) };
+                    let fx = get_fx(dh);
+                    if fx > 0x10000
+                        && trainer::safe_write::<[f32; 3]>((fx + rvas.veh_shader_rgb) as usize, rgb)
+                    {
+                        commit(fx);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_player_single_proof(base: u64, rvas: &RvaTable, flag: u32, enable: bool) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if rvas.fn_set_damage_proof_comp_flag != 0
+        && rvas.fn_get_damage_proof_comp != 0
+        && rvas.fn_get_or_create_damage_proof_comp != 0
+    {
+        let comp = if enable {
+            let f: extern "system" fn(u64) -> u64 = unsafe {
+                std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize)
+            };
+            f(ped)
+        } else {
+            let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+            else {
+                return;
+            };
+            let f: extern "system" fn(u32) -> u64 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_damage_proof_comp) as usize) };
+            f(ent_id)
+        };
+        if comp > 0x10000 {
+            DIAG_PED_PROOF_COMP.store(comp, Ordering::Relaxed);
+            let set_flag: extern "system" fn(u64, u32, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_damage_proof_comp_flag) as usize) };
+            set_flag(comp, flag, u8::from(enable));
+        }
+    }
+}
+
+fn apply_player_skyfall(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if rvas.fn_phys_unfreeze != 0 {
+        let unfreeze: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+        unfreeze(ped);
+    }
+    if let Some((_r, fwd, _u, mut pos)) = trainer::read_entity_basis_and_pos(ped, rvas) {
+        pos[2] += 1.5;
+        let _ = teleport_entity_native(base, rvas, ped, pos, None, false);
+        set_entity_velocity_native(base, rvas, ped, [fwd[0] * 10.0, fwd[1] * 10.0, 26.0]);
+    }
+}
+
+fn apply_randomize_player_wardrobe(base: u64, rvas: &RvaTable) {
+    if rvas.fn_set_ped_random_variation == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let rand_var: extern "system" fn(u64, u32, u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ped_random_variation) as usize) };
+    rand_var(ped, 0, 0);
+}
+
+fn apply_ped_wardrobe_seed(base: u64, rvas: &RvaTable, seed: u32) {
+    if rvas.fn_set_ped_random_variation == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let rand_var: extern "system" fn(u64, u32, u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ped_random_variation) as usize) };
+    rand_var(ped, seed, 0);
+    DIAG_LAST_WARDROBE_SEED.store(seed, Ordering::Relaxed);
+}
+
+/// Resolves `CPedInventory*` via primary `get_ped_inventory` (used by currency readers),
+/// falling back to `get_ped_inv_alt`.
+fn read_local_ped_inventory_primary(base: u64, rvas: &RvaTable) -> Option<u64> {
+    let ped = read_local_ped(base, rvas)?;
+    let ent_id = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)?;
+    for fn_rva in [rvas.fn_get_ped_inventory, rvas.fn_get_ped_inv_alt] {
+        if fn_rva == 0 {
+            continue;
+        }
+        let get_inv: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + fn_rva) as usize) };
+        let inv = get_inv(ent_id);
+        if inv > 0x10000 {
+            return Some(inv);
+        }
+    }
+    None
+}
+
+/// Reads live Story Mode Wallet, Bank & Pocket `CURRENCY_CASH` balances via `inv_get_currency_balance`.
+fn refresh_cash_balances(base: u64, rvas: &RvaTable) {
+    if rvas.fn_inv_get_currency_balance == 0 || rvas.currency_cash_hash == 0 {
+        return;
+    }
+    let Some(inv) = read_local_ped_inventory_primary(base, rvas) else {
+        return;
+    };
+    // SAFETY: verified 3-arg `CInventory::GetCurrencyBalance(inv, currency_hash32, slot_hash32) -> i64`.
+    let get_bal: extern "system" fn(u64, u32, u32) -> i64 =
+        unsafe { std::mem::transmute((base + rvas.fn_inv_get_currency_balance) as usize) };
+    if rvas.cash_wallet_slot != 0 {
+        let w = get_bal(inv, rvas.currency_cash_hash, rvas.cash_wallet_slot);
+        DIAG_CASH_WALLET.store(w, Ordering::Relaxed);
+    }
+    if rvas.cash_bank_slot != 0 {
+        let b = get_bal(inv, rvas.currency_cash_hash, rvas.cash_bank_slot);
+        DIAG_CASH_BANK.store(b, Ordering::Relaxed);
+    }
+    if rvas.cash_pocket_slot != 0 {
+        let p = get_bal(inv, rvas.currency_cash_hash, rvas.cash_pocket_slot);
+        DIAG_CASH_POCKET.store(p, Ordering::Relaxed);
+    }
+}
+
+/// Adds Story Mode cash (`CURRENCY_CASH`) directly into player inventory via `inv_add_item_direct_slot`.
+fn apply_add_story_cash(base: u64, rvas: &RvaTable, amount: i64, _bank: bool) {
+    if amount <= 0 || rvas.currency_cash_hash == 0 || rvas.fn_inv_add_item_direct_slot == 0 {
+        return;
+    }
+    let Some(inv) = read_local_ped_inventory_primary(base, rvas) else {
+        return;
+    };
+    let reason = if rvas.give_loadout_reason != 0 {
+        rvas.give_loadout_reason
+    } else {
+        rvas.add_item_reason
+    };
+    let mut tx_out: u32 = 0;
+    let zero_flags = [0u8; 16];
+    // SAFETY: verified 6-arg `CInventory::AddItemDirectSlot(inv, &mut tx, item_hash32, qty_i64, reason, &flags)`.
+    let add_direct: extern "system" fn(u64, *mut u32, u32, i64, u32, *const u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_inv_add_item_direct_slot) as usize) };
+    add_direct(
+        inv,
+        &mut tx_out,
+        rvas.currency_cash_hash,
+        amount.clamp(1, 100_000_000),
+        reason,
+        zero_flags.as_ptr(),
+    );
+    if tx_out != 0 {
+        DIAG_LAST_CASH_TX.store(tx_out, Ordering::Relaxed);
+    }
+    refresh_cash_balances(base, rvas);
+}
+
+/// Writes live Underglow Neon RGB to `[veh_shader_effect + veh_shader_neon_rgb]` (`+0x124`) & commits.
+fn apply_vehicle_neon_rgb(base: u64, rvas: &RvaTable, rgb: [f32; 3]) {
+    if rvas.fn_get_veh_shader_effect == 0
+        || rvas.fn_commit_veh_color == 0
+        || rvas.veh_shader_neon_rgb == 0
+    {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some(draw_handler) =
+        trainer::safe_read::<u64>((veh + rvas.entity_draw_handler) as usize)
+    else {
+        return;
+    };
+    if draw_handler < 0x10000 {
+        return;
+    }
+    let get_fx: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_shader_effect) as usize) };
+    let fx = get_fx(draw_handler);
+    if fx < 0x10000 {
+        return;
+    }
+    DIAG_VEH_FX_PTR.store(fx, Ordering::Relaxed);
+    if trainer::safe_write::<[f32; 3]>((fx + rvas.veh_shader_neon_rgb) as usize, rgb) {
+        let commit: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_commit_veh_color) as usize) };
+        commit(fx);
+        DIAG_LAST_NEON_APPLIED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Enables/disables all 4 vehicle underglow neon channels (Left/Right/Front/Back) via `veh_set_neon_flags`.
+fn apply_vehicle_neon_enabled(base: u64, rvas: &RvaTable, enable: bool) {
+    if rvas.fn_get_veh_engine_comp == 0 || rvas.fn_veh_set_neon_flags == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let get_comp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
+    let comp = get_comp(ent_id);
+    if comp < 0x10000 {
+        return;
+    }
+    DIAG_VEH_ENGINE_COMP.store(comp, Ordering::Relaxed);
+    let Some(head32) = trainer::safe_read::<[u8; 32]>((comp + 0x278) as usize) else {
+        return;
+    };
+    let Some(tail4) = trainer::safe_read::<[u8; 4]>((comp + 0x298) as usize) else {
+        return;
+    };
+    #[repr(C, align(16))]
+    struct NeonStateBuf([u8; 48]);
+    let mut buf = NeonStateBuf([0u8; 48]);
+    buf.0[0..32].copy_from_slice(&head32);
+    buf.0[32..36].copy_from_slice(&tail4);
+    let flag = u8::from(enable);
+    buf.0[8] = flag;
+    buf.0[9] = flag;
+    buf.0[10] = flag;
+    buf.0[11] = flag;
+    // SAFETY: verified 2-arg `CVehicleNeonComp::SetFlags(comp, &state_36b)`.
+    let set_neon: extern "system" fn(u64, *const u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_set_neon_flags) as usize) };
+    set_neon(comp, buf.0.as_ptr());
+    DIAG_LAST_NEON_APPLIED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Crosshair camera-ray entity picker for Object Spooner (picks aimed prop, vehicle, or ped up to 85m!).
+fn spooner_grab_aimed(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let (origin, dir) = if let Some((_cr, cf, _cu, cp)) = trainer::read_camera_mat34(base, rvas) {
+        (cp, cf)
+    } else if let Some((_r, f, _u, p)) = trainer::read_entity_basis_and_pos(ped, rvas) {
+        ([p[0], p[1], p[2] + 0.65], f)
+    } else {
+        return;
+    };
+    let mut exclude = vec![ped];
+    if let Some(cur_v) = read_current_vehicle(base, rvas) {
+        exclude.push(cur_v);
+    }
+    let mut picked: Option<(u8, u64)> = None;
+    for (kind, pool_rva) in [
+        (0u8, rvas.object_pool),
+        (1u8, rvas.vehicle_pool),
+        (2u8, rvas.ped_pool),
+    ] {
+        if let Some((_, ent)) =
+            trainer::find_entity_along_ray(base, rvas, pool_rva, origin, dir, 85.0, 2.2, &exclude)
+        {
+            picked = Some((kind, ent));
+            break;
+        }
+    }
+    let Some((kind, ent_ptr)) = picked else {
+        return;
+    };
+    let hash64 = trainer::safe_read::<u64>((ent_ptr + 0x20) as usize)
+        .filter(|&mi| mi > 0x10000)
+        .and_then(|mi| trainer::safe_read::<u64>((mi + 0x60) as usize))
+        .unwrap_or(0);
+    if let Ok(mut s) = SPOONER_STATE.try_lock() {
+        if let Some(pos_idx) = s.entities.iter().position(|e| e.ptr == ent_ptr) {
+            s.selected = pos_idx;
+        } else {
+            s.entities.push(SpoonerEntity {
+                kind,
+                ptr: ent_ptr,
+                hash64,
+                frozen: false,
+                invincible: false,
+                attached: false,
+                attach_target: 0,
+                attach_bone: 0,
+                attach_offset: [0.0, 2.2, 0.6],
+                attach_rot: [0.0; 3],
+                alpha: 255,
+                scale: 1.0,
+                collision: true,
+            });
+            s.selected = s.entities.len() - 1;
+        }
+        sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    }
+}
+
+/// Resolves a 16-byte-aligned engine `ScriptHandle` for any `CPed*`, `CVehicle*`, or `CObject*`.
+fn get_entity_script_handle(base: u64, rvas: &RvaTable, ent: u64) -> Option<trainer::ScriptHandle> {
+    if ent < 0x10000 || rvas.fn_get_script_handle_for_entity == 0 {
+        return None;
+    }
+    let mut handle = trainer::ScriptHandle::default();
+    // SAFETY: verified 3-arg `GetScriptHandleForEntity(CEntity*, *mut ScriptHandle, mode=2)`.
+    let get_h: extern "system" fn(u64, *mut trainer::ScriptHandle, u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_get_script_handle_for_entity) as usize) };
+    get_h(ent, &mut handle, 2);
+    handle.is_valid().then_some(handle)
+}
+
+/// Arms ANY `CPed*` (bodyguard, attacker, or riot NPC) with a firearm + ammo & equips it in hand!
+fn arm_ped_with_weapon(base: u64, rvas: &RvaTable, npc: u64, weapon_hash32: u32) -> bool {
+    if npc < 0x10000 {
+        return false;
+    }
+    let hash32 = if weapon_hash32 != 0 {
+        weapon_hash32
+    } else {
+        DEFAULT_PED_WEAPON_HASH.load(Ordering::Relaxed)
+    };
+    if hash32 == 0 {
+        return false;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((npc + rvas.ped_entity_id) as usize) else {
+        return false;
+    };
+    let mut granted = false;
+    // 1. Direct `CWeaponInventory::AddWeapon` on the NPC's own `CPedInventory`!
+    for fn_inv in [rvas.fn_get_ped_inv_alt, rvas.fn_get_ped_inventory] {
+        if fn_inv == 0 {
+            continue;
+        }
+        let get_inv: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + fn_inv) as usize) };
+        let inv = get_inv(ent_id);
+        if inv > 0x10000 {
+            if rvas.fn_inv_add_weapon != 0 && add_weapon_via_wep_inv(base, rvas, inv, hash32) != 0 {
+                granted = true;
+                break;
+            }
+        }
+    }
+    // 2. Fallback: native `GIVE_WEAPON_TO_PED` (`give_weapon_to_ped(ped, hash, 999, 0, 1)`).
+    if !granted && rvas.fn_give_weapon_to_ped != 0 {
+        let give_wep: extern "system" fn(u64, u32, i32, u32, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_give_weapon_to_ped) as usize) };
+        give_wep(npc, hash32, 999, 0, 1);
+        granted = true;
+    }
+    // 3. Force-equip firearm directly in the NPC's hand!
+    if rvas.fn_equip_ped_weapon != 0 {
+        let equip: extern "system" fn(u64, u32, u8, u8, u8, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_equip_ped_weapon) as usize) };
+        equip(npc, hash32, 1, 0, 1, 1, 0);
+    }
+    if granted {
+        DIAG_LAST_PED_ARMED_OK.fetch_add(1, Ordering::Relaxed);
+    }
+    granted
+}
+
+/// Issues native `SCRIPT_TASK_COMBAT` (`TASK_COMBAT_PED`) from `ped` onto `target`.
+fn issue_task_combat_ped(base: u64, rvas: &RvaTable, ped: u64, target: u64) -> bool {
+    if rvas.fn_task_combat_ped == 0 || ped < 0x10000 || target < 0x10000 || ped == target {
+        return false;
+    }
+    let (Some(ped_h), Some(tgt_h)) = (
+        get_entity_script_handle(base, rvas, ped),
+        get_entity_script_handle(base, rvas, target),
+    ) else {
+        return false;
+    };
+    // SAFETY: verified 6-arg `TASK_COMBAT_PED(&ped_h, &tgt_h, combat_flags=0, threat_flags=16, duration_ms=120000, extra=0)`.
+    let task_combat: extern "system" fn(
+        *const trainer::ScriptHandle,
+        *const trainer::ScriptHandle,
+        u32,
+        u32,
+        i32,
+        u32,
+    ) = unsafe { std::mem::transmute((base + rvas.fn_task_combat_ped) as usize) };
+    task_combat(&ped_h, &tgt_h, 0, 16, 120_000, 0);
+    DIAG_COMBAT_TASKS_ISSUED.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Issues native `SCRIPT_TASK_FOLLOW_TO_OFFSET_OF_ENTITY` so bodyguards jog/run alongside the player!
+fn issue_task_follow_offset(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    leader: u64,
+    offset: [f32; 3],
+) -> bool {
+    if rvas.fn_task_follow_to_offset == 0 || ped < 0x10000 || leader < 0x10000 || ped == leader {
+        return false;
+    }
+    let (Some(ped_h), Some(ldr_h)) = (
+        get_entity_script_handle(base, rvas, ped),
+        get_entity_script_handle(base, rvas, leader),
+    ) else {
+        return false;
+    };
+    let off_v = trainer::Vec4A([offset[0], offset[1], offset[2], 0.0]);
+    // SAFETY: verified 8-arg `TASK_FOLLOW_TO_OFFSET_OF_ENTITY(&ped_h, &ldr_h, &Vec4A, mbr=2.5, timeout=-1, stop_range=2.2, persist=1, unk=0)`.
+    let task_follow: extern "system" fn(
+        *const trainer::ScriptHandle,
+        *const trainer::ScriptHandle,
+        *const trainer::Vec4A,
+        f32,
+        i32,
+        f32,
+        u8,
+        u8,
+    ) = unsafe { std::mem::transmute((base + rvas.fn_task_follow_to_offset) as usize) };
+    task_follow(&ped_h, &ldr_h, &off_v, 2.5, -1, 2.2, 1, 0);
+    true
+}
+
+/// Issues native `SCRIPT_TASK_HANDS_UP` onto any NPC ped.
+fn issue_task_hands_up(base: u64, rvas: &RvaTable, ped: u64, facing: u64, duration_ms: i32) -> bool {
+    if rvas.fn_task_hands_up == 0 || ped < 0x10000 {
+        return false;
+    }
+    let Some(ped_h) = get_entity_script_handle(base, rvas, ped) else {
+        return false;
+    };
+    let face_h = get_entity_script_handle(base, rvas, facing).unwrap_or_default();
+    // SAFETY: verified 5-arg `TASK_HANDS_UP(&ped_h, duration_ms, &face_h, time_to_face=-1, flags=0)`.
+    let task_hu: extern "system" fn(
+        *const trainer::ScriptHandle,
+        i32,
+        *const trainer::ScriptHandle,
+        i32,
+        u32,
+    ) = unsafe { std::mem::transmute((base + rvas.fn_task_hands_up) as usize) };
+    task_hu(&ped_h, duration_ms, &face_h, -1, 0);
+    true
+}
+
+/// Configures real GTA Ped AI, Relationship Group, Player Group membership, Config Flags,
+/// Weapons, and initial Combat/Follow Task for a spawned or selected NPC (`role`: 0=Neutral, 1=Defender, 2=Attacker).
+fn configure_ped_role(
+    base: u64,
+    rvas: &RvaTable,
+    npc: u64,
+    role: u8,
+    weapon_hash32: u32,
+    invincible: bool,
+) {
+    let Some(player) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if npc < 0x10000 || npc == player {
+        return;
+    }
+    if let Some(ent_id) = trainer::safe_read::<u32>((npc + rvas.ped_entity_id) as usize)
+        && rvas.fn_get_ped_task_comp != 0
+    {
+        let get_tc: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_task_comp) as usize) };
+        let tc = get_tc(ent_id);
+        if tc > 0x10000 {
+            DIAG_PED_TASK_COMP.store(tc, Ordering::Relaxed);
+        }
+    }
+    if role == 0 {
+        if invincible {
+            call_damage_proof(base, rvas, npc, true);
+        }
+        return;
+    }
+
+    // Combat-readiness flags for both Defenders and Attackers
+    set_ped_config_flag(base, rvas, npc, 150, false); // PCF_DisableShootingAt = false
+    set_ped_config_flag(base, rvas, npc, 280, true); // PCF_IsSanctionedShooter = true
+    set_ped_config_flag(base, rvas, npc, 347, true); // PCF_AllowDoorBargingUnderCombat = true
+    set_ped_config_flag(base, rvas, npc, 19, false); // PCF_KeepWeaponHolsteredUnlessFired = false
+
+    let _ = arm_ped_with_weapon(base, rvas, npc, weapon_hash32);
+    let npc_h = get_entity_script_handle(base, rvas, npc);
+
+    if role == 1 {
+        // ARMED DEFENDING BODYGUARD
+        call_damage_proof(base, rvas, npc, invincible);
+        set_ped_config_flag(base, rvas, npc, 222, true); // PCF_NeverLeavesGroup
+        set_ped_config_flag(base, rvas, npc, 443, true); // PCF_FollowLeaderRunToEnterTransport
+        set_ped_config_flag(base, rvas, npc, 224, true); // PCF_BlockGroupPedAimedAtResponse
+        set_ped_config_flag(base, rvas, npc, 193, true); // PCF_DontAttackPlayerWithoutWantedLevel
+        set_ped_config_flag(base, rvas, npc, 464, false); // PCF_CanBeAttackedByFriendlyPed = false
+        set_ped_config_flag(base, rvas, npc, 183, false); // PCF_PedIsEnemyToPlayer = false
+        set_ped_config_flag(base, rvas, npc, 232, true); // PCF_TreatDislikeAsHateWhenInCombat
+        if let Some(h) = npc_h {
+            let grp = if rvas.rel_group_companion != 0 {
+                rvas.rel_group_companion
+            } else {
+                rvas.rel_group_player
+            };
+            if grp != 0 {
+                if rvas.fn_set_ped_rel_group_hash != 0 {
+                    let set_rel: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                        unsafe { std::mem::transmute((base + rvas.fn_set_ped_rel_group_hash) as usize) };
+                    set_rel(&h, grp);
+                }
+                if rvas.fn_set_ped_rel_group_default != 0 {
+                    let set_def: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                        unsafe { std::mem::transmute((base + rvas.fn_set_ped_rel_group_default) as usize) };
+                    set_def(&h, grp);
+                }
+            }
+        }
+        if rvas.fn_add_ped_to_player_group != 0 {
+            // SAFETY: verified 4-arg `AddPedToPlayerGroup(player_ped, npc_ped, flag1=1, flag2=0)`.
+            let add_grp: extern "system" fn(u64, u64, u8, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_add_ped_to_player_group) as usize) };
+            add_grp(player, npc, 1, 0);
+        }
+        if let Ok(mut atks) = ATTACKERS.try_lock() {
+            atks.retain(|&p| p != npc);
+        }
+        let bg_idx = if let Ok(mut bgs) = BODYGUARDS.try_lock() {
+            if !bgs.contains(&npc) && bgs.len() < 16 {
+                bgs.push(npc);
+            }
+            bgs.len().saturating_sub(1)
+        } else {
+            0
+        };
+        DIAG_LAST_DEFENDER_PTR.store(npc, Ordering::Relaxed);
+        let first_atk = ATTACKERS
+            .try_lock()
+            .ok()
+            .and_then(|v| v.first().copied())
+            .filter(|&p| p > 0x10000);
+        if let Some(atk) = first_atk {
+            let _ = issue_task_combat_ped(base, rvas, npc, atk);
+        } else {
+            let side = if bg_idx % 2 == 0 { 1.8 } else { -1.8 } * (1.0 + (bg_idx / 2) as f32 * 0.6);
+            let _ = issue_task_follow_offset(base, rvas, npc, player, [side, -2.2, 0.0]);
+        }
+    } else if role == 2 {
+        // ARMED HOSTILE ATTACKER
+        call_damage_proof(base, rvas, npc, invincible);
+        set_ped_config_flag(base, rvas, npc, 183, true); // PCF_PedIsEnemyToPlayer
+        set_ped_config_flag(base, rvas, npc, 77, true); // PCF_CanAttackNonWantedPlayerAsLaw
+        set_ped_config_flag(base, rvas, npc, 193, false); // PCF_DontAttackPlayerWithoutWantedLevel = false
+        set_ped_config_flag(base, rvas, npc, 232, true); // PCF_TreatDislikeAsHateWhenInCombat
+        set_ped_config_flag(base, rvas, npc, 233, true); // PCF_TreatNonFriendlyAsHateWhenInCombat
+        set_ped_config_flag(base, rvas, npc, 33, true); // PCF_CanAttackFriendly
+        if let Some(h) = npc_h
+            && rvas.rel_group_hates_player != 0
+        {
+            if rvas.fn_set_ped_rel_group_hash != 0 {
+                let set_rel: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                    unsafe { std::mem::transmute((base + rvas.fn_set_ped_rel_group_hash) as usize) };
+                set_rel(&h, rvas.rel_group_hates_player);
+            }
+            if rvas.fn_set_ped_rel_group_default != 0 {
+                let set_def: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                    unsafe { std::mem::transmute((base + rvas.fn_set_ped_rel_group_default) as usize) };
+                set_def(&h, rvas.rel_group_hates_player);
+            }
+        }
+        if let Ok(mut bgs) = BODYGUARDS.try_lock() {
+            bgs.retain(|&p| p != npc);
+        }
+        if let Ok(mut atks) = ATTACKERS.try_lock()
+            && !atks.contains(&npc)
+            && atks.len() < 16
+        {
+            atks.push(npc);
+        }
+        DIAG_LAST_ATTACKER_PTR.store(npc, Ordering::Relaxed);
+        let _ = issue_task_combat_ped(base, rvas, npc, player);
+        // Alert any active Defending Bodyguards to immediately engage this new threat!
+        let defenders: Vec<u64> = BODYGUARDS
+            .try_lock()
+            .map(|v| v.clone())
+            .unwrap_or_default();
+        for bg in defenders {
+            if bg > 0x10000
+                && trainer::safe_read::<u64>(bg as usize).is_some_and(|vt| vt > 0x10000)
+            {
+                let _ = issue_task_combat_ped(base, rvas, bg, npc);
+            }
+        }
+    }
+    // Keep continuous Squad AI loop engaged whenever any Defenders or Attackers exist!
+    let cur = LOOP_MASK.load(Ordering::Relaxed);
+    if (cur & LOOP_PED_SQUAD_AI) == 0 {
+        LOOP_MASK.store(cur | LOOP_PED_SQUAD_AI, Ordering::Release);
+    }
+}
+
+fn start_ped_spawn_ex(
+    base: u64,
+    rvas: &RvaTable,
+    hash64: u64,
+    role: u8,
+    weapon_hash32: u32,
+    invincible: bool,
+    add_to_spooner: bool,
+    offset_override: Option<[f32; 3]>,
+) {
+    start_ped_spawn_full(
+        base,
+        rvas,
+        hash64,
+        role,
+        weapon_hash32,
+        invincible,
+        add_to_spooner,
+        offset_override,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_ped_spawn_full(
+    base: u64,
+    rvas: &RvaTable,
+    hash64: u64,
+    role: u8,
+    weapon_hash32: u32,
+    invincible: bool,
+    add_to_spooner: bool,
+    offset_override: Option<[f32; 3]>,
+    escort_seat: Option<(u64, i32)>,
+) {
+    if hash64 == 0
+        || rvas.fn_ped_params_ctor == 0
+        || rvas.fn_create_ped_direct == 0
+        || rvas.fn_add_ped_to_world == 0
+    {
+        return;
+    }
+    if let Ok(mut p) = PENDING_PED_SPAWN.try_lock()
+        && let Some(mut old) = p.take()
+    {
+        release_str_request(base, rvas, &mut old.token);
+        HAS_PENDING_PED.store(false, Ordering::Relaxed);
+    }
+    let model_id = resolve_model_id_any(base, rvas, hash64);
+    if (model_id & 0x3F_FFFF) == 0x3F_FFFF {
+        return;
+    }
+    if rvas.fn_request_model_by_id != 0 && rvas.fn_has_model_loaded != 0 {
+        let mut token: u32 = 0;
+        let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
+            unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
+        req(&mut token, model_id);
+        let has_loaded: extern "system" fn(*const u32) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
+        if has_loaded(&token) != 0 {
+            finish_ped_spawn_now(
+                base,
+                rvas,
+                hash64,
+                model_id,
+                role,
+                weapon_hash32,
+                invincible,
+                add_to_spooner,
+                offset_override,
+                escort_seat,
+            );
+            release_str_request(base, rvas, &mut token);
+        } else if let Ok(mut p) = PENDING_PED_SPAWN.try_lock() {
+            *p = Some(PendingPedSpawn {
+                hash64,
+                token,
+                role,
+                weapon_hash32,
+                invincible,
+                add_to_spooner,
+                offset_override,
+                escort_seat,
+                retries_left: 60,
+            });
+            HAS_PENDING_PED.store(true, Ordering::Release);
+        } else {
+            release_str_request(base, rvas, &mut token);
+        }
+    } else {
+        finish_ped_spawn_now(
+            base,
+            rvas,
+            hash64,
+            model_id,
+            role,
+            weapon_hash32,
+            invincible,
+            add_to_spooner,
+            offset_override,
+            escort_seat,
+        );
+    }
+}
+
+fn step_ped_spawn_queue(base: u64, rvas: &RvaTable) {
+    let next = match PED_SPAWN_QUEUE.try_lock() {
+        Ok(mut q) => {
+            let item = q.pop_front();
+            if q.is_empty() {
+                HAS_PED_SPAWN_QUEUE.store(false, Ordering::Relaxed);
+            }
+            item
+        }
+        Err(_) => return,
+    };
+    if let Some(j) = next {
+        start_ped_spawn_full(
+            base,
+            rvas,
+            j.hash64,
+            j.role,
+            j.weapon_hash32,
+            j.invincible,
+            j.add_to_spooner,
+            j.offset_override,
+            j.escort_seat,
+        );
+    }
+}
+
+fn step_pending_ped_spawn(base: u64, rvas: &RvaTable) {
+    let mut job = match PENDING_PED_SPAWN.try_lock() {
+        Ok(mut g) => match g.take() {
+            Some(j) => j,
+            None => {
+                HAS_PENDING_PED.store(false, Ordering::Relaxed);
+                return;
+            }
+        },
+        Err(_) => return,
+    };
+    if rvas.fn_has_model_loaded == 0 || job.retries_left == 0 {
+        release_str_request(base, rvas, &mut job.token);
+        HAS_PENDING_PED.store(false, Ordering::Relaxed);
+        return;
+    }
+    let has_loaded: extern "system" fn(*const u32) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
+    if has_loaded(&job.token) != 0 {
+        let model_id = resolve_model_id_any(base, rvas, job.hash64);
+        finish_ped_spawn_now(
+            base,
+            rvas,
+            job.hash64,
+            model_id,
+            job.role,
+            job.weapon_hash32,
+            job.invincible,
+            job.add_to_spooner,
+            job.offset_override,
+            job.escort_seat,
+        );
+        release_str_request(base, rvas, &mut job.token);
+        HAS_PENDING_PED.store(false, Ordering::Relaxed);
+    } else {
+        job.retries_left -= 1;
+        if job.retries_left > 0 {
+            if let Ok(mut g) = PENDING_PED_SPAWN.try_lock() {
+                *g = Some(job);
+            } else {
+                release_str_request(base, rvas, &mut job.token);
+                HAS_PENDING_PED.store(false, Ordering::Relaxed);
+            }
+        } else {
+            release_str_request(base, rvas, &mut job.token);
+            HAS_PENDING_PED.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_ped_spawn_now(
+    base: u64,
+    rvas: &RvaTable,
+    hash64: u64,
+    model_id: u32,
+    role: u8,
+    weapon_hash32: u32,
+    invincible: bool,
+    add_to_spooner: bool,
+    offset_override: Option<[f32; 3]>,
+    escort_seat: Option<(u64, i32)>,
+) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((right, fwd, up, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let len = fwd[0].hypot(fwd[1]).max(0.001);
+    let fx = fwd[0] / len;
+    let fy = fwd[1] / len;
+    let rlen = right[0].hypot(right[1]).max(0.001);
+    let rx = right[0] / rlen;
+    let ry = right[1] / rlen;
+    let spawn_pos = if let Some([ox, oy, oz]) = offset_override {
+        [pos[0] + ox, pos[1] + oy, pos[2] + oz]
+    } else if role == 2 {
+        // Spawn hostile Attackers 11m ahead facing you for instant dramatic gunfight!
+        [pos[0] + fx * 11.0 + rx * 1.5, pos[1] + fy * 11.0 + ry * 1.5, pos[2] + 0.15]
+    } else {
+        // Spawn Defenders/Neutrals 3.2m ahead/flank
+        [pos[0] + fx * 3.2, pos[1] + fy * 3.2, pos[2] + 0.15]
+    };
+    #[repr(C, align(16))]
+    struct Mat44([f32; 16]);
+    let mat = Mat44([
+        right[0], right[1], right[2], 0.0,
+        fwd[0], fwd[1], fwd[2], 0.0,
+        up[0], up[1], up[2], 0.0,
+        spawn_pos[0], spawn_pos[1], spawn_pos[2], 0.0,
+    ]);
+    let mut params = trainer::PedCreationParams::default();
+    let ctor: extern "system" fn(*mut trainer::PedCreationParams, *const u32, *const Mat44) -> *mut u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_ped_params_ctor) as usize) };
+    let _ = ctor(&mut params, &model_id, &mat);
+    params.raw[0x00..0x02].copy_from_slice(&1u16.to_le_bytes());
+    params.raw[0x04..0x08].copy_from_slice(&7u32.to_le_bytes());
+    params.raw[0x08..0x0a].copy_from_slice(&6u16.to_le_bytes());
+    params.raw[0x60] = 0;
+    params.raw[0x64] = 1;
+    params.raw[0x69] = 1;
+
+    let create: extern "system" fn(*mut trainer::PedCreationParams) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_create_ped_direct) as usize) };
+    let new_ped = create(&mut params);
+    if new_ped < 0x10000 {
+        return;
+    }
+    if rvas.fn_set_ped_random_variation != 0 {
+        let rand_var: extern "system" fn(u64, u32, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_ped_random_variation) as usize) };
+        rand_var(new_ped, 0, 0);
+    }
+    let add_world: extern "system" fn(u64, u32, u32, u32, u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_add_ped_to_world) as usize) };
+    add_world(new_ped, 0, 0, 0, 0, 0);
+
+    DIAG_LAST_SPAWNED_PED.store(new_ped, Ordering::Relaxed);
+    PED_SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
+
+    configure_ped_role(base, rvas, new_ped, role, weapon_hash32, invincible);
+
+    if let Some((escort_veh, seat_idx)) = escort_seat
+        && escort_veh > 0x10000
+        && trainer::safe_read::<u64>(escort_veh as usize).is_some_and(|vt| vt > 0x10000)
+    {
+        if warp_any_ped_into_vehicle(base, rvas, new_ped, escort_veh, seat_idx) {
+            DIAG_ESCORT_SPAWNED.fetch_add(1, Ordering::Relaxed);
+            if seat_idx == 0 {
+                // Driver of escort convoy: chase/escort the local player cleanly!
+                let _ = issue_task_vehicle_chase(base, rvas, new_ped, ped);
+            }
+        }
+    }
+
+    if add_to_spooner {
+        if let Ok(mut s) = SPOONER_STATE.try_lock() {
+            s.entities.push(SpoonerEntity {
+                kind: 2,
+                ptr: new_ped,
+                hash64,
+                frozen: false,
+                invincible,
+                attached: false,
+                attach_target: 0,
+                attach_bone: 0,
+                attach_offset: [0.0, 2.2, 0.6],
+                attach_rot: [0.0; 3],
+                alpha: 255,
+                scale: 1.0,
+                collision: true,
+            });
+            s.selected = s.entities.len() - 1;
+            sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+        }
+    }
+}
+
+fn step_bodyguards_follow(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((right, fwd, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let Ok(mut bgs) = BODYGUARDS.try_lock() else {
+        return;
+    };
+    bgs.retain(|&p| p > 0x10000 && trainer::safe_read::<u64>(p as usize).is_some_and(|vt| vt > 0x10000));
+    for (idx, &bg) in bgs.iter().enumerate() {
+        if let Some((_r, _f, _u, bpos)) = trainer::read_entity_basis_and_pos(bg, rvas) {
+            let d = (bpos[0] - pos[0]).hypot(bpos[1] - pos[1]);
+            if d > 35.0 {
+                let side = if idx % 2 == 0 { 1.0 } else { -1.0 } * (2.0 + (idx / 2) as f32 * 1.5);
+                let target = [
+                    pos[0] - fwd[0] * 2.5 + right[0] * side,
+                    pos[1] - fwd[1] * 2.5 + right[1] * side,
+                    pos[2] + 0.15,
+                ];
+                let _ = teleport_entity_native(base, rvas, bg, target, None, true);
+            }
+        }
+    }
+}
+
+/// Periodic (~1.5s) Squad AI director: keeps Defenders fighting active threats or jogging in formation,
+/// and keeps Attackers aggressively hunting the player & defending squad!
+fn step_ped_squad_ai(base: u64, rvas: &RvaTable, follow_player: bool) {
+    let Some(player) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(player, rvas) else {
+        return;
+    };
+    let bgs: Vec<u64> = if let Ok(mut v) = BODYGUARDS.try_lock() {
+        v.retain(|&p| p > 0x10000 && trainer::safe_read::<u64>(p as usize).is_some_and(|vt| vt > 0x10000));
+        v.clone()
+    } else {
+        Vec::new()
+    };
+    let atks: Vec<u64> = if let Ok(mut v) = ATTACKERS.try_lock() {
+        v.retain(|&p| p > 0x10000 && trainer::safe_read::<u64>(p as usize).is_some_and(|vt| vt > 0x10000));
+        v.clone()
+    } else {
+        Vec::new()
+    };
+    if bgs.is_empty() && atks.is_empty() {
+        let cur = LOOP_MASK.load(Ordering::Relaxed);
+        LOOP_MASK.store(cur & !LOOP_PED_SQUAD_AI, Ordering::Release);
+        return;
+    }
+    // 1. Keep Attackers actively engaging Player (or closest Defender within 45m).
+    for &atk in &atks {
+        let mut target = player;
+        if let Some((_, _, _, apos)) = trainer::read_entity_basis_and_pos(atk, rvas) {
+            let mut best_d = (apos[0] - ppos[0]).hypot(apos[1] - ppos[1]);
+            for &bg in &bgs {
+                if let Some((_, _, _, bpos)) = trainer::read_entity_basis_and_pos(bg, rvas) {
+                    let d = (apos[0] - bpos[0]).hypot(apos[1] - bpos[1]);
+                    if d < best_d && d < 45.0 {
+                        best_d = d;
+                        target = bg;
+                    }
+                }
+            }
+        }
+        let _ = issue_task_combat_ped(base, rvas, atk, target);
+    }
+    // 2. Keep Defenders engaging active Attackers, or jogging cleanly alongside Player!
+    for (idx, &bg) in bgs.iter().enumerate() {
+        if let Some((_, _, _, bpos)) = trainer::read_entity_basis_and_pos(bg, rvas) {
+            let mut nearest_atk: Option<(f32, u64)> = None;
+            for &atk in &atks {
+                if let Some((_, _, _, apos)) = trainer::read_entity_basis_and_pos(atk, rvas) {
+                    let d = (apos[0] - bpos[0]).hypot(apos[1] - bpos[1]);
+                    if d < 75.0 && nearest_atk.is_none_or(|(bd, _)| d < bd) {
+                        nearest_atk = Some((d, atk));
+                    }
+                }
+            }
+            if let Some((_, atk)) = nearest_atk {
+                let _ = issue_task_combat_ped(base, rvas, bg, atk);
+            } else if follow_player {
+                let dp = (bpos[0] - ppos[0]).hypot(bpos[1] - ppos[1]);
+                if dp > 6.5 && dp <= 35.0 {
+                    let side = if idx % 2 == 0 { 1.8 } else { -1.8 } * (1.0 + (idx / 2) as f32 * 0.6);
+                    let _ = issue_task_follow_offset(base, rvas, bg, player, [side, -2.2, 0.0]);
+                }
+            }
+        }
+    }
+}
+
+/// Classic Menyoo Ped Riot Mode: nearby NPCs turn hostile to everyone, get armed & brawl each other!
+fn step_ped_riot(base: u64, rvas: &RvaTable) {
+    let Some(player) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(player, rvas) else {
+        return;
+    };
+    let mut exclude = vec![player];
+    if let Ok(bgs) = BODYGUARDS.try_lock() {
+        exclude.extend(bgs.iter().copied());
+    }
+    let nearby =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 65.0, &exclude, 12);
+    if nearby.len() < 2 {
+        return;
+    }
+    for (i, &(_d, npc)) in nearby.iter().enumerate() {
+        set_ped_config_flag(base, rvas, npc, 233, true); // PCF_TreatNonFriendlyAsHateWhenInCombat
+        set_ped_config_flag(base, rvas, npc, 33, true); // PCF_CanAttackFriendly
+        set_ped_config_flag(base, rvas, npc, 232, true); // PCF_TreatDislikeAsHateWhenInCombat
+        set_ped_config_flag(base, rvas, npc, 150, false); // PCF_DisableShootingAt = false
+        let opp = nearby[(i + 1) % nearby.len()].1;
+        let _ = issue_task_combat_ped(base, rvas, npc, opp);
+    }
+}
+
+fn apply_clone_player_ped(
+    base: u64,
+    rvas: &RvaTable,
+    role: u8,
+    weapon_hash32: u32,
+    invincible: bool,
+) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let hash64 = trainer::safe_read::<u64>((ped + 0x20) as usize)
+        .filter(|&mi| mi > 0x10000)
+        .and_then(|mi| trainer::safe_read::<u64>((mi + 0x60) as usize))
+        .unwrap_or(0);
+    if hash64 == 0 {
+        return;
+    }
+    start_ped_spawn_ex(base, rvas, hash64, role, weapon_hash32, invincible, false, None);
+}
+
+fn apply_spawn_gang_war_squad(
+    base: u64,
+    rvas: &RvaTable,
+    hash64: u64,
+    weapon_hash32: u32,
+    defenders: u8,
+    attackers: u8,
+) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((right, fwd, _up, _pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let flen = fwd[0].hypot(fwd[1]).max(0.001);
+    let fx = fwd[0] / flen;
+    let fy = fwd[1] / flen;
+    let rlen = right[0].hypot(right[1]).max(0.001);
+    let rx = right[0] / rlen;
+    let ry = right[1] / rlen;
+    let use_hash = if hash64 != 0 {
+        hash64
+    } else {
+        trainer::safe_read::<u64>((ped + 0x20) as usize)
+            .filter(|&mi| mi > 0x10000)
+            .and_then(|mi| trainer::safe_read::<u64>((mi + 0x60) as usize))
+            .unwrap_or(0)
+    };
+    if use_hash == 0 {
+        return;
+    }
+    if let Ok(mut q) = PED_SPAWN_QUEUE.try_lock() {
+        for i in 0..defenders.min(4) {
+            let spread = (f32::from(i) - 1.0) * 2.2;
+            q.push_back(QueuedPedSpawn {
+                hash64: use_hash,
+                role: 1,
+                weapon_hash32,
+                invincible: true,
+                add_to_spooner: false,
+                offset_override: Some([fx * 3.5 + rx * spread, fy * 3.5 + ry * spread, 0.15]),
+                escort_seat: None,
+            });
+        }
+        for i in 0..attackers.min(4) {
+            let spread = (f32::from(i) - 1.0) * 2.8;
+            q.push_back(QueuedPedSpawn {
+                hash64: use_hash,
+                role: 2,
+                weapon_hash32,
+                invincible: false,
+                add_to_spooner: false,
+                offset_override: Some([fx * 15.0 + rx * spread, fy * 15.0 + ry * spread, 0.15]),
+                escort_seat: None,
+            });
+        }
+        if !q.is_empty() {
+            HAS_PED_SPAWN_QUEUE.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn apply_command_defenders(base: u64, rvas: &RvaTable, mode: u8) {
+    let Some(player) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(player, rvas) else {
+        return;
+    };
+    let bgs: Vec<u64> = BODYGUARDS
+        .try_lock()
+        .map(|v| v.clone())
+        .unwrap_or_default();
+    if bgs.is_empty() {
+        return;
+    }
+    // Find nearest threat (preferring tracked Attackers, else nearest world NPC).
+    let threat = ATTACKERS
+        .try_lock()
+        .ok()
+        .and_then(|v| v.first().copied())
+        .filter(|&p| p > 0x10000 && trainer::safe_read::<u64>(p as usize).is_some_and(|vt| vt > 0x10000))
+        .or_else(|| {
+            let mut excl = vec![player];
+            excl.extend(bgs.iter().copied());
+            trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 75.0, &excl, 1)
+                .first()
+                .map(|&(_, p)| p)
+        });
+    for (idx, bg) in bgs.into_iter().enumerate() {
+        if bg < 0x10000 || trainer::safe_read::<u64>(bg as usize).is_none_or(|vt| vt < 0x10000) {
+            continue;
+        }
+        if rvas.fn_clear_ped_tasks != 0 {
+            let clr: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+            clr(bg);
+        }
+        match mode {
+            0 => {
+                if let Some(t) = threat {
+                    let _ = issue_task_combat_ped(base, rvas, bg, t);
+                }
+            }
+            1 => {
+                let side = if idx % 2 == 0 { 1.8 } else { -1.8 } * (1.0 + (idx / 2) as f32 * 0.6);
+                let _ = issue_task_follow_offset(base, rvas, bg, player, [side, -2.2, 0.0]);
+            }
+            2 => {
+                if rvas.fn_task_guard_pos != 0
+                    && let Some(h) = get_entity_script_handle(base, rvas, bg)
+                {
+                    let guard: extern "system" fn(*const trainer::ScriptHandle, f32, f32, u8) =
+                        unsafe { std::mem::transmute((base + rvas.fn_task_guard_pos) as usize) };
+                    guard(&h, 15.0, 20.0, 1);
+                }
+            }
+            3 => {
+                let _ = issue_task_hands_up(base, rvas, bg, player, 12_000);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn apply_arm_all_bodyguards(base: u64, rvas: &RvaTable, weapon_hash32: u32) {
+    let bgs: Vec<u64> = BODYGUARDS
+        .try_lock()
+        .map(|v| v.clone())
+        .unwrap_or_default();
+    for bg in bgs {
+        if bg > 0x10000 && trainer::safe_read::<u64>(bg as usize).is_some_and(|vt| vt > 0x10000) {
+            let _ = arm_ped_with_weapon(base, rvas, bg, weapon_hash32);
+        }
+    }
+}
+
+fn apply_clear_bodyguards(base: u64, rvas: &RvaTable) {
+    let Ok(mut bgs) = BODYGUARDS.try_lock() else {
+        return;
+    };
+    if rvas.fn_destroy_entity != 0 {
+        let destroy: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+        for bg in bgs.drain(..) {
+            if bg > 0x10000 && trainer::safe_read::<u64>(bg as usize).is_some_and(|vt| vt > 0x10000) {
+                destroy(bg, 0);
+            }
+        }
+    } else {
+        bgs.clear();
+    }
+}
+
+fn apply_clear_attackers(base: u64, rvas: &RvaTable) {
+    let Ok(mut atks) = ATTACKERS.try_lock() else {
+        return;
+    };
+    if rvas.fn_destroy_entity != 0 {
+        let destroy: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+        for atk in atks.drain(..) {
+            if atk > 0x10000 && trainer::safe_read::<u64>(atk as usize).is_some_and(|vt| vt > 0x10000) {
+                destroy(atk, 0);
+            }
+        }
+    } else {
+        atks.clear();
+    }
+}
+
+fn apply_force_player_ragdoll(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    apply_ped_no_ragdoll(base, rvas, false);
+    if let Some((_r, fwd, _u, _pos)) = trainer::read_entity_basis_and_pos(ped, rvas) {
+        let len = fwd[0].hypot(fwd[1]).max(0.001);
+        set_entity_velocity_native(
+            base,
+            rvas,
+            ped,
+            [(fwd[0] / len) * 6.5, (fwd[1] / len) * 6.5, 5.5],
+        );
+    }
+}
+
+fn apply_clear_player_tasks(base: u64, rvas: &RvaTable) {
+    if rvas.fn_clear_ped_tasks == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let clr: extern "system" fn(u64) =
+        unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+    clr(ped);
+}
+
+fn spooner_rotate_3d(
+    base: u64,
+    rvas: &RvaTable,
+    dpitch_deg: f32,
+    droll_deg: f32,
+    dyaw_deg: f32,
+) {
+    let Ok(mut s) = SPOONER_STATE.try_lock() else {
+        return;
+    };
+    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    let Some(&ent) = s.entities.get(s.selected) else {
+        return;
+    };
+    let Some((mut r, mut f, mut u, pos)) = trainer::read_entity_basis_and_pos(ent.ptr, rvas) else {
+        return;
+    };
+    let rot_pair = |a: [f32; 3], b: [f32; 3], deg: f32| -> ([f32; 3], [f32; 3]) {
+        let (sn, cs) = deg.to_radians().sin_cos();
+        (
+            [a[0] * cs + b[0] * sn, a[1] * cs + b[1] * sn, a[2] * cs + b[2] * sn],
+            [b[0] * cs - a[0] * sn, b[1] * cs - a[1] * sn, b[2] * cs - a[2] * sn],
+        )
+    };
+    if dyaw_deg.abs() > 0.01 {
+        let (nr, nf) = rot_pair(r, f, dyaw_deg);
+        r = nr;
+        f = nf;
+    }
+    if dpitch_deg.abs() > 0.01 {
+        let (nf, nu) = rot_pair(f, u, dpitch_deg);
+        f = nf;
+        u = nu;
+    }
+    if droll_deg.abs() > 0.01 {
+        let (nr, nu) = rot_pair(r, u, droll_deg);
+        r = nr;
+        u = nu;
+    }
+    let mat = trainer::Mat34V {
+        right: [r[0], r[1], r[2], 0.0],
+        forward: [f[0], f[1], f[2], 0.0],
+        up: [u[0], u[1], u[2], 0.0],
+        pos_packed: trainer::pack_sector_pos(pos),
+    };
+    if let Some(vtable) = trainer::safe_read::<u64>(ent.ptr as usize)
+        && vtable > 0x10000
+        && let Some(set_mat_addr) = trainer::safe_read::<u64>((vtable + 0x170) as usize)
+        && set_mat_addr > 0x10000
+    {
+        let set_mat: extern "system" fn(u64, *const trainer::Mat34V, u8, u8, u8) =
+            unsafe { std::mem::transmute(set_mat_addr as usize) };
+        set_mat(ent.ptr, &mat, 1, 1, 1);
+    }
+    if rvas.fn_get_phys_sync_comp != 0
+        && rvas.fn_commit_phys_sync != 0
+        && let Some(ent_id) = trainer::safe_read::<u32>((ent.ptr + rvas.ped_entity_id) as usize)
+    {
+        let get_sync: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_phys_sync_comp) as usize) };
+        let sync_comp = get_sync(ent_id);
+        if sync_comp > 0x10000 {
+            let commit: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_commit_phys_sync) as usize) };
+            commit(sync_comp);
+        }
+    }
+    set_entity_velocity_native(base, rvas, ent.ptr, [0.0, 0.0, 0.0]);
+    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+}
+
+fn spooner_clone_selected(base: u64, rvas: &RvaTable) {
+    let info = {
+        let Ok(mut s) = SPOONER_STATE.try_lock() else {
+            return;
+        };
+        sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+        s.entities.get(s.selected).copied()
+    };
+    let Some(ent) = info else {
+        return;
+    };
+    let hash64 = if ent.hash64 != 0 {
+        ent.hash64
+    } else if let Some(mi) = trainer::safe_read::<u64>((ent.ptr + 0x20) as usize)
+        && mi > 0x10000
+    {
+        trainer::safe_read::<u64>((mi + 0x60) as usize).unwrap_or(0)
+    } else {
+        0
+    };
+    if hash64 == 0 {
+        return;
+    }
+    match ent.kind {
+        1 => start_vehicle_spawn(base, rvas, hash64, true, false),
+        2 => start_ped_spawn_ex(
+            base,
+            rvas,
+            hash64,
+            if ent.invincible { 1 } else { 0 },
+            DEFAULT_PED_WEAPON_HASH.load(Ordering::Relaxed),
+            ent.invincible,
+            true,
+            None,
+        ),
+        _ => start_prop_spawn(base, rvas, hash64, !ent.frozen, ent.invincible),
+    }
+}
+
+fn spooner_toggle_attach_player(rvas: &RvaTable) {
+    let Ok(mut s) = SPOONER_STATE.try_lock() else {
+        return;
+    };
+    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    let sel = s.selected;
+    if let Some(ent) = s.entities.get_mut(sel) {
+        ent.attached = !ent.attached;
+        let any_attached = s.entities.iter().any(|e| e.attached);
+        let cur = LOOP_MASK.load(Ordering::Relaxed);
+        let next = if any_attached {
+            cur | LOOP_SPOONER_ATTACH
+        } else {
+            cur & !LOOP_SPOONER_ATTACH
+        };
+        LOOP_MASK.store(next, Ordering::Release);
+    }
+    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+}
+
+fn bone_preset_offset(bone: u8) -> [f32; 3] {
+    match bone {
+        1 => [0.0, 0.0, 0.72],    // Head
+        2 => [0.38, 0.35, 0.10],  // Right Hand
+        3 => [-0.38, 0.35, 0.10], // Left Hand
+        4 => [0.0, -0.32, 0.25],  // Spine / Back
+        5 => [0.0, 0.0, 1.35],    // Vehicle Roof
+        6 => [0.0, 1.85, 0.55],   // Vehicle Hood / Bonnet
+        7 => [0.0, 2.55, -0.05],  // Vehicle Front Bumper / Ramp
+        8 => [0.0, -2.35, 0.35],  // Vehicle Trunk / Boot
+        _ => [0.0, 0.0, 0.0],     // Root / Center
+    }
+}
+
+fn step_spooner_attached(base: u64, rvas: &RvaTable) {
+    let items: Vec<(u64, u32, u8, [f32; 3], [f32; 3], f32, u64)> = SPOONER_STATE
+        .try_lock()
+        .map(|s| {
+            s.entities
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.attached && e.attach_target != 0)
+                .map(|(idx, e)| {
+                    let prev = if idx > 0 {
+                        s.entities.get(idx - 1).map(|p| p.ptr).unwrap_or(0)
+                    } else {
+                        s.entities.iter().find(|p| !p.attached).map(|p| p.ptr).unwrap_or(0)
+                    };
+                    (
+                        e.ptr,
+                        e.attach_target,
+                        e.attach_bone,
+                        e.attach_offset,
+                        e.attach_rot,
+                        e.scale.clamp(0.25, 4.0),
+                        prev,
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if items.is_empty() {
+        return;
+    }
+    let rot_pair = |a: [f32; 3], b: [f32; 3], deg: f32| -> ([f32; 3], [f32; 3]) {
+        let (sn, cs) = deg.to_radians().sin_cos();
+        (
+            [a[0] * cs + b[0] * sn, a[1] * cs + b[1] * sn, a[2] * cs + b[2] * sn],
+            [b[0] * cs - a[0] * sn, b[1] * cs - a[1] * sn, b[2] * cs - a[2] * sn],
+        )
+    };
+    for (ptr, target_mode, bone, off, rot, sc, prev_ent_ptr) in items {
+        if ptr < 0x10000 {
+            continue;
+        }
+        let parent_ent = match target_mode {
+            2 => active_or_last_vehicle(base, rvas).or_else(|| read_local_ped(base, rvas)),
+            3 if prev_ent_ptr > 0x10000 => Some(prev_ent_ptr),
+            _ => read_local_ped(base, rvas),
+        };
+        let Some(parent) = parent_ent else {
+            continue;
+        };
+        if ptr == parent {
+            continue;
+        }
+        let Some((mut right, mut fwd, mut up, pos)) = trainer::read_entity_basis_and_pos(parent, rvas)
+        else {
+            continue;
+        };
+        let b_off = bone_preset_offset(bone);
+        let ax = off[0] + b_off[0];
+        let ay = off[1] + b_off[1];
+        let az = off[2] + b_off[2];
+        let target = [
+            pos[0] + right[0] * ax + fwd[0] * ay + up[0] * az,
+            pos[1] + right[1] * ax + fwd[1] * ay + up[1] * az,
+            pos[2] + right[2] * ax + fwd[2] * ay + up[2] * az,
+        ];
+        if rot[2].abs() > 0.01 {
+            let (nr, nf) = rot_pair(right, fwd, rot[2]);
+            right = nr;
+            fwd = nf;
+        }
+        if rot[0].abs() > 0.01 {
+            let (nf, nu) = rot_pair(fwd, up, rot[0]);
+            fwd = nf;
+            up = nu;
+        }
+        if rot[1].abs() > 0.01 {
+            let (nr, nu) = rot_pair(right, up, rot[1]);
+            right = nr;
+            up = nu;
+        }
+        let mat = trainer::Mat34V {
+            right: [right[0] * sc, right[1] * sc, right[2] * sc, 0.0],
+            forward: [fwd[0] * sc, fwd[1] * sc, fwd[2] * sc, 0.0],
+            up: [up[0] * sc, up[1] * sc, up[2] * sc, 0.0],
+            pos_packed: trainer::pack_sector_pos(target),
+        };
+        if let Some(vtable) = trainer::safe_read::<u64>(ptr as usize)
+            && vtable > 0x10000
+            && let Some(set_mat_addr) = trainer::safe_read::<u64>((vtable + 0x170) as usize)
+            && set_mat_addr > 0x10000
+        {
+            let set_mat: extern "system" fn(u64, *const trainer::Mat34V, u8, u8, u8) =
+                unsafe { std::mem::transmute(set_mat_addr as usize) };
+            set_mat(ptr, &mat, 1, 1, 1);
+        }
+        set_entity_velocity_native(base, rvas, ptr, [0.0, 0.0, 0.0]);
+    }
+}
+
+fn spooner_select_index(rvas: &RvaTable, idx: usize) {
+    if let Ok(mut s) = SPOONER_STATE.try_lock() {
+        sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+        if idx < s.entities.len() {
+            s.selected = idx;
+            sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+        }
+    }
+}
+
+fn spooner_teleport_to_selected(base: u64, rvas: &RvaTable) {
+    let target_ptr = SPOONER_STATE
+        .try_lock()
+        .ok()
+        .and_then(|s| s.entities.get(s.selected).map(|e| e.ptr))
+        .unwrap_or(0);
+    if target_ptr < 0x10000 {
+        return;
+    }
+    if let Some(ped) = read_local_ped(base, rvas)
+        && let Some((_r, fwd, _u, epos)) = trainer::read_entity_basis_and_pos(target_ptr, rvas)
+    {
+        let dest = [epos[0] - fwd[0] * 2.5, epos[1] - fwd[1] * 2.5, epos[2] + 0.5];
+        let _ = teleport_entity_native(base, rvas, ped, dest, None, true);
+    }
+}
+
+fn spooner_bring_selected(base: u64, rvas: &RvaTable) {
+    let target_ptr = SPOONER_STATE
+        .try_lock()
+        .ok()
+        .and_then(|s| s.entities.get(s.selected).map(|e| e.ptr))
+        .unwrap_or(0);
+    if target_ptr < 0x10000 {
+        return;
+    }
+    if let Some(ped) = read_local_ped(base, rvas)
+        && let Some((_r, fwd, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+    {
+        let len = fwd[0].hypot(fwd[1]).max(0.001);
+        let dest = [
+            ppos[0] + (fwd[0] / len) * 3.5,
+            ppos[1] + (fwd[1] / len) * 3.5,
+            ppos[2] + 0.25,
+        ];
+        let _ = teleport_entity_native(base, rvas, target_ptr, dest, None, true);
+    }
+}
+
+fn spooner_task_selected_ped(base: u64, rvas: &RvaTable, role: u8, weapon_hash32: u32) {
+    let info = SPOONER_STATE
+        .try_lock()
+        .ok()
+        .and_then(|s| s.entities.get(s.selected).copied());
+    let Some(ent) = info else {
+        return;
+    };
+    if ent.kind != 2 || ent.ptr < 0x10000 {
+        return;
+    }
+    match role {
+        1 | 2 => configure_ped_role(base, rvas, ent.ptr, role, weapon_hash32, role == 1),
+        3 => {
+            if let Some(player) = read_local_ped(base, rvas) {
+                let _ = issue_task_hands_up(base, rvas, ent.ptr, player, 15_000);
+            }
+        }
+        4 => {
+            if rvas.fn_clear_ped_tasks != 0 {
+                let clr: extern "system" fn(u64) =
+                    unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+                clr(ent.ptr);
+            }
+        }
+        5 => {
+            let _ = issue_task_use_nearest_scenario(base, rvas, ent.ptr, 35.0);
+        }
+        6 => {
+            if let Some(veh) = active_or_last_vehicle(base, rvas) {
+                let _ = warp_any_ped_into_vehicle(base, rvas, ent.ptr, veh, 0);
+                let _ = issue_task_vehicle_drive_wander(base, rvas, ent.ptr, veh, 24.0, 786_603);
+            }
+        }
+        7 => {
+            if let Some(player) = read_local_ped(base, rvas) {
+                if let Some(veh) = active_or_last_vehicle(base, rvas) {
+                    let _ = warp_any_ped_into_vehicle(base, rvas, ent.ptr, veh, 0);
+                }
+                let _ = issue_task_vehicle_chase(base, rvas, ent.ptr, player);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn spooner_adjust_attach_offset(dx: f32, dy: f32, dz: f32) {
+    let x = (f32::from_bits(SPOONER_ATTACH_X_BITS.load(Ordering::Relaxed)) + dx).clamp(-10.0, 10.0);
+    let y = (f32::from_bits(SPOONER_ATTACH_Y_BITS.load(Ordering::Relaxed)) + dy).clamp(-10.0, 15.0);
+    let z = (f32::from_bits(SPOONER_ATTACH_Z_BITS.load(Ordering::Relaxed)) + dz).clamp(-5.0, 10.0);
+    SPOONER_ATTACH_X_BITS.store(x.to_bits(), Ordering::Relaxed);
+    SPOONER_ATTACH_Y_BITS.store(y.to_bits(), Ordering::Relaxed);
+    SPOONER_ATTACH_Z_BITS.store(z.to_bits(), Ordering::Relaxed);
+    if let Ok(mut s) = SPOONER_STATE.try_lock() {
+        let sel = s.selected;
+        if let Some(ent) = s.entities.get_mut(sel) {
+            ent.attach_offset = [x, y, z];
+        }
+    }
+}
+
+fn spooner_track_last_vehicle(base: u64, rvas: &RvaTable) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let hash64 = trainer::safe_read::<u64>((veh + 0x20) as usize)
+        .filter(|&mi| mi > 0x10000)
+        .and_then(|mi| trainer::safe_read::<u64>((mi + 0x60) as usize))
+        .unwrap_or(0);
+    if let Ok(mut s) = SPOONER_STATE.try_lock() {
+        if let Some(pos_idx) = s.entities.iter().position(|e| e.ptr == veh) {
+            s.selected = pos_idx;
+        } else {
+            s.entities.push(SpoonerEntity {
+                kind: 1,
+                ptr: veh,
+                hash64,
+                frozen: false,
+                invincible: false,
+                attached: false,
+                attach_target: 0,
+                attach_bone: 0,
+                attach_offset: [0.0, 2.2, 0.6],
+                attach_rot: [0.0; 3],
+                alpha: 255,
+                scale: 1.0,
+                collision: true,
+            });
+            s.selected = s.entities.len() - 1;
+        }
+        sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    }
+}
+
+/// Opt-in live 3D studio photo-booth staging helper: poses a spawned vehicle (`kind=0`),
+/// ped (`kind=1`), Spooner prop (`kind=2`), or player profile (`kind=3`) cleanly dead-center
+/// in front of the live 3D camera, or cleans up the last spawned vehicle (`kind=4`).
+fn apply_photobooth_stage(
+    base: u64,
+    rvas: &RvaTable,
+    kind: u8,
+    dist: f32,
+    z_off: f32,
+    yaw_deg: f32,
+    freeze: bool,
+) {
+    if kind == 4 {
+        let veh = DIAG_LAST_SPAWNED_VEH.swap(0, Ordering::Relaxed);
+        if veh > 0x10000 && rvas.fn_destroy_entity != 0 {
+            let destroy: extern "system" fn(u64, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+            destroy(veh, 0);
+        }
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_pr, pfwd, _pu, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let (origin, cam_fwd) = if let Some((_cr, cf, _cu, cp)) = trainer::read_camera_mat34(base, rvas)
+    {
+        (cp, cf)
+    } else {
+        (ppos, pfwd)
+    };
+    let flen = cam_fwd[0].hypot(cam_fwd[1]).max(0.001);
+    let nx = cam_fwd[0] / flen;
+    let ny = cam_fwd[1] / flen;
+    let rad = yaw_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let efwd = [nx * c - ny * s, nx * s + ny * c, 0.0];
+    let eright = [efwd[1], -efwd[0], 0.0];
+
+    let target_ent = match kind {
+        0 => DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed),
+        1 => DIAG_LAST_SPAWNED_PED.load(Ordering::Relaxed),
+        2 => SPOONER_STATE
+            .try_lock()
+            .ok()
+            .and_then(|s| s.entities.get(s.selected).map(|e| e.ptr))
+            .unwrap_or(0),
+        3 => ped,
+        _ => 0,
+    };
+    if target_ent < 0x10000 {
+        return;
+    }
+    let target_pos = if kind == 3 {
+        ppos
+    } else {
+        [
+            origin[0] + nx * dist,
+            origin[1] + ny * dist,
+            ppos[2] + z_off,
+        ]
+    };
+    let _ = teleport_entity_native(
+        base,
+        rvas,
+        target_ent,
+        target_pos,
+        Some((eright, efwd)),
+        false,
+    );
+    if freeze {
+        if rvas.fn_phys_freeze != 0 {
+            let f: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+            f(target_ent);
+        }
+    } else {
+        if rvas.fn_phys_unfreeze != 0 {
+            let u: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+            u(target_ent);
+        }
+        if kind == 0 {
+            set_entity_velocity_native(base, rvas, target_ent, [0.0, 0.0, -1.5]);
+        }
+    }
+}
+
+fn spawn_placed_prop(
+    base: u64,
+    rvas: &RvaTable,
+    hash64: u64,
+    spawn_pos: [f32; 3],
+    dynamic: bool,
+    invincible: bool,
+) {
+    if hash64 == 0 || rvas.fn_object_params_init == 0 || rvas.fn_create_object_direct == 0 {
+        return;
+    }
+    let model_id = resolve_model_id_any(base, rvas, hash64);
+    let mut params = trainer::ObjectCreationParams::default();
+    let init_params: extern "system" fn(*mut trainer::ObjectCreationParams, u64, u32) -> *mut u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_object_params_init) as usize) };
+    let _ = init_params(&mut params, hash64, 5);
+    let one_b = 1.0f32.to_le_bytes();
+    params.raw[0x00..0x30].fill(0);
+    params.raw[0x00..0x04].copy_from_slice(&one_b);
+    params.raw[0x14..0x18].copy_from_slice(&one_b);
+    params.raw[0x28..0x2c].copy_from_slice(&one_b);
+    params.raw[0x30..0x34].copy_from_slice(&spawn_pos[0].to_le_bytes());
+    params.raw[0x34..0x38].copy_from_slice(&spawn_pos[1].to_le_bytes());
+    params.raw[0x38..0x3c].copy_from_slice(&spawn_pos[2].to_le_bytes());
+    params.raw[0x40] = 2;
+    if (model_id & 0x3F_FFFF) != 0x3F_FFFF {
+        params.raw[0x4c..0x50].copy_from_slice(&model_id.to_le_bytes());
+    }
+    let tok = PROP_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    params.raw[0x6c..0x70].copy_from_slice(&tok.to_le_bytes());
+    params.raw[0x91] |= 1;
+    let mut b92 = params.raw[0x92] & 0xf6;
+    if dynamic {
+        b92 |= 1;
+    }
+    params.raw[0x92] = b92;
+    let z = [0u64; 4];
+    let create_direct: extern "system" fn(
+        *mut trainer::ObjectCreationParams,
+        *const [u64; 4],
+        *const [u64; 4],
+        *const [u64; 4],
+        *const [u64; 4],
+    ) -> i32 = unsafe { std::mem::transmute((base + rvas.fn_create_object_direct) as usize) };
+    let req_id = create_direct(&mut params, &z, &z, &z, &z);
+    if req_id != -1 {
+        let _ = try_attach_spawned_prop(base, rvas, hash64, spawn_pos, dynamic, invincible);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schema v8.0 GTA Exclusive Systems & Classic Menyoo Live Helpers
+// ---------------------------------------------------------------------------
+
+/// Replenishes player stamina & health silently (uses real `CPedStaminaComp` when mapped).
+fn apply_ped_replenish_stamina_only(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+        && rvas.fn_get_ped_stamina_comp != 0
+        && rvas.fn_ped_replenish_stamina != 0
+    {
+        let get_st: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_stamina_comp) as usize) };
+        let comp = get_st(ent_id);
+        if comp > 0x10000 {
+            DIAG_PED_STAMINA_COMP.store(comp, Ordering::Relaxed);
+            let rep_st: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_stamina) as usize) };
+            rep_st(comp);
+        }
+    }
+    if rvas.fn_ped_replenish_silent != 0 {
+        let f: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_silent) as usize) };
+        f(ped);
+    }
+}
+
+/// Full Survival & Cores Replenish: Health, Armor, Metabolism Exhaustion Reset, Stamina,
+/// Survival/Hunger Cores, Special Cores, and Special Ability Bar!
+fn apply_ped_replenish_all_cores(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    if rvas.fn_ped_replenish_silent != 0 {
+        let f: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_silent) as usize) };
+        f(ped);
+    }
+    if rvas.fn_ped_replenish_armor != 0 {
+        let f: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_armor) as usize) };
+        f(ped);
+    }
+    // 1. Metabolism / fatigue timer reset (verified from engine replenish helper)
+    if rvas.fn_get_ped_metabolism_comp != 0 {
+        let get_m: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_metabolism_comp) as usize) };
+        let comp = get_m(ent_id);
+        if comp > 0x10000 {
+            DIAG_PED_METAB_COMP.store(comp, Ordering::Relaxed);
+            let f1d8 = trainer::safe_read::<u8>((comp + 0x1d8) as usize).unwrap_or(1);
+            let f348 = trainer::safe_read::<u8>((comp + 0x348) as usize).unwrap_or(1);
+            let f290 = trainer::safe_read::<u8>((comp + 0x290) as usize).unwrap_or(1);
+            let f349 = trainer::safe_read::<u8>((comp + 0x349) as usize).unwrap_or(1);
+            if f1d8 == 0 && f348 == 0 {
+                let _ = trainer::safe_write::<u32>((comp + 0x154) as usize, 0);
+            }
+            if f290 == 0 && f349 == 0 {
+                let _ = trainer::safe_write::<u32>((comp + 0x20c) as usize, 0);
+            }
+            if f1d8 == 0 {
+                let _ = trainer::safe_write::<u32>((comp + 0x158) as usize, 0);
+            }
+        }
+    }
+    // 2. Stamina / breath replenishment
+    if rvas.fn_get_ped_stamina_comp != 0 && rvas.fn_ped_replenish_stamina != 0 {
+        let get_st: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_stamina_comp) as usize) };
+        let comp = get_st(ent_id);
+        if comp > 0x10000 {
+            DIAG_PED_STAMINA_COMP.store(comp, Ordering::Relaxed);
+            let rep: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_stamina) as usize) };
+            rep(comp);
+        }
+    }
+    // 3. Survival / hunger core full replenish
+    if rvas.fn_get_ped_cores_comp != 0 && rvas.fn_replenish_core_full != 0 {
+        let get_c: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_cores_comp) as usize) };
+        let comp = get_c(ent_id);
+        if comp > 0x10000 {
+            DIAG_PED_CORES_COMP.store(comp, Ordering::Relaxed);
+            let core_sub = comp + 0x10d30;
+            if trainer::safe_read::<u64>(core_sub as usize).is_some() {
+                let rep_core: extern "system" fn(u64) =
+                    unsafe { std::mem::transmute((base + rvas.fn_replenish_core_full) as usize) };
+                rep_core(core_sub);
+            }
+        }
+    }
+    // 4. Special dual cores replenish
+    if rvas.fn_ped_replenish_special_cores != 0 {
+        let rep_spec: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_special_cores) as usize) };
+        rep_spec(ped);
+    }
+    // 5. Special ability / focus bar refill
+    if rvas.fn_get_ped_special_comp != 0 && rvas.fn_ped_refill_special_bar != 0 {
+        let get_sp: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_special_comp) as usize) };
+        let comp = get_sp(ent_id);
+        if comp > 0x10000 {
+            DIAG_PED_SPECIAL_COMP.store(comp, Ordering::Relaxed);
+            if let Some(slot_idx) = trainer::safe_read::<u8>((comp + 0x10) as usize)
+                && slot_idx < 16
+            {
+                let refill_bar: extern "system" fn(u8) =
+                    unsafe { std::mem::transmute((base + rvas.fn_ped_refill_special_bar) as usize) };
+                refill_bar(slot_idx);
+            }
+        }
+    }
+}
+
+/// Clears blood, dirt, and wound decals from the local player ped via `ped_clean_damage`.
+fn apply_ped_clean_damage(base: u64, rvas: &RvaTable) {
+    if rvas.fn_ped_clean_damage == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let clean: extern "system" fn(u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_ped_clean_damage) as usize) };
+    clean(ent_id);
+}
+
+/// Clears global bounty state, ped `PCF_HasBounty` (`5`), and current wanted level to 0!
+fn apply_clear_bounty_and_heat(base: u64, rvas: &RvaTable) {
+    if rvas.fn_clear_bounty_global != 0 {
+        let clear_b: extern "system" fn() =
+            unsafe { std::mem::transmute((base + rvas.fn_clear_bounty_global) as usize) };
+        clear_b();
+    }
+    if let Some(ped) = read_local_ped(base, rvas) {
+        set_ped_config_flag(base, rvas, ped, 5, false);
+        if rvas.fn_set_wanted_level != 0 {
+            let set_w: extern "system" fn(u64, i32, u8, u8, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_wanted_level) as usize) };
+            set_w(ped, 0, 1, 1, 1);
+        }
+    }
+}
+
+/// Heat Shield: stamps `PCF_CantWitnessCrimes` (`113`) on nearby NPCs +
+/// `PCF_ForceWitnessIntimidationOnNextInteraction` (`380`) on local player!
+fn step_no_witnesses(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    set_ped_config_flag(base, rvas, ped, 380, true);
+    let Some((_r, _f, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let nearby =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, 85.0, &[ped], 24);
+    for (_d, npc) in nearby {
+        set_ped_config_flag(base, rvas, npc, 113, true);
+    }
+}
+
+/// One-Shot Enemies: stamps `PCF_OneShotWillKillPed` (`106`) on nearby non-bodyguard NPCs!
+fn step_one_shot_npcs(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let mut exclude = vec![ped];
+    if let Ok(bgs) = BODYGUARDS.try_lock() {
+        exclude.extend(bgs.iter().copied());
+    }
+    let nearby =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, 95.0, &exclude, 24);
+    for (_d, npc) in nearby {
+        set_ped_config_flag(base, rvas, npc, 106, true);
+    }
+}
+
+/// Refills GTA real-time vehicle fuel tanks to 100% (`CVehicleFuelComp`) and records live diagnostics!
+fn apply_refill_vehicle_fuel(base: u64, rvas: &RvaTable) {
+    if rvas.fn_get_veh_fuel_comp == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let get_fuel: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_fuel_comp) as usize) };
+    let comp = get_fuel(ent_id);
+    if comp < 0x10000 {
+        return;
+    }
+    DIAG_VEH_FUEL_COMP.store(comp, Ordering::Relaxed);
+    let max_fuel = trainer::safe_read::<f32>((comp + 0xa8) as usize).unwrap_or(0.0);
+    if max_fuel.is_finite() && max_fuel > 0.01 {
+        let _ = trainer::safe_write::<f32>((comp + 0xa4) as usize, max_fuel);
+    }
+    if let (Some(tank_cnt), Some(tanks_ptr)) = (
+        trainer::safe_read::<u32>((comp + 0xc4) as usize),
+        trainer::safe_read::<u64>((comp + 0xc8) as usize),
+    ) && tank_cnt > 0
+        && tank_cnt <= 16
+        && tanks_ptr > 0x10000
+    {
+        if rvas.fn_veh_set_all_fuel_tanks != 0 {
+            let set_all: extern "system" fn(u32, u64, f32) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_set_all_fuel_tanks) as usize) };
+            set_all(tank_cnt, tanks_ptr, 1.0);
+        }
+        if rvas.fn_veh_refill_fuel_tank != 0 {
+            let refill_one: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_refill_fuel_tank) as usize) };
+            for i in 0..u64::from(tank_cnt) {
+                refill_one(tanks_ptr + i * 0x14);
+            }
+        }
+    }
+    let mut cur_now = trainer::safe_read::<f32>((comp + 0xa4) as usize).unwrap_or(0.0);
+    let mut max_now = max_fuel;
+    // Some GTA vehicles store fuel strictly inside the `tanks_ptr` array (`+0xc4/+0xc8`) with
+    // scalar `+0xa4/+0xa8` left at 0.0: read back the refilled tank entry so Live Fuel HUD shows 100%!
+    if max_now <= 0.01
+        && let (Some(tank_cnt), Some(tanks_ptr)) = (
+            trainer::safe_read::<u32>((comp + 0xc4) as usize),
+            trainer::safe_read::<u64>((comp + 0xc8) as usize),
+        )
+        && tank_cnt > 0
+        && tank_cnt <= 16
+        && tanks_ptr > 0x10000
+    {
+        let t_cur = trainer::safe_read::<f32>((tanks_ptr + 0x04) as usize).unwrap_or(0.0);
+        let t_max = trainer::safe_read::<f32>((tanks_ptr + 0x08) as usize).unwrap_or(0.0);
+        if t_max.is_finite() && t_max > 0.01 {
+            cur_now = t_cur.clamp(0.0, t_max);
+            max_now = t_max;
+        } else {
+            cur_now = 100.0;
+            max_now = 100.0;
+        }
+    }
+    DIAG_VEH_FUEL_CUR_BITS.store(cur_now.to_bits(), Ordering::Relaxed);
+    DIAG_VEH_FUEL_MAX_BITS.store(max_now.to_bits(), Ordering::Relaxed);
+}
+
+/// 4-Layer Super Wash: wipes dirt, mud, blood, and snow channels on `CVehicleDirtComp`!
+fn apply_super_wash_vehicle(base: u64, rvas: &RvaTable) {
+    if rvas.fn_get_veh_dirt_comp == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let get_comp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_dirt_comp) as usize) };
+    let comp = get_comp(ent_id);
+    if comp < 0x10000 {
+        return;
+    }
+    DIAG_VEH_DIRT_COMP.store(comp, Ordering::Relaxed);
+    if rvas.fn_set_veh_dirt_level != 0 {
+        let set_dirt: extern "system" fn(u64, f32, u32, u32, u8, u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_veh_dirt_level) as usize) };
+        set_dirt(comp, 0.0, 0, 0, 1, 0);
+        set_dirt(comp, 0.0, 2, 0, 1, 0);
+    }
+    let _ = trainer::safe_write::<[u8; 4]>((comp + 0x40) as usize, [0u8; 4]);
+}
+
+/// Toggles Headlights (`byte_idx = 0`) or High Beams (`byte_idx = 1`) via the 36-byte
+/// `CVehicleEngineComp + 0x278` lighting state buffer + `veh_set_neon_flags`.
+fn apply_vehicle_light_channel(base: u64, rvas: &RvaTable, byte_idx: usize, enable: bool) {
+    if byte_idx >= 32 || rvas.fn_get_veh_engine_comp == 0 || rvas.fn_veh_set_neon_flags == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let get_comp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
+    let comp = get_comp(ent_id);
+    if comp < 0x10000 {
+        return;
+    }
+    DIAG_VEH_ENGINE_COMP.store(comp, Ordering::Relaxed);
+    let (Some(head32), Some(tail4)) = (
+        trainer::safe_read::<[u8; 32]>((comp + 0x278) as usize),
+        trainer::safe_read::<[u8; 4]>((comp + 0x298) as usize),
+    ) else {
+        return;
+    };
+    #[repr(C, align(16))]
+    struct LightStateBuf([u8; 48]);
+    let mut buf = LightStateBuf([0u8; 48]);
+    buf.0[0..32].copy_from_slice(&head32);
+    buf.0[32..36].copy_from_slice(&tail4);
+    buf.0[byte_idx] = u8::from(enable);
+    let set_flags: extern "system" fn(u64, *const u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_set_neon_flags) as usize) };
+    set_flags(comp, buf.0.as_ptr());
+}
+
+fn apply_vehicle_aux_lights(base: u64, rvas: &RvaTable, enable: bool) {
+    if rvas.fn_get_veh_engine_comp == 0 || rvas.fn_veh_set_lights_ex == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let get_comp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
+    let comp = get_comp(ent_id);
+    if comp < 0x10000 {
+        return;
+    }
+    DIAG_VEH_ENGINE_COMP.store(comp, Ordering::Relaxed);
+    let f: extern "system" fn(u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_set_lights_ex) as usize) };
+    f(comp, u8::from(enable));
+}
+
+fn apply_vehicle_siren(base: u64, rvas: &RvaTable, enable: bool) {
+    if rvas.fn_get_veh_engine_comp == 0 || rvas.fn_veh_set_siren == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let get_comp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
+    let comp = get_comp(ent_id);
+    if comp < 0x10000 {
+        return;
+    }
+    DIAG_VEH_ENGINE_COMP.store(comp, Ordering::Relaxed);
+    let f: extern "system" fn(u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_set_siren) as usize) };
+    f(comp, u8::from(enable));
+}
+
+fn apply_vehicle_light_mult(base: u64, rvas: &RvaTable, mult: f32) {
+    if rvas.fn_get_veh_engine_comp == 0 || rvas.fn_veh_set_light_mult == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let get_comp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
+    let comp = get_comp(ent_id);
+    if comp < 0x10000 {
+        return;
+    }
+    DIAG_VEH_ENGINE_COMP.store(comp, Ordering::Relaxed);
+    let f: extern "system" fn(u64, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_set_light_mult) as usize) };
+    f(comp, mult.clamp(0.5, 10.0));
+}
+
+fn apply_vehicle_light_mode(base: u64, rvas: &RvaTable, mode: u32) {
+    if rvas.fn_get_veh_engine_comp == 0 || rvas.fn_veh_set_light_mode == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let get_comp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
+    let comp = get_comp(ent_id);
+    if comp < 0x10000 {
+        return;
+    }
+    DIAG_VEH_ENGINE_COMP.store(comp, Ordering::Relaxed);
+    let f: extern "system" fn(u64, u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_set_light_mode) as usize) };
+    f(comp + 0x310, mode.min(4));
+}
+
+/// Toggles hardware `eVehicleModType` bits (`23=Nitrous`, `24=Turbo`, `26=TyreSmoke`,
+/// `27=Hydraulics`, `28=XenonLights`, `29=FireRetardent`) on `CVehicleVariationComp + 0x3030`
+/// and `CVehicleExtraComp + 0x8`, then commits via `veh_apply_variation`!
+fn apply_vehicle_mod_bit(base: u64, rvas: &RvaTable, bit: u32, enable: bool) {
+    if bit >= 64 || rvas.fn_get_veh_variation_comp == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let get_var: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_variation_comp) as usize) };
+    let var_comp = get_var(veh);
+    if var_comp < 0x10000 {
+        return;
+    }
+    DIAG_VEH_VAR_COMP.store(var_comp, Ordering::Relaxed);
+    let word_off = u64::from(bit >> 5) * 4;
+    let mask = 1u32 << (bit & 31);
+    let var_addr = (var_comp + 0x3030 + word_off) as usize;
+    if let Some(cur) = trainer::safe_read::<u32>(var_addr) {
+        let next = if enable { cur | mask } else { cur & !mask };
+        let _ = trainer::safe_write::<u32>(var_addr, next);
+    }
+    if rvas.fn_get_veh_extra_comp != 0
+        && let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
+    {
+        let get_ex: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_veh_extra_comp) as usize) };
+        let extra = get_ex(ent_id);
+        if extra > 0x10000 {
+            DIAG_VEH_EXTRA_COMP.store(extra, Ordering::Relaxed);
+            let ex_addr = (extra + 8 + word_off) as usize;
+            if let Some(cur) = trainer::safe_read::<u32>(ex_addr) {
+                let next = if enable { cur | mask } else { cur & !mask };
+                let _ = trainer::safe_write::<u32>(ex_addr, next);
+            }
+        }
+    }
+    if rvas.fn_veh_apply_variation != 0 {
+        let apply_var: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_apply_variation) as usize) };
+        apply_var(var_comp, 1);
+    }
+}
+
+/// Writes custom Tire Smoke / Accent RGB `[f32; 3]` to `var_comp + 0xcd0`, enables
+/// `var_comp + 0x3078` bit 1 and `eVehicleModType::TyreSmoke` (`26`), and commits!
+fn apply_vehicle_tire_smoke_rgb(base: u64, rvas: &RvaTable, rgb: [f32; 3]) {
+    if rvas.fn_get_veh_variation_comp == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let get_var: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_variation_comp) as usize) };
+    let var_comp = get_var(veh);
+    if var_comp < 0x10000 {
+        return;
+    }
+    DIAG_VEH_VAR_COMP.store(var_comp, Ordering::Relaxed);
+    let _ = trainer::safe_write::<[f32; 3]>((var_comp + 0xcd0) as usize, rgb);
+    if let Some(b) = trainer::safe_read::<u8>((var_comp + 0x3078) as usize) {
+        let _ = trainer::safe_write::<u8>((var_comp + 0x3078) as usize, b | 2);
+    }
+    apply_vehicle_mod_bit(base, rvas, 26, true);
+}
+
+fn apply_vehicle_hop_now(base: u64, rvas: &RvaTable) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if let Some((_r, fwd, _u, _pos)) = trainer::read_entity_basis_and_pos(veh, rvas) {
+        let len = fwd[0].hypot(fwd[1]).max(0.001);
+        set_entity_velocity_native(
+            base,
+            rvas,
+            veh,
+            [(fwd[0] / len) * 6.0, (fwd[1] / len) * 6.0, 10.5],
+        );
+    }
+}
+
+fn apply_vehicle_instant_stop(base: u64, rvas: &RvaTable) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -0.3]);
+}
+
+/// Classic Menyoo Car Jump: press Spacebar / Gamepad RB while driving to bunny-hop!
+fn step_veh_car_jump(base: u64, rvas: &RvaTable) {
+    let pad = BRIDGE.pad_buttons.load(Ordering::Relaxed);
+    let pressed = key_down(0x20) || (pad & 0x0100 != 0); // Space or RB
+    if !pressed {
+        PREV_CAR_JUMP_KEY.store(false, Ordering::Relaxed);
+        return;
+    }
+    if PREV_CAR_JUMP_KEY.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let Some(veh) = read_current_vehicle(base, rvas) else {
+        return;
+    };
+    if let Some((_r, fwd, _u, _pos)) = trainer::read_entity_basis_and_pos(veh, rvas) {
+        let len = fwd[0].hypot(fwd[1]).max(0.001);
+        set_entity_velocity_native(
+            base,
+            rvas,
+            veh,
+            [(fwd[0] / len) * 8.0, (fwd[1] / len) * 8.0, 11.0],
+        );
+    }
+}
+
+/// Classic Menyoo Instant Super Brake: press `X` while driving to freeze momentum instantly!
+fn step_veh_super_brake(base: u64, rvas: &RvaTable) {
+    if !key_down(0x58) {
+        return; // X key
+    }
+    let Some(veh) = read_current_vehicle(base, rvas) else {
+        return;
+    };
+    set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -0.35]);
+}
+
+/// Classic Menyoo Sticky Tires / Downforce Grip: applies gentle downward grip while holding W!
+fn step_veh_sticky_tires(base: u64, rvas: &RvaTable) {
+    if !key_down(0x57) {
+        return;
+    }
+    let Some(veh) = read_current_vehicle(base, rvas) else {
+        return;
+    };
+    let Some((_r, fwd, _u, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return;
+    };
+    let len = fwd[0].hypot(fwd[1]);
+    if len > 0.1 {
+        pos[2] -= 0.015;
+        let _ = trainer::safe_write::<[u32; 4]>(
+            (veh + rvas.ped_pos_packed) as usize,
+            trainer::pack_sector_pos(pos),
+        );
+    }
+}
+
+/// Collects every `CWeaponComponentDegradation` (`wep_degradation_comp_hash`) across all carried `CWeapon*` slots
+/// AND nearby held weapon `CObject*` instances (`get_weapon_obj_comp`) around the local player.
+fn collect_degradation_components(base: u64, rvas: &RvaTable) -> Vec<u64> {
+    let mut out = Vec::with_capacity(4);
+    if rvas.fn_get_weapon_component == 0 || rvas.wep_degradation_comp_hash == 0 {
+        return out;
+    }
+    let get_comp: extern "system" fn(u32, u64, u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_weapon_component) as usize) };
+    let mut inspect_wep_ptr = |wptr: u64| {
+        if wptr < 0x10000 {
+            return;
+        }
+        if let (Some(cnt), Some(arr)) = (
+            trainer::safe_read::<u32>((wptr + 0x754) as usize),
+            trainer::safe_read::<u64>((wptr + 0x758) as usize),
+        ) && cnt > 0
+            && cnt <= 64
+            && arr > 0x10000
+        {
+            let comp = get_comp(cnt, arr, rvas.wep_degradation_comp_hash);
+            if comp > 0x10000 && !out.contains(&comp) {
+                DIAG_WEP_DEG_COMP.store(comp, Ordering::Relaxed);
+                out.push(comp);
+            }
+        }
+    };
+    for cur in collect_all_carried_weapons(base, rvas) {
+        inspect_wep_ptr(cur);
+    }
+    if rvas.fn_get_weapon_obj_comp != 0
+        && let Some(ped) = read_local_ped(base, rvas)
+        && let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+    {
+        let get_wobj: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_weapon_obj_comp) as usize) };
+        let nearby_objs =
+            trainer::find_nearby_entities_in_pool(base, rvas, rvas.object_pool, ppos, 3.0, &[], 16);
+        for (_, obj) in nearby_objs {
+            if let Some(eid) = trainer::safe_read::<u32>((obj + rvas.ped_entity_id) as usize)
+                && eid != 0
+            {
+                let wobj = get_wobj(eid);
+                inspect_wep_ptr(wobj);
+            }
+        }
+    }
+    out
+}
+
+/// Cleans GTA weapon degradation, rust, mud, and soot via BOTH native setters and direct component RAM!
+fn apply_clean_active_weapon(base: u64, rvas: &RvaTable) {
+    if let Some(ped) = read_local_ped(base, rvas)
+        && let Some(ph) = get_entity_script_handle(base, rvas, ped)
+    {
+        for fn_rva in [rvas.fn_wep_set_soot, rvas.fn_wep_set_dirt, rvas.fn_wep_set_rust] {
+            if fn_rva != 0 {
+                let f: extern "system" fn(*const trainer::ScriptHandle, f32) =
+                    unsafe { std::mem::transmute((base + fn_rva) as usize) };
+                f(&ph, 0.0);
+            }
+        }
+    }
+    for comp in collect_degradation_components(base, rvas) {
+        let _ = trainer::safe_write::<f32>((comp + 0x94) as usize, 0.0);
+        let _ = trainer::safe_write::<f32>((comp + 0x98) as usize, 0.0);
+        let _ = trainer::safe_write::<f32>((comp + 0x9c) as usize, 0.0);
+        if let Some(f28) = trainer::safe_read::<u16>((comp + 0x28) as usize) {
+            let _ = trainer::safe_write::<u16>((comp + 0x28) as usize, f28 & !0x001c);
+        }
+        if let Some(f2c) = trainer::safe_read::<u32>((comp + 0x2c) as usize) {
+            let _ = trainer::safe_write::<u32>((comp + 0x2c) as usize, f2c & !0x003f);
+        }
+    }
+}
+
+/// Cycles active weapon ammo variant (Standard -> Express -> Hollow Point -> AP):
+/// inspects `CWeaponInfo + 0x110` (`CAmmoInfo*` array), auto-grants alternate ammo into player
+/// inventory via `inv_add_item_direct_slot` so it is owned, calls `set_weapon_ammo_type_idx`,
+/// and reads back the true active index by matching `[CWeapon + 0x18]` (`CAmmoInfo*`)!
+fn apply_cycle_weapon_ammo_type(base: u64, rvas: &RvaTable) {
+    if rvas.fn_set_weapon_ammo_type_idx == 0 {
+        return;
+    }
+    let weps = collect_all_carried_weapons(base, rvas);
+    let mut best_cur = 0u64;
+    let mut best_types = 0u32;
+    let mut best_wep_info = 0u64;
+    for w in weps {
+        if let Some(item_info) = trainer::safe_read::<u64>((w + 0x28) as usize)
+            && item_info > 0x10000
+            && let Some(wep_info) = trainer::safe_read::<u64>((item_info + 0x28) as usize)
+            && wep_info > 0x10000
+        {
+            let nt = u32::from(trainer::safe_read::<u16>((wep_info + 0x118) as usize).unwrap_or(0));
+            if nt > best_types {
+                best_types = nt;
+                best_cur = w;
+                best_wep_info = wep_info;
+                if nt >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    if best_cur < 0x10000 || best_wep_info < 0x10000 {
+        return;
+    }
+    let cur = best_cur;
+    let wep_info = best_wep_info;
+    let num_types = best_types;
+    DIAG_WEP_AMMO_TYPE_CNT.store(num_types, Ordering::Relaxed);
+    let ammo_arr = trainer::safe_read::<u64>((wep_info + 0x110) as usize).unwrap_or(0);
+    let active_ammo_ptr = trainer::safe_read::<u64>((cur + 0x18) as usize).unwrap_or(0);
+    let mut cur_idx = 0u32;
+    if ammo_arr > 0x10000 && active_ammo_ptr > 0x10000 {
+        for i in 0..num_types.min(16) {
+            if trainer::safe_read::<u64>((ammo_arr + u64::from(i) * 8) as usize) == Some(active_ammo_ptr) {
+                cur_idx = i;
+                break;
+            }
+        }
+    }
+    if num_types <= 1 {
+        DIAG_WEP_AMMO_TYPE_IDX.store(cur_idx, Ordering::Relaxed);
+        return;
+    }
+    let next_idx = (cur_idx.wrapping_add(1)) % num_types;
+    // Auto-grant alternate ammo into player inventory before switching so `HasAmmoForAmmoInfo` succeeds!
+    if ammo_arr > 0x10000
+        && let Some(target_ammo_info) =
+            trainer::safe_read::<u64>((ammo_arr + u64::from(next_idx) * 8) as usize)
+        && target_ammo_info > 0x10000
+    {
+        let mut ammo_hashes = [0u32; 2];
+        if let Some(sub_item) = trainer::safe_read::<u64>((target_ammo_info + 0x10) as usize)
+            && sub_item > 0x10000
+        {
+            ammo_hashes[0] = trainer::safe_read::<u32>((sub_item + 0x08) as usize).unwrap_or(0);
+        }
+        ammo_hashes[1] = trainer::safe_read::<u32>((target_ammo_info + 0x20) as usize).unwrap_or(0);
+        if rvas.fn_inv_add_item_direct_slot != 0
+            && let Some(inv) = read_local_ped_inventory_primary(base, rvas)
+        {
+            let add_direct: extern "system" fn(u64, *mut u32, u32, i64, u32, *const u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_inv_add_item_direct_slot) as usize) };
+            let reason = if rvas.give_loadout_reason != 0 {
+                rvas.give_loadout_reason
+            } else {
+                rvas.add_item_reason
+            };
+            let zero_flags = [0u8; 16];
+            for h in ammo_hashes {
+                if h != 0 && reason != 0 {
+                    let mut tx = 0u32;
+                    add_direct(inv, &mut tx, h, 240, reason, zero_flags.as_ptr());
+                    if tx != 0 {
+                        DIAG_LAST_AMMO_ADD_TX.store(tx, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+    let set_type: extern "system" fn(u64, u32, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_weapon_ammo_type_idx) as usize) };
+    set_type(cur, next_idx, 1);
+    let mut updated = cur_idx;
+    if ammo_arr > 0x10000
+        && let Some(after_ptr) = trainer::safe_read::<u64>((cur + 0x18) as usize)
+        && after_ptr > 0x10000
+    {
+        for i in 0..num_types.min(16) {
+            if trainer::safe_read::<u64>((ammo_arr + u64::from(i) * 8) as usize) == Some(after_ptr) {
+                updated = i;
+                break;
+            }
+        }
+    }
+    DIAG_WEP_AMMO_TYPE_IDX.store(updated, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// Schema v9.0 Classic Menyoo Vehicle Extras & World Chaos Helpers
+// ---------------------------------------------------------------------------
+
+fn apply_vehicle_invisible(base: u64, rvas: &RvaTable, invisible: bool) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if invisible {
+        if rvas.fn_set_entity_alpha != 0 {
+            let f: extern "system" fn(u64, u32, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
+            f(veh, 0, 0);
+        }
+    } else if rvas.fn_reset_entity_alpha != 0 {
+        let f: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
+        f(veh);
+    }
+}
+
+fn apply_vehicle_frozen(base: u64, rvas: &RvaTable, freeze: bool) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let fn_rva = if freeze {
+        rvas.fn_phys_freeze
+    } else {
+        rvas.fn_phys_unfreeze
+    };
+    if fn_rva != 0 {
+        let f: extern "system" fn(u64) = unsafe { std::mem::transmute((base + fn_rva) as usize) };
+        f(veh);
+    }
+}
+
+fn record_veh_wheel_comp(base: u64, rvas: &RvaTable, veh: u64) -> u64 {
+    if rvas.fn_get_veh_wheel_comp == 0 {
+        return 0;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return 0;
+    };
+    let get_wc: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_wheel_comp) as usize) };
+    let wc = get_wc(ent_id);
+    if wc > 0x10000 {
+        DIAG_VEH_WHEEL_COMP.store(wc, Ordering::Relaxed);
+    }
+    wc
+}
+
+/// Toggles Bulletproof Tires via native `SET_VEHICLE_TYRES_CAN_BURST(&veh_h, !bulletproof)`.
+fn apply_vehicle_bulletproof_tires(base: u64, rvas: &RvaTable, bulletproof: bool) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let _ = record_veh_wheel_comp(base, rvas, veh);
+    if rvas.fn_veh_set_tyres_can_burst != 0
+        && let Some(vh) = get_entity_script_handle(base, rvas, veh)
+    {
+        let set_burst: extern "system" fn(*const trainer::ScriptHandle, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_tyres_can_burst) as usize) };
+        set_burst(&vh, u8::from(!bulletproof));
+    }
+}
+
+/// Helper: writes `[base_grip * mult; 4]` onto every axle block (`+0x60..+0x70`) in `CVehicleWheelComp`.
+fn write_vehicle_axle_grip(wc: u64, mult: f32) {
+    if wc > 0x10000
+        && let (Some(axle_cnt), Some(axle_arr)) = (
+            trainer::safe_read::<i32>((wc + 0x64) as usize),
+            trainer::safe_read::<u64>((wc + 0x68) as usize),
+        )
+        && axle_cnt > 0
+        && axle_cnt <= 16
+        && axle_arr > 0x10000
+    {
+        for i in 0..(axle_cnt as u64) {
+            if let Some(axle) = trainer::safe_read::<u64>((axle_arr + i * 8) as usize)
+                && axle > 0x10000
+                && let Some(base_grip) = trainer::safe_read::<f32>((axle + 0x3c) as usize)
+                && base_grip.is_finite()
+                && base_grip > 0.001
+            {
+                let v = base_grip * mult;
+                let _ = trainer::safe_write::<[f32; 4]>((axle + 0x60) as usize, [v; 4]);
+            }
+        }
+    }
+}
+
+/// Toggles Low-Grip / Drift Tires via native `SET_VEHICLE_REDUCE_GRIP(&veh_h, drift_on)`.
+fn apply_vehicle_drift_mode(base: u64, rvas: &RvaTable, drift_on: bool) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if drift_on {
+        VEH_GRIP_MULT_OVERRIDE_BITS.store(0, Ordering::Relaxed);
+    }
+    let wc = record_veh_wheel_comp(base, rvas, veh);
+    if rvas.fn_veh_set_reduce_grip != 0
+        && let Some(vh) = get_entity_script_handle(base, rvas, veh)
+    {
+        let set_drift: extern "system" fn(*const trainer::ScriptHandle, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_reduce_grip) as usize) };
+        set_drift(&vh, u8::from(drift_on));
+    }
+    if !drift_on {
+        write_vehicle_axle_grip(wc, 1.0);
+    }
+}
+
+/// Sets custom tire grip multiplier (`0.25x` super drift .. `2.50x` super grip) on every axle block
+/// of `CVehicleWheelComp` (`+0x64/+0x68` -> `[axle+0x60..+0x70] = [base_grip * mult; 4]`) + native
+/// `[veh_engine_comp + 0x444]` hook, persisted per-tick while `mult != 1.0` so physics recovery never overwrites it!
+fn apply_vehicle_grip_mult(base: u64, rvas: &RvaTable, mult: f32) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let clamped = mult.clamp(0.1, 3.0);
+    let is_default = (clamped - 1.0).abs() < 0.01;
+    VEH_GRIP_MULT_OVERRIDE_BITS.store(
+        if is_default { 0 } else { clamped.to_bits() },
+        Ordering::Relaxed,
+    );
+    let wc = record_veh_wheel_comp(base, rvas, veh);
+    if let Some(vh) = get_entity_script_handle(base, rvas, veh) {
+        if rvas.fn_veh_set_reduce_grip != 0 {
+            let set_drift: extern "system" fn(*const trainer::ScriptHandle, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_set_reduce_grip) as usize) };
+            set_drift(&vh, 0);
+        }
+        if rvas.fn_veh_set_grip_mult != 0 {
+            let set_grip: extern "system" fn(*const trainer::ScriptHandle, f32) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_set_grip_mult) as usize) };
+            set_grip(&vh, clamped);
+        }
+    }
+    write_vehicle_axle_grip(wc, clamped);
+}
+
+fn apply_vehicle_stunt(base: u64, rvas: &RvaTable, kind: u8) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some((right, fwd, _up, _pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return;
+    };
+    let len = fwd[0].hypot(fwd[1]).max(0.001);
+    let fx = fwd[0] / len;
+    let fy = fwd[1] / len;
+    let vel = match kind {
+        0 => [fx * 36.0, fy * 36.0, 1.5], // Forward Nitro Blast
+        1 => [-fx * 26.0, -fy * 26.0, 1.0], // Reverse Slam
+        2 => [fx * 10.0, fy * 10.0, 22.0], // Sky Launch
+        _ => [right[0] * 18.0 + fx * 10.0, right[1] * 18.0 + fy * 10.0, 12.0], // Side/Barrel Kick
+    };
+    set_entity_velocity_native(base, rvas, veh, vel);
+}
+
+fn step_veh_auto_flip(base: u64, rvas: &RvaTable) {
+    let Some(veh) = read_current_vehicle(base, rvas) else {
+        return;
+    };
+    if let Some((_r, _f, up, _pos)) = trainer::read_entity_basis_and_pos(veh, rvas)
+        && up[2] < 0.35
+    {
+        apply_flip_vehicle_upright(base, rvas);
+    }
+}
+
+/// Classic Menyoo Force Push Shockwave: blasts all nearby vehicles & NPCs radially outward + skyward!
+fn apply_force_push_shockwave(base: u64, rvas: &RvaTable, radius: f32, strength: f32) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let mut exclude = vec![ped];
+    if let Some(cur_v) = read_current_vehicle(base, rvas) {
+        exclude.push(cur_v);
+    }
+    if let Ok(bgs) = BODYGUARDS.try_lock() {
+        exclude.extend(bgs.iter().copied());
+    }
+    let s = strength.clamp(8.0, 60.0);
+    for pool_rva in [rvas.vehicle_pool, rvas.ped_pool] {
+        let ents =
+            trainer::find_nearby_entities_in_pool(base, rvas, pool_rva, ppos, radius, &exclude, 16);
+        for (_d, ent) in ents {
+            if let Some((_er, _ef, _eu, epos)) = trainer::read_entity_basis_and_pos(ent, rvas) {
+                let dx = epos[0] - ppos[0];
+                let dy = epos[1] - ppos[1];
+                let d = dx.hypot(dy).max(0.5);
+                set_entity_velocity_native(base, rvas, ent, [(dx / d) * s, (dy / d) * s, s * 0.45]);
+            }
+        }
+    }
+}
+
+/// Classic Menyoo Black Hole Vortex: pulls nearby vehicles & NPCs smoothly into a swirling vortex 18m ahead!
+fn step_black_hole_vortex(base: u64, rvas: &RvaTable, tick: u64) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, fwd, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let len = fwd[0].hypot(fwd[1]).max(0.001);
+    let center = [
+        ppos[0] + (fwd[0] / len) * 18.0,
+        ppos[1] + (fwd[1] / len) * 18.0,
+        ppos[2] + 5.0,
+    ];
+    let mut exclude = vec![ped];
+    if let Some(cur_v) = read_current_vehicle(base, rvas) {
+        exclude.push(cur_v);
+    }
+    if let Ok(bgs) = BODYGUARDS.try_lock() {
+        exclude.extend(bgs.iter().copied());
+    }
+    let spin = ((tick as f32) * 0.15).sin();
+    for pool_rva in [rvas.vehicle_pool, rvas.ped_pool] {
+        let ents =
+            trainer::find_nearby_entities_in_pool(base, rvas, pool_rva, center, 55.0, &exclude, 10);
+        for (_d, ent) in ents {
+            if let Some((_er, _ef, _eu, epos)) = trainer::read_entity_basis_and_pos(ent, rvas) {
+                let dx = center[0] - epos[0];
+                let dy = center[1] - epos[1];
+                let dz = center[2] - epos[2];
+                let d = (dx * dx + dy * dy + dz * dz).sqrt().max(0.8);
+                // Pull inward + tangential swirl!
+                let vx = (dx / d) * 18.0 - (dy / d) * (6.0 + spin * 2.0);
+                let vy = (dy / d) * 18.0 + (dx / d) * (6.0 + spin * 2.0);
+                let vz = (dz / d) * 14.0;
+                set_entity_velocity_native(base, rvas, ent, [vx, vy, vz]);
+            }
+        }
+    }
+}
+
+fn apply_freeze_nearby_vehicles(base: u64, rvas: &RvaTable, radius: f32, freeze: bool) {
+    let fn_rva = if freeze {
+        rvas.fn_phys_freeze
+    } else {
+        rvas.fn_phys_unfreeze
+    };
+    if fn_rva == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let mut exclude = Vec::new();
+    if let Some(cur_v) = read_current_vehicle(base, rvas) {
+        exclude.push(cur_v);
+    }
+    let f: extern "system" fn(u64) = unsafe { std::mem::transmute((base + fn_rva) as usize) };
+    let vehs =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, ppos, radius, &exclude, 24);
+    for (_d, v) in vehs {
+        f(v);
+    }
+}
+
+fn apply_freeze_nearby_peds(base: u64, rvas: &RvaTable, radius: f32, freeze: bool) {
+    let fn_rva = if freeze {
+        rvas.fn_phys_freeze
+    } else {
+        rvas.fn_phys_unfreeze
+    };
+    if fn_rva == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let mut exclude = vec![ped];
+    if let Ok(bgs) = BODYGUARDS.try_lock() {
+        exclude.extend(bgs.iter().copied());
+    }
+    let f: extern "system" fn(u64) = unsafe { std::mem::transmute((base + fn_rva) as usize) };
+    let peds =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, radius, &exclude, 24);
+    for (_d, p) in peds {
+        f(p);
+    }
+}
+
+fn apply_launch_nearby_vehicles(base: u64, rvas: &RvaTable, radius: f32, upward: f32) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let mut exclude = Vec::new();
+    if let Some(cur_v) = read_current_vehicle(base, rvas) {
+        exclude.push(cur_v);
+    }
+    let vehs =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, ppos, radius, &exclude, 16);
+    for (_d, v) in vehs {
+        set_entity_velocity_native(base, rvas, v, [0.0, 0.0, upward.clamp(5.0, 45.0)]);
+    }
+}
+
+fn apply_make_nearby_peds_surrender(base: u64, rvas: &RvaTable, radius: f32) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let mut exclude = vec![ped];
+    if let Ok(bgs) = BODYGUARDS.try_lock() {
+        exclude.extend(bgs.iter().copied());
+    }
+    let peds =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, radius, &exclude, 16);
+    for (_d, npc) in peds {
+        let _ = issue_task_hands_up(base, rvas, npc, ped, 15_000);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schema v10.0 Complete MenyooSP + GTA Feature Parity Helpers
+// ---------------------------------------------------------------------------
+
+fn autopilot_driving_flags() -> i32 {
+    match AUTOPILOT_STYLE.load(Ordering::Relaxed) {
+        1 => 447,           // Careful / Obey Traffic
+        2 => 1_074_528_293, // Rush / Aggressive Avoid
+        3 => 524_863,       // Ignore Red Lights / Fast
+        _ => 786_603,       // Normal GTA Cruise
+    }
+}
+
+/// Issues native `SCRIPT_TASK_VEHICLE_CHASE` (`&ped_h, &target_h, flags=0`).
+fn issue_task_vehicle_chase(base: u64, rvas: &RvaTable, ped: u64, target: u64) -> bool {
+    if rvas.fn_task_vehicle_chase == 0 || ped < 0x10000 || target < 0x10000 || ped == target {
+        return false;
+    }
+    let (Some(ped_h), Some(tgt_h)) = (
+        get_entity_script_handle(base, rvas, ped),
+        get_entity_script_handle(base, rvas, target),
+    ) else {
+        return false;
+    };
+    let chase: extern "system" fn(*const trainer::ScriptHandle, *const trainer::ScriptHandle, i32) =
+        unsafe { std::mem::transmute((base + rvas.fn_task_vehicle_chase) as usize) };
+    chase(&ped_h, &tgt_h, 0);
+    DIAG_AUTOPILOT_TASKS.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Issues native `SCRIPT_TASK_VEHICLE_MISSION` Wander (`&ped_h, &veh_h, speed, 0.0, driving_style`).
+fn issue_task_vehicle_drive_wander(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    veh: u64,
+    speed: f32,
+    driving_style: i32,
+) -> bool {
+    if rvas.fn_task_vehicle_drive_wander == 0 || ped < 0x10000 || veh < 0x10000 {
+        return false;
+    }
+    let (Some(ped_h), Some(veh_h)) = (
+        get_entity_script_handle(base, rvas, ped),
+        get_entity_script_handle(base, rvas, veh),
+    ) else {
+        return false;
+    };
+    let wander: extern "system" fn(
+        *const trainer::ScriptHandle,
+        *const trainer::ScriptHandle,
+        f32,
+        f32,
+        i32,
+    ) = unsafe { std::mem::transmute((base + rvas.fn_task_vehicle_drive_wander) as usize) };
+    wander(&ped_h, &veh_h, speed.clamp(8.0, 85.0), 0.0, driving_style);
+    DIAG_AUTOPILOT_TASKS.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Issues native `TASK_VEHICLE_DRIVE_TO_COORD` (`&ped_h, &veh_h, &pos, mode=1, speed, style, stop=6.0, straight=12.0, 0`).
+fn issue_task_vehicle_drive_to_coord(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    veh: u64,
+    dest: [f32; 3],
+    speed: f32,
+    driving_style: i32,
+) -> bool {
+    if rvas.fn_task_vehicle_drive_to_coord == 0 || ped < 0x10000 || veh < 0x10000 {
+        return false;
+    }
+    let (Some(ped_h), Some(veh_h)) = (
+        get_entity_script_handle(base, rvas, ped),
+        get_entity_script_handle(base, rvas, veh),
+    ) else {
+        return false;
+    };
+    let pos_v = trainer::Vec4A([dest[0], dest[1], dest[2], 0.0]);
+    let drive_to: extern "system" fn(
+        *const trainer::ScriptHandle,
+        *const trainer::ScriptHandle,
+        *const trainer::Vec4A,
+        i32,
+        f32,
+        i32,
+        f32,
+        f32,
+        u8,
+    ) = unsafe { std::mem::transmute((base + rvas.fn_task_vehicle_drive_to_coord) as usize) };
+    drive_to(
+        &ped_h,
+        &veh_h,
+        &pos_v,
+        1,
+        speed.clamp(8.0, 85.0),
+        driving_style,
+        6.0,
+        12.0,
+        0,
+    );
+    DIAG_AUTOPILOT_TASKS.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Issues native `SCRIPT_TASK_USE_NEAREST_SCENARIO_TO_POS` on any ped (benches, railings, ATMs, props).
+fn issue_task_use_nearest_scenario(base: u64, rvas: &RvaTable, ped: u64, radius: f32) -> bool {
+    if rvas.fn_task_use_nearest_scenario_to_pos == 0 || ped < 0x10000 {
+        return false;
+    }
+    let Some(ped_h) = get_entity_script_handle(base, rvas, ped) else {
+        return false;
+    };
+    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return false;
+    };
+    let pos_v = trainer::Vec4A([ppos[0], ppos[1], ppos[2], 0.0]);
+    let use_scen: extern "system" fn(
+        *const trainer::ScriptHandle,
+        *const trainer::Vec4A,
+        f32,
+        i32,
+        u8,
+        u8,
+        u8,
+        u8,
+    ) = unsafe { std::mem::transmute((base + rvas.fn_task_use_nearest_scenario_to_pos) as usize) };
+    use_scen(&ped_h, &pos_v, radius.clamp(5.0, 80.0), -1, 0, 0, 0, 0);
+    DIAG_SCENARIO_TASKS.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+fn apply_autopilot_drive_to_waypoint(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if read_current_vehicle(base, rvas) != Some(veh) {
+        let _ = warp_local_ped_into_vehicle(base, rvas, veh, 0);
+    }
+    let speed = f32::from_bits(AUTOPILOT_SPEED_BITS.load(Ordering::Relaxed));
+    let style = autopilot_driving_flags();
+    let dest = trainer::read_active_waypoint(base, rvas).map(|([x, y, _], _)| {
+        let z = trainer::probe_ground_z_near_xy(base, rvas, x, y, 20.0);
+        [x, y, z]
+    });
+    if let Some(d) = dest {
+        let _ = issue_task_vehicle_drive_to_coord(base, rvas, ped, veh, d, speed, style);
+    } else if let Some((_r, fwd, _u, pos)) = trainer::read_entity_basis_and_pos(veh, rvas) {
+        // No map waypoint set -> drive 250m ahead along current heading!
+        let len = fwd[0].hypot(fwd[1]).max(0.001);
+        let d = [pos[0] + (fwd[0] / len) * 250.0, pos[1] + (fwd[1] / len) * 250.0, pos[2]];
+        let _ = issue_task_vehicle_drive_to_coord(base, rvas, ped, veh, d, speed, style);
+    }
+}
+
+fn apply_autopilot_drive_wander(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if read_current_vehicle(base, rvas) != Some(veh) {
+        let _ = warp_local_ped_into_vehicle(base, rvas, veh, 0);
+    }
+    let speed = f32::from_bits(AUTOPILOT_SPEED_BITS.load(Ordering::Relaxed));
+    let style = autopilot_driving_flags();
+    let _ = issue_task_vehicle_drive_wander(base, rvas, ped, veh, speed, style);
+}
+
+fn apply_use_nearest_scenario(base: u64, rvas: &RvaTable) {
+    if let Some(ped) = read_local_ped(base, rvas) {
+        let _ = issue_task_use_nearest_scenario(base, rvas, ped, 35.0);
+    }
+}
+
+/// Spawns a full Bodyguard Escort Convoy: spawns an escort vehicle (or reuses target vehicle),
+/// then spawns 2 armed invincible defending bodyguards, warps them directly into Driver (`seat 0`)
+/// and Front Passenger (`seat 1`), and tasks the driver with native `TASK_VEHICLE_CHASE` to escort you!
+fn apply_spawn_escort_convoy(
+    base: u64,
+    rvas: &RvaTable,
+    veh_hash64: u64,
+    ped_hash64: u64,
+    weapon_hash32: u32,
+) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let use_ped_hash = if ped_hash64 != 0 {
+        ped_hash64
+    } else {
+        let def_h = DEFAULT_PED_MODEL_HASH.load(Ordering::Relaxed);
+        if def_h != 0 {
+            def_h
+        } else {
+            trainer::safe_read::<u64>((ped + 0x20) as usize)
+                .filter(|&mi| mi > 0x10000)
+                .and_then(|mi| trainer::safe_read::<u64>((mi + 0x60) as usize))
+                .unwrap_or(0)
+        }
+    };
+    if use_ped_hash == 0 {
+        return;
+    }
+    let use_wep = if weapon_hash32 != 0 {
+        weapon_hash32
+    } else {
+        DEFAULT_PED_WEAPON_HASH.load(Ordering::Relaxed)
+    };
+    let use_veh_hash = if veh_hash64 != 0 {
+        veh_hash64
+    } else {
+        rvas.builtin_vehicles.first().map(|v| v.hash64).unwrap_or(0)
+    };
+    let prev_veh = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
+    if use_veh_hash != 0 {
+        start_vehicle_spawn(base, rvas, use_veh_hash, true, false);
+        let immediate = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
+        if immediate > 0x10000 && immediate != prev_veh {
+            call_damage_proof(base, rvas, immediate, true);
+            queue_escort_crew_for_vehicle(immediate, use_ped_hash, use_wep);
+        } else if let Ok(mut slot) = PENDING_ESCORT.try_lock() {
+            *slot = Some(PendingEscortConvoy {
+                prev_veh_ptr: prev_veh,
+                ped_hash64: use_ped_hash,
+                weapon_hash32: use_wep,
+                ticks_left: 120,
+            });
+            HAS_PENDING_ESCORT.store(true, Ordering::Release);
+        }
+    } else if let Some(v) = active_or_last_vehicle(base, rvas) {
+        queue_escort_crew_for_vehicle(v, use_ped_hash, use_wep);
+    }
+}
+
+fn queue_escort_crew_for_vehicle(veh_ptr: u64, ped_hash64: u64, weapon_hash32: u32) {
+    if veh_ptr < 0x10000 || ped_hash64 == 0 {
+        return;
+    }
+    if let Ok(mut q) = PED_SPAWN_QUEUE.try_lock() {
+        for seat in [0i32, 1i32] {
+            q.push_back(QueuedPedSpawn {
+                hash64: ped_hash64,
+                role: 1,
+                weapon_hash32,
+                invincible: true,
+                add_to_spooner: false,
+                offset_override: Some([2.5 + (seat as f32) * 1.5, 4.0, 0.2]),
+                escort_seat: Some((veh_ptr, seat)),
+            });
+        }
+        HAS_PED_SPAWN_QUEUE.store(true, Ordering::Release);
+    }
+}
+
+fn step_pending_escort_convoy(base: u64, rvas: &RvaTable) {
+    let mut job = match PENDING_ESCORT.try_lock() {
+        Ok(mut g) => match g.take() {
+            Some(j) => j,
+            None => {
+                HAS_PENDING_ESCORT.store(false, Ordering::Relaxed);
+                return;
+            }
+        },
+        Err(_) => return,
+    };
+    let cur_spawned = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
+    if cur_spawned > 0x10000 && cur_spawned != job.prev_veh_ptr {
+        HAS_PENDING_ESCORT.store(false, Ordering::Relaxed);
+        call_damage_proof(base, rvas, cur_spawned, true);
+        queue_escort_crew_for_vehicle(cur_spawned, job.ped_hash64, job.weapon_hash32);
+        return;
+    }
+    if job.ticks_left > 1 {
+        job.ticks_left -= 1;
+        if let Ok(mut g) = PENDING_ESCORT.try_lock() {
+            *g = Some(job);
+        } else {
+            HAS_PENDING_ESCORT.store(false, Ordering::Relaxed);
+        }
+    } else {
+        HAS_PENDING_ESCORT.store(false, Ordering::Relaxed);
+        if let Some(fallback_v) = active_or_last_vehicle(base, rvas) {
+            queue_escort_crew_for_vehicle(fallback_v, job.ped_hash64, job.weapon_hash32);
+        }
+    }
+}
+
+/// Applies Showroom Gloss / Wet Sheen (`0.0` dry .. `1.0` mirror gloss) via `veh_set_shader_wetness`.
+fn apply_vehicle_gloss(base: u64, rvas: &RvaTable, level: f32) {
+    if rvas.fn_veh_set_shader_wetness == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if let Some(vh) = get_entity_script_handle(base, rvas, veh) {
+        let f: extern "system" fn(*const trainer::ScriptHandle, f32) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_shader_wetness) as usize) };
+        f(&vh, level.clamp(0.0, 1.0));
+        DIAG_VEH_GLOSS_APPLIED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Sets vehicle variation livery / trim byte (`0..31`) via `veh_set_livery_byte` and reads back via `veh_get_livery_byte`.
+fn apply_vehicle_livery(base: u64, rvas: &RvaTable, idx: u8) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some(vh) = get_entity_script_handle(base, rvas, veh) else {
+        return;
+    };
+    if rvas.fn_veh_set_livery_byte != 0 {
+        let set_liv: extern "system" fn(*const trainer::ScriptHandle, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_livery_byte) as usize) };
+        set_liv(&vh, u32::from(idx));
+    }
+    let cur = if rvas.fn_veh_get_livery_byte != 0 {
+        let get_liv: extern "system" fn(*const trainer::ScriptHandle) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_get_livery_byte) as usize) };
+        u32::from(get_liv(&vh))
+    } else {
+        u32::from(idx)
+    };
+    DIAG_VEH_LIVERY_BYTE.store(cur, Ordering::Relaxed);
+}
+
+/// Calls native `veh_set_toggle_mod_bit(&vh, bit)` (`eVehicleModType` toggle slot) + commits variation!
+fn apply_vehicle_toggle_mod_native(base: u64, rvas: &RvaTable, bit: u32) {
+    if bit >= 64 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if rvas.fn_veh_set_toggle_mod_bit != 0
+        && let Some(vh) = get_entity_script_handle(base, rvas, veh)
+    {
+        let f: extern "system" fn(*const trainer::ScriptHandle, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_toggle_mod_bit) as usize) };
+        f(&vh, bit);
+    }
+    apply_vehicle_mod_bit(base, rvas, bit, true);
+}
+
+/// Sets hardware Fuel Consumption Rate Multiplier (`0.0x` zero-burn .. `5.0x`) on `CVehicleFuelComp + 0xa8`.
+fn apply_vehicle_fuel_rate(base: u64, rvas: &RvaTable, rate: f32) {
+    let clamped = rate.clamp(0.0, 5.0);
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if rvas.fn_veh_set_fuel_rate != 0
+        && let Some(vh) = get_entity_script_handle(base, rvas, veh)
+    {
+        let f: extern "system" fn(*const trainer::ScriptHandle, f32) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_fuel_rate) as usize) };
+        f(&vh, clamped);
+    }
+    if rvas.fn_get_veh_fuel_comp != 0
+        && let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
+    {
+        let get_fc: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_veh_fuel_comp) as usize) };
+        let fc = get_fc(ent_id);
+        if fc > 0x10000 {
+            DIAG_VEH_FUEL_COMP.store(fc, Ordering::Relaxed);
+            if let Some(readback) = trainer::safe_read::<f32>((fc + 0xa8) as usize) {
+                DIAG_VEH_FUEL_RATE_BITS.store(readback.to_bits(), Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+    DIAG_VEH_FUEL_RATE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Classic Menyoo One-Click Max Upgrade: repair + super-wash + full fuel + 0x fuel burn +
+/// Mod Kit 0 + Nitrous/Turbo/TyreSmoke/Hydraulics/Xenon/FireRetardent + Bulletproof Tires +
+/// 1.35x Race Grip + Showroom Gloss + Underglow Neon!
+fn apply_max_upgrade_vehicle(base: u64, rvas: &RvaTable) {
+    if let Some(veh) = active_or_last_vehicle(base, rvas)
+        && rvas.fn_vehicle_repair_silent != 0
+    {
+        let f: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_vehicle_repair_silent) as usize) };
+        f(veh);
+    }
+    apply_super_wash_vehicle(base, rvas);
+    apply_refill_vehicle_fuel(base, rvas);
+    apply_vehicle_fuel_rate(base, rvas, 0.0);
+    apply_vehicle_mod_kit(base, rvas, 0);
+    for bit in [23u32, 24, 25, 26, 27, 28, 29] {
+        apply_vehicle_mod_bit(base, rvas, bit, true);
+    }
+    apply_vehicle_bulletproof_tires(base, rvas, true);
+    apply_vehicle_grip_mult(base, rvas, 1.35);
+    apply_vehicle_gloss(base, rvas, 1.0);
+    apply_vehicle_neon_channels(base, rvas, [true, true, true, true]);
+    apply_vehicle_neon_rgb(base, rvas, [0.0, 0.92, 1.0]);
+}
+
+/// Toggles active weapon Flashlight / Tactical Laser component (`wep_flashlight_comp_hash`).
+fn apply_weapon_flashlight(base: u64, rvas: &RvaTable, enable: bool) {
+    if rvas.fn_get_weapon_component == 0 || rvas.wep_flashlight_comp_hash == 0 {
+        return;
+    }
+    let weps = collect_all_carried_weapons(base, rvas);
+    let get_comp: extern "system" fn(u32, u64, u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_weapon_component) as usize) };
+    for cur in weps {
+        let (Some(cnt), Some(arr)) = (
+            trainer::safe_read::<u32>((cur + 0x754) as usize),
+            trainer::safe_read::<u64>((cur + 0x758) as usize),
+        ) else {
+            continue;
+        };
+        if cnt == 0 || cnt > 64 || arr < 0x10000 {
+            continue;
+        }
+        let comp = get_comp(cnt, arr, rvas.wep_flashlight_comp_hash);
+        if comp < 0x10000 {
+            continue;
+        }
+        DIAG_WEP_FLASHLIGHT_COMP.store(comp, Ordering::Relaxed);
+        if rvas.fn_set_weapon_comp_flag != 0 {
+            let set_flag: extern "system" fn(u64, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_weapon_comp_flag) as usize) };
+            set_flag(comp, u32::from(enable));
+        }
+    }
+}
+
+/// Locks weapon degradation OFF via native `wep_set_never_degrade_native` + `PCF 294` + direct component bit 13!
+fn apply_weapon_never_degrade(base: u64, rvas: &RvaTable, never_degrade: bool) {
+    if let Some(ped) = read_local_ped(base, rvas) {
+        set_ped_config_flag(base, rvas, ped, 294, never_degrade);
+        if rvas.fn_wep_set_never_degrade_native != 0
+            && let Some(ph) = get_entity_script_handle(base, rvas, ped)
+        {
+            let f: extern "system" fn(*const trainer::ScriptHandle, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_wep_set_never_degrade_native) as usize) };
+            f(&ph, u8::from(never_degrade));
+        }
+    }
+    for comp in collect_degradation_components(base, rvas) {
+        if never_degrade {
+            let _ = trainer::safe_write::<f32>((comp + 0x94) as usize, 0.0);
+            let _ = trainer::safe_write::<f32>((comp + 0x98) as usize, 0.0);
+            let _ = trainer::safe_write::<f32>((comp + 0x9c) as usize, 0.0);
+        }
+        if let Some(w28) = trainer::safe_read::<u16>((comp + 0x28) as usize) {
+            let next = if never_degrade {
+                w28 & !0x2000
+            } else {
+                w28 | 0x2000
+            };
+            let _ = trainer::safe_write::<u16>((comp + 0x28) as usize, next);
+        }
+    }
+}
+
+/// Classic Menyoo Drive On Water / Invisible Sky Highway: clamps vehicle Z >= `WATER_PLANE_Z`
+/// so you glide smoothly over ocean, rivers, and canals without sinking!
+fn step_veh_drive_on_water(base: u64, rvas: &RvaTable) {
+    let Some(veh) = read_current_vehicle(base, rvas) else {
+        return;
+    };
+    let Some((_r, fwd, _u, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return;
+    };
+    let plane_z = f32::from_bits(WATER_PLANE_Z_BITS.load(Ordering::Relaxed));
+    if pos[2] < plane_z {
+        pos[2] = plane_z;
+        let _ = trainer::safe_write::<[u32; 4]>(
+            (veh + rvas.ped_pos_packed) as usize,
+            trainer::pack_sector_pos(pos),
+        );
+        if key_down(0x57) {
+            let len = fwd[0].hypot(fwd[1]).max(0.001);
+            set_entity_velocity_native(
+                base,
+                rvas,
+                veh,
+                [(fwd[0] / len) * 20.0, (fwd[1] / len) * 20.0, 0.35],
+            );
+        } else {
+            set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, 0.15]);
+        }
+    }
+}
+
+/// Classic Menyoo Drive On Walls / Super Downforce: pushes vehicle gently along `-up` vector while accelerating!
+fn step_veh_super_downforce(base: u64, rvas: &RvaTable) {
+    if !key_down(0x57) {
+        return;
+    }
+    let Some(veh) = read_current_vehicle(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, up, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return;
+    };
+    pos[0] -= up[0] * 0.045;
+    pos[1] -= up[1] * 0.045;
+    pos[2] -= up[2] * 0.045;
+    let _ = trainer::safe_write::<[u32; 4]>(
+        (veh + rvas.ped_pos_packed) as usize,
+        trainer::pack_sector_pos(pos),
+    );
+}
+
+/// Classic Menyoo Phantom Wedge / Ramp Plow: blasts oncoming vehicles in a 10m forward cone skyward & out of your lane!
+fn step_veh_ramp_plow(base: u64, rvas: &RvaTable) {
+    let Some(veh) = read_current_vehicle(base, rvas) else {
+        return;
+    };
+    let Some((right, fwd, _u, vpos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return;
+    };
+    let flen = fwd[0].hypot(fwd[1]).max(0.001);
+    let fx = fwd[0] / flen;
+    let fy = fwd[1] / flen;
+    let probe_pt = [vpos[0] + fx * 5.2, vpos[1] + fy * 5.2, vpos[2]];
+    let hits = trainer::find_nearby_entities_in_pool(
+        base,
+        rvas,
+        rvas.vehicle_pool,
+        probe_pt,
+        6.5,
+        &[veh],
+        6,
+    );
+    for (_d, other) in hits {
+        if let Some((_or, _of, _ou, opos)) = trainer::read_entity_basis_and_pos(other, rvas) {
+            let side = (opos[0] - vpos[0]) * right[0] + (opos[1] - vpos[1]) * right[1];
+            let sgn = if side >= 0.0 { 1.0 } else { -1.0 };
+            set_entity_velocity_native(
+                base,
+                rvas,
+                other,
+                [
+                    fx * 16.0 + right[0] * sgn * 14.0,
+                    fy * 16.0 + right[1] * sgn * 14.0,
+                    16.5,
+                ],
+            );
+        }
+    }
+}
+
+/// Classic Menyoo Soft-Lock Aimbot / Lethal Crosshair Assist: while aiming (RMB) + firing (LMB),
+/// automatically locks a lethal pinpoint strike onto the closest ped within 9° of your camera crosshair!
+fn step_soft_aimbot(base: u64, rvas: &RvaTable) {
+    if !key_down(0x01) || !key_down(0x02) || read_current_vehicle(base, rvas).is_some() {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_cr, ray_dir, _cu, ray_origin)) = trainer::read_camera_mat34(base, rvas) else {
+        return;
+    };
+    let mut exclude = vec![ped];
+    if let Ok(bgs) = BODYGUARDS.try_lock() {
+        exclude.extend(bgs.iter().copied());
+    }
+    if let Some((_, target_ped)) = trainer::find_entity_along_ray(
+        base,
+        rvas,
+        rvas.ped_pool,
+        ray_origin,
+        ray_dir,
+        95.0,
+        2.5,
+        &exclude,
+    ) {
+        // Apply immediate stagger/knockdown impulse + low health on locked target!
+        set_entity_velocity_native(
+            base,
+            rvas,
+            target_ped,
+            [ray_dir[0] * 14.0, ray_dir[1] * 14.0, 4.5],
+        );
+        if let Some((_tr, _tf, _tu, tpos)) = trainer::read_entity_basis_and_pos(target_ped, rvas) {
+            spawn_explosion_at(base, rvas, 2, [tpos[0], tpos[1], tpos[2] + 0.5]);
+        }
+    }
+}
+
+/// Classic Menyoo Drunk Mode: gentle staggered lateral sway while walking on foot!
+fn step_drunk_mode(base: u64, rvas: &RvaTable, tick: u64) {
+    if read_current_vehicle(base, rvas).is_some() {
+        return;
+    }
+    if !(key_down(0x57) || key_down(0x53) || key_down(0x41) || key_down(0x44)) {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if let Some((right, fwd, _u, _pos)) = trainer::read_entity_basis_and_pos(ped, rvas) {
+        let sway = ((tick as f32) * 0.14).sin() * 2.2;
+        set_entity_velocity_native(
+            base,
+            rvas,
+            ped,
+            [
+                fwd[0] * 1.8 + right[0] * sway,
+                fwd[1] * 1.8 + right[1] * sway,
+                -0.1,
+            ],
+        );
+    }
+}
+
+/// Classic Menyoo Super Swim: turbo forward velocity when holding Shift + W near/below water level!
+fn step_super_swim(base: u64, rvas: &RvaTable) {
+    if !key_down(0x57) || !key_down(0x10) || read_current_vehicle(base, rvas).is_some() {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if let Some((_r, fwd, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+        && pos[2] <= 1.2
+    {
+        let dir = trainer::read_camera_mat34(base, rvas)
+            .map(|(_, cf, _, _)| cf)
+            .unwrap_or(fwd);
+        set_entity_velocity_native(base, rvas, ped, [dir[0] * 13.5, dir[1] * 13.5, dir[2] * 7.0]);
+    }
+}
+
+/// Chaos Mode: Anti-Gravity Traffic floats nearby NPC vehicles gently skyward!
+fn step_anti_grav_traffic(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let mut exclude = Vec::new();
+    if let Some(cur_v) = read_current_vehicle(base, rvas) {
+        exclude.push(cur_v);
+    }
+    let vehs =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, ppos, 75.0, &exclude, 12);
+    for (_d, v) in vehs {
+        set_entity_velocity_native(base, rvas, v, [0.0, 0.0, 3.8]);
+    }
+}
+
+/// Chaos Mode: Rainbow Traffic cycles neon RGB paint across nearby NPC vehicles!
+fn step_rainbow_traffic(base: u64, rvas: &RvaTable) {
+    if rvas.fn_get_veh_shader_effect == 0 || rvas.fn_commit_veh_color == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let mut hue = f32::from_bits(RAINBOW_TRAFFIC_HUE_BITS.load(Ordering::Relaxed));
+    hue = (hue + 9.0) % 360.0;
+    RAINBOW_TRAFFIC_HUE_BITS.store(hue.to_bits(), Ordering::Relaxed);
+    let mut exclude = Vec::new();
+    if let Some(cur_v) = read_current_vehicle(base, rvas) {
+        exclude.push(cur_v);
+    }
+    let get_fx: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_shader_effect) as usize) };
+    let commit: extern "system" fn(u64) =
+        unsafe { std::mem::transmute((base + rvas.fn_commit_veh_color) as usize) };
+    let vehs =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, ppos, 85.0, &exclude, 10);
+    for (idx, (_d, v)) in vehs.into_iter().enumerate() {
+        let rgb = trainer::hsv_to_rgb_f32((hue + (idx as f32) * 32.0) % 360.0, 1.0, 1.0);
+        if let Some(dh) = trainer::safe_read::<u64>((v + rvas.entity_draw_handler) as usize)
+            && dh > 0x10000
+        {
+            let fx = get_fx(dh);
+            if fx > 0x10000 && trainer::safe_write::<[f32; 3]>((fx + rvas.veh_shader_rgb) as usize, rgb) {
+                commit(fx);
+            }
+        }
+    }
+}
+
+fn spooner_set_attach_target(rvas: &RvaTable, target: u32) {
+    let mode = target.min(3);
+    SPOONER_ATTACH_TARGET.store(mode, Ordering::Relaxed);
+    DIAG_SPOONER_ATTACH_MODE.store(mode, Ordering::Relaxed);
+    let Ok(mut s) = SPOONER_STATE.try_lock() else {
+        return;
+    };
+    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    let sel = s.selected;
+    if let Some(ent) = s.entities.get_mut(sel) {
+        ent.attached = mode != 0;
+        ent.attach_target = mode;
+        ent.attach_bone = SPOONER_ATTACH_BONE.load(Ordering::Relaxed) as u8;
+        ent.attach_offset = spooner_attach_offset();
+        ent.attach_rot = spooner_attach_rot();
+        let any_attached = s.entities.iter().any(|e| e.attached);
+        let cur = LOOP_MASK.load(Ordering::Relaxed);
+        let next = if any_attached {
+            cur | LOOP_SPOONER_ATTACH
+        } else {
+            cur & !LOOP_SPOONER_ATTACH
+        };
+        LOOP_MASK.store(next, Ordering::Release);
+    }
+    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+}
+
+fn spooner_adjust_attach_rot(dpitch_deg: f32, droll_deg: f32, dyaw_deg: f32) {
+    let wrap = |a: f32| -> f32 { ((a + 180.0).rem_euclid(360.0)) - 180.0 };
+    let p = wrap(f32::from_bits(SPOONER_ATTACH_PITCH_BITS.load(Ordering::Relaxed)) + dpitch_deg);
+    let r = wrap(f32::from_bits(SPOONER_ATTACH_ROLL_BITS.load(Ordering::Relaxed)) + droll_deg);
+    let y = wrap(f32::from_bits(SPOONER_ATTACH_YAW_BITS.load(Ordering::Relaxed)) + dyaw_deg);
+    SPOONER_ATTACH_PITCH_BITS.store(p.to_bits(), Ordering::Relaxed);
+    SPOONER_ATTACH_ROLL_BITS.store(r.to_bits(), Ordering::Relaxed);
+    SPOONER_ATTACH_YAW_BITS.store(y.to_bits(), Ordering::Relaxed);
+    if let Ok(mut s) = SPOONER_STATE.try_lock() {
+        let sel = s.selected;
+        if let Some(ent) = s.entities.get_mut(sel) {
+            ent.attach_rot = [p, r, y];
+        }
+    }
+}
+
+fn spooner_reset_attach_transform() {
+    SPOONER_ATTACH_X_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SPOONER_ATTACH_Y_BITS.store(2.2f32.to_bits(), Ordering::Relaxed);
+    SPOONER_ATTACH_Z_BITS.store(0.6f32.to_bits(), Ordering::Relaxed);
+    SPOONER_ATTACH_PITCH_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SPOONER_ATTACH_ROLL_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SPOONER_ATTACH_YAW_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SPOONER_ATTACH_BONE.store(0, Ordering::Relaxed);
+    if let Ok(mut s) = SPOONER_STATE.try_lock() {
+        let sel = s.selected;
+        if let Some(ent) = s.entities.get_mut(sel) {
+            ent.attach_bone = 0;
+            ent.attach_offset = [0.0, 2.2, 0.6];
+            ent.attach_rot = [0.0; 3];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schema v11.0 Complete Master Edition Helpers & Extended Loops
+// ---------------------------------------------------------------------------
+
+/// True 6-Star Wanted Setter: raises `g_max_wanted_level` to 6 when `stars == 6` (native engine supports 6!),
+/// locks 6-star cleanly via `LOOP_EX_SIX_STAR_LOCK`, and cleanly clears both `[net_player + 0xb224]` wanted floor
+/// and `CWanted` via native `set_wanted_level(ped, 0, 1, 1, 1)` when clearing to 0!
+fn apply_set_wanted_level_6star(base: u64, rvas: &RvaTable, stars: i32) {
+    let clamped = stars.clamp(0, 6);
+    let cap = if clamped >= 6 { 6u32 } else { 5u32 };
+    if clamped >= 6 && rvas.max_wanted_level != 0 {
+        let _ = trainer::safe_write::<u32>((base + rvas.max_wanted_level) as usize, 6);
+        let rb = trainer::safe_read::<u32>((base + rvas.max_wanted_level) as usize).unwrap_or(5);
+        DIAG_MAX_WANTED_CAP.store(rb, Ordering::Relaxed);
+    } else if rvas.max_wanted_level != 0 {
+        if clamped == 0 {
+            let _ = trainer::safe_write::<u32>((base + rvas.max_wanted_level) as usize, 5);
+        }
+        let rb = trainer::safe_read::<u32>((base + rvas.max_wanted_level) as usize).unwrap_or(cap);
+        DIAG_MAX_WANTED_CAP.store(rb, Ordering::Relaxed);
+    }
+    if let Some(ped) = read_local_ped(base, rvas) {
+        let cur_ex = LOOP_MASK_EX.load(Ordering::Relaxed);
+        if clamped < 6 {
+            LOOP_MASK_EX.store(cur_ex & !LOOP_EX_SIX_STAR_LOCK, Ordering::Release);
+            // Capstone-verified: `[net_player + 0xb224]` is the min-wanted floor — zero it on clear!
+            if clamped == 0
+                && rvas.fn_get_ped_net_player != 0
+                && let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+            {
+                let get_np: extern "system" fn(u32, u8, u8) -> u64 =
+                    unsafe { std::mem::transmute((base + rvas.fn_get_ped_net_player) as usize) };
+                let np = get_np(ent_id, 0, 0);
+                if np > 0x10000 {
+                    let _ = trainer::safe_write::<u32>((np + 0xb224) as usize, 0);
+                }
+            }
+        }
+        if rvas.fn_set_wanted_level != 0 {
+            let f: extern "system" fn(u64, i32, u8, u8, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_wanted_level) as usize) };
+            f(ped, clamped, 1, 1, 1);
+        }
+        // Native `CWanted::Update` uses a 0..5 score table: lock 6-star when requested, and force-zero on 0!
+        if clamped >= 6 {
+            LOOP_MASK_EX.store(cur_ex | LOOP_EX_SIX_STAR_LOCK, Ordering::Release);
+            if rvas.fn_get_wanted_comp_ex != 0
+                && rvas.wanted_level_off != 0
+                && let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+            {
+                let get_wc: extern "system" fn(u32) -> u64 =
+                    unsafe { std::mem::transmute((base + rvas.fn_get_wanted_comp_ex) as usize) };
+                let wc = get_wc(ent_id);
+                if wc > 0x10000 {
+                    DIAG_WANTED_COMP.store(wc, Ordering::Relaxed);
+                    let _ = trainer::safe_write::<i32>((wc + rvas.wanted_level_off) as usize, 6);
+                }
+            }
+        } else if clamped == 0 {
+            if rvas.fn_get_wanted_comp_ex != 0
+                && rvas.wanted_level_off != 0
+                && let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+            {
+                let get_wc: extern "system" fn(u32) -> u64 =
+                    unsafe { std::mem::transmute((base + rvas.fn_get_wanted_comp_ex) as usize) };
+                let wc = get_wc(ent_id);
+                if wc > 0x10000 {
+                    DIAG_WANTED_COMP.store(wc, Ordering::Relaxed);
+                    let _ = trainer::safe_write::<i32>((wc + rvas.wanted_level_off) as usize, 0);
+                    if rvas.wanted_level_off >= 4 {
+                        let _ = trainer::safe_write::<i32>((wc + rvas.wanted_level_off - 4) as usize, 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Full GTA Crime-ID, Vehicle Heat, Witness, Outfit-Match & Hot Area Wiper!
+fn apply_wipe_all_crime_heat(base: u64, rvas: &RvaTable) {
+    apply_set_wanted_level_6star(base, rvas, 0);
+    apply_clear_bounty_and_heat(base, rvas);
+    apply_ped_clean_damage(base, rvas);
+    if let Some(ped) = read_local_ped(base, rvas) {
+        // Clear witness / brandished / bounty flags cleanly
+        set_ped_config_flag(base, rvas, ped, 29, false); // HasBrandishedWeapon
+        set_ped_config_flag(base, rvas, ped, 83, true); // HasFinishedCrimeSceneCleanUp
+    }
+    // Also super-wash & unlock/de-heat current vehicle!
+    apply_super_wash_vehicle(base, rvas);
+    apply_vehicle_lock_state(base, rvas, false);
+    DIAG_CRIME_HEAT_WIPED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// CCTV, Surveillance & Open-Carry Stealth Shield (blocks AI lock-on, witness triggers, and weapon panic!).
+fn apply_cctv_stealth_shield(base: u64, rvas: &RvaTable, enable: bool) {
+    if let Some(ped) = read_local_ped(base, rvas) {
+        set_ped_config_flag(base, rvas, ped, 33, enable); // CannotBeTargetedByAi
+        set_ped_config_flag(base, rvas, ped, 10, enable); // DisablePlayerLockon
+        set_ped_config_flag(base, rvas, ped, 111, !enable); // TargettableWithNoLos
+        set_ped_config_flag(base, rvas, ped, 94, enable); // PreventThreatResponseReactingAggressively
+    }
+}
+
+fn apply_entity_alpha_value(base: u64, rvas: &RvaTable, ent: u64, alpha: u8) {
+    if ent < 0x10000 {
+        return;
+    }
+    if alpha >= 250 {
+        if rvas.fn_reset_entity_alpha != 0 {
+            let f: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
+            f(ent);
+        }
+    } else if rvas.fn_set_entity_alpha != 0 {
+        let f: extern "system" fn(u64, u32, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
+        f(ent, u32::from(alpha), 0);
+    }
+}
+
+fn apply_player_alpha(base: u64, rvas: &RvaTable, alpha: u8) {
+    if let Some(ped) = read_local_ped(base, rvas) {
+        apply_entity_alpha_value(base, rvas, ped, alpha);
+    }
+}
+
+fn apply_entity_basis_scale(ent: u64, rvas: &RvaTable, scale: f32) {
+    if ent < 0x10000 {
+        return;
+    }
+    let sc = scale.clamp(0.35, 3.0);
+    let Some((r, f, u, pos)) = trainer::read_entity_basis_and_pos(ent, rvas) else {
+        return;
+    };
+    let norm = |v: [f32; 3]| -> [f32; 3] {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(0.001);
+        [v[0] / l * sc, v[1] / l * sc, v[2] / l * sc]
+    };
+    let nr = norm(r);
+    let nf = norm(f);
+    let nu = norm(u);
+    let mat = trainer::Mat34V {
+        right: [nr[0], nr[1], nr[2], 0.0],
+        forward: [nf[0], nf[1], nf[2], 0.0],
+        up: [nu[0], nu[1], nu[2], 0.0],
+        pos_packed: trainer::pack_sector_pos(pos),
+    };
+    if let Some(vtable) = trainer::safe_read::<u64>(ent as usize)
+        && vtable > 0x10000
+        && let Some(set_mat_addr) = trainer::safe_read::<u64>((vtable + 0x170) as usize)
+        && set_mat_addr > 0x10000
+    {
+        let set_mat: extern "system" fn(u64, *const trainer::Mat34V, u8, u8, u8) =
+            unsafe { std::mem::transmute(set_mat_addr as usize) };
+        set_mat(ent, &mat, 1, 1, 1);
+    }
+}
+
+fn apply_player_scale(base: u64, rvas: &RvaTable, scale: f32) {
+    if let Some(ped) = read_local_ped(base, rvas) {
+        apply_entity_basis_scale(ped, rvas, scale);
+    }
+}
+
+fn apply_ignite_self_or_nearby(base: u64, rvas: &RvaTable, nearby: bool) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    if !nearby {
+        spawn_explosion_at(base, rvas, 9, [ppos[0], ppos[1], ppos[2] + 0.25]);
+    } else {
+        let peds =
+            trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 32.0, &[ped], 8);
+        for (_d, target) in peds {
+            if let Some((_, _, _, tpos)) = trainer::read_entity_basis_and_pos(target, rvas) {
+                spawn_explosion_at(base, rvas, 9, [tpos[0], tpos[1], tpos[2] + 0.3]);
+            }
+        }
+    }
+}
+
+fn apply_sky_launch_parachute(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, fwd, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let dest = [ppos[0], ppos[1], ppos[2] + 180.0];
+    let _ = teleport_entity_native(base, rvas, ped, dest, None, true);
+    let len = fwd[0].hypot(fwd[1]).max(0.001);
+    set_entity_velocity_native(
+        base,
+        rvas,
+        ped,
+        [(fwd[0] / len) * 14.0, (fwd[1] / len) * 14.0, -3.5],
+    );
+}
+
+fn apply_max_all_player_stats(base: u64, rvas: &RvaTable) {
+    apply_ped_replenish_all_cores(base, rvas);
+    apply_ped_clean_damage(base, rvas);
+    if let Some(ped) = read_local_ped(base, rvas) {
+        if rvas.fn_ped_replenish_silent != 0 {
+            let f: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_silent) as usize) };
+            f(ped);
+        }
+        if rvas.fn_ped_replenish_armor != 0 {
+            let f: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_armor) as usize) };
+            f(ped);
+        }
+        // Clear stamina/weight/melee/reload penalties cleanly
+        set_ped_config_flag(base, rvas, ped, 424, true); // DisableReloadMultiplier
+        set_ped_config_flag(base, rvas, ped, 80, true); // DisableWeaponBlocking
+        set_ped_config_flag(base, rvas, ped, 294, true); // IgnoreWeaponDegradation
+    }
+}
+
+fn apply_ped_wardrobe_slot(base: u64, rvas: &RvaTable, slot: u8, delta: i32) {
+    let idx = usize::from(slot).min(5);
+    let seed = if let Ok(mut slots) = WARDROBE_SLOTS.try_lock() {
+        slots[idx] = ((slots[idx] as i32 + delta).rem_euclid(64)) as u32;
+        // Combine all 6 clothing/grooming slot dials cleanly into a deterministic variation seed!
+        let mut acc = 0u32;
+        for (i, &v) in slots.iter().enumerate() {
+            acc = acc.wrapping_add(v.wrapping_mul((i as u32 + 1) * 37));
+        }
+        acc & 0xFF
+    } else {
+        0
+    };
+    apply_ped_wardrobe_seed(base, rvas, seed);
+}
+
+fn apply_player_emote_action(base: u64, rvas: &RvaTable, kind: u8) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    match kind {
+        0 => apply_use_nearest_scenario(base, rvas),
+        1 => {
+            let _ = issue_task_hands_up(base, rvas, ped, ped, 10_000);
+        }
+        2 => {
+            if rvas.fn_task_guard_pos != 0
+                && let Some(h) = get_entity_script_handle(base, rvas, ped)
+            {
+                let guard: extern "system" fn(*const trainer::ScriptHandle, f32, f32, u8) =
+                    unsafe { std::mem::transmute((base + rvas.fn_task_guard_pos) as usize) };
+                guard(&h, 15.0, 20.0, 1);
+            }
+        }
+        3 => {
+            // Stealth / Crouch stance toggle
+            set_ped_config_flag(base, rvas, ped, 223, true);
+        }
+        4 => {
+            // Prone / Low Crawl: forward low velocity impulse + crouch flag
+            set_ped_config_flag(base, rvas, ped, 223, true);
+            if let Some((_, fwd, _, _)) = trainer::read_entity_basis_and_pos(ped, rvas) {
+                let len = fwd[0].hypot(fwd[1]).max(0.001);
+                set_entity_velocity_native(base, rvas, ped, [(fwd[0] / len) * 2.5, (fwd[1] / len) * 2.5, -1.5]);
+            }
+        }
+        5 => {
+            // Play Dead / Ragdoll drop
+            apply_force_player_ragdoll(base, rvas);
+        }
+        _ => {
+            set_ped_config_flag(base, rvas, ped, 223, false);
+            apply_clear_player_tasks(base, rvas);
+        }
+    }
+}
+
+fn apply_restrain_nearest_ped(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let nearby =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 14.0, &[ped], 1);
+    if let Some(&(_, target)) = nearby.first() {
+        let _ = issue_task_hands_up(base, rvas, target, ped, 60_000);
+        if rvas.fn_phys_freeze != 0 {
+            let f: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+            f(target);
+        }
+    }
+}
+
+fn apply_toggle_carry_nearest_ped(base: u64, rvas: &RvaTable) {
+    let cur = CARRIED_PED_PTR.load(Ordering::Relaxed);
+    if cur > 0x10000 {
+        CARRIED_PED_PTR.store(0, Ordering::Relaxed);
+        let mask = LOOP_MASK_EX.load(Ordering::Relaxed) & !LOOP_EX_CARRY_PED;
+        LOOP_MASK_EX.store(mask, Ordering::Release);
+        if rvas.fn_phys_unfreeze != 0 {
+            let u: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+            u(cur);
+        }
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let nearby =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 10.0, &[ped], 1);
+    if let Some(&(_, target)) = nearby.first() {
+        CARRIED_PED_PTR.store(target, Ordering::Relaxed);
+        let mask = LOOP_MASK_EX.load(Ordering::Relaxed) | LOOP_EX_CARRY_PED;
+        LOOP_MASK_EX.store(mask, Ordering::Release);
+    }
+}
+
+fn apply_summon_pet_companion(base: u64, rvas: &RvaTable, ped_hash64: u64) {
+    let mut h = ped_hash64;
+    if h == 0 {
+        h = DEFAULT_PED_MODEL_HASH.load(Ordering::Relaxed);
+    }
+    if h == 0
+        && let Some(ped) = read_local_ped(base, rvas)
+        && let Some(mi) = trainer::safe_read::<u64>((ped + 0x20) as usize)
+        && mi > 0x10000
+    {
+        h = trainer::safe_read::<u64>((mi + 0x60) as usize).unwrap_or(0);
+    }
+    if h != 0 {
+        start_ped_spawn_ex(base, rvas, h, 1, 0, true, false, Some([1.8, 2.2, 0.25]));
+        DIAG_PET_SPAWNED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn apply_toggle_ride_nearest_ped(base: u64, rvas: &RvaTable) {
+    let cur = RIDDEN_PED_PTR.load(Ordering::Relaxed);
+    if cur > 0x10000 {
+        RIDDEN_PED_PTR.store(0, Ordering::Relaxed);
+        let mask = LOOP_MASK_EX.load(Ordering::Relaxed) & !LOOP_EX_ANIMAL_RIDE;
+        LOOP_MASK_EX.store(mask, Ordering::Release);
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let nearby =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 18.0, &[ped], 1);
+    if let Some(&(_, mount)) = nearby.first() {
+        RIDDEN_PED_PTR.store(mount, Ordering::Relaxed);
+        let mask = LOOP_MASK_EX.load(Ordering::Relaxed) | LOOP_EX_ANIMAL_RIDE;
+        LOOP_MASK_EX.store(mask, Ordering::Release);
+    }
+}
+
+fn apply_warp_to_nearest_train(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let vehs =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, ppos, 800.0, &[], 32);
+    // Prefer rail/train vehicle type (MI veh_type == 13/14) or nearest large vehicle
+    let mut chosen = vehs.first().map(|&(_, v)| v);
+    for &(_, v) in &vehs {
+        if let Some(mi) = trainer::safe_read::<u64>((v + 0x20) as usize)
+            && mi > 0x10000
+            && let Some(vt) = trainer::safe_read::<u32>((mi + rvas.model_info_veh_type) as usize)
+            && matches!(vt, 13 | 14)
+        {
+            chosen = Some(v);
+            break;
+        }
+    }
+    if let Some(v) = chosen {
+        let _ = warp_local_ped_into_vehicle(base, rvas, v, 0);
+    }
+}
+
+/// Native Per-Channel Underglow Neon (`Left, Right, Front, Back`) via ABI-verified `veh_set_neon_channels`!
+fn apply_vehicle_neon_channels(base: u64, rvas: &RvaTable, ch: [bool; 4]) {
+    let mask = u32::from(ch[0])
+        | (u32::from(ch[1]) << 1)
+        | (u32::from(ch[2]) << 2)
+        | (u32::from(ch[3]) << 3);
+    DIAG_NEON_CHANNELS_MASK.store(mask, Ordering::Relaxed);
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if rvas.fn_veh_set_neon_channels != 0
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+    {
+        let f: extern "system" fn(*const trainer::ScriptHandle, u8, u8, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_neon_channels) as usize) };
+        f(&h, u8::from(ch[0]), u8::from(ch[1]), u8::from(ch[2]), u8::from(ch[3]));
+        DIAG_LAST_NEON_APPLIED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    apply_vehicle_neon_enabled(base, rvas, mask != 0);
+}
+
+/// Native Vehicle Extra (`1..=13`) & Symmetrical Toggle Mod Bit setter/clearer!
+fn apply_vehicle_extra(base: u64, rvas: &RvaTable, extra_id: u32, enable: bool) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+        if enable && rvas.fn_veh_set_toggle_mod_bit != 0 {
+            let f: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_set_toggle_mod_bit) as usize) };
+            f(&h, extra_id.min(63));
+            DIAG_VEH_EXTRAS_APPLIED.fetch_add(1, Ordering::Relaxed);
+        } else if !enable && rvas.fn_veh_clear_toggle_mod_bit != 0 {
+            let f: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_clear_toggle_mod_bit) as usize) };
+            f(&h, extra_id.min(63));
+            if rvas.fn_veh_clear_extra_bit2 != 0 {
+                let f2: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                    unsafe { std::mem::transmute((base + rvas.fn_veh_clear_extra_bit2) as usize) };
+                f2(&h, extra_id.min(63));
+            }
+            DIAG_VEH_EXTRAS_APPLIED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    apply_vehicle_mod_bit(base, rvas, extra_id.min(63), enable);
+}
+
+/// Native Vehicle Gravity Float (`0.0` Zero-G, `2.45` Moon, `9.8` Earth, `29.4` 3x Downforce)!
+fn apply_vehicle_gravity_float(base: u64, rvas: &RvaTable, g: f32) {
+    let clamped = g.clamp(0.0, 35.0);
+    DIAG_VEH_GRAVITY_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if rvas.fn_get_veh_engine_comp != 0
+        && rvas.fn_veh_set_gravity_float != 0
+        && let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
+    {
+        let get_eng: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
+        let comp = get_eng(ent_id);
+        if comp > 0x10000 {
+            DIAG_VEH_ENGINE_COMP.store(comp, Ordering::Relaxed);
+            let set_g: extern "system" fn(u64, f32) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_set_gravity_float) as usize) };
+            set_g(comp, clamped);
+            return;
+        }
+    }
+    if rvas.fn_veh_set_gravity_enabled != 0
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+    {
+        let f: extern "system" fn(*const trainer::ScriptHandle, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_gravity_enabled) as usize) };
+        f(&h, u8::from(clamped > 0.1));
+    }
+}
+
+/// Native High-Security Vehicle Unlock / Door Lock Toggle (`veh_set_lock_flag`)!
+fn apply_vehicle_lock_state(base: u64, rvas: &RvaTable, locked: bool) {
+    let target = active_or_last_vehicle(base, rvas).or_else(|| {
+        let ped = read_local_ped(base, rvas)?;
+        let (_, _, _, ppos) = trainer::read_entity_basis_and_pos(ped, rvas)?;
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, ppos, 18.0, &[], 1)
+            .first()
+            .map(|&(_, v)| v)
+    });
+    let Some(veh) = target else {
+        return;
+    };
+    if rvas.fn_veh_set_lock_flag != 0
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+    {
+        let f: extern "system" fn(*const trainer::ScriptHandle, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
+        f(&h, u8::from(locked));
+        DIAG_VEH_LOCK_APPLIED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn apply_vehicle_engine_power(base: u64, rvas: &RvaTable, on: bool) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+        if rvas.fn_veh_set_engine_flag_handle != 0 {
+            let f: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_set_engine_flag_handle) as usize) };
+            f(&h, u32::from(on));
+        }
+        if rvas.fn_veh_set_engine_bit_220 != 0 {
+            let f2: extern "system" fn(*const trainer::ScriptHandle, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_set_engine_bit_220) as usize) };
+            f2(&h, u8::from(on));
+        }
+    }
+}
+
+fn apply_vehicle_alarm(base: u64, rvas: &RvaTable, on: bool) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if rvas.fn_veh_set_engine_bit_224 != 0
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+    {
+        let f: extern "system" fn(*const trainer::ScriptHandle, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_engine_bit_224) as usize) };
+        f(&h, u8::from(on));
+    }
+}
+
+fn apply_vehicle_radio_mute(base: u64, rvas: &RvaTable, mute: bool) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if rvas.fn_veh_set_engine_bit_228 != 0
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+    {
+        let f: extern "system" fn(*const trainer::ScriptHandle, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_engine_bit_228) as usize) };
+        f(&h, u8::from(mute));
+    }
+}
+
+fn apply_vehicle_tint_param(base: u64, rvas: &RvaTable, tint: f32) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if rvas.fn_veh_set_shader_tint_param != 0
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+    {
+        let f: extern "system" fn(*const trainer::ScriptHandle, f32) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_shader_tint_param) as usize) };
+        f(&h, tint.clamp(0.0, 1.0));
+    }
+}
+
+fn apply_vehicle_alpha(base: u64, rvas: &RvaTable, alpha: u8) {
+    if let Some(veh) = active_or_last_vehicle(base, rvas) {
+        apply_entity_alpha_value(base, rvas, veh, alpha);
+    }
+}
+
+fn apply_vehicle_primary_rgb_native(base: u64, rvas: &RvaTable, rgb: [u8; 3]) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if rvas.fn_veh_set_primary_rgb_native != 0
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+    {
+        let f: extern "system" fn(*const trainer::ScriptHandle, u32, u32, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_primary_rgb_native) as usize) };
+        f(&h, u32::from(rgb[0]), u32::from(rgb[1]), u32::from(rgb[2]));
+        return;
+    }
+    apply_vehicle_rgb_f32(
+        base,
+        rvas,
+        [
+            f32::from(rgb[0]) / 255.0,
+            f32::from(rgb[1]) / 255.0,
+            f32::from(rgb[2]) / 255.0,
+        ],
+    );
+}
+
+fn apply_vehicle_door_latch(base: u64, rvas: &RvaTable, door_idx: i32, open: bool) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if rvas.fn_veh_set_door_control != 0
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+    {
+        let f: extern "system" fn(*const trainer::ScriptHandle, i32, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_door_control) as usize) };
+        f(&h, door_idx, u8::from(open));
+    }
+}
+
+fn apply_ignite_vehicle_engine(base: u64, rvas: &RvaTable) {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if let Some((_, fwd, _, pos)) = trainer::read_entity_basis_and_pos(veh, rvas) {
+        let len = fwd[0].hypot(fwd[1]).max(0.001);
+        spawn_explosion_at(
+            base,
+            rvas,
+            9,
+            [pos[0] + (fwd[0] / len) * 1.8, pos[1] + (fwd[1] / len) * 1.8, pos[2] + 0.6],
+        );
+    }
+}
+
+fn apply_toggle_vehicle_tow_magnet(base: u64, rvas: &RvaTable) {
+    let cur = TOWED_VEH_PTR.load(Ordering::Relaxed);
+    if cur > 0x10000 {
+        TOWED_VEH_PTR.store(0, Ordering::Relaxed);
+        let mask = LOOP_MASK_EX.load(Ordering::Relaxed) & !LOOP_EX_VEH_TOW_MAGNET;
+        LOOP_MASK_EX.store(mask, Ordering::Release);
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some((_, _, _, vpos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return;
+    };
+    let nearby =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, vpos, 25.0, &[veh], 1);
+    if let Some(&(_, tow)) = nearby.first() {
+        TOWED_VEH_PTR.store(tow, Ordering::Relaxed);
+        let mask = LOOP_MASK_EX.load(Ordering::Relaxed) | LOOP_EX_VEH_TOW_MAGNET;
+        LOOP_MASK_EX.store(mask, Ordering::Release);
+    }
+}
+
+/// Equips a discovered GTA Weapon Attachment / Component via Story Mode `inv_add_item_direct`
+/// (with `inv_add_item_direct_slot` fallback across both primary & alt inventories)!
+fn apply_equip_weapon_attachment(base: u64, rvas: &RvaTable, item_hash32: u32, _cat_hash32: u32) {
+    if item_hash32 == 0 {
+        return;
+    }
+    let mut tx_out: u32 = 0;
+    let inv_primary = read_local_ped_inventory_primary(base, rvas);
+    let inv_alt = read_local_ped_inventory_alt(base, rvas).map(|(_, _, inv)| inv);
+    // 1. Verified Story Mode `AddItemDirect(inv, &tx, &req, flags=2)` (proven nonzero tx in Story Mode!)
+    for inv in [inv_primary, inv_alt].into_iter().flatten() {
+        let tx = add_inventory_item_by_hash(base, rvas, inv, item_hash32);
+        if tx != 0 {
+            tx_out = tx;
+            break;
+        }
+    }
+    // 2. Fallback: verified 6-arg `CInventory::AddItemDirectSlot` across all 3 grant reasons!
+    if tx_out == 0 && rvas.fn_inv_add_item_direct_slot != 0 {
+        let add_direct: extern "system" fn(u64, *mut u32, u32, i64, u32, *const u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_inv_add_item_direct_slot) as usize) };
+        let zero_flags = [0u8; 16];
+        let reasons = [
+            rvas.give_loadout_reason,
+            rvas.add_item_reason,
+            rvas.weapon_add_reason,
+        ];
+        'outer: for inv in [inv_primary, inv_alt].into_iter().flatten() {
+            for reason in reasons {
+                if reason == 0 {
+                    continue;
+                }
+                let mut tx = 0u32;
+                add_direct(inv, &mut tx, item_hash32, 1i64, reason, zero_flags.as_ptr());
+                if tx != 0 {
+                    tx_out = tx;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    if tx_out != 0 {
+        DIAG_WEP_ATTACH_TX.store(tx_out, Ordering::Relaxed);
+    }
+}
+
+/// Native 3-Channel Weapon Wear Setter (`wep_set_soot`, `wep_set_dirt`, `wep_set_rust` on player ped handle
+/// PLUS direct `CWeaponComponentDegradation` RAM writes across all carried & nearby held weapons)!
+fn apply_weapon_wear_channels(base: u64, rvas: &RvaTable, soot: f32, dirt: f32, rust: f32) {
+    let s = soot.clamp(0.0, 1.0);
+    let d = dirt.clamp(0.0, 1.0);
+    let r = rust.clamp(0.0, 1.0);
+    let mut applied = false;
+    if let Some(ped) = read_local_ped(base, rvas)
+        && let Some(ph) = get_entity_script_handle(base, rvas, ped)
+    {
+        if rvas.fn_wep_set_soot != 0 {
+            let f: extern "system" fn(*const trainer::ScriptHandle, f32) =
+                unsafe { std::mem::transmute((base + rvas.fn_wep_set_soot) as usize) };
+            f(&ph, s);
+            applied = true;
+        }
+        if rvas.fn_wep_set_dirt != 0 {
+            let f: extern "system" fn(*const trainer::ScriptHandle, f32) =
+                unsafe { std::mem::transmute((base + rvas.fn_wep_set_dirt) as usize) };
+            f(&ph, d);
+            applied = true;
+        }
+        if rvas.fn_wep_set_rust != 0 {
+            let f: extern "system" fn(*const trainer::ScriptHandle, f32) =
+                unsafe { std::mem::transmute((base + rvas.fn_wep_set_rust) as usize) };
+            f(&ph, r);
+            applied = true;
+        }
+    }
+    for comp in collect_degradation_components(base, rvas) {
+        let _ = trainer::safe_write::<f32>((comp + 0x94) as usize, s);
+        let _ = trainer::safe_write::<f32>((comp + 0x98) as usize, d);
+        let _ = trainer::safe_write::<f32>((comp + 0x9c) as usize, r);
+        applied = true;
+    }
+    if applied {
+        DIAG_WEP_WEAR_APPLIED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Native Engine Weather / Wind / Rain Intensity (`weather_set_intensity` + `world_set_wind_or_scale`)!
+fn apply_weather_intensity(base: u64, rvas: &RvaTable, val: f32) {
+    let clamped = val.clamp(0.0, 2.0);
+    DIAG_WEATHER_INTENSITY_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    if rvas.fn_weather_set_intensity != 0 {
+        let f: extern "system" fn(f32) =
+            unsafe { std::mem::transmute((base + rvas.fn_weather_set_intensity) as usize) };
+        f(clamped);
+    }
+    if rvas.fn_world_set_wind_or_scale != 0 {
+        let f: extern "system" fn(f32) =
+            unsafe { std::mem::transmute((base + rvas.fn_world_set_wind_or_scale) as usize) };
+        f(clamped);
+    }
+}
+
+/// Native Engine Night Vision (`kind=0`) & Thermal Vision (`kind=1`) FX toggles!
+fn apply_native_vision_fx(base: u64, rvas: &RvaTable, kind: u8, enable: bool) {
+    let fn_rva = match kind {
+        0 => rvas.fn_gfx_set_nightvision_fx,
+        _ => rvas.fn_gfx_set_thermal_fx,
+    };
+    if fn_rva != 0 {
+        let f: extern "system" fn(u8) =
+            unsafe { std::mem::transmute((base + fn_rva) as usize) };
+        f(u8::from(enable));
+        DIAG_NATIVE_FX_APPLIED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Launches a 6-burst celebratory Firework Show (`EXP_TAG_FIREWORK = 21`) in the sky above the player!
+fn apply_launch_firework_show(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((right, fwd, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    for i in 0..6 {
+        let ang = (i as f32) * std::f32::consts::TAU / 6.0;
+        let r = 10.0;
+        let pt = [
+            ppos[0] + right[0] * (ang.cos() * r) + fwd[0] * (ang.sin() * r + 14.0),
+            ppos[1] + right[1] * (ang.cos() * r) + fwd[1] * (ang.sin() * r + 14.0),
+            ppos[2] + 18.0 + (i as f32) * 3.0,
+        ];
+        spawn_explosion_at(base, rvas, 21, pt);
+    }
+    DIAG_FIREWORKS_LAUNCHED.fetch_add(6, Ordering::Relaxed);
+}
+
+/// Live Camera Vertical FOV Override (`cam_fov_deg`, `0.0` = unlock default camera FOV)!
+fn apply_camera_fov(base: u64, rvas: &RvaTable, fov: f32) {
+    if fov <= 1.0 {
+        CAM_FOV_OVERRIDE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+        let cur = LOOP_MASK_EX.load(Ordering::Relaxed) & !LOOP_EX_CAM_FOV_LOCK;
+        LOOP_MASK_EX.store(cur, Ordering::Release);
+        return;
+    }
+    let clamped = fov.clamp(35.0, 115.0);
+    CAM_FOV_OVERRIDE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    let cur = LOOP_MASK_EX.load(Ordering::Relaxed) | LOOP_EX_CAM_FOV_LOCK;
+    LOOP_MASK_EX.store(cur, Ordering::Release);
+    if rvas.cam_fov_deg != 0 {
+        let addr = (base + rvas.cam_fov_deg) as usize;
+        if trainer::safe_write::<f32>(addr, clamped) {
+            let rb = trainer::safe_read::<f32>(addr).unwrap_or(clamped);
+            DIAG_CAM_FOV_READBACK_BITS.store(rb.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
+fn spooner_set_attach_bone(bone: u8) {
+    let b = bone.min(8);
+    SPOONER_ATTACH_BONE.store(u32::from(b), Ordering::Relaxed);
+    DIAG_SPOONER_BONE.store(u32::from(b), Ordering::Relaxed);
+    if let Ok(mut s) = SPOONER_STATE.try_lock() {
+        let sel = s.selected;
+        if let Some(ent) = s.entities.get_mut(sel) {
+            ent.attach_bone = b;
+        }
+    }
+}
+
+fn spooner_set_selected_alpha(base: u64, rvas: &RvaTable, alpha: u8) {
+    DIAG_SPOONER_ALPHA.store(u32::from(alpha), Ordering::Relaxed);
+    let ptr = SPOONER_STATE
+        .try_lock()
+        .ok()
+        .and_then(|mut s| {
+            let sel = s.selected;
+            let e = s.entities.get_mut(sel)?;
+            e.alpha = alpha;
+            Some(e.ptr)
+        })
+        .unwrap_or(0);
+    if ptr > 0x10000 {
+        apply_entity_alpha_value(base, rvas, ptr, alpha);
+    }
+}
+
+fn spooner_set_selected_scale(rvas: &RvaTable, scale: f32) {
+    let sc = scale.clamp(0.35, 3.0);
+    let ptr = SPOONER_STATE
+        .try_lock()
+        .ok()
+        .and_then(|mut s| {
+            let sel = s.selected;
+            let e = s.entities.get_mut(sel)?;
+            e.scale = sc;
+            Some(e.ptr)
+        })
+        .unwrap_or(0);
+    if ptr > 0x10000 {
+        apply_entity_basis_scale(ptr, rvas, sc);
+    }
+}
+
+fn spooner_toggle_selected_collision(base: u64, rvas: &RvaTable) {
+    let info = SPOONER_STATE.try_lock().ok().and_then(|mut s| {
+        let sel = s.selected;
+        let e = s.entities.get_mut(sel)?;
+        e.collision = !e.collision;
+        Some((e.ptr, e.collision))
+    });
+    if let Some((ptr, col)) = info
+        && ptr > 0x10000
+    {
+        if !col && rvas.fn_phys_freeze != 0 {
+            let f: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+            f(ptr);
+        } else if col && rvas.fn_phys_unfreeze != 0 {
+            let u: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+            u(ptr);
+        }
+    }
+}
+
+fn spooner_drop_portal(base: u64, rvas: &RvaTable, mode: u8) {
+    if mode == 2 {
+        if let Ok(mut a) = PORTAL_A.try_lock() {
+            *a = None;
+        }
+        if let Ok(mut b) = PORTAL_B.try_lock() {
+            *b = None;
+        }
+        DIAG_PORTALS_ACTIVE.store(0, Ordering::Relaxed);
+        let cur = LOOP_MASK_EX.load(Ordering::Relaxed) & !LOOP_EX_PORTAL_TELEPORT;
+        LOOP_MASK_EX.store(cur, Ordering::Release);
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    if mode == 0 {
+        if let Ok(mut a) = PORTAL_A.try_lock() {
+            *a = Some(ppos);
+        }
+    } else if let Ok(mut b) = PORTAL_B.try_lock() {
+        *b = Some(ppos);
+    }
+    let cnt = u32::from(PORTAL_A.try_lock().ok().is_some_and(|a| a.is_some()))
+        + u32::from(PORTAL_B.try_lock().ok().is_some_and(|b| b.is_some()));
+    DIAG_PORTALS_ACTIVE.store(cnt, Ordering::Relaxed);
+    if cnt == 2 {
+        PORTAL_COOLDOWN.store(45, Ordering::Relaxed);
+        let cur = LOOP_MASK_EX.load(Ordering::Relaxed) | LOOP_EX_PORTAL_TELEPORT;
+        LOOP_MASK_EX.store(cur, Ordering::Release);
+    }
+}
+
+fn spooner_start_ped_task_seq(seq: u8) {
+    SPOONER_TASK_SEQ_MODE.store(u32::from(seq), Ordering::Relaxed);
+    let cur = LOOP_MASK_EX.load(Ordering::Relaxed);
+    let next = if seq != 0 {
+        cur | LOOP_EX_SPOONER_TASK_SEQ
+    } else {
+        cur & !LOOP_EX_SPOONER_TASK_SEQ
+    };
+    LOOP_MASK_EX.store(next, Ordering::Release);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_placed_prop_ex(
+    base: u64,
+    rvas: &RvaTable,
+    hash64: u64,
+    spawn_pos: [f32; 3],
+    dynamic: bool,
+    invincible: bool,
+    attach_target: u32,
+    attach_bone: u8,
+    attach_offset: [f32; 3],
+    attach_rot: [f32; 3],
+    alpha: u8,
+    scale: f32,
+    collision: bool,
+) {
+    spawn_placed_prop(base, rvas, hash64, spawn_pos, dynamic, invincible);
+    // Apply saved Menya-Car 6-DOF attachment, bone, alpha & scale onto the freshly spawned Spooner entity!
+    if let Ok(mut s) = SPOONER_STATE.try_lock() {
+        let sel = s.selected;
+        if let Some(ent) = s.entities.get_mut(sel) {
+            ent.attach_target = attach_target;
+            ent.attach_bone = attach_bone;
+            ent.attach_offset = attach_offset;
+            ent.attach_rot = attach_rot;
+            ent.attached = attach_target != 0;
+            ent.alpha = alpha;
+            ent.scale = scale.clamp(0.25, 4.0);
+            ent.collision = collision;
+            let ptr = ent.ptr;
+            if attach_target != 0 {
+                let cur = LOOP_MASK.load(Ordering::Relaxed);
+                LOOP_MASK.store(cur | LOOP_SPOONER_ATTACH, Ordering::Release);
+            }
+            drop(s);
+            if alpha < 250 {
+                apply_entity_alpha_value(base, rvas, ptr, alpha);
+            }
+            if (scale - 1.0).abs() > 0.02 {
+                apply_entity_basis_scale(ptr, rvas, scale);
+            }
+        }
+    }
+}
+
+/// Runs all active Schema v11.0 extended continuous loops cleanly on the main simulation thread!
+fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_open: bool) {
+    // 1. Live Camera FOV Lock (writes verified `cam_fov_deg` each frame so gameplay cam never overrides it)
+    if (ex & LOOP_EX_CAM_FOV_LOCK) != 0 && rvas.cam_fov_deg != 0 {
+        let fov = f32::from_bits(CAM_FOV_OVERRIDE_BITS.load(Ordering::Relaxed));
+        if fov > 10.0 {
+            let _ = trainer::safe_write::<f32>((base + rvas.cam_fov_deg) as usize, fov);
+        }
+    }
+
+    // 2. Breathe Fire (classic Menyoo): breathes a stream of flame jets ahead while holding F (or every 8 ticks)
+    if (ex & LOOP_EX_BREATHE_FIRE) != 0 && !menu_open && tick % 6 == 0 && key_down(0x46)
+        && let Some(ped) = read_local_ped(base, rvas)
+        && let Some((_, pfwd, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+    {
+        let dir = trainer::read_camera_mat34(base, rvas)
+            .map(|(_, cf, _, _)| cf)
+            .unwrap_or(pfwd);
+        for d in [2.2f32, 4.2, 6.2] {
+            spawn_explosion_at(
+                base,
+                rvas,
+                9,
+                [ppos[0] + dir[0] * d, ppos[1] + dir[1] * d, ppos[2] + 0.55 + dir[2] * d],
+            );
+        }
+    }
+
+    // 3. Ghost Rider Mode: flaming aura on player & flaming wheels/trail on driven vehicle!
+    if (ex & LOOP_EX_GHOST_RIDER) != 0 && tick % 10 == 0
+        && let Some(ped) = read_local_ped(base, rvas)
+    {
+        if let Some(veh) = read_current_vehicle(base, rvas)
+            && let Some((right, fwd, _, vpos)) = trainer::read_entity_basis_and_pos(veh, rvas)
+        {
+            spawn_explosion_at(
+                base,
+                rvas,
+                9,
+                [vpos[0] - fwd[0] * 1.8 + right[0] * 0.85, vpos[1] - fwd[1] * 1.8 + right[1] * 0.85, vpos[2] - 0.15],
+            );
+            spawn_explosion_at(
+                base,
+                rvas,
+                9,
+                [vpos[0] - fwd[0] * 1.8 - right[0] * 0.85, vpos[1] - fwd[1] * 1.8 - right[1] * 0.85, vpos[2] - 0.15],
+            );
+        } else if let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) {
+            spawn_explosion_at(base, rvas, 9, [ppos[0], ppos[1], ppos[2] + 0.72]);
+        }
+    }
+
+    // 4. Player Forcefield / Push-Aura: continuously repels nearby NPCs & vehicles radially outward!
+    if (ex & LOOP_EX_FORCEFIELD) != 0 && tick % 3 == 0
+        && let Some(ped) = read_local_ped(base, rvas)
+        && let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+    {
+        let mut ex_list = vec![ped];
+        if let Some(cv) = read_current_vehicle(base, rvas) {
+            ex_list.push(cv);
+        }
+        if let Ok(bgs) = BODYGUARDS.try_lock() {
+            ex_list.extend(bgs.iter().copied());
+        }
+        for pool_rva in [rvas.vehicle_pool, rvas.ped_pool] {
+            for (_, ent) in trainer::find_nearby_entities_in_pool(base, rvas, pool_rva, ppos, 11.0, &ex_list, 8) {
+                if let Some((_, _, _, epos)) = trainer::read_entity_basis_and_pos(ent, rvas) {
+                    let dx = epos[0] - ppos[0];
+                    let dy = epos[1] - ppos[1];
+                    let d = dx.hypot(dy).max(0.2);
+                    set_entity_velocity_native(base, rvas, ent, [(dx / d) * 24.0, (dy / d) * 24.0, 9.5]);
+                }
+            }
+        }
+    }
+
+    // 5. Parachute Glide Mode: smooth controlled glide descent while airborne!
+    if (ex & LOOP_EX_PARACHUTE_GLIDE) != 0 && !menu_open && read_current_vehicle(base, rvas).is_none()
+        && let Some(ped) = read_local_ped(base, rvas)
+        && let Some((_, fwd, _, pos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+        && pos[2] > 20.0
+    {
+        let dir = trainer::read_camera_mat34(base, rvas)
+            .map(|(_, cf, _, _)| cf)
+            .unwrap_or(fwd);
+        let len = dir[0].hypot(dir[1]).max(0.001);
+        let spd = if key_down(0x57) { 16.0 } else { 9.0 };
+        set_entity_velocity_native(base, rvas, ped, [(dir[0] / len) * spd, (dir[1] / len) * spd, -3.2]);
+    }
+
+    // 6. Scuba / Unlimited Deep Dive: infinite breath + zero drown + underwater jet propulsion!
+    if (ex & LOOP_EX_SCUBA_DIVE) != 0 && tick % 4 == 0
+        && let Some(ped) = read_local_ped(base, rvas)
+    {
+        set_ped_config_flag(base, rvas, ped, 3, true); // NeverDrown
+        apply_ped_replenish_stamina_only(base, rvas);
+        if !menu_open && key_down(0x57)
+            && let Some((_, fwd, _, pos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+            && pos[2] <= 0.8
+        {
+            let dir = trainer::read_camera_mat34(base, rvas)
+                .map(|(_, cf, _, _)| cf)
+                .unwrap_or(fwd);
+            set_entity_velocity_native(base, rvas, ped, [dir[0] * 11.0, dir[1] * 11.0, dir[2] * 9.0]);
+        }
+    }
+
+    // 7. Infinite Eagle Eye / Focus Lock: keeps GTA Special Ability bar & cores topped at 100%!
+    if (ex & LOOP_EX_EAGLE_EYE) != 0 && tick % 10 == 0 {
+        apply_ped_replenish_all_cores(base, rvas);
+    }
+
+    // 8. Body Carrying Ped Loop: carries grabbed ped cleanly on player's right shoulder!
+    if (ex & LOOP_EX_CARRY_PED) != 0 {
+        let carried = CARRIED_PED_PTR.load(Ordering::Relaxed);
+        if carried > 0x10000
+            && let Some(ped) = read_local_ped(base, rvas)
+            && let Some((right, fwd, up, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+        {
+            let dest = [
+                ppos[0] + right[0] * 0.45 - fwd[0] * 0.25 + up[0] * 0.55,
+                ppos[1] + right[1] * 0.45 - fwd[1] * 0.25 + up[1] * 0.55,
+                ppos[2] + right[2] * 0.45 - fwd[2] * 0.25 + up[2] * 0.55,
+            ];
+            let _ = teleport_entity_native(base, rvas, carried, dest, Some((right, fwd)), true);
+        }
+    }
+
+    // 9. Classic Menyoo Animal / Ped Riding Loop: seats player atop mount and steers via WASD + Space!
+    if (ex & LOOP_EX_ANIMAL_RIDE) != 0 {
+        let mount = RIDDEN_PED_PTR.load(Ordering::Relaxed);
+        if mount > 0x10000
+            && let Some(ped) = read_local_ped(base, rvas)
+            && let Some((right, fwd, up, mpos)) = trainer::read_entity_basis_and_pos(mount, rvas)
+        {
+            let seat = [mpos[0] + up[0] * 1.15, mpos[1] + up[1] * 1.15, mpos[2] + up[2] * 1.15];
+            let _ = teleport_entity_native(base, rvas, ped, seat, Some((right, fwd)), true);
+            if !menu_open && key_down(0x57) {
+                let dir = trainer::read_camera_mat34(base, rvas)
+                    .map(|(_, cf, _, _)| cf)
+                    .unwrap_or(fwd);
+                let len = dir[0].hypot(dir[1]).max(0.001);
+                let spd = if key_down(0x10) { 14.0 } else { 7.5 };
+                let vz = if key_down(0x20) { 6.5 } else { -0.5 };
+                set_entity_velocity_native(base, rvas, mount, [(dir[0] / len) * spd, (dir[1] / len) * spd, vz]);
+            }
+        }
+    }
+
+    // 10. Vehicle Tow / Winch Magnet Loop: tows hooked vehicle behind your rear bumper!
+    if (ex & LOOP_EX_VEH_TOW_MAGNET) != 0 {
+        let towed = TOWED_VEH_PTR.load(Ordering::Relaxed);
+        if towed > 0x10000
+            && let Some(veh) = read_current_vehicle(base, rvas)
+            && towed != veh
+            && let Some((right, fwd, _, vpos)) = trainer::read_entity_basis_and_pos(veh, rvas)
+        {
+            let flen = fwd[0].hypot(fwd[1]).max(0.001);
+            let target = [
+                vpos[0] - (fwd[0] / flen) * 6.2,
+                vpos[1] - (fwd[1] / flen) * 6.2,
+                vpos[2] + 0.15,
+            ];
+            let _ = teleport_entity_native(base, rvas, towed, target, Some((right, fwd)), false);
+        }
+    }
+
+    // 11. Vehicle Lowered Stance / Slam Suspension Loop
+    if (ex & LOOP_EX_VEH_SLAM_STANCE) != 0 && tick % 2 == 0 {
+        let dz = f32::from_bits(VEH_SLAM_Z_BITS.load(Ordering::Relaxed));
+        if dz.abs() > 0.01
+            && let Some(veh) = read_current_vehicle(base, rvas)
+            && let Some((_, _, _, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas)
+        {
+            pos[2] += dz * 0.06;
+            let _ = trainer::safe_write::<[u32; 4]>(
+                (veh + rvas.ped_pos_packed) as usize,
+                trainer::pack_sector_pos(pos),
+            );
+        }
+    }
+
+    // 12. Vehicle Slipstream Draft Boost (surges forward when drafting closely behind traffic!)
+    if (ex & LOOP_EX_VEH_SLIPSTREAM) != 0 && !menu_open && key_down(0x57) && tick % 3 == 0
+        && let Some(veh) = read_current_vehicle(base, rvas)
+        && let Some((_, fwd, _, vpos)) = trainer::read_entity_basis_and_pos(veh, rvas)
+    {
+        let len = fwd[0].hypot(fwd[1]).max(0.001);
+        let ahead = [vpos[0] + (fwd[0] / len) * 14.0, vpos[1] + (fwd[1] / len) * 14.0, vpos[2]];
+        if !trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, ahead, 9.0, &[veh], 1).is_empty() {
+            set_entity_velocity_native(base, rvas, veh, [(fwd[0] / len) * 44.0, (fwd[1] / len) * 44.0, -0.3]);
+        }
+    }
+
+    // 13. Triggerbot (Auto-Strike when aiming RMB at any hostile ped under crosshair!)
+    if (ex & LOOP_EX_TRIGGERBOT) != 0 && !menu_open && key_down(0x02) && tick % 4 == 0
+        && read_current_vehicle(base, rvas).is_none()
+        && let Some(ped) = read_local_ped(base, rvas)
+        && let Some((_, ray_dir, _, ray_origin)) = trainer::read_camera_mat34(base, rvas)
+    {
+        let mut ex_list = vec![ped];
+        if let Ok(bgs) = BODYGUARDS.try_lock() {
+            ex_list.extend(bgs.iter().copied());
+        }
+        if let Some((_, target)) = trainer::find_entity_along_ray(
+            base, rvas, rvas.ped_pool, ray_origin, ray_dir, 85.0, 1.4, &ex_list,
+        ) && let Some((_, _, _, tpos)) = trainer::read_entity_basis_and_pos(target, rvas)
+        {
+            spawn_explosion_at(base, rvas, 12, [tpos[0], tpos[1], tpos[2] + 0.55]);
+        }
+    }
+
+    // 14. Tranquilizer / Non-Lethal Knockout Rounds (LMB knocks out & freezes aimed ped!)
+    if (ex & LOOP_EX_TRANQ_ROUNDS) != 0 && !menu_open && key_down(0x01) && tick % 6 == 0
+        && read_current_vehicle(base, rvas).is_none()
+        && let Some(ped) = read_local_ped(base, rvas)
+        && let Some((_, ray_dir, _, ray_origin)) = trainer::read_camera_mat34(base, rvas)
+    {
+        if let Some((_, target)) = trainer::find_entity_along_ray(
+            base, rvas, rvas.ped_pool, ray_origin, ray_dir, 85.0, 1.8, &[ped],
+        ) {
+            let _ = issue_task_hands_up(base, rvas, target, ped, 20_000);
+            set_entity_velocity_native(base, rvas, target, [ray_dir[0] * 4.0, ray_dir[1] * 4.0, -3.0]);
+        }
+    }
+
+    // 15. PTFX Flame Hand Trails & Vehicle Wheel Fire Trails
+    if (ex & LOOP_EX_PTFX_HAND_FLAME) != 0 && tick % 12 == 0
+        && let Some(ped) = read_local_ped(base, rvas)
+        && let Some((right, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+    {
+        spawn_explosion_at(base, rvas, 9, [ppos[0] + right[0] * 0.45, ppos[1] + right[1] * 0.45, ppos[2] + 0.1]);
+        spawn_explosion_at(base, rvas, 9, [ppos[0] - right[0] * 0.45, ppos[1] - right[1] * 0.45, ppos[2] + 0.1]);
+    }
+    if (ex & LOOP_EX_PTFX_WHEEL_FIRE) != 0 && tick % 8 == 0
+        && let Some(veh) = read_current_vehicle(base, rvas)
+        && let Some((right, fwd, _, vpos)) = trainer::read_entity_basis_and_pos(veh, rvas)
+    {
+        spawn_explosion_at(base, rvas, 8, [vpos[0] - fwd[0] * 2.0 + right[0] * 0.8, vpos[1] - fwd[1] * 2.0 + right[1] * 0.8, vpos[2] - 0.15]);
+        spawn_explosion_at(base, rvas, 8, [vpos[0] - fwd[0] * 2.0 - right[0] * 0.8, vpos[1] - fwd[1] * 2.0 - right[1] * 0.8, vpos[2] - 0.15]);
+    }
+
+    // 16. Spooner Teleporter Portal Pair (walking onto Portal A warps cleanly to Portal B & vice versa!)
+    if (ex & LOOP_EX_PORTAL_TELEPORT) != 0 && tick % 3 == 0 {
+        let cd = PORTAL_COOLDOWN.load(Ordering::Relaxed);
+        if cd > 0 {
+            PORTAL_COOLDOWN.store(cd.saturating_sub(3), Ordering::Relaxed);
+        } else if let (Ok(pa), Ok(pb)) = (PORTAL_A.try_lock(), PORTAL_B.try_lock())
+            && let (Some(a), Some(b)) = (*pa, *pb)
+            && let Some(ped) = read_local_ped(base, rvas)
+            && let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+        {
+            let da = ((ppos[0] - a[0]).powi(2) + (ppos[1] - a[1]).powi(2) + (ppos[2] - a[2]).powi(2)).sqrt();
+            let db = ((ppos[0] - b[0]).powi(2) + (ppos[1] - b[1]).powi(2) + (ppos[2] - b[2]).powi(2)).sqrt();
+            let mover = read_current_vehicle(base, rvas).unwrap_or(ped);
+            if da < 2.2 {
+                let _ = teleport_entity_native(base, rvas, mover, [b[0], b[1], b[2] + 0.5], None, true);
+                PORTAL_COOLDOWN.store(60, Ordering::Relaxed);
+            } else if db < 2.2 {
+                let _ = teleport_entity_native(base, rvas, mover, [a[0], a[1], a[2] + 0.5], None, true);
+                PORTAL_COOLDOWN.store(60, Ordering::Relaxed);
+            }
+        }
+    }
+
+    // 17. Rope / Tow Tether Spring Loop (Fun Gun Mode 16!)
+    if (ex & LOOP_EX_ROPE_TETHER) != 0 && tick % 2 == 0 {
+        let a = ROPE_TETHER_A.load(Ordering::Relaxed);
+        let b = ROPE_TETHER_B.load(Ordering::Relaxed);
+        if a > 0x10000
+            && b > 0x10000
+            && let (Some((_, _, _, pa)), Some((_, _, _, pb))) = (
+                trainer::read_entity_basis_and_pos(a, rvas),
+                trainer::read_entity_basis_and_pos(b, rvas),
+            )
+        {
+            let dx = pa[0] - pb[0];
+            let dy = pa[1] - pb[1];
+            let dz = pa[2] - pb[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if dist > 6.0 && dist < 120.0 {
+                let pull = ((dist - 6.0) * 1.4).min(28.0);
+                set_entity_velocity_native(
+                    base,
+                    rvas,
+                    b,
+                    [(dx / dist) * pull, (dy / dist) * pull, ((dz / dist) * pull + 1.2).clamp(-10.0, 18.0)],
+                );
+            }
+        }
+    }
+
+    // 18. Spooner Ped Task Sequence Runner (cycles multi-step AI tasks every ~5 seconds!)
+    if (ex & LOOP_EX_SPOONER_TASK_SEQ) != 0 && tick % 180 == 0 {
+        let mode = SPOONER_TASK_SEQ_MODE.load(Ordering::Relaxed);
+        let phase = ((tick / 180) % 3) as u8;
+        let wep = DEFAULT_PED_WEAPON_HASH.load(Ordering::Relaxed);
+        match (mode, phase) {
+            (1, 0) => spooner_task_selected_ped(base, rvas, 1, wep),
+            (1, 1) => spooner_task_selected_ped(base, rvas, 5, wep),
+            (1, _) => spooner_task_selected_ped(base, rvas, 3, wep),
+            (2, _) => spooner_task_selected_ped(base, rvas, 1, wep),
+            (3, _) => spooner_task_selected_ped(base, rvas, 6, wep),
+            (4, 0) => spooner_task_selected_ped(base, rvas, 5, wep),
+            (4, _) => spooner_task_selected_ped(base, rvas, 3, wep),
+            _ => {}
+        }
+    }
+
+    // 19. No Open-Carry Civilian Panic (keeps brandish flag cleared every 15 ticks!)
+    if (ex & LOOP_EX_NO_OPEN_CARRY_PANIC) != 0 && tick % 15 == 0
+        && let Some(ped) = read_local_ped(base, rvas)
+    {
+        set_ped_config_flag(base, rvas, ped, 29, false); // HasBrandishedWeapon
+        set_ped_config_flag(base, rvas, ped, 94, true); // PreventThreatResponseReactingAggressively
+    }
+
+    // 20. True 6-Star Wanted Scale Lock (maintains uncapped 6-star wanted level every tick until lowered/wiped!)
+    if (ex & LOOP_EX_SIX_STAR_LOCK) != 0 {
+        if rvas.max_wanted_level != 0 {
+            let _ = trainer::safe_write::<u32>((base + rvas.max_wanted_level) as usize, 6);
+        }
+        if rvas.fn_get_wanted_comp_ex != 0
+            && rvas.wanted_level_off != 0
+            && let Some(ped) = read_local_ped(base, rvas)
+            && let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+        {
+            let get_wc: extern "system" fn(u32) -> u64 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_wanted_comp_ex) as usize) };
+            let wc = get_wc(ent_id);
+            if wc > 0x10000 {
+                DIAG_WANTED_COMP.store(wc, Ordering::Relaxed);
+                let _ = trainer::safe_write::<i32>((wc + rvas.wanted_level_off) as usize, 6);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static ORIG_HITS: AtomicU32 = AtomicU32::new(0);
+    static CB_HITS: AtomicU32 = AtomicU32::new(0);
+
+    extern "system" fn dummy_orig() {
+        ORIG_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    extern "system" fn dummy_cb() {
+        CB_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Real x64 execution test: synthesizes an authentic `CALL rel32` caller in executable
+    /// memory, patches it with our 5-byte call-site hook, proves BOTH `dummy_orig` and
+    /// `dummy_cb` fire cleanly with valid stack alignment, then restores the exact original bytes!
+    #[test]
+    fn five_byte_callsite_hook_executes_and_restores_cleanly() {
+        ORIG_HITS.store(0, Ordering::Relaxed);
+        CB_HITS.store(0, Ordering::Relaxed);
+
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            ) as *mut u8
+        };
+        assert!(!page.is_null());
+
+        let callsite = page as usize + 4;
+        let orig_target = page as usize + 0x14;
+        let orig_rel32 = (orig_target as isize - (callsite + 5) as isize) as i32;
+        assert_eq!(orig_rel32, 0x0B);
+
+        let mut buf = [0x90u8; 0x30];
+        buf[0..4].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+        buf[4] = 0xE8;
+        buf[5..9].copy_from_slice(&orig_rel32.to_le_bytes());
+        buf[9..13].copy_from_slice(&[0x48, 0x83, 0xC4, 0x28]);
+        buf[13] = 0xC3;
+        buf[0x14..0x16].copy_from_slice(&[0x48, 0xB8]);
+        buf[0x16..0x1E].copy_from_slice(&(dummy_orig as *const () as u64).to_le_bytes());
+        buf[0x1E..0x20].copy_from_slice(&[0xFF, 0xE0]); // jmp rax
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.as_ptr(), page, buf.len());
+            let _ = FlushInstructionCache(GetCurrentProcess(), page.cast(), buf.len());
+        }
+
+        let caller: extern "system" fn() = unsafe { std::mem::transmute(page) };
+
+        caller();
+        assert_eq!(ORIG_HITS.load(Ordering::Relaxed), 1);
+        assert_eq!(CB_HITS.load(Ordering::Relaxed), 0);
+
+        let mut slot = None;
+        install_raw_callsite(
+            callsite,
+            orig_rel32,
+            orig_target,
+            0,
+            RvaTable::default(),
+            dummy_cb as *const () as usize,
+            &mut slot,
+        )
+        .expect("install_raw_callsite");
+        let h = slot.expect("active hook");
+
+        caller();
+        assert_eq!(ORIG_HITS.load(Ordering::Relaxed), 2);
+        assert_eq!(CB_HITS.load(Ordering::Relaxed), 1);
+
+        unsafe {
+            std::ptr::write_unaligned((h.callsite + 1) as *mut i32, h.orig_rel32);
+            let _ = FlushInstructionCache(GetCurrentProcess(), h.callsite as *const _, 5);
+        }
+        caller();
+        assert_eq!(ORIG_HITS.load(Ordering::Relaxed), 3);
+        assert_eq!(CB_HITS.load(Ordering::Relaxed), 1);
+
+        unsafe {
+            let _ = VirtualFree(h.stub_mem.cast(), 0, MEM_RELEASE);
+            let _ = VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+}

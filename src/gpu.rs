@@ -1,0 +1,691 @@
+//! D3D12 swapchain overlay uploader for Menyoo DX12 — Universal DirectX 12 Overlay,
+//! plus a standalone interactive Win32 preview window (`menyoo-preview`).
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_SAMPLE_DESC,
+};
+
+use super::menu::BRIDGE;
+use super::render::{CANVAS_H, CANVAS_W};
+
+struct InflightSnap {
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    path: PathBuf,
+    ready_at_frame: u64,
+    crop_preview: bool,
+}
+
+// SAFETY: accessed solely under `SNAP_STATE` mutex on the present path.
+unsafe impl Send for InflightSnap {}
+
+struct SnapState {
+    requested: Option<(PathBuf, bool)>,
+    inflight: Option<InflightSnap>,
+}
+
+static SNAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PREVIEW_CACHE_STALE: AtomicBool = AtomicBool::new(false);
+static SNAP_STATE: Mutex<SnapState> = Mutex::new(SnapState {
+    requested: None,
+    inflight: None,
+});
+
+/// Queues a one-shot GPU readback of the fully composited swapchain backbuffer
+/// (3D title + Post-FX + Menyoo overlay) saved to `path` as a full-resolution PNG.
+pub fn request_composited_png(path: PathBuf) {
+    let mut g = SNAP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    g.requested = Some((path, false));
+    SNAP_ACTIVE.store(true, Ordering::Release);
+}
+
+/// Queues a one-shot cropped `320x180` live in-game preview PNG snapshot saved into
+/// `menyooStuff/Previews/.../*.png`, then invalidates `PreviewCache` immediately!
+pub(crate) fn request_preview_snap(path: PathBuf) {
+    let mut g = SNAP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    g.requested = Some((path, true));
+    SNAP_ACTIVE.store(true, Ordering::Release);
+}
+
+pub(crate) fn take_preview_cache_stale() -> bool {
+    PREVIEW_CACHE_STALE.swap(false, Ordering::AcqRel)
+}
+
+pub fn composited_png_pending() -> bool {
+    SNAP_ACTIVE.load(Ordering::Acquire)
+}
+
+fn png_chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    png.extend((data.len() as u32).to_be_bytes());
+    let start = png.len();
+    png.extend(kind);
+    png.extend(data);
+    let mut crc = !0u32;
+    for &b in &png[start..] {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    png.extend((!crc).to_be_bytes());
+}
+
+fn save_inflight_png(snap: &InflightSnap) {
+    let fp = snap.footprint.Footprint;
+    let (w, h, pitch) = (fp.Width as usize, fp.Height as usize, fp.RowPitch as usize);
+    let mut data = std::ptr::null_mut();
+    // SAFETY: `ready_at_frame` waited >=4 presents so the GPU copy is retired.
+    unsafe {
+        if snap.buffer.Map(0, None, Some(&mut data)).is_err() {
+            tracing::warn!(path = %snap.path.display(), "Menyoo composited PNG Map failed");
+            return;
+        }
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h);
+        if snap.crop_preview {
+            // Crop clean 16:9 center-right 3D viewport (clear of left menu panel) -> 320x180 RGBA PNG!
+            let dst_w = super::previews::PREVIEW_W;
+            let dst_h = super::previews::PREVIEW_H;
+            let crop_w = ((w * 66) / 100).max(16).min(w);
+            let crop_h = ((crop_w * dst_h) / dst_w).max(16).min(h);
+            let crop_w = ((crop_h * dst_w) / dst_h).max(16).min(w);
+            let x0 = ((w * 30) / 100).min(w.saturating_sub(crop_w));
+            let y0 = (h.saturating_sub(crop_h)) / 2;
+            let mut rgba = vec![0u8; dst_w * dst_h * 4];
+            let read_rgb = |sx: usize, sy: usize| -> Option<[u8; 3]> {
+                let row = &rows[sy * pitch..];
+                match fp.Format {
+                    DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                        let p = &row[sx * 4..sx * 4 + 3];
+                        Some([p[2], p[1], p[0]])
+                    }
+                    DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+                        let p = &row[sx * 4..sx * 4 + 3];
+                        Some([p[0], p[1], p[2]])
+                    }
+                    DXGI_FORMAT_R10G10B10A2_UNORM => {
+                        let px = u32::from_le_bytes([
+                            row[sx * 4],
+                            row[sx * 4 + 1],
+                            row[sx * 4 + 2],
+                            row[sx * 4 + 3],
+                        ]);
+                        Some([
+                            (((px & 0x3FF) * 255 + 511) / 1023) as u8,
+                            ((((px >> 10) & 0x3FF) * 255 + 511) / 1023) as u8,
+                            ((((px >> 20) & 0x3FF) * 255 + 511) / 1023) as u8,
+                        ])
+                    }
+                    _ => None,
+                }
+            };
+            let mut ok = true;
+            for dy in 0..dst_h {
+                let sy = y0 + (dy * crop_h) / dst_h;
+                let sy2 = (sy + 1).min(h - 1);
+                for dx in 0..dst_w {
+                    let sx = x0 + (dx * crop_w) / dst_w;
+                    let sx2 = (sx + 1).min(w - 1);
+                    let (Some(a), Some(b), Some(c), Some(d)) = (
+                        read_rgb(sx, sy),
+                        read_rgb(sx2, sy),
+                        read_rgb(sx, sy2),
+                        read_rgb(sx2, sy2),
+                    ) else {
+                        ok = false;
+                        break;
+                    };
+                    let idx = (dy * dst_w + dx) * 4;
+                    rgba[idx] = ((u16::from(a[0]) + u16::from(b[0]) + u16::from(c[0]) + u16::from(d[0])) >> 2) as u8;
+                    rgba[idx + 1] = ((u16::from(a[1]) + u16::from(b[1]) + u16::from(c[1]) + u16::from(d[1])) >> 2) as u8;
+                    rgba[idx + 2] = ((u16::from(a[2]) + u16::from(b[2]) + u16::from(c[2]) + u16::from(d[2])) >> 2) as u8;
+                    rgba[idx + 3] = 255;
+                }
+                if !ok {
+                    break;
+                }
+            }
+            snap.buffer.Unmap(0, None);
+            if ok {
+                if let Err(e) = super::previews::write_rgba_png(
+                    &snap.path,
+                    dst_w as u32,
+                    dst_h as u32,
+                    &rgba,
+                ) {
+                    tracing::warn!(error = %e, path = %snap.path.display(), "Menyoo live preview PNG write failed");
+                } else {
+                    PREVIEW_CACHE_STALE.store(true, Ordering::Release);
+                }
+            }
+            return;
+        }
+        let mut raw = Vec::with_capacity((w * 3 + 1) * h);
+        for y in 0..h {
+            raw.push(0); // PNG filter byte: None
+            let row = &rows[y * pitch..];
+            match fp.Format {
+                DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                    for x in 0..w {
+                        let p = &row[x * 4..x * 4 + 3];
+                        raw.extend_from_slice(&[p[2], p[1], p[0]]);
+                    }
+                }
+                DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+                    for x in 0..w {
+                        raw.extend_from_slice(&row[x * 4..x * 4 + 3]);
+                    }
+                }
+                DXGI_FORMAT_R10G10B10A2_UNORM => {
+                    for x in 0..w {
+                        let px = u32::from_le_bytes([
+                            row[x * 4],
+                            row[x * 4 + 1],
+                            row[x * 4 + 2],
+                            row[x * 4 + 3],
+                        ]);
+                        let r = (((px & 0x3FF) * 255 + 511) / 1023) as u8;
+                        let g = ((((px >> 10) & 0x3FF) * 255 + 511) / 1023) as u8;
+                        let b = ((((px >> 20) & 0x3FF) * 255 + 511) / 1023) as u8;
+                        raw.extend_from_slice(&[r, g, b]);
+                    }
+                }
+                other => {
+                    tracing::warn!(format = other.0, "Menyoo composited PNG unsupported format");
+                    snap.buffer.Unmap(0, None);
+                    return;
+                }
+            }
+        }
+        snap.buffer.Unmap(0, None);
+
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut hdr = Vec::with_capacity(13);
+        hdr.extend((w as u32).to_be_bytes());
+        hdr.extend((h as u32).to_be_bytes());
+        hdr.extend([8, 2, 0, 0, 0]);
+        png_chunk(&mut png, b"IHDR", &hdr);
+        let mut comp = vec![0u8; zlib_rs::compress_bound(raw.len())];
+        let (idat, _rc) = zlib_rs::compress_slice(&mut comp, &raw, zlib_rs::DeflateConfig::new(1));
+        png_chunk(&mut png, b"IDAT", idat);
+        png_chunk(&mut png, b"IEND", &[]);
+        if let Some(parent) = snap.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(&snap.path, png) {
+            tracing::warn!(error = %e, path = %snap.path.display(), "Menyoo composited PNG write failed");
+        }
+    }
+}
+
+fn step_composited_snapshot(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+) {
+    if !SNAP_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let cur_frame = BRIDGE.frame_count.load(Ordering::Relaxed);
+    let mut g = SNAP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. Finish any retired readback (4+ frames later -> GPU copy guaranteed complete).
+    if g.inflight
+        .as_ref()
+        .is_some_and(|s| cur_frame >= s.ready_at_frame)
+    {
+        if let Some(done) = g.inflight.take() {
+            save_inflight_png(&done);
+        }
+    }
+
+    // 2. Kick off a newly requested backbuffer readback while `back` is in RENDER_TARGET state!
+    if g.inflight.is_none()
+        && let Some((path, crop_preview)) = g.requested.take()
+    {
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0u64;
+        // SAFETY: `back` is a live swapchain backbuffer in `RENDER_TARGET` state.
+        unsafe {
+            let desc = back.GetDesc();
+            device.GetCopyableFootprints(
+                &desc,
+                0,
+                1,
+                0,
+                Some(&mut footprint),
+                None,
+                None,
+                Some(&mut total),
+            );
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            };
+            let rb_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: total,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut rb: Option<ID3D12Resource> = None;
+            if device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &rb_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut rb,
+                )
+                .is_ok()
+                && let Some(buffer) = rb
+            {
+                let mut to_src = barrier(
+                    back,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                );
+                list.ResourceBarrier(std::slice::from_ref(&to_src));
+                std::mem::ManuallyDrop::drop(&mut (*to_src.Anonymous.Transition).pResource);
+
+                let mut dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: footprint,
+                    },
+                };
+                let mut src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(back.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                std::mem::ManuallyDrop::drop(&mut dst.pResource);
+                std::mem::ManuallyDrop::drop(&mut src.pResource);
+
+                let mut to_rt = barrier(
+                    back,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                );
+                list.ResourceBarrier(std::slice::from_ref(&to_rt));
+                std::mem::ManuallyDrop::drop(&mut (*to_rt.Anonymous.Transition).pResource);
+
+                g.inflight = Some(InflightSnap {
+                    buffer,
+                    footprint,
+                    path,
+                    ready_at_frame: cur_frame.saturating_add(4),
+                    crop_preview,
+                });
+            }
+        }
+    }
+
+    if g.requested.is_none() && g.inflight.is_none() {
+        SNAP_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+#[allow(dead_code)]
+fn _keep_path_import(_: &Path) {}
+
+struct GpuSurface {
+    texture: ID3D12Resource,
+    upload: ID3D12Resource,
+    mapped: *mut u8,
+    row_pitch: u32,
+}
+
+// SAFETY: D3D12 resources and persistently mapped upload buffer are accessed only
+// under `SURFACE`'s mutex on the present path.
+unsafe impl Send for GpuSurface {}
+
+static SURFACE: Mutex<Option<GpuSurface>> = Mutex::new(None);
+
+impl GpuSurface {
+    fn create(device: &ID3D12Device) -> windows::core::Result<Self> {
+        let row_pitch = ((CANVAS_W as u32 * 4).div_ceil(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT))
+            * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+        let upload_bytes = u64::from(row_pitch) * CANVAS_H as u64;
+
+        let default_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let upload_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: CANVAS_W as u64,
+            Height: CANVAS_H as u32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: upload_bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+
+        let mut texture: Option<ID3D12Resource> = None;
+        let mut upload: Option<ID3D12Resource> = None;
+        let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+
+        // SAFETY: valid D3D12 committed resource creations and persistent upload Map.
+        unsafe {
+            device.CreateCommittedResource(
+                &default_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                None,
+                &mut texture,
+            )?;
+            device.CreateCommittedResource(
+                &upload_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut upload,
+            )?;
+            let upload = upload.ok_or_else(windows::core::Error::empty)?;
+            let range = D3D12_RANGE { Begin: 0, End: 0 };
+            upload.Map(0, Some(&range), Some(&mut mapped))?;
+            Ok(Self {
+                texture: texture.ok_or_else(windows::core::Error::empty)?,
+                upload,
+                mapped: mapped.cast::<u8>(),
+                row_pitch,
+            })
+        }
+    }
+}
+
+fn barrier(
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+/// Uploads the Menyoo overlay texture (only when `dirty_pixels` is `Some`) and
+/// alpha-blends it over `back` (which MUST already be in `RENDER_TARGET` state)
+/// using `crate::d3d12_quad::record_fullscreen_quad`.
+pub(crate) fn record_overlay(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    format: DXGI_FORMAT,
+    size: (u32, u32),
+    dirty_pixels: Option<&[u32]>,
+) -> bool {
+    let mut guard = SURFACE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = match GpuSurface::create(device) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(error = %e, "Menyoo GPU overlay surface creation failed");
+                });
+                return false;
+            }
+        };
+    }
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+
+    if let Some(pixels) = dirty_pixels {
+        let src_row_bytes = CANVAS_W * 4;
+        let dst_pitch = s.row_pitch as usize;
+        // SAFETY: persistently mapped upload buffer sized for `row_pitch * CANVAS_H`.
+        unsafe {
+            let src_bytes = std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4);
+            for y in 0..CANVAS_H {
+                std::ptr::copy_nonoverlapping(
+                    src_bytes.as_ptr().add(y * src_row_bytes),
+                    s.mapped.add(y * dst_pitch),
+                    src_row_bytes,
+                );
+            }
+
+            let mut to_copy = barrier(
+                &s.texture,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            list.ResourceBarrier(std::slice::from_ref(&to_copy));
+            std::mem::ManuallyDrop::drop(&mut (*to_copy.Anonymous.Transition).pResource);
+
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(s.texture.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(s.upload.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            Width: CANVAS_W as u32,
+                            Height: CANVAS_H as u32,
+                            Depth: 1,
+                            RowPitch: s.row_pitch,
+                        },
+                    },
+                },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            let mut dst = dst;
+            let mut src = src;
+            std::mem::ManuallyDrop::drop(&mut dst.pResource);
+            std::mem::ManuallyDrop::drop(&mut src.pResource);
+
+            let mut to_srv = barrier(
+                &s.texture,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            );
+            list.ResourceBarrier(std::slice::from_ref(&to_srv));
+            std::mem::ManuallyDrop::drop(&mut (*to_srv.Anonymous.Transition).pResource);
+        }
+    }
+
+    let _ = (format, size);
+    let drawn = crate::d3d12_quad::record_fullscreen_quad(
+        device,
+        list,
+        back,
+        &s.texture,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+    );
+    step_composited_snapshot(device, list, back);
+    drawn
+}
+
+/// Interactive standalone preview window (`menyoo-preview`) to test
+/// Menyoo DX12 — Universal DirectX 12 Overlay UI, sounds, themes & controls in 1 second!
+pub fn run_interactive_preview() {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint,
+        PAINTSTRUCT, SRCCOPY, StretchDIBits,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, PeekMessageW,
+        PostQuitMessage, RegisterClassW, ShowWindow, TranslateMessage, CW_USEDEFAULT, MSG,
+        PM_REMOVE, SW_SHOW, WM_DESTROY, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW, WS_EX_APPWINDOW,
+        WS_OVERLAPPEDWINDOW,
+    };
+    use windows::core::PCWSTR;
+
+    static PREVIEW_BUF: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    unsafe extern "system" fn proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_DESTROY {
+            unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
+        if msg == WM_MOUSEWHEEL {
+            let delta = ((wparam.0 >> 16) as u16) as i16;
+            super::push_mouse_wheel(i32::from(delta));
+            return LRESULT(0);
+        }
+        if msg == WM_PAINT {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if !hdc.is_invalid() {
+                let mut rc = RECT::default();
+                let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+                let buf = PREVIEW_BUF.lock().unwrap_or_else(|e| e.into_inner());
+                if buf.len() == CANVAS_W * CANVAS_H {
+                    let bmi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: CANVAS_W as i32,
+                            biHeight: -(CANVAS_H as i32),
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    unsafe {
+                        StretchDIBits(
+                            hdc,
+                            0,
+                            0,
+                            rc.right - rc.left,
+                            rc.bottom - rc.top,
+                            0,
+                            0,
+                            CANVAS_W as i32,
+                            CANVAS_H as i32,
+                            Some(buf.as_ptr().cast()),
+                            &bmi,
+                            DIB_RGB_COLORS,
+                            SRCCOPY,
+                        );
+                    }
+                }
+                let _ = unsafe { EndPaint(hwnd, &ps) };
+            }
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    super::force_enable_for_preview();
+    let class: Vec<u16> = "MenyooDX12Preview\0".encode_utf16().collect();
+    let title: Vec<u16> =
+        "Menyoo DX12 — Universal DirectX 12 Overlay [Live UI & Sound Preview | F7 = Toggle | Arrows/Enter/Bksp]\0"
+            .encode_utf16()
+            .collect();
+
+    let hwnd = unsafe {
+        let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(class.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            PCWSTR(class.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1280,
+            720,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        ) else {
+            return;
+        };
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        hwnd
+    };
+
+    let mut msg = MSG::default();
+    let mut running = true;
+    while running {
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                    running = false;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if let Some(comp) = super::render_preview_frame() {
+            *PREVIEW_BUF.lock().unwrap_or_else(|e| e.into_inner()) = comp;
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+}
