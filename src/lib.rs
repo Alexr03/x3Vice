@@ -217,6 +217,83 @@ fn key_down(vk: i32) -> bool {
     unsafe { GetAsyncKeyState(vk) < 0 }
 }
 
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct XInputGamepad {
+    w_buttons: u16,
+    b_left_trigger: u8,
+    b_right_trigger: u8,
+    s_thumb_lx: i16,
+    s_thumb_ly: i16,
+    s_thumb_rx: i16,
+    s_thumb_ry: i16,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct XInputState {
+    dw_packet_number: u32,
+    gamepad: XInputGamepad,
+}
+
+type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+
+fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
+    static FN: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+        for dll in [b"xinput1_4.dll\0".as_slice(), b"xinput9_1_0.dll\0".as_slice()] {
+            let h = LoadLibraryA(dll.as_ptr());
+            if !h.is_null()
+                && let Some(p) = GetProcAddress(h, b"XInputGetState\0".as_ptr())
+            {
+                return Some(std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    XInputGetStateFn,
+                >(p));
+            }
+        }
+        None
+    })
+}
+
+fn poll_xinput_analog(focused: bool) {
+    if !focused {
+        BRIDGE.pad_lt_u8.store(0, Ordering::Relaxed);
+        BRIDGE.pad_rt_u8.store(0, Ordering::Relaxed);
+        BRIDGE.pad_lx_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        BRIDGE.pad_ly_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        return;
+    }
+    let Some(get_state) = resolve_xinput_get_state() else {
+        return;
+    };
+    let mut state = XInputState::default();
+    for idx in 0..4u32 {
+        // SAFETY: valid XInputGetState entrypoint & initialized `XInputState` buffer.
+        if unsafe { get_state(idx, &mut state) } == 0 {
+            let norm_axis = |v: i16| -> f32 {
+                const DZ: f32 = 7849.0;
+                let fv = f32::from(v);
+                if fv.abs() <= DZ {
+                    0.0
+                } else {
+                    ((fv.abs() - DZ) / (32767.0 - DZ)).clamp(0.0, 1.0).copysign(fv)
+                }
+            };
+            BRIDGE.pad_lt_u8.store(u32::from(state.gamepad.b_left_trigger), Ordering::Relaxed);
+            BRIDGE.pad_rt_u8.store(u32::from(state.gamepad.b_right_trigger), Ordering::Relaxed);
+            BRIDGE.pad_lx_bits.store(norm_axis(state.gamepad.s_thumb_lx).to_bits(), Ordering::Relaxed);
+            BRIDGE.pad_ly_bits.store(norm_axis(state.gamepad.s_thumb_ly).to_bits(), Ordering::Relaxed);
+            return;
+        }
+    }
+    BRIDGE.pad_lt_u8.store(0, Ordering::Relaxed);
+    BRIDGE.pad_rt_u8.store(0, Ordering::Relaxed);
+    BRIDGE.pad_lx_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+    BRIDGE.pad_ly_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+}
+
 /// Starts a lightweight 120 Hz keyboard poller so Menyoo responds instantaneously
 /// even if DirectX 12 is currently loading or running at low FPS.
 fn ensure_input_thread() {
@@ -242,8 +319,10 @@ fn poll_keyboard_now() {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if pid != std::process::id() {
+        poll_xinput_analog(false);
         return;
     }
+    poll_xinput_analog(true);
     let open_vk = BRIDGE.open_vk.load(Ordering::Relaxed) as i32;
     let ctrl = key_down(0x11); // VK_CONTROL
     let open_raw = key_down(open_vk);
@@ -952,7 +1031,7 @@ mod tests {
             // 3. Studio Presets submenu + Golden Hour 2.39:1 + Breaking News Live Feed ticker + Delay Badge!
             state.current_sub = menu::SubmenuId::StudioPresets;
             state.current_op = 1;
-            state.ankle_monitor_mode = false;
+            state.geofence_alert_mode = false;
             state.cfg.uptime_badge = true;
             state.cfg.cinematic_bars = true;
             state.toasts.clear();

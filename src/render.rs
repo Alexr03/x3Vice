@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::core::PCWSTR;
 
 use super::config::{MenuFont, Rgba};
-use super::menu::{GTA_BETOP, GTA_MAXOP, GTA_SCROLLOP, ItemRight, MenuItem, MenyooState, SubmenuId};
+use super::menu::{ItemRight, MENU_BETOP, MENU_MAXOP, MENU_SCROLLOP, MenuItem, MenyooState, SubmenuId};
 use super::postfx::{PostFxParams, apply_cpu_postfx};
 use super::previews::{PREVIEW_H, PREVIEW_W, PreviewCache, PreviewSpec};
 
@@ -772,7 +772,7 @@ impl MenyooRenderer {
         let cfg = &state.cfg;
         let items = state.build_items();
         let total = items.len();
-        let visible_rows = total.min(GTA_MAXOP);
+        let visible_rows = total.min(MENU_MAXOP);
 
         // Exact 1:1 MAFINS `Menu.cpp` normalized geometry mapped to 1920x1080:
         // width = 0.20 (384px), center_x = 0.16 (left_x = 0.06 = 115px),
@@ -898,14 +898,14 @@ impl MenyooRenderer {
 
         // Exact Menyoo scroll window (`Menu.cpp` lines 1181-1201):
         let cur_1 = state.current_op + 1;
-        let start_idx = if total <= GTA_MAXOP || cur_1 < GTA_SCROLLOP {
+        let start_idx = if total <= MENU_MAXOP || cur_1 < MENU_SCROLLOP {
             0
-        } else if cur_1 > total.saturating_sub(GTA_BETOP) {
-            total.saturating_sub(GTA_MAXOP)
+        } else if cur_1 > total.saturating_sub(MENU_BETOP) {
+            total.saturating_sub(MENU_MAXOP)
         } else {
-            cur_1 - GTA_SCROLLOP
+            cur_1 - MENU_SCROLLOP
         };
-        let end_idx = (start_idx + GTA_MAXOP).min(total);
+        let end_idx = (start_idx + MENU_MAXOP).min(total);
 
         let mut selected_item: Option<&MenuItem> = None;
         let mut selected_row_y = list_y;
@@ -1095,7 +1095,7 @@ impl MenyooRenderer {
         );
 
         // Centered solid `shop_arrows_upANDdown` double triangle ONLY when list scrolls (`total > 14`)
-        if total > GTA_MAXOP {
+        if total > MENU_MAXOP {
             let fcx = (menu_x + menu_w / 2) as f32;
             let fcy = footer_y as f32 + footer_h as f32 * 0.5;
             self.canvas.draw_chevron(fcx, fcy - 5.5, 5.8, 0, cfg.optioncount);
@@ -1486,7 +1486,7 @@ impl MenyooRenderer {
             "3D OBJECT SPOONER  •  18 FUN GUNS  •  SCHEMA v11.0",
         ];
         let idx = ((phase as usize) / 6) % messages.len();
-        let text = if state.ankle_monitor_mode {
+        let text = if state.geofence_alert_mode {
             "BOUNDARY MONITOR: ACTIVE  |  STAY INSIDE ZONE"
         } else {
             messages[idx]
@@ -1498,7 +1498,7 @@ impl MenyooRenderer {
         let by = CANVAS_H as i32 - 50;
         self.canvas
             .fill_rect(bx, by, bw, bh, Rgba::new(0, 0, 0, 165));
-        let bar_col = if state.ankle_monitor_mode && ((phase * 3.0) as u32) % 2 == 0 {
+        let bar_col = if state.geofence_alert_mode && ((phase * 3.0) as u32) % 2 == 0 {
             Rgba::new(255, 72, 72, 255)
         } else {
             state.cfg.titlebox

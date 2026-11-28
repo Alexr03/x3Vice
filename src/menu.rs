@@ -1,8 +1,8 @@
-//! Complete Menyoo DX12 — Native DirectX 12 Overlay for GTA menu tree, submenu stack,
+//! Complete Menyoo DX12 — Universal DirectX 12 Overlay menu tree, submenu stack,
 //! rainbow fader, bottom-left feed notifications, and live Host runtime bridge.
 //!
-//! Menu layout, navigation rules (`GTA_MAXOP = 14`, `GTA_SCROLLOP = 8`,
-//! `GTA_BETOP = 6`, `LOOCsub`, auto-skip breaks, wrap-around scrolling), and
+//! Menu layout, navigation rules (`MENU_MAXOP = 14`, `MENU_SCROLLOP = 8`,
+//! `MENU_BETOP = 6`, `LOOCsub`, auto-skip breaks, wrap-around scrolling), and
 //! option taxonomy follow MAFINS's original MenyooSP (GPL-3.0).
 
 use std::path::PathBuf;
@@ -24,9 +24,9 @@ use super::trainer::{
 };
 
 /// Original MenyooSP viewport scroll constants (`Menu.h` lines 45-47).
-pub const GTA_SCROLLOP: usize = 8;
-pub const GTA_BETOP: usize = 6;
-pub const GTA_MAXOP: usize = 14;
+pub const MENU_SCROLLOP: usize = 8;
+pub const MENU_BETOP: usize = 6;
+pub const MENU_MAXOP: usize = 14;
 
 /// Global live controls read on hot paths by `ambient.rs`, `host.rs`, `perfmon.rs`,
 /// `gameinput.rs`, and `pc_kbm.rs` with zero lock contention.
@@ -70,6 +70,11 @@ pub struct LiveBridge {
     /// Connected gamepad flag & live button bitmask (updated by `gameinput.rs`).
     pub pad_connected: AtomicBool,
     pub pad_buttons: AtomicU32,
+    /// Live XInput analog triggers (`0..=255`) & left-stick axes (`f32::to_bits`, `-1.0..=1.0`).
+    pub pad_lt_u8: AtomicU32,
+    pub pad_rt_u8: AtomicU32,
+    pub pad_lx_bits: AtomicU32,
+    pub pad_ly_bits: AtomicU32,
     /// Pending frame capture request from Menyoo.
     pub capture_requested: AtomicBool,
     /// Lock-free visibility bit (`0.00 ms` bypass in `host.rs` when false!).
@@ -119,6 +124,10 @@ impl LiveBridge {
             frame_count: AtomicU64::new(0),
             pad_connected: AtomicBool::new(false),
             pad_buttons: AtomicU32::new(0),
+            pad_lt_u8: AtomicU32::new(0),
+            pad_rt_u8: AtomicU32::new(0),
+            pad_lx_bits: AtomicU32::new(0.0f32.to_bits()),
+            pad_ly_bits: AtomicU32::new(0.0f32.to_bits()),
             capture_requested: AtomicBool::new(false),
             overlay_active: AtomicBool::new(true),
             vision_preset: AtomicUsize::new(0),
@@ -157,7 +166,7 @@ pub enum SubmenuId {
     VehicleDoors,
     SavedVehicles,
     TeleportOptions,
-    TeleportLandmarks,
+    TeleportMetro,
     TeleportCustomCoords,
     TeleportFavourites,
     WeaponOptions,
@@ -210,7 +219,7 @@ impl ColourTarget {
             Self::OptionBreaks => "Option Breaks",
             Self::OptionCount => "Option Count",
             Self::SelectionBox => "Selection Box",
-            Self::Accent => "GTA Accent",
+            Self::Accent => "Sandbox Engine Accent",
         }
     }
 }
@@ -476,14 +485,14 @@ pub enum Action {
     ToggleShowNotifications,
     ToggleShowInstructional,
     ToggleShowDescriptionBar,
-    // Funny GTA / DirectX 12 Quirks
+    // Funny DirectX 12 / Metro Quirks
     QuirkTrailer1Mode,
-    QuirkNeon1986Mode,
-    QuirkToggleAnkleMonitor,
+    QuirkVice1986Mode,
+    QuirkToggleGeoFence,
     QuirkToggleDelayBadge,
     QuirkPanicButton,
     QuirkToggleGatorVision,
-    QuirkCoastalManHeadline,
+    QuirkMetroManHeadline,
     QuirkF8MuscleMemory,
     TriggerShaderCapture,
     CycleFpsCap,
@@ -569,7 +578,7 @@ pub enum Action {
     SpoonerAdjustAttachX,
     SpoonerAdjustAttachY,
     SpoonerAdjustAttachZ,
-    // Schema v10.0 Complete MenyooSP + GTA Parity actions
+    // Schema v10.0 Complete MenyooSP + Sandbox Engine Parity actions
     UseNearestScenario,
     ToggleDrunkMode,
     ToggleSuperSwim,
@@ -806,7 +815,7 @@ impl MenuItem {
     }
 }
 
-/// Bottom-left GTA feed notification toast (`Game::Print::PrintBottomLeft`).
+/// Bottom-left Sandbox feed notification toast (`Game::Print::PrintBottomLeft`).
 #[derive(Clone, Debug)]
 pub struct FeedToast {
     pub sender: String,
@@ -842,7 +851,7 @@ pub struct LightingPreset {
 
 pub const LIGHTING_PRESETS: &[LightingPreset] = &[
     LightingPreset {
-        name: "Cool Cinematic (Default)",
+        name: "Cool Cinematic (Run12 Default)",
         level: 0.22,
         tint: [0.84, 0.90, 1.00],
         ssao_strength: 1.10,
@@ -851,7 +860,7 @@ pub const LIGHTING_PRESETS: &[LightingPreset] = &[
         desc: "Balanced cool sky bounce + depth SSAO",
     },
     LightingPreset {
-        name: "Coastal City Golden Sunset",
+        name: "Metro City Golden Sunset",
         level: 0.30,
         tint: [1.00, 0.74, 0.56],
         ssao_strength: 1.15,
@@ -860,7 +869,7 @@ pub const LIGHTING_PRESETS: &[LightingPreset] = &[
         desc: "Warm amber-rose Oceanfront Beach sunset bounce",
     },
     LightingPreset {
-        name: "GTA Neon Night",
+        name: "Metro Neon Night",
         level: 0.14,
         tint: [0.64, 0.82, 1.00],
         ssao_strength: 1.35,
@@ -875,7 +884,7 @@ pub const LIGHTING_PRESETS: &[LightingPreset] = &[
         ssao_strength: 0.95,
         ssao_radius: 0.65,
         hemi: true,
-        desc: "Bright Coastal sun fill with gentle occlusion",
+        desc: "Bright Metro sun fill with gentle occlusion",
     },
     LightingPreset {
         name: "Hurricane Overcast",
@@ -896,13 +905,13 @@ pub const LIGHTING_PRESETS: &[LightingPreset] = &[
         desc: "Soft misty cyan-white coastal fill",
     },
     LightingPreset {
-        name: "Synthwave Magenta",
+        name: "Vice Synthwave Magenta",
         level: 0.24,
         tint: [1.00, 0.54, 0.88],
         ssao_strength: 1.20,
         ssao_radius: 0.75,
         hemi: true,
-        desc: "Stylized 80s retro neon pink-violet ambient bounce",
+        desc: "Stylized 80s Vice neon pink-violet ambient bounce",
     },
     LightingPreset {
         name: "Studio Bright (Inspect)",
@@ -919,15 +928,15 @@ pub const VISION_PRESETS: &[(&str, &str)] = &[
     ("None (Stock)", "No GPU Post-FX filter (0.00 ms bypass)"),
     ("Night Vision (NVG)", "LIVE HLSL green phosphor gain + grain + scanlines + binocular vignette"),
     ("FLIR Thermal Vision", "LIVE HLSL Ironbow luminance-to-heat palette + thermal grid"),
-    ("Retro 80s Neon", "LIVE HLSL electric cyan shadows & hot neon pink highlights"),
-    ("GTA Golden Hour", "LIVE HLSL warm coastal sunset amber highlights & teal shadows"),
+    ("Vice 80s Neon", "LIVE HLSL electric cyan shadows & hot Vice pink highlights"),
+    ("Metro Golden Hour", "LIVE HLSL warm coastal sunset amber highlights & teal shadows"),
     ("Miami Noir (B&W)", "LIVE HLSL crisp silver-halide high-contrast monochrome + vignette"),
     ("Cyberpunk Magenta", "LIVE HLSL electric violet-magenta mids & cyan speculars"),
     ("EMP Darken", "LIVE HLSL nocturnal blackout atmospheric grade"),
     ("Drunk Warp", "LIVE HLSL sinusoidal wave distortion + RGB chromatic aberration"),
 ];
 
-pub const CROSSHAIR_STYLES: &[&str] = &["Off", "Classic Dot", "Tactical Cross", "Neon Target Ring"];
+pub const CROSSHAIR_STYLES: &[&str] = &["Off", "Classic Dot", "Tactical Cross", "Vice Neon Ring"];
 pub const FPS_CAPS: &[(u32, &str)] = &[
     (0, "Uncapped"),
     (30, "30 FPS (Console)"),
@@ -1035,12 +1044,12 @@ pub const PED_SPAWN_ROLES: &[&str] = &[
     "Armed Attacker",
 ];
 
-pub const WORLD_LOCATIONS: &[(&str, [f32; 3])] = &[
+pub const METRO_LOCATIONS: &[(&str, [f32; 3])] = &[
     ("Coastal Harbor Pier", [-2432.8, -5869.0, 4.6]),
     ("Oceanfront Boardwalk", [1420.0, -1840.0, 12.0]),
     ("Downtown Financial Plaza", [620.0, -1120.0, 28.0]),
     ("South Bay Marina", [1640.0, -2450.0, 8.0]),
-    ("International Runway", [-480.0, -2950.0, 14.0]),
+    ("Metro International Runway", [-480.0, -2950.0, 14.0]),
     ("East Coast Causeway", [1150.0, -680.0, 16.0]),
     ("Northern Bay Overpass", [210.0, 1240.0, 32.0]),
     ("Palm Strip Boulevard", [1520.0, -1420.0, 10.0]),
@@ -1055,7 +1064,7 @@ pub const WORLD_LOCATIONS: &[(&str, [f32; 3])] = &[
     ("Coral Archipelago Bridge", [-1890.0, -4920.0, 14.0]),
     ("Southern Lighthouse Point", [-3120.0, -6410.0, 12.0]),
     ("Lagoon Boat Launch", [-1420.0, -4180.0, 5.0]),
-    ("Racing Speedway", [940.0, 1820.0, 26.0]),
+    ("Metro Racing Speedway", [940.0, 1820.0, 26.0]),
     ("Sunset Beach Promenade", [1710.0, -1980.0, 8.5]),
     ("Midtown Neon District", [880.0, -1350.0, 19.0]),
     ("Riverfront Amphitheater", [310.0, -780.0, 15.0]),
@@ -1082,21 +1091,21 @@ pub const VEHICLE_CATEGORIES: &[&str] = &[
 ];
 
 pub const VEHICLE_CATALOG: &[(&str, &str)] = &[
-    ("Cheetah Classic", "Sports Classics"),
+    ("Cheetah Classic (Vice)", "Sports Classics"),
     ("Infernus Classic", "Sports Classics"),
     ("Banshee GTS", "Super"),
     ("Coquette D10", "Sports"),
     ("Comet Retro Custom", "Sports"),
     ("Buffalo STX", "Muscle"),
     ("Dominator GT", "Muscle"),
-    ("Police Interceptor", "Emergency"),
+    ("Vice Police Interceptor", "Emergency"),
     ("Buzzard Attack Chopper", "Helicopters"),
     ("Seashark Jet Ski", "Boats"),
 ];
 
 pub const SPOONER_PROPS: &[&str] = &[
     "Stunt Ramp (Large)",
-    "Neon Palm Tree",
+    "Vice Neon Palm Tree",
     "Beach Parasol & Chair",
     "Concrete Road Barrier",
     "Floodlight Rig",
@@ -1127,7 +1136,7 @@ pub struct MenyooState {
     pub last_rainbow_tick: Instant,
     /// Animated header glare sweep phase (seconds).
     pub start_time: Instant,
-    /// Bottom-left GTA feed notifications (up to 3 stacked).
+    /// Bottom-left Sandbox feed notifications (up to 3 stacked).
     pub toasts: Vec<FeedToast>,
     /// Dirty flag for zero-waste GPU texture uploads.
     pub dirty: bool,
@@ -1312,9 +1321,9 @@ pub struct MenyooState {
     pub saved_outfits: Vec<String>,
     pub text_prompt: Option<TextPrompt>,
 
-    // Funny GTA / DirectX 12 Quirks state
-    pub ankle_monitor_mode: bool,
-    pub florida_headline_idx: usize,
+    // Funny DirectX 12 / Metro Quirks state
+    pub geofence_alert_mode: bool,
+    pub metro_headline_idx: usize,
 
     // Schema v11.0 Complete Master Edition state
     pub player_cctv_shield: bool,
@@ -1375,7 +1384,7 @@ impl MenyooState {
         sound::set_volume(cfg.sound_volume);
         sound::load_custom_bank(&stuff_dir.join("Sounds"));
 
-        // Seed lighting sliders from launch env vars so Menyoo starts matching default host lighting!
+        // Seed lighting sliders from launch env vars so Menyoo starts matching Run12!
         let ambient_level = std::env::var("MENYOO_DX12_AMBIENT")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
@@ -1574,8 +1583,8 @@ impl MenyooState {
             spooner_scenes,
             saved_outfits,
             text_prompt: None,
-            ankle_monitor_mode: false,
-            florida_headline_idx: 0,
+            geofence_alert_mode: false,
+            metro_headline_idx: 0,
             player_cctv_shield: false,
             player_no_open_carry_panic: false,
             player_breathe_fire: false,
@@ -1597,7 +1606,7 @@ impl MenyooState {
             veh_wheel_fire_ptfx: false,
             veh_locked: false,
             veh_engine_on: true,
-            veh_alarm_on: false,
+            veh_alarm_on: true,
             veh_radio_muted: false,
             veh_tint_param: 0.0,
             veh_alpha: 255,
@@ -1620,12 +1629,12 @@ impl MenyooState {
             spooner_task_seq_idx: 0,
         };
         state.sync_bridge();
-        // Authentic Routine.cpp:94 compact GTA bottom-left load ticker (with a GTA wink!)
+        // Authentic Routine.cpp:94 compact Sandbox bottom-left load ticker (with a Sandbox Engine wink!)
         let key = state.cfg.open_key_short().to_owned();
         state.push_toast(
             "",
             "",
-            &format!("Menyoo PC (GTA) loaded. Press {key} or RB + Left. (Still not F8!)"),
+            &format!("Menyoo PC (Metro) loaded. Press {key} or RB + Left. (Still not F8!)"),
             Duration::from_secs(7),
             false,
         );
@@ -1879,7 +1888,7 @@ impl MenyooState {
         let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
         if base == 0 {
             if !silent {
-                self.push_toast("Weapon Attachments", "Preview Mode", "Launch game to scan live GTA attachments.", Duration::from_secs(3), false);
+                self.push_toast("Weapon Attachments", "Preview Mode", "Launch game to scan live Sandbox Engine attachments.", Duration::from_secs(3), false);
             }
             return;
         }
@@ -1900,7 +1909,7 @@ impl MenyooState {
                     s.live_attachments_scanned = n > 0;
                     if !silent {
                         s.push_toast(
-                            "Ammu-Nation",
+                            "Armory",
                             "LIVE Attachments",
                             &format!("Discovered {n} weapon attachments & components from RAM!"),
                             Duration::from_secs(4),
@@ -1947,7 +1956,7 @@ impl MenyooState {
         let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
         if base == 0 {
             if !silent {
-                self.push_toast("Weather Options", "Preview Mode", "Launch game to scan live GTA weathers.", Duration::from_secs(3), false);
+                self.push_toast("Weather Options", "Preview Mode", "Launch game to scan live Sandbox Engine weathers.", Duration::from_secs(3), false);
             }
             return;
         }
@@ -1959,7 +1968,7 @@ impl MenyooState {
             self.push_toast(
                 "Weather Options",
                 "LIVE Weather Catalog",
-                &format!("Discovered {n} real GTA weather types from RAM!"),
+                &format!("Discovered {n} real Sandbox Engine weather types from RAM!"),
                 Duration::from_secs(4),
                 n > 0,
             );
@@ -1995,7 +2004,7 @@ impl MenyooState {
                         s.push_toast(
                             "Ped & Bodyguard Spawner",
                             "LIVE Ped Catalog",
-                            &format!("Discovered {n} real GTA ped models from RAM!"),
+                            &format!("Discovered {n} real Sandbox Engine ped models from RAM!"),
                             Duration::from_secs(4),
                             n > 0,
                         );
@@ -2032,7 +2041,7 @@ impl MenyooState {
                         s.push_toast(
                             "Object Spooner",
                             "LIVE Prop Catalog",
-                            &format!("Discovered {n} real GTA props directly from RAM!"),
+                            &format!("Discovered {n} real Sandbox Engine props directly from RAM!"),
                             Duration::from_secs(4),
                             n > 0,
                         );
@@ -2046,7 +2055,7 @@ impl MenyooState {
         let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
         if base == 0 {
             if !silent {
-                self.push_toast("Weapon Options", "Preview Mode", "Launch game to scan live GTA arsenal.", Duration::from_secs(3), false);
+                self.push_toast("Weapon Options", "Preview Mode", "Launch game to scan live Sandbox Engine arsenal.", Duration::from_secs(3), false);
             }
             return;
         }
@@ -2085,9 +2094,9 @@ impl MenyooState {
                     if give_all_after && !items.is_empty() {
                         if hook::enqueue_give_weapon_list(&items) {
                             s.push_toast(
-                                "Ammu-Nation",
+                                "Armory",
                                 "Give All Weapons",
-                                &format!("Granting {n} discovered GTA weapons smoothly!"),
+                                &format!("Granting {n} discovered Sandbox Engine weapons smoothly!"),
                                 Duration::from_secs(4),
                                 true,
                             );
@@ -2096,9 +2105,9 @@ impl MenyooState {
                         }
                     } else if !silent {
                         s.push_toast(
-                            "Ammu-Nation",
+                            "Armory",
                             "LIVE Weapon Catalog",
-                            &format!("Discovered {n} GTA weapons directly from RAM!"),
+                            &format!("Discovered {n} Sandbox Engine weapons directly from RAM!"),
                             Duration::from_secs(4),
                             n > 0,
                         );
@@ -2109,7 +2118,7 @@ impl MenyooState {
     }
 
     /// Cross-names `rvas.builtin_vehicles` from resolved `live_vehicles` by `hash64`
-    /// so Built-In Cheat Vehicles display their real localized GTA Make + Model names!
+    /// so Built-In Cheat Vehicles display their real localized Sandbox Engine Make + Model names!
     pub fn sync_builtin_vehicle_names(&mut self) {
         if self.live_vehicles.is_empty() || self.rvas.builtin_vehicles.is_empty() {
             return;
@@ -2190,7 +2199,7 @@ impl MenyooState {
                         s.push_toast(
                             "Vehicle Spawner",
                             "LIVE Catalog",
-                            &format!("Discovered {n} vehicles directly from GTA RAM!"),
+                            &format!("Discovered {n} vehicles directly from Sandbox Engine RAM!"),
                             Duration::from_secs(4),
                             n > 0,
                         );
@@ -2243,27 +2252,27 @@ impl MenyooState {
             TextPromptKind::FavouriteName => (
                 "Save Location to Favourites.ini",
                 "Enter bookmark name for current custom XYZ",
-                format!("Saved Spot #{}", self.favourite_coords.len() + 1),
+                format!("Vice Spot #{}", self.favourite_coords.len() + 1),
             ),
             TextPromptKind::SaveCustomTheme => (
                 "Save Custom Theme (.ini)",
                 "Saved to menyooStuff/Themes/<name>.ini",
-                "My Custom Theme".into(),
+                "My Vice Theme".into(),
             ),
             TextPromptKind::SaveCustomVehicle => (
                 "Save Custom Vehicle Preset (.json)",
                 "Saved to menyooStuff/Vehicles/<name>.json",
-                format!("Custom Ride #{}", self.saved_vehicles.len() + 1),
+                format!("Vice Ride #{}", self.saved_vehicles.len() + 1),
             ),
             TextPromptKind::SaveSpoonerScene => (
                 "Save Object Spooner Scene (.json)",
                 "Saved to menyooStuff/Spooner/<name>.json",
-                format!("GTA Map #{}", self.spooner_scenes.len() + 1),
+                format!("Metro Map #{}", self.spooner_scenes.len() + 1),
             ),
             TextPromptKind::SaveOutfit => (
                 "Save Wardrobe Outfit (.json)",
                 "Saved to menyooStuff/Outfits/<name>.json",
-                format!("Custom Outfit #{}", self.saved_outfits.len() + 1),
+                format!("Vice Outfit #{}", self.saved_outfits.len() + 1),
             ),
             TextPromptKind::CustomPlate => (
                 "Custom License Plate Tag (Max 8 Chars)",
@@ -2382,7 +2391,7 @@ impl MenyooState {
                         warp_inside: self.cfg.spawn_inside_vehicle,
                     }) {
                         sound::play(MenuSound::Select);
-                        self.push_toast("", "", &format!("Special delivery from Menyoo Customs: 0x{h:016X}"), Duration::from_secs(3), true);
+                        self.push_toast("", "", &format!("Special delivery from Apex Customs: 0x{h:016X}"), Duration::from_secs(3), true);
                     } else {
                         sound::play(MenuSound::Error);
                         self.push_toast("Vehicle Spawner", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
@@ -2485,7 +2494,7 @@ impl MenyooState {
                     Ok(()) => {
                         self.saved_vehicles = trainer::list_saved_vehicles(&self.stuff_dir);
                         sound::play(MenuSound::Select);
-                        self.push_toast("Menyoo Customs", "Saved Vehicle", val, Duration::from_secs(4), true);
+                        self.push_toast("Apex Customs", "Saved Vehicle", val, Duration::from_secs(4), true);
                     }
                     Err(_) => sound::play(MenuSound::Error),
                 }
@@ -2538,7 +2547,7 @@ impl MenyooState {
                 if !clean.is_empty() {
                     self.veh_plate_text = clean.clone();
                     sound::play(MenuSound::Select);
-                    self.push_toast("Menyoo Customs", "License Plate Tag", &format!("Plate set to \"{clean}\" (saved with custom builds)!"), Duration::from_secs(3), true);
+                    self.push_toast("Apex Customs", "Saved Build Plate Label", &format!("Saved build label set to \"{clean}\" (stored in Saved Vehicles JSON)!"), Duration::from_secs(3), true);
                 }
             }
         }
@@ -2616,14 +2625,14 @@ impl MenyooState {
         let row_h = 38i32;
 
         let cur_1 = self.current_op + 1;
-        let start_idx = if total <= GTA_MAXOP || cur_1 < GTA_SCROLLOP {
+        let start_idx = if total <= MENU_MAXOP || cur_1 < MENU_SCROLLOP {
             0
-        } else if cur_1 > total.saturating_sub(GTA_BETOP) {
-            total.saturating_sub(GTA_MAXOP)
+        } else if cur_1 > total.saturating_sub(MENU_BETOP) {
+            total.saturating_sub(MENU_MAXOP)
         } else {
-            cur_1 - GTA_SCROLLOP
+            cur_1 - MENU_SCROLLOP
         };
-        let end_idx = (start_idx + GTA_MAXOP).min(total);
+        let end_idx = (start_idx + MENU_MAXOP).min(total);
         let vis_count = (end_idx - start_idx) as i32;
 
         if cx < menu_x || cx >= menu_x + menu_w || cy < list_y || cy >= list_y + vis_count * row_h {
@@ -2865,11 +2874,11 @@ impl MenyooState {
         sound::play(MenuSound::FocusIn);
         if !self.first_open_done {
             self.first_open_done = true;
-            // Exact MAFINS Routine.cpp line 94 homage with a cheeky GTA PC joke!
+            // Exact MAFINS Routine.cpp line 94 homage with a cheeky Sandbox Engine PC joke!
             self.push_toast(
                 "",
                 "",
-                "Menyoo DX12 — Pure-Rust DirectX 12 Mod Menu Overlay for GTA",
+                "Menyoo DX12 Overlay — Pure-Rust DirectX 12 Mod Menu",
                 Duration::from_secs(7),
                 true,
             );
@@ -3030,7 +3039,7 @@ impl MenyooState {
             SubmenuId::VehicleDoors => "Vehicle Doors".into(),
             SubmenuId::SavedVehicles => "Saved Vehicles".into(),
             SubmenuId::TeleportOptions => "Locations".into(),
-            SubmenuId::TeleportLandmarks => "World Landmarks".into(),
+            SubmenuId::TeleportMetro => "Metro Landmarks".into(),
             SubmenuId::TeleportCustomCoords => "Custom Coordinates".into(),
             SubmenuId::TeleportFavourites => "Favourites".into(),
             SubmenuId::WeaponOptions => "Weapon Options".into(),
@@ -3066,10 +3075,10 @@ impl MenyooState {
         match self.current_sub {
             // Exact 1:1 original `MainMenu.cpp` order & labels!
             SubmenuId::MainMenu => {
-                items.push(MenuItem::submenu("Players", SubmenuId::Players, "Active GTA session & hardware status", true));
+                items.push(MenuItem::submenu("Players", SubmenuId::Players, "Active Metro session & hardware status", true));
                 items.push(MenuItem::submenu("Player Options", SubmenuId::PlayerOptions, "God Mode, Invisibility, Seatbelt, Ignored, Wanted, No-Clip & Super Run", true));
                 items.push(MenuItem::submenu("Vehicle Options", SubmenuId::VehicleOptions, "All-Vehicles Spawner, Rainbow/RGB Customs, Seatbelt, Horn Boost & Fly", true));
-                items.push(MenuItem::submenu("Teleport Options", SubmenuId::TeleportOptions, "Waypoint Teleport, GTA landmarks, custom XYZ & favourites", true));
+                items.push(MenuItem::submenu("Teleport Options", SubmenuId::TeleportOptions, "Waypoint Teleport, Metro landmarks, custom XYZ & favourites", true));
                 items.push(MenuItem::submenu("Weapon Options", SubmenuId::WeaponOptions, "Give All Weapons, Infinite Ammo, No Reload, One-Hit Kill & Explosive", true));
                 items.push(MenuItem::submenu("Weather Options", SubmenuId::WeatherLighting, "Engine weather, real-time ambient GI & SSAO", true));
                 items.push(MenuItem::submenu("Time Options", SubmenuId::TimeOptions, "World clock, Game speed, bullet time & clock HUD", true));
@@ -3081,7 +3090,7 @@ impl MenyooState {
             SubmenuId::Players => {
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                 let pad = BRIDGE.pad_connected.load(Ordering::Relaxed);
-                items.push(MenuItem::tag("Active Player", "GTA SP (Host)".into(), "Offline single-player session (SCARLETT_OFFLINE=1)", true));
+                items.push(MenuItem::tag("Active Player", "Metro SP (Host)".into(), "Offline single-player session (OFFLINE_MODE=1)", true));
                 items.push(MenuItem::tag("Input Mode", if pad { "Gamepad Pad + KB/M" } else { "PC Keyboard & Mouse" }.into(), "Detected active input controller", true));
                 items.push(MenuItem::tag("Title Image Base", if base != 0 { format!("0x{base:X}") } else { "Preview Mode".into() }, "Mapped virtual base of game executable in Host", true));
                 items.push(MenuItem::tag("Presented Frames", format!("{}", BRIDGE.frame_count.load(Ordering::Relaxed)), "Live frames presented through Host swapchain", true));
@@ -3098,7 +3107,7 @@ impl MenyooState {
                 items.push(MenuItem::tag("World Clock", clk_str, "Live g_Clock world time read from RAM", true));
                 items.push(MenuItem::tag("World Pools", format!("Peds {}/{}  Vehs {}/{}", self.world.peds_active, self.world.peds_max, self.world.vehs_active, self.world.vehs_max), "Active ped & vehicle pool occupancy", true));
                 items.push(MenuItem::tag("RVA Map Loaded", if self.rvas.loaded { format!("{} RVAs (Ctrl+F7)", self.rvas.populated_count()) } else { "Not Found".into() }, "Hot-reloadable menyooStuff/rvas.json status", true));
-                items.push(MenuItem::tag("Menyoo Version", "v2.1 GTA Revamp".into(), "Classic MAFINS Menyoo PC redesigned for GTA", true));
+                items.push(MenuItem::tag("Menyoo Version", "v2.1 Sandbox Engine Revamp".into(), "Classic MAFINS Menyoo PC redesigned for Sandbox Engine", true));
             }
 
             SubmenuId::PlayerOptions => {
@@ -3114,13 +3123,13 @@ impl MenyooState {
                 items.push(MenuItem::option("Max All Player Stats", Action::MaxAllPlayerStats, "Maxes Health, Armor, Survival Cores, Stamina, Special Bar & Combat Flags!", true));
                 items.push(MenuItem::toggle("Invincibility (God Mode)", self.player_invincible, Action::TogglePlayerInvincible, "True native DPF_NotDamagedByAnything + health & armor replenish", true));
                 items.push(MenuItem::toggle("Infinite Stamina", self.player_inf_stamina, Action::ToggleInfStamina, "Continuously replenishes player stamina & health silently", true));
-                items.push(MenuItem::toggle("Never Wanted", self.player_never_wanted, Action::ToggleNeverWanted, "Clears & locks City PD wanted level at 0 stars", true));
-                items.push(MenuItem::slider("Wanted Level (6-Star Scale)", format!("{} / 6", self.player_wanted_level), Action::AdjustWantedLevel, "True 6-Star GTA Wanted Scale (0 - 6, uncapped max_wanted_level)!", true));
+                items.push(MenuItem::toggle("Never Wanted", self.player_never_wanted, Action::ToggleNeverWanted, "Clears & locks Metro PD wanted level at 0 stars", true));
+                items.push(MenuItem::slider("Wanted Level (6-Star Scale)", format!("{} / 6", self.player_wanted_level), Action::AdjustWantedLevel, "True 6-Star Metro Wanted Scale (0 - 6, uncapped max_wanted_level)!", true));
                 items.push(MenuItem::option("Wipe All Crime Heat & ID", Action::WipeAllCrimeHeat, "Clears wanted stars, vehicle plate heat, hot-area timer & bounty!", true));
-                items.push(MenuItem::toggle("FreeCam (No-Clip Flight)", self.freecam_enabled, Action::ToggleFreeCam, "WASD + Space/Ctrl + Shift turbo 3D camera-aligned flight across GTA!", true));
+                items.push(MenuItem::toggle("FreeCam (No-Clip Flight)", self.freecam_enabled, Action::ToggleFreeCam, "WASD + Space/Ctrl + Shift turbo 3D camera-aligned flight across Metro!", true));
                 items.push(MenuItem::slider("No-Clip Flight Speed", format!("{:.2}x", self.noclip_speed), Action::AdjustNoclipSpeed, "Adjust FreeCam/No-Clip flight speed (0.25x - 5.00x)", true));
                 items.push(MenuItem::sep("---Superpowers, Fire & Scale (LIVE)---"));
-                items.push(MenuItem::toggle("Breathe Fire (Hold F)", self.player_breathe_fire, Action::ToggleBreatheFire, "Classic Menyoo dragon breath: hold F on foot to breathe flame streams!", true));
+                items.push(MenuItem::toggle("Breathe Fire (Hold F / RB)", self.player_breathe_fire, Action::ToggleBreatheFire, "Classic Menyoo dragon breath: hold F or Gamepad RB on foot to breathe flame streams!", true));
                 items.push(MenuItem::toggle("Ghost Rider Mode", self.player_ghost_rider, Action::ToggleGhostRider, "Flaming player aura & blazing rear wheel trail when driving!", true));
                 items.push(MenuItem::toggle("Player Forcefield Aura", self.player_forcefield, Action::TogglePlayerForcefield, "Continuously repels nearby NPCs & vehicles radially outward!", true));
                 items.push(MenuItem::toggle("PTFX Hand Flame Trails", self.player_hand_flame_ptfx, Action::ToggleHandFlamePtfx, "Twin flame particle trails streaming from both hands!", true));
@@ -3132,7 +3141,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Parachute Glide Mode", self.player_parachute_glide, Action::ToggleParachuteGlide, "Smooth controlled aerodynamic glide whenever airborne above 20m!", true));
                 items.push(MenuItem::toggle("Scuba / Deep Dive Mode", self.player_scuba_dive, Action::ToggleScubaDive, "Unlimited underwater breath + W underwater jet propulsion!", true));
                 items.push(MenuItem::sep("---Abilities, Wardrobe & Physics---"));
-                items.push(MenuItem::toggle("Super Run", self.player_super_run, Action::ToggleSuperRun, "Hold W + Shift on foot for superhuman GTA sprint boost", true));
+                items.push(MenuItem::toggle("Super Run (Shift+W / LS+A)", self.player_super_run, Action::ToggleSuperRun, "Hold W+Shift or Left Stick + A on foot for superhuman Metro sprint boost", true));
                 items.push(MenuItem::toggle("Super Jump", self.player_super_jump, Action::ToggleSuperJump, "Sets native PLAYER_RESET_FLAG_SUPER_JUMP_ON every frame", true));
                 items.push(MenuItem::toggle("No Ragdoll", self.player_no_ragdoll, Action::ToggleNoRagdoll, "Disables ped ragdoll flag bit on CPed component", true));
                 items.push(MenuItem::toggle("Invisibility", self.player_invisible, Action::TogglePlayerInvisible, "LIVE native SetEntityAlpha(0) / ResetEntityAlpha on local player ped!", true));
@@ -3152,13 +3161,13 @@ impl MenyooState {
 
             SubmenuId::SurvivalCores => {
                 let d = hook::live_diag_snapshot();
-                items.push(MenuItem::sep("---GTA Cores, Stamina & Special---"));
+                items.push(MenuItem::sep("---Sandbox Engine Cores, Stamina & Special---"));
                 items.push(MenuItem::option("Replenish All Cores & Special", Action::ReplenishAllCores, "Refills Health, Armor, Hunger/Survival Cores, Metabolism, Stamina & Special Ability Bar!", true));
-                items.push(MenuItem::toggle("Infinite Cores & Special Loop", self.player_inf_cores_special, Action::ToggleInfCoresSpecial, "Continuously locks GTA survival cores, metabolism, stamina & special bar at 100%!", true));
+                items.push(MenuItem::toggle("Infinite Cores & Special Loop", self.player_inf_cores_special, Action::ToggleInfCoresSpecial, "Continuously locks Sandbox Engine survival cores, metabolism, stamina & special bar at 100%!", true));
                 items.push(MenuItem::option("Clean Ped Blood & Dirt", Action::CleanPedDamage, "Clears blood splatters, mud & wound decals via native ped_clean_damage!", true));
                 items.push(MenuItem::option("Clear Bounty & Regional Heat", Action::ClearBountyAndHeat, "Clears global bounty state, PCF_HasBounty flag & active wanted stars!", true));
-                items.push(MenuItem::option("Wipe All Crime-ID & Vehicle Heat", Action::WipeAllCrimeHeat, "Full GTA crime wiper: clears stars, vehicle plate heat & hot-zone timers!", true));
-                items.push(MenuItem::toggle("Infinite Eagle Eye / Focus", self.player_eagle_eye, Action::ToggleEagleEye, "Locks GTA Special Ability / Eagle Eye focus bar & cores at 100%!", true));
+                items.push(MenuItem::option("Wipe All Crime-ID & Vehicle Heat", Action::WipeAllCrimeHeat, "Full Metro crime wiper: clears stars, vehicle plate heat & hot-zone timers!", true));
+                items.push(MenuItem::toggle("Infinite Eagle Eye / Focus", self.player_eagle_eye, Action::ToggleEagleEye, "Locks Sandbox Engine Special Ability / Eagle Eye focus bar & cores at 100%!", true));
                 items.push(MenuItem::toggle("CCTV / Surveillance Shield", self.player_cctv_shield, Action::ToggleCctvStealthShield, "Shields player from security cameras, witnesses & crime recognition!", true));
                 items.push(MenuItem::toggle("No Open-Carry Civilian Panic", self.player_no_open_carry_panic, Action::ToggleNoOpenCarryPanic, "Clears HasBrandishedWeapon so holding firearms never panics NPCs!", true));
                 items.push(MenuItem::sep("---Regional Heat & Combat Flags---"));
@@ -3166,7 +3175,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("One-Shot Enemies (PCF 106)", self.player_one_shot_npcs, Action::ToggleOneShotNpcs, "Stamps PCF_OneShotWillKillPed (106) on nearby hostile & roaming NPCs!", true));
                 items.push(MenuItem::toggle("Never Drown / Infinite Breath", self.player_never_drown, Action::ToggleNeverDrown, "Clears PCF_DrownsInWater (211) & PCF_DrownsInSinkingVehicle (213)!", true));
                 items.push(MenuItem::toggle("Bulletproof Inside Vehicles", self.player_bulletproof_in_veh, Action::ToggleBulletproofInVeh, "Clears PCF_CanBeShotInVehicle (216) so gunfire cannot hit you while driving!", true));
-                items.push(MenuItem::sep("---GTA Realism & Ped Flags---"));
+                items.push(MenuItem::sep("---Sandbox Engine Realism & Ped Flags---"));
                 items.push(MenuItem::toggle("Keep Engine On When Exiting", self.player_leave_engine_on, Action::TogglePedConfigFlag(72), "Sets PCF_LeaveEngineOnWhenExitingVehicles (72) for getaway readiness!", true));
                 items.push(MenuItem::toggle("Disable Auto-Holster", self.player_no_auto_holster, Action::TogglePedConfigFlag(108), "Sets PCF_DisablePlayerAutoHolster (108) so your weapon stays drawn!", true));
                 items.push(MenuItem::toggle("No Melee Knockout", self.player_no_melee_ko, Action::TogglePedConfigFlag(242), "Sets PCF_DisableMeleeKnockout (242) to never get KO'd in brawls!", true));
@@ -3174,59 +3183,62 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Force Stealth Stance", self.player_stealth_stance, Action::TogglePedConfigFlag(123), "Sets PCF_RequestStealthMovement (123) for instant crouch-stealth!", true));
                 items.push(MenuItem::toggle("Zero-G Floating Ragdoll", self.player_zero_g_ragdoll, Action::TogglePedConfigFlag(477), "Sets PCF_RagdollFloatsIndefinitely (477) for hilarious floating ragdolls!", true));
                 items.push(MenuItem::sep("---Live Component Status---"));
-                items.push(MenuItem::tag("Survival Cores Comp", if d.ped_cores_comp > 0x10000 { format!("0x{:X}", d.ped_cores_comp) } else { "Standby".into() }, "Live GTA survival core component pointer", true));
-                items.push(MenuItem::tag("Special Ability Comp", if d.ped_special_comp > 0x10000 { format!("0x{:X}", d.ped_special_comp) } else { "Standby".into() }, "Live GTA special ability component pointer", true));
+                items.push(MenuItem::tag("Survival Cores Comp", if d.ped_cores_comp > 0x10000 { format!("0x{:X}", d.ped_cores_comp) } else { "Standby".into() }, "Live Sandbox Engine survival core component pointer", true));
+                items.push(MenuItem::tag("Special Ability Comp", if d.ped_special_comp > 0x10000 { format!("0x{:X}", d.ped_special_comp) } else { "Standby".into() }, "Live Sandbox Engine special ability component pointer", true));
             }
 
             SubmenuId::CashEditor => {
                 let d = hook::live_diag_snapshot();
+                let fmt_dollars = |dollars: i64| -> String {
+                    let sign = if dollars < 0 { "-" } else { "" };
+                    let raw = dollars.unsigned_abs().to_string();
+                    let mut out = String::with_capacity(raw.len() + raw.len() / 3 + 2);
+                    for (i, ch) in raw.chars().rev().enumerate() {
+                        if i > 0 && i % 3 == 0 {
+                            out.push(',');
+                        }
+                        out.push(ch);
+                    }
+                    let formatted: String = out.chars().rev().collect();
+                    format!("{sign}${formatted}")
+                };
                 items.push(MenuItem::sep("---Live Story Mode Balances---"));
-                items.push(MenuItem::tag("Pocket Cash", format!("${}", d.cash_pocket), "Live Story Mode pocket cash currency balance", true));
-                items.push(MenuItem::tag("Wallet Cash", format!("${}", d.cash_wallet), "Live Story Mode CURRENCY_CASH wallet balance", true));
-                items.push(MenuItem::tag("Bank Account", format!("${}", d.cash_bank), "Live Story Mode CURRENCY_CASH bank balance", true));
+                items.push(MenuItem::tag("Pocket Cash", fmt_dollars(d.cash_pocket), "Live Story Mode pocket CURRENCY_CASH balance (matches top-right HUD)", true));
+                items.push(MenuItem::tag("Wallet Cash", fmt_dollars(d.cash_wallet), "Live Story Mode wallet + holding CURRENCY_CASH balance", true));
+                items.push(MenuItem::tag("Bank Account", fmt_dollars(d.cash_bank), "Live Story Mode bank + safe CURRENCY_CASH balance", true));
                 items.push(MenuItem::tag(
                     "Total Net Cash",
-                    format!("${}", d.cash_wallet.saturating_add(d.cash_bank).saturating_add(d.cash_pocket)),
+                    fmt_dollars(d.cash_wallet.saturating_add(d.cash_bank).saturating_add(d.cash_pocket)),
                     "Combined Pocket + Wallet + Bank currency balance",
                     true,
                 ));
                 items.push(MenuItem::option("Refresh Live Balances", Action::RefreshCashBalances, "Queries CInventory::GetCurrencyBalance on main simulation thread", true));
                 items.push(MenuItem::sep("---Add Story Mode Cash (LIVE)---"));
-                items.push(MenuItem::option("Add $1,000 Cash", Action::AddStoryCash { amount: 1_000, bank: false }, "Grants +$1,000 CURRENCY_CASH directly via CInventory!", true));
-                items.push(MenuItem::option("Add $10,000 Cash", Action::AddStoryCash { amount: 10_000, bank: false }, "Grants +$10,000 CURRENCY_CASH directly via CInventory!", true));
-                items.push(MenuItem::option("Add $100,000 Cash", Action::AddStoryCash { amount: 100_000, bank: false }, "Grants +$100,000 CURRENCY_CASH directly via CInventory!", true));
-                items.push(MenuItem::option("Add $1,000,000 Cash", Action::AddStoryCash { amount: 1_000_000, bank: false }, "Grants +$1,000,000 CURRENCY_CASH directly via CInventory!", true));
-                items.push(MenuItem::option("Add $10,000,000 Cash", Action::AddStoryCash { amount: 10_000_000, bank: false }, "Grants +$10,000,000 CURRENCY_CASH directly via CInventory!", true));
+                items.push(MenuItem::option("Add $1,000 Cash", Action::AddStoryCash { amount: 1_000, bank: false }, "Adds +$1,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
+                items.push(MenuItem::option("Add $10,000 Cash", Action::AddStoryCash { amount: 10_000, bank: false }, "Adds +$10,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
+                items.push(MenuItem::option("Add $100,000 Cash", Action::AddStoryCash { amount: 100_000, bank: false }, "Adds +$100,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
+                items.push(MenuItem::option("Add $1,000,000 Cash", Action::AddStoryCash { amount: 1_000_000, bank: false }, "Adds +$1,000,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
+                items.push(MenuItem::option("Add $10,000,000 Cash", Action::AddStoryCash { amount: 10_000_000, bank: false }, "Adds +$10,000,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
             }
 
             SubmenuId::WardrobeOutfits => {
                 let ped_spec = PreviewSpec {
                     kind: PreviewKind::Ped,
-                    title: format!("Outfit Seed #{}", self.wardrobe_seed),
-                    subtitle: "Deterministic Story Mode Wardrobe Variation".into(),
+                    title: format!("Outfit Reroll #{}", self.wardrobe_seed),
+                    subtitle: "Native Ped Variation Randomizer".into(),
                     badge: "WARDROBE".into(),
                     exact_slug: format!("outfit_seed_{}", self.wardrobe_seed),
                     hash_hex: String::new(),
-                    category_slug: "leonida_npc".into(),
+                    category_slug: "metro_npc".into(),
                 };
-                items.push(MenuItem::slider("Outfit Variation Seed", format!("Seed #{}", self.wardrobe_seed), Action::AdjustWardrobeSeed, "Step deterministic outfit seeds (0 - 255) live on local player ped!", true).with_preview_spec(ped_spec.clone()));
-                items.push(MenuItem::option("Apply Selected Seed", Action::ApplyWardrobeSeed, "Re-applies current deterministic outfit variation seed live", true).with_preview_spec(ped_spec));
-                items.push(MenuItem::sep("---Per-Slot Clothing & Grooming---"));
-                for (slot_i, slot_name) in WARDROBE_SLOT_NAMES.iter().enumerate() {
-                    items.push(MenuItem::slider(
-                        slot_name,
-                        format!("Style #{}", self.wardrobe_slots[slot_i]),
-                        Action::AdjustWardrobeSlot(slot_i as u8),
-                        "Dial individual Head/Hair, Torso, Legs, Shoes, Hat/Acc or Beard grooming variation!",
-                        true,
-                    ));
-                }
+                items.push(MenuItem::option("Randomize Outfit (Full Reroll)", Action::RandomizeWardrobe, "Calls native SetPedRandomVariation(ped, 0, 0) live on local player ped!", true).with_preview_spec(ped_spec.clone()));
+                items.push(MenuItem::slider("Variation Flag Mode", format!("Mode #{}", self.wardrobe_seed), Action::AdjustWardrobeSeed, "Steps native SetPedRandomVariation(ped, flag, 0) live (0 = standard reroll)!", true).with_preview_spec(ped_spec.clone()));
+                items.push(MenuItem::option("Re-Apply Outfit Variation", Action::ApplyWardrobeSeed, "Triggers live native outfit variation reroll with current mode", true).with_preview_spec(ped_spec));
                 items.push(MenuItem::sep("---Quick Actions & Saved---"));
-                items.push(MenuItem::option("Randomize Wardrobe", Action::RandomizeWardrobe, "Calls native SetPedRandomVariation(ped, 0, 0) live!", true));
-                items.push(MenuItem::option("Save Current Outfit... (.json)", Action::OpenTextPrompt(TextPromptKind::SaveOutfit), "Saves current outfit seed to menyooStuff/Outfits/<name>.json", true));
+                items.push(MenuItem::option("Save Outfit Entry... (.json)", Action::OpenTextPrompt(TextPromptKind::SaveOutfit), "Saves current wardrobe mode entry to menyooStuff/Outfits/<name>.json", true));
                 items.push(MenuItem::sep(&format!("---Saved Outfits ({})---", self.saved_outfits.len())));
                 if self.saved_outfits.is_empty() {
-                    items.push(MenuItem::tag("No Saved Outfits Yet", "Empty".into(), "Choose 'Save Current Outfit...' above to build your wardrobe!", true));
+                    items.push(MenuItem::tag("No Saved Outfits Yet", "Empty".into(), "Choose 'Save Outfit Entry...' above to build your wardrobe!", true));
                 } else {
                     for (idx, name) in self.saved_outfits.iter().enumerate() {
                         items.push(MenuItem::option(
@@ -3241,7 +3253,7 @@ impl MenyooState {
                             badge: "OUTFIT".into(),
                             exact_slug: slugify(name),
                             hash_hex: String::new(),
-                            category_slug: "leonida_npc".into(),
+                            category_slug: "metro_npc".into(),
                         }));
                     }
                 }
@@ -3254,12 +3266,12 @@ impl MenyooState {
                 items.push(MenuItem::option("Hands Up / Surrender", Action::PlayerEmoteAction(1), "Native TASK_HANDS_UP on local player ped!", true));
                 items.push(MenuItem::option("Guard / Watch Stance", Action::PlayerEmoteAction(2), "Native TASK_GUARD_CURRENT_POSITION stance!", true));
                 items.push(MenuItem::option("Stealth / Crouch Stance", Action::PlayerEmoteAction(3), "Engages low-profile crouch stealth stance!", true));
-                items.push(MenuItem::option("Prone / Low Crawl", Action::PlayerEmoteAction(4), "Drops into GTA tactical low-crawl posture!", true));
+                items.push(MenuItem::option("Prone / Low Crawl", Action::PlayerEmoteAction(4), "Drops into Sandbox Engine tactical low-crawl posture!", true));
                 items.push(MenuItem::option("Play Dead / Ragdoll Drop", Action::PlayerEmoteAction(5), "Drops into instant ragdoll play-dead flop!", true));
                 items.push(MenuItem::option("Clear Tasks / Stand Up", Action::PlayerEmoteAction(6), "Cancels active animation/stance immediately!", true));
-                items.push(MenuItem::sep("---GTA Tactical Ped Actions---"));
+                items.push(MenuItem::sep("---Sandbox Engine Tactical Ped Actions---"));
                 items.push(MenuItem::option("Restrain / Zip-Tie Nearest Ped", Action::RestrainNearestPed, "Forces nearest NPC within 14m into surrender & locks them in place!", true));
-                items.push(MenuItem::toggle("Body Carry Nearest Ped", carry_on, Action::ToggleCarryNearestPed, "Picks up / drops nearest NPC onto your shoulder (GTA Body Carry)!", true));
+                items.push(MenuItem::toggle("Body Carry Nearest Ped", carry_on, Action::ToggleCarryNearestPed, "Picks up / drops nearest NPC onto your shoulder (Sandbox Engine Body Carry)!", true));
             }
 
             SubmenuId::PlayerProofs => {
@@ -3286,7 +3298,7 @@ impl MenyooState {
                 items.push(MenuItem::tag("Active Defenders", format!("{}", hook::bodyguard_count()), "Armed bodyguards in your squad protecting you & fighting threats", true));
                 items.push(MenuItem::tag("Active Attackers", format!("{}", hook::attacker_count()), "Armed hostile hitmen actively hunting you & your defenders", true));
                 items.push(MenuItem::slider("Spawn Role", role_lbl.into(), Action::CyclePedSpawnRole, "Choose whether newly spawned peds are Armed Defenders, Attackers or Neutral", true));
-                items.push(MenuItem::slider("Squad Firearm", wep_name.clone(), Action::CyclePedWeapon, "Select live GTA firearm given & equipped on spawned Defenders & Attackers!", true));
+                items.push(MenuItem::slider("Squad Firearm", wep_name.clone(), Action::CyclePedWeapon, "Select live Sandbox Engine firearm given & equipped on spawned Defenders & Attackers!", true));
                 items.push(MenuItem::toggle("Defender Invincibility", self.ped_spawn_invincible, Action::TogglePedSpawnInvincible, "Spawned Defending Bodyguards get native damage-proof God Mode", true));
                 items.push(MenuItem::toggle("Bodyguards Follow Player", self.bodyguard_follow, Action::ToggleBodyguardFollow, "Auto-follows via TASK_FOLLOW_TO_OFFSET + warps stragglers to your flank", true));
                 items.push(MenuItem::option("Summon Armed Bodyguard", Action::SpawnArmedDefender, "Spawns an armed Companion bodyguard in your player group who defends you!", true));
@@ -3296,10 +3308,10 @@ impl MenyooState {
                 items.push(MenuItem::option("Summon Tamed Pet Companion", Action::SummonPetCompanion, "Spawns an invincible friendly pet/companion ped that follows you!", true));
                 items.push(MenuItem::toggle("Ride Nearest Ped (Mount)", ride_on, Action::ToggleRideNearestPed, "Classic Menyoo AnimalRiding: mount nearest ped & steer with WASD + Space!", true));
                 items.push(MenuItem::option("Warp Into Nearest Train / Rail Car", Action::WarpToNearestTrain, "Scans g_VehiclePool up to 800m for a train/rail car and warps you aboard!", true));
-                items.push(MenuItem::option("Spawn 3v3 Gang War!", Action::SpawnGangWar3v3, "Spawns 3 Armed Defenders vs 3 Armed Attackers in an instant street shootout!", true));
+                items.push(MenuItem::option("Spawn 3v3 3v3 Squad Shootout!", Action::SpawnGangWar3v3, "Spawns 3 Armed Defenders vs 3 Armed Attackers in an instant street shootout!", true));
                 items.push(MenuItem::option("Clone Player (Defender Twin)", Action::ClonePlayerPed(1), "Spawns an armed invincible twin of your current player ped!", true));
                 items.push(MenuItem::option("Clone Player (Evil Attacker)", Action::ClonePlayerPed(2), "Spawns an armed hostile twin of your current player ped!", true));
-                items.push(MenuItem::toggle("Ped Riot Mode (All Brawl)", self.ped_riot_mode, Action::TogglePedRiot, "Turns nearby World NPCs hostile to each other with live TASK_COMBAT_PED!", true));
+                items.push(MenuItem::toggle("Ped Riot Mode (All Brawl)", self.ped_riot_mode, Action::TogglePedRiot, "Turns nearby Sandbox NPCs hostile to each other with live TASK_COMBAT_PED!", true));
                 items.push(MenuItem::sep("---Squad Orders & Cleanup---"));
                 items.push(MenuItem::option("Order: Attack Nearest Threat", Action::CommandDefenders(0), "Orders all Defenders to engage the closest attacker or nearby hostile ped!", true));
                 items.push(MenuItem::option("Order: Regroup & Follow Me", Action::CommandDefenders(1), "Orders all Defenders into tight formation via TASK_FOLLOW_TO_OFFSET!", true));
@@ -3310,7 +3322,7 @@ impl MenyooState {
                 items.push(MenuItem::option("Dismiss All Defenders", Action::ClearBodyguards, "Safely removes all spawned Defending Bodyguards via DestroyEntity", true));
                 items.push(MenuItem::sep("---Ped Model Catalog---"));
                 let scan_lbl = if self.live_peds.is_empty() {
-                    "Scan Live Ped Catalog".into()
+                    "Scan Live Sandbox Engine Ped Table".into()
                 } else {
                     format!("Rescan Live Peds ({} Found)", self.live_peds.len())
                 };
@@ -3346,7 +3358,7 @@ impl MenyooState {
                             badge: "PED".into(),
                             exact_slug: slugify(&p.name),
                             hash_hex: format!("{:016x}", p.hash64),
-                            category_slug: "leonida_npc".into(),
+                            category_slug: "metro_npc".into(),
                         }));
                     }
                 }
@@ -3361,7 +3373,7 @@ impl MenyooState {
                 };
                 items.push(MenuItem::sep("---Live Camera Vertical FOV---"));
                 items.push(MenuItem::slider("Camera Vertical FOV", fov_lbl, Action::AdjustCameraFov, "Live cam_fov_deg override (35 deg Zoom - 115 deg Ultra-Wide, 0 = Default)!", true));
-                items.push(MenuItem::option("Reset Default Camera FOV", Action::ResetCameraFov, "Unlocks camera FOV back to native GTA gameplay default!", true));
+                items.push(MenuItem::option("Reset Default Camera FOV", Action::ResetCameraFov, "Unlocks camera FOV back to native Sandbox Engine gameplay default!", true));
                 items.push(MenuItem::sep("---PC Keyboard & Mouse---"));
                 items.push(MenuItem::toggle("PC Mouse-Look Mode", look, Action::ToggleMouseLookLive, "Toggle cursor-locked gameplay Mouse-Look (F9 / Mid-Click)", true));
                 items.push(MenuItem::slider("Mouse Sensitivity", format!("{:.2}", self.mouse_sens), Action::AdjustMouseSens, "Right-stick mouse-look speed multiplier", true));
@@ -3374,8 +3386,8 @@ impl MenyooState {
             }
 
             SubmenuId::VehicleOptions => {
-                items.push(MenuItem::submenu("GTA Fuel, Lights & Mods", SubmenuId::VehicleTechSystems, "Real-Time Fuel, Headlights/High-Beams/Siren, 4-Layer Wash, Nitrous/Turbo/Xenon & Car Jump!", true));
-                items.push(MenuItem::submenu("Vehicle Spawner", SubmenuId::VehicleSpawner, "Auto-streaming All-Vehicles GTA spawner + Spawn Inside & search", true));
+                items.push(MenuItem::submenu("Sandbox Engine Fuel, Lights & Mods", SubmenuId::VehicleTechSystems, "Real-Time Fuel, Headlights/High-Beams/Siren, 4-Layer Wash, Nitrous/Turbo/Xenon & Car Jump!", true));
+                items.push(MenuItem::submenu("Vehicle Spawner", SubmenuId::VehicleSpawner, "Auto-streaming All-Vehicles Sandbox Engine spawner + Spawn Inside & search", true));
                 items.push(MenuItem::submenu("Menyoo Customs", SubmenuId::VehicleCustoms, "LIVE Primary & Secondary RGB, Mod Kit, Tint, Alpha, Plate, Power & Saved Rides", true));
                 items.push(MenuItem::submenu("Extras (1-13) & Per-Channel Neon", SubmenuId::VehicleExtras, "Toggle Vehicle Extras #1-#13, Subwoofer (bit 25) & L/R/F/B Neon Tubes!", true));
                 items.push(MenuItem::submenu("Vehicle Doors", SubmenuId::VehicleDoors, "Open All, Shut All, Pop Doors, Latch & per-door controls (LIVE)", true));
@@ -3408,19 +3420,19 @@ impl MenyooState {
                 items.push(MenuItem::toggle("PTFX Wheel Fire / Steam Trails", self.veh_wheel_fire_ptfx, Action::ToggleVehWheelFirePtfx, "Streams fiery exhaust / steam trails from both rear tires!", true));
                 items.push(MenuItem::toggle("High-Security Lock / Unlock", self.veh_locked, Action::ToggleVehLockState, "Native veh_set_lock_flag: unlocks ANY locked car or locks your ride!", true));
                 items.push(MenuItem::toggle("Engine Power (Native On/Off)", self.veh_engine_on, Action::ToggleVehEnginePower, "Native veh_set_engine_flag_handle + bit 220 engine power switch!", true));
-                items.push(MenuItem::toggle("Car Alarm / Panic Horn", self.veh_alarm_on, Action::ToggleVehAlarm, "Native veh_set_engine_bit_224 car alarm toggle!", true));
+                items.push(MenuItem::toggle("Engine Integrity (Healthy)", self.veh_alarm_on, Action::ToggleVehAlarm, "Native [eng+0x224] bit 4: ON = healthy engine, OFF = disable/destroy engine!", true));
                 items.push(MenuItem::toggle("Vehicle Radio Mute", self.veh_radio_muted, Action::ToggleVehRadioMute, "Native veh_set_engine_bit_228 radio mute toggle!", true));
                 items.push(MenuItem::option("Ignite Vehicle Engine", Action::IgniteVehicleEngine, "Ignites engine bay flames on current/last vehicle!", true));
                 items.push(MenuItem::toggle("Horn Boost (E / L3)", self.veh_horn_boost, Action::ToggleVehHornBoost, "Hold Horn (E or L3) for instant forward rocket boost!", true));
                 items.push(MenuItem::toggle("Vehicle Weapons (Fire/Horn)", self.veh_weapons, Action::ToggleVehWeapons, "Fire explosive rockets ahead of your vehicle with LMB / E / L3!", true));
-                items.push(MenuItem::toggle("Vehicle Fly Mode", self.veh_fly, Action::ToggleVehFly, "Fly your car across GTA (W/S + Space/Ctrl + Shift turbo)!", true));
+                items.push(MenuItem::toggle("Vehicle Fly Mode", self.veh_fly, Action::ToggleVehFly, "Fly your car across Metro (W/S + Space/Ctrl + Shift turbo)!", true));
                 items.push(MenuItem::toggle("Drive On Water", self.veh_drive_on_water, Action::ToggleVehDriveOnWater, "Classic Menyoo Jesus-car mode: glide across oceans & canals smoothly!", true));
                 items.push(MenuItem::slider("Water Plane Height", format!("{:.1} m", self.water_plane_z), Action::AdjustWaterPlaneZ, "Adjust Drive-On-Water / Sky-Highway elevation (-5.0m to +25.0m)", true));
                 items.push(MenuItem::toggle("Drive On Walls (Downforce)", self.veh_super_downforce, Action::ToggleVehSuperDownforce, "Super downforce along vehicle -up axis so cars grip steep ramps & walls!", true));
                 items.push(MenuItem::toggle("Phantom Wedge / Ramp Plow", self.veh_ramp_plow, Action::ToggleVehRampPlow, "Blasts oncoming traffic skyward & out of your path while driving!", true));
                 items.push(MenuItem::sep("---Auto-Pilot AI Driver (LIVE)---"));
                 items.push(MenuItem::option("Auto-Pilot: Drive Waypoint", Action::AutoPilotDriveToWaypoint, "Native TASK_VEHICLE_DRIVE_TO_COORD drives your car to the map waypoint!", true));
-                items.push(MenuItem::option("Auto-Pilot: Cruise GTA", Action::AutoPilotDriveWander, "Native TASK_VEHICLE_DRIVE_WANDER for hands-free scenic cruising!", true));
+                items.push(MenuItem::option("Auto-Pilot: Cruise Metro", Action::AutoPilotDriveWander, "Native TASK_VEHICLE_DRIVE_WANDER for hands-free scenic cruising!", true));
                 items.push(MenuItem::option("Auto-Pilot: Stop / Cancel", Action::AutoPilotStop, "Cancels active AI Auto-Pilot driving immediately (CLEAR_PED_TASKS)", true));
                 items.push(MenuItem::slider("Auto-Pilot Speed", format!("{:.0} m/s", self.autopilot_speed), Action::AdjustAutoPilotSpeed, "Target Auto-Pilot cruise speed (12 - 85 m/s)", true));
                 items.push(MenuItem::slider("Auto-Pilot Style", AUTOPILOT_STYLES[(self.autopilot_style as usize) % AUTOPILOT_STYLES.len()].into(), Action::CycleAutoPilotStyle, "Driving behavior: Normal / Careful / Rush / Ignore Red Lights", true));
@@ -3429,7 +3441,7 @@ impl MenyooState {
                 items.push(MenuItem::sep("---Vehicle Stunts & Launches---"));
                 items.push(MenuItem::option("Stunt: Nitro Boost Forward", Action::VehicleStunt(0), "Blasts your vehicle forward at 36 m/s!", true));
                 items.push(MenuItem::option("Stunt: Reverse Slam (-26 m/s)", Action::VehicleStunt(1), "Slams your vehicle backward at high speed!", true));
-                items.push(MenuItem::option("Stunt: Sky Launch (+22 m/s)", Action::VehicleStunt(2), "Launches your vehicle high into the Coastal City skyline!", true));
+                items.push(MenuItem::option("Stunt: Sky Launch (+22 m/s)", Action::VehicleStunt(2), "Launches your vehicle high into the Metro City skyline!", true));
                 items.push(MenuItem::option("Stunt: Side Barrel Kick", Action::VehicleStunt(3), "Kicks vehicle sideways & upward for mid-air stunt rolls!", true));
             }
 
@@ -3442,15 +3454,15 @@ impl MenyooState {
                     "Ready (Refill to Read)".into()
                 };
                 let smoke_prev = Rgba::new(self.veh_smoke_rgb[0], self.veh_smoke_rgb[1], self.veh_smoke_rgb[2], 255);
-                items.push(MenuItem::sep("---GTA Real-Time Fuel & Wash---"));
-                items.push(MenuItem::tag("Live Fuel Tank", fuel_str, "Live GTA CVehicleFuelComp fuel readout", true));
+                items.push(MenuItem::sep("---Sandbox Engine Real-Time Fuel & Wash---"));
+                items.push(MenuItem::tag("Live Fuel Tank", fuel_str, "Live Sandbox Engine CVehicleFuelComp fuel readout", true));
                 items.push(MenuItem::option("Refill Fuel Tank (100%)", Action::RefillVehicleFuel, "Tops up main fuel float & all auxiliary fuel tanks via CVehicleFuelComp!", true));
-                items.push(MenuItem::toggle("Infinite Fuel Loop", self.veh_inf_fuel, Action::ToggleVehInfFuel, "Continuously locks GTA real-time fuel tanks at 100%!", true));
+                items.push(MenuItem::toggle("Infinite Fuel Loop", self.veh_inf_fuel, Action::ToggleVehInfFuel, "Continuously locks Sandbox Engine real-time fuel tanks at 100%!", true));
                 items.push(MenuItem::slider("Fuel Burn Rate", format!("{:.1}x", self.veh_fuel_rate), Action::AdjustVehFuelRate, "Native CVehicleFuelComp consumption scale (0.0x Zero Burn - 5.0x)", true));
                 items.push(MenuItem::option("4-Layer Super Wash", Action::SuperWashVehicle, "Wipes dirt, mud, blood & snow layers cleanly off vehicle!", true));
                 items.push(MenuItem::sep("---Driving Hax (Classic Menyoo)---"));
                 items.push(MenuItem::toggle("Car Jump (Space / RB)", self.veh_car_jump, Action::ToggleVehCarJump, "Press Spacebar or RB while driving to bunny-hop over traffic!", true));
-                items.push(MenuItem::toggle("Instant Super Brake (X)", self.veh_super_brake, Action::ToggleVehSuperBrake, "Hold X while driving for instantaneous zero-skid full stop!", true));
+                items.push(MenuItem::toggle("Instant Super Brake (X / LT+A)", self.veh_super_brake, Action::ToggleVehSuperBrake, "Hold X or Gamepad LT+A while driving for instantaneous zero-skid full stop!", true));
                 items.push(MenuItem::toggle("Sticky Tires / Downforce", self.veh_sticky_tires, Action::ToggleVehStickyTires, "Applies extra road-hugging downforce while accelerating!", true));
                 items.push(MenuItem::option("Vehicle Hop Now (+10.5 m/s)", Action::VehicleHopNow, "Launches current/last vehicle upward immediately!", true));
                 items.push(MenuItem::option("Instant Full Stop Now", Action::VehicleInstantStop, "Zeroes vehicle velocity immediately!", true));
@@ -3483,11 +3495,11 @@ impl MenyooState {
 
             SubmenuId::VehicleSpawner => {
                 let scan_lbl = if self.live_vehicles.is_empty() {
-                    "Scan Live Vehicle Catalog".into()
+                    "Scan Live Sandbox Engine Vehicle Table".into()
                 } else {
                     format!("Rescan Live Vehicles ({} Found)", self.live_vehicles.len())
                 };
-                items.push(MenuItem::option(&scan_lbl, Action::ScanLiveVehicles, "Walks g_ModelInfoHashTable in live RAM to discover ALL GTA vehicles!", true));
+                items.push(MenuItem::option(&scan_lbl, Action::ScanLiveVehicles, "Walks g_ModelInfoHashTable in live RAM to discover ALL Sandbox Engine vehicles!", true));
                 let cat_lbl = VEHICLE_CATEGORIES[self.veh_category_idx % VEHICLE_CATEGORIES.len()];
                 items.push(MenuItem::slider("Vehicle Category", cat_lbl.into(), Action::CycleVehicleCategory, "Filter by Cars, Bikes, Boats, Helicopters, Planes, Trains or Built-Ins", true));
                 let filter_lbl = if self.vehicle_search.is_empty() {
@@ -3499,7 +3511,7 @@ impl MenyooState {
                 if !self.vehicle_search.is_empty() {
                     items.push(MenuItem::option("Clear Search Filter", Action::ClearVehicleSearch, "Show full vehicle catalog", true));
                 }
-                items.push(MenuItem::option("Input Model Hash64...", Action::OpenTextPrompt(TextPromptKind::SpawnHash64), "Type any 64-bit GTA model hash to auto-stream & spawn live", true));
+                items.push(MenuItem::option("Input Model Hash64...", Action::OpenTextPrompt(TextPromptKind::SpawnHash64), "Type any 64-bit Sandbox Engine model hash to auto-stream & spawn live", true));
                 items.push(MenuItem::toggle("Spawn Inside Vehicle", self.cfg.spawn_inside_vehicle, Action::ToggleSpawnInsideVehicle, "Automatically warps player into the driver's seat right after spawn!", true));
                 items.push(MenuItem::toggle("Keep Previous Spawned Cars", self.cfg.keep_spawned_vehicles, Action::ToggleKeepSpawnedVehicles, "Detaches previous cheat vehicle handle so spawning doesn't delete your last car", true));
 
@@ -3539,7 +3551,7 @@ impl MenyooState {
                         }));
                     }
                 } else if self.live_vehicles.is_empty() && cat_lbl != "Built-In Cheats" {
-                    items.push(MenuItem::sep("---GTA Classics (Launch Game to Scan All)---"));
+                    items.push(MenuItem::sep("---Metro Classics (Launch Game to Scan All)---"));
                     for (idx, (name, cat)) in VEHICLE_CATALOG.iter().enumerate() {
                         if !needle.is_empty()
                             && !name.to_ascii_lowercase().contains(&needle)
@@ -3551,7 +3563,7 @@ impl MenyooState {
                         items.push(MenuItem::option(
                             name,
                             Action::SpawnVehicle(idx),
-                            &format!("Class: {cat} — launch GTA to auto-populate all real models!"),
+                            &format!("Class: {cat} — launch Sandbox Engine to auto-populate all real models!"),
                             false,
                         ).with_preview_spec(PreviewSpec {
                             kind: PreviewKind::Vehicle,
@@ -3601,7 +3613,7 @@ impl MenyooState {
                 items.push(MenuItem::option("Fix & Wash Vehicle", Action::VehicleRepair, "Instantly repairs body, engine & washes dirt to 0%", true));
                 items.push(MenuItem::submenu("Extras (1-13) & Per-Channel Neon", SubmenuId::VehicleExtras, "Toggle Vehicle Extras #1-#13, Subwoofer (bit 25) & L/R/F/B Neon Tubes!", true));
                 items.push(MenuItem::submenu("Saved Vehicles", SubmenuId::SavedVehicles, "Save & load custom vehicle builds to menyooStuff/Vehicles/", true));
-                items.push(MenuItem::option(&format!("Custom Plate Tag: [{}]", self.veh_plate_text), Action::OpenTextPrompt(TextPromptKind::CustomPlate), "Set custom 8-char plate text persisted with Saved Vehicles!", true));
+                items.push(MenuItem::option(&format!("Saved Build Plate Label: [{}]", self.veh_plate_text), Action::OpenTextPrompt(TextPromptKind::CustomPlate), "8-char label stored in Saved Vehicles JSON (cosmetic build tag; not live plate mesh text)!", true));
                 items.push(MenuItem::toggle("Vehicle Invincibility", self.veh_invincible, Action::ToggleVehInvincible, "Native damage-proof God Mode for current/last vehicle", true));
                 items.push(MenuItem::toggle("Rainbow Paint Mode", self.veh_rainbow, Action::ToggleVehRainbow, "Smooth 30 Hz HSV rainbow primary paint cycle!", true));
                 items.push(MenuItem::sep("---Mods, Handling & Wash (LIVE)---"));
@@ -3736,7 +3748,7 @@ impl MenyooState {
                         ).with_preview_spec(PreviewSpec {
                             kind: PreviewKind::Vehicle,
                             title: name.clone(),
-                            subtitle: "Saved Menyoo Customs Build".into(),
+                            subtitle: "Saved Apex Customs Build".into(),
                             badge: "SAVED".into(),
                             exact_slug: slugify(name),
                             hash_hex: String::new(),
@@ -3750,20 +3762,20 @@ impl MenyooState {
                 items.push(MenuItem::option("Forward", Action::TeleportForward, "Warp 5 metres ahead along your live 3D heading (+ vehicle!)", true));
                 let wp_desc = match self.world.waypoint_xyz {
                     Some([x, y, _]) => format!("LIVE Teleport to active map waypoint ({x:.0}, {y:.0}) with Ground-Z probe!"),
-                    None => "LIVE Teleport to active GTA map waypoint (or GPS objective)".into(),
+                    None => "LIVE Teleport to active Metro map waypoint (or GPS objective)".into(),
                 };
                 items.push(MenuItem::option("Waypoint", Action::TeleportWaypoint, &wp_desc, true));
                 items.push(MenuItem::option("Into Nearest Vehicle", Action::TeleportNearestVehicle, "Finds closest live CVehicle* and warps you straight into the driver's seat!", true));
                 items.push(MenuItem::toggle("Display Coords (XYZH)", self.cfg.display_xyzh, Action::ToggleDisplayXyzh, "Show live X / Y / Z / Heading HUD in top-right", true));
                 items.push(MenuItem::sep("---Ready To Go---"));
-                items.push(MenuItem::submenu("World Landmarks (31 Spots)", SubmenuId::TeleportLandmarks, "31 GTA GTA landmarks: Oceanfront Beach, Coastal Harbor, Little Cuba, Prison, Clubs & North Ridge!", true));
+                items.push(MenuItem::submenu("Metro Landmarks (31 Spots)", SubmenuId::TeleportMetro, "31 Sandbox Engine Metro landmarks: Oceanfront Beach, Coastal Harbor, Little Cuba, Prison, Clubs & North Ridge!", true));
                 items.push(MenuItem::sep("---Custom---"));
                 items.push(MenuItem::submenu("Custom Coordinates", SubmenuId::TeleportCustomCoords, "Dial exact X / Y / Z world coordinates", true));
                 items.push(MenuItem::submenu("Favourites", SubmenuId::TeleportFavourites, "Save and recall custom locations", true));
             }
 
-            SubmenuId::TeleportLandmarks => {
-                for (idx, (name, c)) in WORLD_LOCATIONS.iter().enumerate() {
+            SubmenuId::TeleportMetro => {
+                for (idx, (name, c)) in METRO_LOCATIONS.iter().enumerate() {
                     items.push(MenuItem::option(
                         name,
                         Action::TeleportPreset(idx),
@@ -3806,7 +3818,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Explosive Ammo", self.wep_explosive, Action::ToggleExplosiveBullets, "LIVE native PLAYER_RESET_FLAG_EXPLOSIVE_AMMO_ON every frame!", true));
                 items.push(MenuItem::toggle("Fire Ammo", self.wep_fire, Action::ToggleFireAmmo, "LIVE native PLAYER_RESET_FLAG_FIRE_AMMO_ON every frame!", true));
                 items.push(MenuItem::toggle("Explosive Melee", self.wep_explosive_melee, Action::ToggleExplosiveMelee, "LIVE native PLAYER_RESET_FLAG_EXPLOSIVE_MELEE_ON every frame!", true));
-                items.push(MenuItem::sep("---Arsenal (Physical Slots)---"));
+                items.push(MenuItem::sep("---Arsenal (Physical Inventory Slots)---"));
                 items.push(MenuItem::option(
                     "Give Balanced Wheel Loadout",
                     Action::GiveTacticalLoadout,
@@ -3822,9 +3834,9 @@ impl MenyooState {
                     category_slug: "rifles".into(),
                 }));
                 let give_all_desc = if self.live_weapons.is_empty() {
-                    "Discovers all GTA weapons from RAM & grants full arsenal into CPedInventory!".into()
+                    "Discovers all Sandbox Engine weapons from RAM & grants full arsenal into CPedInventory!".into()
                 } else {
-                    format!("LIVE grants all {} discovered GTA weapons + ammo into CPedInventory & equips firearm!", self.live_weapons.len())
+                    format!("LIVE grants all {} discovered Sandbox Engine weapons + ammo into CPedInventory & equips firearm!", self.live_weapons.len())
                 };
                 items.push(MenuItem::option("Give All Weapons", Action::GiveAllWeapons, &give_all_desc, true));
                 items.push(MenuItem::option("Refill All Ammo", Action::RefillAllAmmo, "Tops up active clip & carried reserve ammo via secondary ammo inventory!", true));
@@ -3833,7 +3845,7 @@ impl MenyooState {
                 items.push(MenuItem::submenu(
                     &format!("Weapon Attachments & Optics ({})", self.live_attachments.len()),
                     SubmenuId::WeaponAttachments,
-                    "Scan & equip live GTA Weapon Attachments, Scopes, Suppressors & Grips!",
+                    "Scan & equip live Sandbox Engine Weapon Attachments, Scopes, Suppressors & Grips!",
                     true,
                 ));
                 items.push(MenuItem::toggle("No Weapon Degradation", self.wep_no_degradation, Action::ToggleNoWepDegradation, "Locks degradation bit OFF + PCF_IgnoreWeaponDegradation (294) + auto-clean!", true));
@@ -3851,16 +3863,16 @@ impl MenyooState {
                     "Select Lightning Strike, Firework, Water Hydrant, Molotov, Gas, Dynamite & more for Fun/Veh Guns!",
                     true,
                 ));
-                items.push(MenuItem::toggle("Soft-Lock Aimbot (RMB+LMB)", self.wep_aimbot, Action::ToggleAimbot, "Classic Menyoo crosshair aim assist: lethal strike on aimed hostile ped!", true));
-                items.push(MenuItem::toggle("Triggerbot (Auto-Fire on RMB)", self.wep_triggerbot, Action::ToggleTriggerbot, "Automatically fires lethal hit when aiming RMB crosshair over any hostile NPC!", true));
-                items.push(MenuItem::toggle("Tranquilizer / Knockout Rounds", self.wep_tranq_rounds, Action::ToggleTranqRounds, "Non-lethal LMB rounds knock down & surrender aimed NPCs without killing!", true));
-                items.push(MenuItem::slider("Fun Gun Mode (18 Guns)", FUN_GUN_MODES[self.fun_gun_mode % FUN_GUN_MODES.len()].into(), Action::CycleFunGunMode, "18 Fun Guns: Teleport, Gravity, Airstrike, Soul-Switch, Revive, Rope Tether & Paintball!", true));
+                items.push(MenuItem::toggle("Soft-Lock Aimbot (RMB+LMB / LT+RT)", self.wep_aimbot, Action::ToggleAimbot, "Crosshair aim assist: hold Aim + Fire (KB+M or Controller) for lethal strike on aimed ped!", true));
+                items.push(MenuItem::toggle("Triggerbot (Auto-Fire on RMB / LT)", self.wep_triggerbot, Action::ToggleTriggerbot, "Automatically fires lethal hit when aiming crosshair (RMB or LT) over any hostile NPC!", true));
+                items.push(MenuItem::toggle("Tranquilizer / Knockout Rounds", self.wep_tranq_rounds, Action::ToggleTranqRounds, "Non-lethal LMB / RT rounds knock down & surrender aimed NPCs without killing!", true));
+                items.push(MenuItem::slider("Fun Gun Mode (18 Guns)", FUN_GUN_MODES[self.fun_gun_mode % FUN_GUN_MODES.len()].into(), Action::CycleFunGunMode, "18 Fun Guns (LMB or Gamepad RT): Teleport, Gravity, Airstrike, Soul-Switch, Revive, Rope & Paintball!", true));
                 items.push(MenuItem::toggle("Infinite Ammo", self.wep_inf_ammo, Action::ToggleInfAmmo, "LIVE native SetWeaponInfiniteAmmo on active & carried weapons!", true));
                 items.push(MenuItem::toggle("No Reload", self.wep_no_reload, Action::ToggleNoReload, "LIVE native SetPedInfiniteAmmoClip + real SetAmmoInClip (clean normal reload when OFF)!", true));
                 items.push(MenuItem::toggle("One-Hit Kill", self.wep_one_hit, Action::ToggleOneHitKill, "LIVE 100.0x player weapon damage multiplier on CPed combat comp!", true));
                 items.push(MenuItem::slider("Damage Multiplier", format!("{:.1}x", self.wep_damage_mult), Action::AdjustWeaponDamage, "LIVE scale player weapon damage output (1.0x - 10.0x)", true));
                 let scan_w_lbl = if self.live_weapons.is_empty() {
-                    "Scan Live Weapon Catalog".into()
+                    "Scan Live Sandbox Engine Weapon Table".into()
                 } else {
                     format!("Rescan Live Weapons ({} Found)", self.live_weapons.len())
                 };
@@ -3872,7 +3884,7 @@ impl MenyooState {
                 } else {
                     format!("Search: \"{}\"", self.weapon_search)
                 };
-                items.push(MenuItem::option(&wsearch_lbl, Action::OpenTextPrompt(TextPromptKind::WeaponSearch), "Type to filter all discovered GTA weapons by name or hash", true));
+                items.push(MenuItem::option(&wsearch_lbl, Action::OpenTextPrompt(TextPromptKind::WeaponSearch), "Type to filter all discovered Sandbox Engine weapons by name or hash", true));
                 if !self.weapon_search.is_empty() {
                     items.push(MenuItem::option("Clear Weapon Search", Action::ClearWeaponSearch, "Show full uncapped weapon catalog", true));
                 }
@@ -3949,14 +3961,14 @@ impl MenyooState {
                     .iter()
                     .find(|w| w.id == self.engine_weather_id)
                     .map_or_else(|| format!("#{}", self.engine_weather_id), |w| w.name.clone());
-                items.push(MenuItem::slider("Engine Weather", format!("{sel_name} ({w_cur})"), Action::AdjustEngineWeatherId, "Select any discovered live GTA weather type from g_Weather!", true));
+                items.push(MenuItem::slider("Engine Weather", format!("{sel_name} ({w_cur})"), Action::AdjustEngineWeatherId, "Select any discovered live Sandbox Engine weather type from g_Weather!", true));
                 items.push(MenuItem::toggle("Lock Engine Weather", self.engine_weather_locked, Action::ToggleEngineWeatherLock, "Sets g_Weather force-lock byte to freeze transitions", true));
                 items.push(MenuItem::option("Set Weather Now", Action::ApplyEngineWeatherNow, "Applies selected weather & lock via main-thread ForceWeather", true));
                 items.push(MenuItem::option("Cycle Weather", Action::CycleEngineWeatherLive, "Triggers built-in Cheat #6 weather cycle on main thread", true));
                 items.push(MenuItem::slider("Weather / Wind Intensity", format!("{:.2}x", self.weather_intensity), Action::AdjustWeatherIntensity, "Native weather_set_intensity + world_set_wind_or_scale (0.00 Calm - 2.00 Hurricane)!", true));
-                items.push(MenuItem::toggle("Native Engine Night Vision FX", self.native_nightvision, Action::ToggleNativeNightVision, "Native GTA engine gfx_set_nightvision_fx hardware night-vision toggle!", true));
-                items.push(MenuItem::toggle("Native Engine Thermal FX", self.native_thermalvision, Action::ToggleNativeThermalVision, "Native GTA engine gfx_set_thermal_fx hardware FLIR heat-vision toggle!", true));
-                items.push(MenuItem::option("Launch Firework Show! (6 Bursts)", Action::LaunchFireworkShow, "Fires a celebratory 6-burst EXP_TAG_FIREWORK (21) show into the night sky!", true));
+                items.push(MenuItem::toggle("Native Engine Night Vision FX", self.native_nightvision, Action::ToggleNativeNightVision, "Native Sandbox Engine engine gfx_set_nightvision_fx hardware night-vision toggle!", true));
+                items.push(MenuItem::toggle("Native Engine Thermal FX", self.native_thermalvision, Action::ToggleNativeThermalVision, "Native Sandbox Engine engine gfx_set_thermal_fx hardware FLIR heat-vision toggle!", true));
+                items.push(MenuItem::option("Launch Firework Show! (6 Bursts)", Action::LaunchFireworkShow, "Fires a celebratory 6-burst EXP_TAG_FIREWORK (21) show into the Vice sky!", true));
                 items.push(MenuItem::option(
                     &format!("Rescan Live Weathers ({} Found)", self.live_weathers.len()),
                     Action::ScanLiveWeathers,
@@ -3964,7 +3976,7 @@ impl MenyooState {
                     true,
                 ));
                 if !self.live_weathers.is_empty() {
-                    items.push(MenuItem::sep("---Live GTA Weathers---"));
+                    items.push(MenuItem::sep("---Live Sandbox Engine Weathers---"));
                     for (idx, w) in self.live_weathers.iter().enumerate() {
                         let active = self.world.weather_prev == Some(w.id);
                         let w_slug = weather_category_slug(&w.name);
@@ -4012,7 +4024,7 @@ impl MenyooState {
                 items.push(MenuItem::slider("SSAO Radius", format!("{:.2} m", self.ssao_radius), Action::AdjustSsaoRadius, "World-space ambient occlusion radius", true));
                 items.push(MenuItem::toggle("Hemisphere Bounce", self.ambient_hemi, Action::ToggleAmbientHemi, "View-normal sky/ground lighting modulation", true));
                 items.push(MenuItem::toggle("EMP / Blackout", self.emp_blackout, Action::ToggleEmpBlackout, "Drops indirect GI light to pitch-black 0.00", true));
-                items.push(MenuItem::option("Reset Lighting", Action::ResetLighting, "Restore default balanced cinematic lighting", true));
+                items.push(MenuItem::option("Reset Lighting", Action::ResetLighting, "Restore Run12 balanced cinematic lighting", true));
             }
 
             SubmenuId::WeatherTint => {
@@ -4036,14 +4048,14 @@ impl MenyooState {
             SubmenuId::TimeOptions => {
                 const DAY_SPEEDS: &[&str] = &["Normal (5s/min)", "Slow (15s/min)", "Real-Time (1:1)", "Fast (1s/min)", "Timelapse (150ms/min)"];
                 items.push(MenuItem::sep("---World Clock---"));
-                items.push(MenuItem::slider("Hour", format!("{:02}", self.time_hour), Action::AdjustTimeHour, "Sets live GTA world hour (00 - 23) via CClock::SetTime", true));
-                items.push(MenuItem::slider("Minute", format!("{:02}", self.time_minute), Action::AdjustTimeMinute, "Sets live GTA world minute (00 - 59) via CClock::SetTime", true));
-                items.push(MenuItem::toggle("Pause Clock", self.time_paused, Action::TogglePauseClock, "Freezes/resumes GTA sun & world clock via CClock::ms_isPausedForced", true));
-                items.push(MenuItem::toggle("Sync With System", self.time_sync_system, Action::ToggleSyncClock, "Syncs GTA world sky & clock to your Windows local time", true));
+                items.push(MenuItem::slider("Hour", format!("{:02}", self.time_hour), Action::AdjustTimeHour, "Sets live Sandbox Engine world hour (00 - 23) via CClock::SetTime", true));
+                items.push(MenuItem::slider("Minute", format!("{:02}", self.time_minute), Action::AdjustTimeMinute, "Sets live Sandbox Engine world minute (00 - 59) via CClock::SetTime", true));
+                items.push(MenuItem::toggle("Pause Clock", self.time_paused, Action::TogglePauseClock, "Freezes/resumes Sandbox Engine sun & world clock via CClock::ms_isPausedForced", true));
+                items.push(MenuItem::toggle("Sync With System", self.time_sync_system, Action::ToggleSyncClock, "Syncs Sandbox Engine world sky & clock to your Windows local time", true));
                 items.push(MenuItem::slider("Day Cycle Speed", DAY_SPEEDS[self.clock_speed_idx % DAY_SPEEDS.len()].into(), Action::CycleDayCycleSpeed, "Adjusts CClock ms-per-game-minute speed", true));
-                items.push(MenuItem::option("Dawn (06:00)", Action::ApplyTimePreset(6, 0), "Set world clock to GTA sunrise", true));
+                items.push(MenuItem::option("Dawn (06:00)", Action::ApplyTimePreset(6, 0), "Set world clock to Metro sunrise", true));
                 items.push(MenuItem::option("Noon (12:00)", Action::ApplyTimePreset(12, 0), "Set world clock to high noon", true));
-                items.push(MenuItem::option("Golden Sunset (18:45)", Action::ApplyTimePreset(18, 45), "Set world clock to golden Coastal City sunset", true));
+                items.push(MenuItem::option("Vice Sunset (18:45)", Action::ApplyTimePreset(18, 45), "Set world clock to golden Metro City sunset", true));
                 items.push(MenuItem::option("Midnight (00:00)", Action::ApplyTimePreset(0, 0), "Set world clock to neon midnight", true));
                 items.push(MenuItem::sep("---Game Speed---"));
                 items.push(MenuItem::slider("Game Speed", format!("{:.2}x", self.timescale), Action::AdjustGameSpeed, "Monotonic QueryPerformanceCounter timescale (0.15x - 3.00x)", true));
@@ -4061,7 +4073,7 @@ impl MenyooState {
                 let att_rot = hook::spooner_attach_rot();
                 let att_tgt = hook::spooner_attach_target() as usize;
                 items.push(MenuItem::toggle("Spooner Mode", self.spooner_mode, Action::ToggleSpoonerMode, "LIVE prop builder HUD + IJKL/UO/NM/Del movement controls when menu closed!", true));
-                items.push(MenuItem::toggle("Spooner Free-Cam Fly", self.freecam_enabled, Action::ToggleFreeCam, "Fly freely around GTA while placing & editing Spooner builds!", true));
+                items.push(MenuItem::toggle("Spooner Free-Cam Fly", self.freecam_enabled, Action::ToggleFreeCam, "Fly freely around Metro while placing & editing Spooner builds!", true));
                 items.push(MenuItem::submenu(
                     &format!("Entity Database ({} Tracked)", hud.total_count),
                     SubmenuId::SpoonerDatabase,
@@ -4071,17 +4083,17 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Saved Spooner Scenes", SubmenuId::SpoonerScenes, "Save & load full Object Spooner maps from menyooStuff/Spooner/*.json!", true));
                 items.push(MenuItem::submenu("Spooner Settings", SubmenuId::SpoonerSettings, "Configure dynamic physics, invincibility & HUD readout", true));
                 let scan_p_lbl = if self.live_props.is_empty() {
-                    "Scan Live Prop Catalog".into()
+                    "Scan Live Sandbox Engine Prop Table".into()
                 } else {
                     format!("Rescan Live Props ({} Found)", self.live_props.len())
                 };
-                items.push(MenuItem::option(&scan_p_lbl, Action::ScanLiveProps, "Walks g_ModelInfoHashTable for real MI_TYPE_BASE GTA props!", true));
+                items.push(MenuItem::option(&scan_p_lbl, Action::ScanLiveProps, "Walks g_ModelInfoHashTable for real MI_TYPE_BASE Sandbox Engine props!", true));
                 let psearch_lbl = if self.prop_search.is_empty() {
                     "Search Props...".into()
                 } else {
                     format!("Search: \"{}\"", self.prop_search)
                 };
-                items.push(MenuItem::option(&psearch_lbl, Action::OpenTextPrompt(TextPromptKind::PropSearch), "Type to filter all discovered GTA props by name or hash", true));
+                items.push(MenuItem::option(&psearch_lbl, Action::OpenTextPrompt(TextPromptKind::PropSearch), "Type to filter all discovered Sandbox Engine props by name or hash", true));
                 if !self.prop_search.is_empty() {
                     items.push(MenuItem::option("Clear Prop Search", Action::ClearPropSearch, "Show full uncapped prop catalog", true));
                 }
@@ -4130,7 +4142,7 @@ impl MenyooState {
                 items.push(MenuItem::option("Clear All Spawned Entities", Action::SpoonerClearAll, "Deletes all entities tracked by Object Spooner", true));
                 if !self.live_props.is_empty() {
                     let needle = self.prop_search.to_ascii_lowercase();
-                    items.push(MenuItem::sep(&format!("---All Live GTA Props ({})---", self.live_props.len())));
+                    items.push(MenuItem::sep(&format!("---All Live Sandbox Engine Props ({})---", self.live_props.len())));
                     for (idx, p) in self.live_props.iter().enumerate() {
                         if !needle.is_empty()
                             && !p.name.to_ascii_lowercase().contains(&needle)
@@ -4156,7 +4168,7 @@ impl MenyooState {
                 } else {
                     items.push(MenuItem::sep("---Quick Spawn Props (Launch Game to Scan All)---"));
                     for (idx, prop) in SPOONER_PROPS.iter().enumerate() {
-                        items.push(MenuItem::option(prop, Action::SpoonerSpawn(idx), "Spawns live prop from scanned GTA prop table!", true).with_preview_spec(PreviewSpec {
+                        items.push(MenuItem::option(prop, Action::SpoonerSpawn(idx), "Spawns live prop from scanned Sandbox Engine prop table!", true).with_preview_spec(PreviewSpec {
                             kind: PreviewKind::Prop,
                             title: (*prop).to_owned(),
                             subtitle: "Object Spooner Prop".into(),
@@ -4185,7 +4197,7 @@ impl MenyooState {
                 items.push(MenuItem::option("Task Ped: Make Armed Attacker", Action::SpoonerTaskSelectedPed(2), "Converts selected Spooner Ped into an Armed Hostile Attacker!", true));
                 items.push(MenuItem::option("Task Ped: Hands Up (Surrender)", Action::SpoonerTaskSelectedPed(3), "Issues TASK_HANDS_UP on selected Spooner Ped!", true));
                 items.push(MenuItem::option("Task Ped: Use Nearest Scenario", Action::SpoonerTaskSelectedPed(5), "Issues TASK_USE_NEAREST_SCENARIO_TO_POS on selected Spooner Ped!", true));
-                items.push(MenuItem::option("Task Ped: Drive Car (Wander)", Action::SpoonerTaskSelectedPed(6), "Warps selected Ped into car & cruises GTA via TASK_VEHICLE_DRIVE_WANDER!", true));
+                items.push(MenuItem::option("Task Ped: Drive Car (Wander)", Action::SpoonerTaskSelectedPed(6), "Warps selected Ped into car & cruises Metro via TASK_VEHICLE_DRIVE_WANDER!", true));
                 items.push(MenuItem::option("Task Ped: Chase Me In Vehicle", Action::SpoonerTaskSelectedPed(7), "Warps selected Ped into car & pursues you via TASK_VEHICLE_CHASE!", true));
                 items.push(MenuItem::option("Task Ped: Clear All Tasks", Action::SpoonerTaskSelectedPed(4), "Calls CLEAR_PED_TASKS on selected Spooner Ped!", true));
                 items.push(MenuItem::option("Clone Selected Entity", Action::SpoonerCloneSelected, "Duplicates selected entity!", true));
@@ -4243,26 +4255,26 @@ impl MenyooState {
             }
 
             SubmenuId::MiscOptions => {
-                items.push(MenuItem::submenu("Studio Presets", SubmenuId::StudioPresets, "Golden Hour Mode, Ankle Monitor, Local Resident News & Panic Button", true));
-                items.push(MenuItem::submenu("Vision Hax", SubmenuId::VisionHax, "Night Vision, Thermal, Retro 80s Neon & Noir screen filters", true));
+                items.push(MenuItem::submenu("Studio Presets", SubmenuId::StudioPresets, "Golden Hour Mode, Geo-Fence Alert, Metro Local News & Panic Button", true));
+                items.push(MenuItem::submenu("Vision Hax", SubmenuId::VisionHax, "Night Vision, Thermal, Vice 80s Neon & Noir screen filters", true));
                 items.push(MenuItem::submenu("HUD Options", SubmenuId::HudOptions, "FPS counter, Speedometer, Analogue Clock, Compass & Bars", true));
                 items.push(MenuItem::submenu("Host Engine Tools", SubmenuId::EngineTools, "Frame Cap, Memory Scanner, RVA Inspector & Capture", true));
                 items.push(MenuItem::sep("---World Physics & Chaos (LIVE)---"));
-                items.push(MenuItem::toggle("Moon Gravity (0.25x)", self.moon_gravity, Action::ToggleMoonGravity, "LIVE CPhysics::SetGravityScale(0.25) across the entire GTA physics pool!", true));
+                items.push(MenuItem::toggle("Moon Gravity (0.25x)", self.moon_gravity, Action::ToggleMoonGravity, "LIVE CPhysics::SetGravityScale(0.25) across the entire Metro physics pool!", true));
                 items.push(MenuItem::slider("World Gravity Scale", format!("{:.2}x", self.world_gravity), Action::AdjustWorldGravity, "LIVE physics gravity scale (0.05x Zero-G - 2.50x Heavy Earth)", true));
                 items.push(MenuItem::option("Reset Gravity (1.00x)", Action::ResetWorldGravity, "Restores standard Earth gravity (9.8 m/s^2)", true));
                 items.push(MenuItem::option("Explode Nearby Vehicles", Action::ExplodeNearbyVehicles, "Detonates fireballs at nearby NPC vehicles within 65m (excludes your car!)", true));
                 items.push(MenuItem::option("Launch Nearby Vehicles (Car-mageddon)", Action::LaunchNearbyVehicles, "Launches all nearby NPC cars +18 m/s skyward (excludes your car!)", true));
-                items.push(MenuItem::option("Launch Nearby Peds Skyward", Action::LaunchNearbyPeds, "Launches nearby World NPCs +14 m/s upward via SetEntityVelocity!", true));
+                items.push(MenuItem::option("Launch Nearby Peds Skyward", Action::LaunchNearbyPeds, "Launches nearby Sandbox NPCs +14 m/s upward via SetEntityVelocity!", true));
                 items.push(MenuItem::option("Force Push Shockwave (Blast Out)", Action::ForcePushShockwave, "Blasts all nearby vehicles & NPCs radially outward & skyward!", true));
                 items.push(MenuItem::toggle("Black Hole Vortex (Pull In Loop)", self.black_hole_mode, Action::ToggleBlackHole, "Swirling gravitational vortex pulling nearby cars & NPCs 18m ahead!", true));
-                items.push(MenuItem::toggle("Anti-Gravity Traffic", self.anti_grav_traffic, Action::ToggleAntiGravTraffic, "Floats nearby World NPC vehicles gently into zero-G air!", true));
+                items.push(MenuItem::toggle("Anti-Gravity Traffic", self.anti_grav_traffic, Action::ToggleAntiGravTraffic, "Floats nearby Sandbox NPC vehicles gently into zero-G air!", true));
                 items.push(MenuItem::toggle("Rainbow Traffic Mode", self.rainbow_traffic, Action::ToggleRainbowTraffic, "Cycles vivid neon RGB shader paint on nearby NPC cars!", true));
-                items.push(MenuItem::toggle("Ped Riot Mode (All NPCs Brawl!)", self.ped_riot_mode, Action::TogglePedRiot, "Turns nearby GTA pedestrians hostile to each other with live combat AI!", true));
+                items.push(MenuItem::toggle("Ped Riot Mode (All NPCs Brawl!)", self.ped_riot_mode, Action::TogglePedRiot, "Turns nearby Metro pedestrians hostile to each other with live combat AI!", true));
                 items.push(MenuItem::option("Make Nearby Peds Surrender", Action::MakeNearbyPedsSurrender, "Orders nearby NPCs within 45m to put their hands up via TASK_HANDS_UP!", true));
                 items.push(MenuItem::option("Freeze Nearby Vehicles (60m)", Action::FreezeNearbyVehicles(true), "Freezes nearby NPC traffic in place (excludes your car!)", true));
                 items.push(MenuItem::option("Unfreeze Nearby Vehicles (60m)", Action::FreezeNearbyVehicles(false), "Restores physics on frozen nearby traffic", true));
-                items.push(MenuItem::option("Freeze Nearby Peds (60m)", Action::FreezeNearbyPeds(true), "Freezes nearby GTA pedestrians in place (excludes bodyguards!)", true));
+                items.push(MenuItem::option("Freeze Nearby Peds (60m)", Action::FreezeNearbyPeds(true), "Freezes nearby Metro pedestrians in place (excludes bodyguards!)", true));
                 items.push(MenuItem::option("Unfreeze Nearby Peds (60m)", Action::FreezeNearbyPeds(false), "Restores movement on frozen nearby pedestrians", true));
                 items.push(MenuItem::sep("---Clear Area (LIVE)---"));
                 items.push(MenuItem::option("Clear Nearby Vehicles (80m)", Action::ClearNearbyVehicles, "Safely clears NPC traffic around you via DestroyEntity (keeps your car!)", true));
@@ -4270,8 +4282,8 @@ impl MenyooState {
                 items.push(MenuItem::option("Clear Nearby Props (50m)", Action::ClearNearbyProps, "Safely clears dynamic props around you via DestroyEntity", true));
                 items.push(MenuItem::option("Clear Entire Area (All)", Action::ClearAreaAll, "Clears nearby NPC vehicles, peds & props in one click!", true));
                 items.push(MenuItem::sep("---World & Population (LIVE)---"));
-                items.push(MenuItem::toggle("EMP / Blackout Mode", self.emp_blackout, Action::ToggleEmpBlackout, "Blackout indirect lighting across Coastal City", true));
-                items.push(MenuItem::toggle("FreeCam (No-Clip Flight)", self.freecam_enabled, Action::ToggleFreeCam, "WASD + Space/Ctrl + Shift turbo free flight across GTA", true));
+                items.push(MenuItem::toggle("EMP / Blackout Mode", self.emp_blackout, Action::ToggleEmpBlackout, "Blackout indirect lighting across Metro City", true));
+                items.push(MenuItem::toggle("FreeCam (No-Clip Flight)", self.freecam_enabled, Action::ToggleFreeCam, "WASD + Space/Ctrl + Shift turbo free flight across Metro", true));
                 items.push(MenuItem::toggle("Jump-Around Mode", self.jump_around, Action::ToggleJumpAround, "Hydraulic lowrider bounce on your current vehicle!", true));
                 items.push(MenuItem::toggle("Decreased Ped Population", self.decrease_peds, Action::ToggleDecreasePeds, "LIVE sets CPedPopulation density globals to 0.15x (restores 1.0x OFF)", true));
                 items.push(MenuItem::slider("Ped Density Multiplier", format!("{:.2}x", self.ped_density), Action::AdjustPedDensity, "LIVE pedestrian crowd density (0.00x Ghost Town - 2.00x Packed)", true));
@@ -4282,15 +4294,15 @@ impl MenyooState {
             }
 
             SubmenuId::StudioPresets => {
-                items.push(MenuItem::sep("---GTA Specials---"));
-                items.push(MenuItem::option("Golden Hour Mode", Action::QuirkTrailer1Mode, "2.39:1 bars + GTA Golden Hour + Sunset GI + 0.65x slow-mo", true));
-                items.push(MenuItem::option("Coastal City 1986 Mode", Action::QuirkNeon1986Mode, "Retro 80s Neon Post-FX + Golden Sunset theme + neon sky tint", true));
+                items.push(MenuItem::sep("---Metro Specials---"));
+                items.push(MenuItem::option("Golden Hour Mode", Action::QuirkTrailer1Mode, "2.39:1 bars + Metro Golden Hour + Sunset GI + 0.65x slow-mo", true));
+                items.push(MenuItem::option("Metro City 1986 Mode", Action::QuirkVice1986Mode, "Vice 80s Neon Post-FX + Vice Sunset theme + neon sky tint", true));
                 items.push(MenuItem::option("Player Squad Panic Button", Action::QuirkPanicButton, "Clears wanted stars, heals/repairs & restores 1.00x speed", true));
-                items.push(MenuItem::toggle("Ankle Monitor (Partner Mode)", self.ankle_monitor_mode, Action::QuirkToggleAnkleMonitor, "Triggers GTA DOC boundary alarm every time you teleport", true));
-                items.push(MenuItem::toggle("PC Release Delay Counter", self.cfg.uptime_badge, Action::QuirkToggleDelayBadge, "Shows cheeky GTA PC release status strip at bottom of screen", true));
+                items.push(MenuItem::toggle("Geo-Fence Boundary Alert", self.geofence_alert_mode, Action::QuirkToggleGeoFence, "Triggers Metro DOC boundary alarm every time you teleport", true));
+                items.push(MenuItem::toggle("PC Release Delay Counter", self.cfg.uptime_badge, Action::QuirkToggleDelayBadge, "Shows cheeky Sandbox Engine PC release status strip at bottom of screen", true));
                 items.push(MenuItem::toggle("Gator Vision (FLIR)", self.cfg.vision_preset == 2, Action::QuirkToggleGatorVision, "Toggle FLIR thermal optics for Wetlands swamp spotting", true));
                 items.push(MenuItem::sep("---Breaking News Feed---"));
-                items.push(MenuItem::option("Post Local Resident Headline", Action::QuirkCoastalManHeadline, "Broadcasts a fresh GTA breaking news ticker", true));
+                items.push(MenuItem::option("Post Metro Local Headline", Action::QuirkMetroManHeadline, "Broadcasts a fresh Metro breaking news ticker", true));
                 items.push(MenuItem::option("Why Isn't It F8?", Action::QuirkF8MuscleMemory, "A gentle reminder for 10-year Menyoo muscle memory", true));
             }
 
@@ -4300,8 +4312,8 @@ impl MenyooState {
                 } else {
                     format!("{:.0} deg", self.cam_fov_deg)
                 };
-                items.push(MenuItem::toggle("Native GTA Night Vision FX", self.native_nightvision, Action::ToggleNativeNightVision, "Engine-native gfx_set_nightvision_fx hardware night vision!", true));
-                items.push(MenuItem::toggle("Native GTA Thermal FX", self.native_thermalvision, Action::ToggleNativeThermalVision, "Engine-native gfx_set_thermal_fx hardware FLIR heat vision!", true));
+                items.push(MenuItem::toggle("Native Sandbox Engine Night Vision FX", self.native_nightvision, Action::ToggleNativeNightVision, "Engine-native gfx_set_nightvision_fx hardware night vision!", true));
+                items.push(MenuItem::toggle("Native Sandbox Engine Thermal FX", self.native_thermalvision, Action::ToggleNativeThermalVision, "Engine-native gfx_set_thermal_fx hardware FLIR heat vision!", true));
                 items.push(MenuItem::slider("Live Camera FOV", fov_lbl, Action::AdjustCameraFov, "Live cam_fov_deg vertical FOV override (35-115 deg, 0 = Default)!", true));
                 items.push(MenuItem::sep("---D3D12 HLSL Color Grading---"));
                 items.push(MenuItem::slider("Filter Intensity", format!("{}%", (self.cfg.vision_strength * 100.0).round() as u32), Action::AdjustVisionStrength, "HLSL Post-FX filter blend strength (10% - 100%)", true));
@@ -4338,7 +4350,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Display Coords (XYZH)", self.cfg.display_xyzh, Action::ToggleDisplayXyzh, "Classic Menyoo top-right X / Y / Z / Heading live readout", true));
                 items.push(MenuItem::toggle("Cinematic Bars (2.39:1)", self.cfg.cinematic_bars, Action::ToggleCinematicBars, "Widescreen film letterbox bars", true));
                 items.push(MenuItem::slider("Custom Crosshair", CROSSHAIR_STYLES[self.cfg.crosshair_style].into(), Action::CycleCrosshair, "Centre-screen aiming reticle", true));
-                items.push(MenuItem::toggle("Feed Notifications", self.cfg.show_notifications, Action::ToggleShowNotifications, "Show classic bottom-left GTA feed popups", true));
+                items.push(MenuItem::toggle("Feed Notifications", self.cfg.show_notifications, Action::ToggleShowNotifications, "Show classic bottom-left Sandbox feed popups", true));
                 items.push(MenuItem::toggle("Instructional Buttons", self.cfg.show_instructional, Action::ToggleShowInstructional, "Show bottom-right Select / Back / Exit legend", true));
                 items.push(MenuItem::toggle("Show Description Bar", self.cfg.show_description_bar, Action::ToggleShowDescriptionBar, "Optional tooltip box under menu footer (OFF = pure 1:1 Menyoo)", true));
             }
@@ -4425,7 +4437,7 @@ impl MenyooState {
 
             // Exact MAFINS `Settings.cpp` layout + Sound Settings, Keybind & Info Bar toggle!
             SubmenuId::Settings => {
-                items.push(MenuItem::submenu("Themes", SubmenuId::SettingsThemes, "16 instant themes: Menyoo Classic Cyan, Sunset Neon & all 12 MAFINS themes", true));
+                items.push(MenuItem::submenu("Themes", SubmenuId::SettingsThemes, "16 instant themes: Menyoo Classic Cyan, Vice & all 12 MAFINS themes", true));
                 items.push(MenuItem::submenu("Menu Colours", SubmenuId::SettingsColours, "Customize every RGBA element + live swatch preview & Rainbow Mode", true));
                 items.push(MenuItem::submenu("Menu Fonts", SubmenuId::SettingsFonts, "Switch Pricedown, Comprime, Chalet, HouseScript & Caps fonts", true));
                 items.push(MenuItem::submenu("Menu Position", SubmenuId::SettingsMenuPos, "Reposition menu freely anywhere on screen", true));
@@ -4438,7 +4450,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Centre Options", self.cfg.centre_options, Action::ToggleCentreOptions, "Center-align option row labels", true));
                 items.push(MenuItem::toggle("Centre Breaks", self.cfg.centre_breaks, Action::ToggleCentreBreaks, "Center-align italic section dividers", true));
                 items.push(MenuItem::toggle("Mouse Support", self.cfg.mouse_support, Action::ToggleMouseSupport, "Hover, Left-Click select/slide, Right-Click back & Wheel scroll", true));
-                items.push(MenuItem::toggle("Shop Header Banners", self.cfg.category_banners, Action::ToggleCategoryBanners, "Classic Ammu-Nation & Menyoo Customs shop banners on shop submenus", true));
+                items.push(MenuItem::toggle("Shop Header Banners", self.cfg.category_banners, Action::ToggleCategoryBanners, "Classic Armory & Apex Customs shop banners on shop submenus", true));
                 items.push(MenuItem::toggle("Show Item Preview PNGs", self.cfg.show_previews, Action::ToggleShowPreviews, "Floating visual PNG preview cards for Vehicles, Weapons, Peds, Props & Weathers", true));
                 items.push(MenuItem::toggle("Show Description Bar", self.cfg.show_description_bar, Action::ToggleShowDescriptionBar, "Optional tooltip box beneath footer (OFF = pure 1:1 Menyoo)", true));
                 items.push(MenuItem::toggle("Quick Hotkeys (Alt+H/B/V/T)", self.cfg.quick_hotkeys, Action::ToggleQuickHotkeys, "Alt+H Heal, Alt+B Bullet Time, Alt+V Vision Hax, Alt+T Warp Forward", true));
@@ -4541,9 +4553,9 @@ impl MenyooState {
             }
 
             SubmenuId::SettingsSound => {
-                items.push(MenuItem::toggle("Menu Sounds", self.cfg.sound_enabled, Action::ToggleSoundEnabled, "Enable authentic GTA frontend audio cues", true));
+                items.push(MenuItem::toggle("Menu Sounds", self.cfg.sound_enabled, Action::ToggleSoundEnabled, "Enable authentic Sandbox frontend audio cues", true));
                 items.push(MenuItem::slider("Sound Volume", format!("{}%", self.cfg.sound_volume), Action::AdjustSoundVolume, "Master menu audio volume (0% - 100%)", true));
-                items.push(MenuItem::option("Reload Custom WAVs", Action::ReloadCustomSounds, "Scan menyooStuff/Sounds/*.wav for custom GTA V rips", true));
+                items.push(MenuItem::option("Reload Custom WAVs", Action::ReloadCustomSounds, "Scan menyooStuff/Sounds/*.wav for custom Classic Sandbox rips", true));
                 items.push(MenuItem::sep("---Test Frontend Cues---"));
                 for cue in [
                     MenuSound::FocusIn,
@@ -4613,7 +4625,7 @@ impl MenyooState {
             // --- Player & LIVE Controls ---
             Action::ReplenishPlayer => {
                 if hook::enqueue(MainThreadCmd::ReplenishAndRepair) {
-                    self.push_toast("", "", "Chugged a Sprunk & patched your ankle monitor. Health & car restored!", Duration::from_secs(4), true);
+                    self.push_toast("", "", "Chugged a Sprunk & topped off your gear. Health & car restored!", Duration::from_secs(4), true);
                 } else {
                     self.push_toast("Menyoo", "Hook Off", "Enable Main-Thread Cheat Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
@@ -4628,7 +4640,7 @@ impl MenyooState {
                     if self.player_invincible {
                         "God Mode ON — Native DPF_NotDamagedByAnything + health/armor lock."
                     } else {
-                        "God Mode OFF — Back to regular Local Resident mortality."
+                        "God Mode OFF — Back to regular Metro Local mortality."
                     },
                     Duration::from_secs(4),
                     false,
@@ -4689,7 +4701,7 @@ impl MenyooState {
                     "",
                     "",
                     if self.player_super_run {
-                        "Super Run ON — Hold W + Shift on foot for GTA Flash speed!"
+                        "Super Run ON — Hold W + Shift on foot for Metro Flash speed!"
                     } else {
                         "Super Run OFF."
                     },
@@ -4723,9 +4735,9 @@ impl MenyooState {
                     "",
                     "",
                     if self.player_never_wanted {
-                        "Never Wanted ON — City PD mysteriously lost your license plate."
+                        "Never Wanted ON — Metro PD mysteriously lost your license plate."
                     } else {
-                        "Never Wanted OFF — City PD remembers who you are."
+                        "Never Wanted OFF — Metro PD remembers who you are."
                     },
                     Duration::from_secs(4),
                     false,
@@ -4739,9 +4751,9 @@ impl MenyooState {
                 }
                 let _ = hook::enqueue(MainThreadCmd::SetWantedLevel(self.player_wanted_level));
                 if self.player_wanted_level == 5 {
-                    self.push_toast("City PD", "5 STARS", "Every state trooper and tactical gator in GTA is en route.", Duration::from_secs(4), false);
+                    self.push_toast("Metro PD", "5 STARS", "Every state trooper and tactical unit in Metro is en route.", Duration::from_secs(4), false);
                 } else if self.player_wanted_level == 6 {
-                    self.push_toast("GTA National Guard", "6 STARS (UNCAPPED!)", "Maximum 6-Star military alert engaged across GTA!", Duration::from_secs(5), true);
+                    self.push_toast("Metro National Guard", "6 STARS (UNCAPPED!)", "Maximum 6-Star military alert engaged across Metro!", Duration::from_secs(5), true);
                 }
             }
             Action::ToggleBuiltInCheatFlag(idx) => {
@@ -4913,7 +4925,7 @@ impl MenyooState {
                     "",
                     "",
                     if self.player_ignored {
-                        "Ignored By Everyone ON — Police & World NPCs completely ignore you!"
+                        "Ignored By Everyone ON — Police & Sandbox NPCs completely ignore you!"
                     } else {
                         "Ignored By Everyone OFF — NPC & police awareness restored."
                     },
@@ -4986,7 +4998,7 @@ impl MenyooState {
             // --- Vehicle ---
             Action::SpawnVehicle(idx) => {
                 if let Some((name, _)) = VEHICLE_CATALOG.get(idx) {
-                    self.push_toast("Vehicle Spawner", "Preview Mode", &format!("{name}: launch GTA to auto-scan all real models."), Duration::from_secs(3), false);
+                    self.push_toast("Vehicle Spawner", "Preview Mode", &format!("{name}: launch Sandbox Engine to auto-scan all real models."), Duration::from_secs(3), false);
                 }
             }
             Action::SpawnBuiltInVehicle(idx) => {
@@ -4999,7 +5011,7 @@ impl MenyooState {
                         self.push_toast(
                             "",
                             "",
-                            &format!("Streaming & spawning {} from Menyoo Customs (auto-retry active)!", v.name),
+                            &format!("Streaming & spawning {} from Apex Customs (auto-retry active)!", v.name),
                             Duration::from_secs(3),
                             true,
                         );
@@ -5155,7 +5167,7 @@ impl MenyooState {
                     let _ = hook::enqueue(MainThreadCmd::SetVehicleNeonRgb(self.veh_neon_rgb));
                 }
                 self.push_toast(
-                    "Menyoo Customs",
+                    "Apex Customs",
                     "Underglow Neon",
                     if self.veh_neon_enabled { "All 4 neon underglow tubes ON!" } else { "Underglow neon OFF." },
                     Duration::from_secs(3),
@@ -5180,7 +5192,7 @@ impl MenyooState {
                     self.veh_neon_enabled = true;
                     let _ = hook::enqueue(MainThreadCmd::SetVehicleNeonEnabled(true));
                     let _ = hook::enqueue(MainThreadCmd::SetVehicleNeonRgb(*rgb));
-                    self.push_toast("Menyoo Customs", "Neon Kit", &format!("Applied {name} underglow neon!"), Duration::from_secs(3), true);
+                    self.push_toast("Apex Customs", "Neon Kit", &format!("Applied {name} underglow neon!"), Duration::from_secs(3), true);
                 }
             }
             Action::AdjustVehDirtLevel => {
@@ -5207,7 +5219,7 @@ impl MenyooState {
                 self.sync_hook_loops();
                 let _ = hook::enqueue(MainThreadCmd::SetVehicleGodMode(true));
                 let _ = hook::enqueue(MainThreadCmd::MaxUpgradeVehicle);
-                self.push_toast("Menyoo Customs", "MAX UPGRADE", "Full Turbo/Nitrous/Subwoofer/Xenon/Neon/Bulletproof/Gloss/0x Fuel!", Duration::from_secs(4), true);
+                self.push_toast("Apex Customs", "MAX UPGRADE", "Full Turbo/Nitrous/Subwoofer/Xenon/Neon/Bulletproof/Gloss/0x Fuel!", Duration::from_secs(4), true);
             }
             Action::LoadSavedVehicle(idx) => {
                 if let Some(name) = self.saved_vehicles.get(idx).cloned()
@@ -5254,7 +5266,7 @@ impl MenyooState {
                             let _ = hook::enqueue(MainThreadCmd::SetVehicleExtra { extra_id, enable: true });
                         }
                     }
-                    self.push_toast("Menyoo Customs", "Loaded Ride", &format!("Loaded custom build: {} [{}]", v.name, v.plate_text), Duration::from_secs(4), true);
+                    self.push_toast("Apex Customs", "Loaded Ride", &format!("Loaded custom build: {} [{}]", v.name, v.plate_text), Duration::from_secs(4), true);
                 }
             }
             Action::ToggleVehInvincible => {
@@ -5374,9 +5386,9 @@ impl MenyooState {
                     };
                     match res {
                         Ok(()) => {
-                            if self.ankle_monitor_mode {
+                            if self.geofence_alert_mode {
                                 sound::play(MenuSound::Error);
-                                self.push_toast("GTA DOC", "BEEP BEEP", "Ankle monitor boundary alert! (Warped +5m anyway.)", Duration::from_secs(4), false);
+                                self.push_toast("Metro DOC", "BEEP BEEP", "Geo-fence boundary alert! (Warped +5m anyway.)", Duration::from_secs(4), false);
                             } else {
                                 self.push_toast("", "", "Teleported +5.0m forward along facing heading.", Duration::from_secs(3), false);
                             }
@@ -5410,9 +5422,9 @@ impl MenyooState {
                     };
                     match res {
                         Ok(()) => {
-                            if self.ankle_monitor_mode {
+                            if self.geofence_alert_mode {
                                 sound::play(MenuSound::Error);
-                                self.push_toast("GTA DOC", "BEEP BEEP", "Ankle monitor alert! (Warped to waypoint anyway.)", Duration::from_secs(4), false);
+                                self.push_toast("Metro DOC", "BEEP BEEP", "Geo-fence alert! (Warped to waypoint anyway.)", Duration::from_secs(4), false);
                             } else {
                                 let src = if is_map { "Map Waypoint" } else { "GPS Objective" };
                                 self.push_toast(
@@ -5428,7 +5440,7 @@ impl MenyooState {
                     }
                 } else {
                     sound::play(MenuSound::Error);
-                    self.push_toast("Menyoo Teleport", "No Waypoint", "Set a purple waypoint on the GTA pause map first!", Duration::from_secs(4), false);
+                    self.push_toast("Menyoo Teleport", "No Waypoint", "Set a purple waypoint on the Metro pause map first!", Duration::from_secs(4), false);
                 }
             }
             Action::TeleportNearestVehicle => {
@@ -5439,7 +5451,7 @@ impl MenyooState {
                 }
             }
             Action::TeleportPreset(idx) => {
-                if let Some((name, c)) = WORLD_LOCATIONS.get(idx) {
+                if let Some((name, c)) = METRO_LOCATIONS.get(idx) {
                     self.custom_coords = *c;
                     let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                     let res = if hook::enqueue(MainThreadCmd::Teleport(*c)) {
@@ -5525,7 +5537,7 @@ impl MenyooState {
                 let firearms = trainer::select_balanced_loadout(&self.live_weapons, 12);
                 if !firearms.is_empty() && hook::enqueue_give_weapon_list(&firearms) {
                     self.push_toast(
-                        "Ammu-Nation",
+                        "Armory",
                         "Balanced Loadout",
                         &format!(
                             "Granting {} balanced multi-class weapons + max ammo into Player's wheel!",
@@ -5546,14 +5558,14 @@ impl MenyooState {
             }
             Action::RemoveAllWeapons => {
                 if hook::enqueue(MainThreadCmd::RemoveAllWeapons) {
-                    self.push_toast("Ammu-Nation", "Arsenal Cleared", "Removed all weapons via RemoveAllPedWeapons!", Duration::from_secs(3), true);
+                    self.push_toast("Armory", "Arsenal Cleared", "Removed all weapons via RemoveAllPedWeapons!", Duration::from_secs(3), true);
                 } else {
                     self.push_toast("Weapon Options", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
             }
             Action::RefillAllAmmo => {
                 if hook::enqueue(MainThreadCmd::RefillAllAmmo) {
-                    self.push_toast("Ammu-Nation", "Ammo Refilled", "Topped up active clip & carried reserve ammo!", Duration::from_secs(3), true);
+                    self.push_toast("Armory", "Ammo Refilled", "Topped up active clip & carried reserve ammo!", Duration::from_secs(3), true);
                 } else {
                     self.push_toast("Weapon Options", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
@@ -5612,9 +5624,9 @@ impl MenyooState {
                     };
                     if hook::enqueue_give_weapon_list(&items) {
                         self.push_toast(
-                            "Ammu-Nation",
+                            "Armory",
                             "Give All Weapons",
-                            &format!("Granting {} inventory-valid GTA weapons + ammo via CPedInventory!", items.len()),
+                            &format!("Granting {} inventory-valid Sandbox Engine weapons + ammo via CPedInventory!", items.len()),
                             Duration::from_secs(4),
                             true,
                         );
@@ -5638,7 +5650,7 @@ impl MenyooState {
                         ammo_award_hash32: w.ammo_award_hash32,
                         equip: true,
                     }) {
-                        self.push_toast("Ammu-Nation", "Equipped", &format!("Gave {} (0x{:08X})!", w.name, w.hash32), Duration::from_secs(3), true);
+                        self.push_toast("Armory", "Equipped", &format!("Gave {} (0x{:08X})!", w.name, w.hash32), Duration::from_secs(3), true);
                     } else {
                         self.push_toast("Weapon Options", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
                     }
@@ -5956,7 +5968,7 @@ impl MenyooState {
                     self.time_minute = m;
                     self.last_clock_sync = Instant::now();
                     self.push_live_clock_time(h, m, s);
-                    self.push_toast("", "", &format!("Synced GTA sky to local time ({h:02}:{m:02})."), Duration::from_secs(3), false);
+                    self.push_toast("", "", &format!("Synced Metro sky to local time ({h:02}:{m:02})."), Duration::from_secs(3), false);
                 }
             }
             Action::AdjustGameSpeed => {
@@ -6151,7 +6163,7 @@ impl MenyooState {
             }
             Action::LaunchNearbyPeds => {
                 if hook::enqueue(MainThreadCmd::LaunchNearbyPeds { radius: 45.0 }) {
-                    self.push_toast("World Chaos", "Launch!", "Launched nearby World NPCs skyward!", Duration::from_secs(3), true);
+                    self.push_toast("World Chaos", "Launch!", "Launched nearby Sandbox NPCs skyward!", Duration::from_secs(3), true);
                 }
             }
             Action::SpoonerSpawn(idx) => {
@@ -6324,55 +6336,55 @@ impl MenyooState {
             Action::ToggleShowInstructional => self.cfg.show_instructional = !self.cfg.show_instructional,
             Action::ToggleShowDescriptionBar => self.cfg.show_description_bar = !self.cfg.show_description_bar,
 
-            // --- Funny GTA / DirectX 12 Quirks ---
+            // --- Funny DirectX 12 / Metro Quirks ---
             Action::QuirkTrailer1Mode => {
                 self.cfg.cinematic_bars = true;
-                self.cfg.vision_preset = 4; // GTA Golden Hour
+                self.cfg.vision_preset = 4; // Metro Golden Hour
                 self.cfg.vision_strength = 0.85;
                 self.timescale = 0.65;
-                self.execute(Action::ApplyLightingPreset(1), 0); // Golden Sunset Gold
+                self.execute(Action::ApplyLightingPreset(1), 0); // Vice Sunset Gold
                 self.sync_bridge();
                 self.push_toast(
                     "Golden Hour Mode",
-                    "GTA",
+                    "Metro",
                     "Cue Tom Petty — Love Is A Long Road... (0.65x + Golden Hour + 2.39:1)",
                     Duration::from_secs(6),
                     true,
                 );
             }
-            Action::QuirkNeon1986Mode => {
-                self.cfg.vision_preset = 3; // Retro 80s Neon
+            Action::QuirkVice1986Mode => {
+                self.cfg.vision_preset = 3; // Vice 80s Neon
                 self.cfg.vision_strength = 0.88;
                 if let Some(theme) = THEMES.get(2) {
-                    self.cfg.apply_theme(theme); // Coastal City Sunset
+                    self.cfg.apply_theme(theme); // Metro City Sunset
                 }
-                self.execute(Action::ApplyLightingPreset(6), 0); // Synthwave Magenta
+                self.execute(Action::ApplyLightingPreset(6), 0); // Vice Synthwave Magenta
                 self.sync_bridge();
                 self.push_toast(
-                    "Coastal City 1986",
+                    "Metro City 1986",
                     "Flash FM",
                     "Welcome back to 1986, Tommy. Pastel suit sold separately.",
                     Duration::from_secs(6),
                     true,
                 );
             }
-            Action::QuirkToggleAnkleMonitor => {
-                self.ankle_monitor_mode = !self.ankle_monitor_mode;
+            Action::QuirkToggleGeoFence => {
+                self.geofence_alert_mode = !self.geofence_alert_mode;
                 self.sync_bridge();
-                if self.ankle_monitor_mode {
+                if self.geofence_alert_mode {
                     sound::play(MenuSound::Error);
                     self.push_toast(
-                        "GTA DOC",
-                        "ANKLE MONITOR",
+                        "Metro DOC",
+                        "GEO-FENCE ALERT",
                         "Partner Mode ON — Probation officer notified of your next teleport.",
                         Duration::from_secs(5),
                         false,
                     );
                 } else {
                     self.push_toast(
-                        "GTA DOC",
+                        "Metro DOC",
                         "BYPASSED",
-                        "Ankle monitor clipped off with bolt cutters. Enjoy Oceanfront Beach.",
+                        "Geo-fence boundary alert disabled. Enjoy Oceanfront Beach.",
                         Duration::from_secs(4),
                         false,
                     );
@@ -6393,7 +6405,7 @@ impl MenyooState {
                 self.push_toast(
                     "Panic Button",
                     "Clean Record",
-                    "Zero stars, full health, 1.00x speed. Totally innocent GTA citizens.",
+                    "Zero stars, full health, 1.00x speed. Totally innocent Metro citizens.",
                     Duration::from_secs(5),
                     true,
                 );
@@ -6409,22 +6421,22 @@ impl MenyooState {
                 }
                 self.sync_bridge();
             }
-            Action::QuirkCoastalManHeadline => {
+            Action::QuirkMetroManHeadline => {
                 const HEADLINES: &[&str] = &[
-                    "BREAKING NEWS: GTA man caught spawning 8 cars inside a motel room.",
-                    "CITY PD: Suspect escaped chase at 0.35x speed while holding Right-Click.",
-                    "GTA DOT: Alligator awarded 5-star wanted level on Oceanfront Strip.",
-                    "SHARK CARD ALERT: Nice try — SCARLETT_OFFLINE=1 blocked the store.",
-                    "BREAKING: Modders ported Menyoo to GTA before Engine announced PC.",
-                    "METEOROLOGY: Sunny in Coastal City, Category 5 hurricane expected in 4 seconds.",
-                    "GTA DOC: Local resident bypassed ankle monitor using F7 and Rust.",
-                    "MENYOO CUSTOMS: Mechanic refuses to ask 'what's wrong with her now?'",
-                    "TECH NEWS: Local PC somehow running Series X game while browsing menus.",
+                    "BREAKING NEWS: Metro resident caught spawning 8 cars inside a motel room.",
+                    "METRO PD: Suspect escaped chase at 0.35x speed while holding Right-Click.",
+                    "METRO DOT: Local stunt driver cleared the entire harbor bridge in zero gravity.",
+                    "STORE ALERT: Offline sandbox mode active — pure local freeroam only.",
+                    "BREAKING: Pure-Rust DirectX 12 overlay running smooth at 120 Hz input polling.",
+                    "METEOROLOGY: Sunny in Metro City, Category 5 hurricane expected in 4 seconds.",
+                    "METRO TECH: Custom Vehicle Spooner blueprint hot-reloaded in under 1 millisecond.",
+                    "APEX CUSTOMS: Mechanic refuses to ask 'what's wrong with her now?'",
+                    "TECH NEWS: Zero-copy DirectX 12 compositing keeps frame pacing locked.",
                     "BREAKING NEWS: Local pedestrian confused why sky suddenly turned neon magenta.",
                 ];
-                let msg = HEADLINES[self.florida_headline_idx % HEADLINES.len()];
-                self.florida_headline_idx = self.florida_headline_idx.wrapping_add(1);
-                self.push_toast("Breaking News", "GTA", msg, Duration::from_secs(6), true);
+                let msg = HEADLINES[self.metro_headline_idx % HEADLINES.len()];
+                self.metro_headline_idx = self.metro_headline_idx.wrapping_add(1);
+                self.push_toast("Breaking News", "METRO", msg, Duration::from_secs(6), true);
             }
             Action::QuirkF8MuscleMemory => {
                 sound::play(MenuSound::Error);
@@ -6572,12 +6584,12 @@ impl MenyooState {
                 self.meteor_shower = !self.meteor_shower;
                 self.sync_hook_loops();
                 self.push_toast(
-                    "GTA Weather Alert",
+                    "Metro Weather Alert",
                     if self.meteor_shower { "METEOR SHOWER ON" } else { "METEOR SHOWER OFF" },
                     if self.meteor_shower {
                         "Raining fiery sky impacts around you via AddExplosion! (God Mode recommended!)"
                     } else {
-                        "Skies cleared over Coastal City."
+                        "Skies cleared over Metro City."
                     },
                     Duration::from_secs(4),
                     self.meteor_shower,
@@ -6654,11 +6666,11 @@ impl MenyooState {
                 } else {
                     format!("Disabled (PCF {flag} = {flag_val})")
                 };
-                self.push_toast("GTA Ped Flags", label, &msg, Duration::from_secs(3), false);
+                self.push_toast("Sandbox Engine Ped Flags", label, &msg, Duration::from_secs(3), false);
             }
             Action::RefillVehicleFuel => {
                 if hook::enqueue(MainThreadCmd::RefillVehicleFuel) {
-                    self.push_toast("GTA Fuel", "Tank Full (100%)", "Refilled main fuel float & all CVehicleFuelComp tanks!", Duration::from_secs(3), true);
+                    self.push_toast("Sandbox Engine Fuel", "Tank Full (100%)", "Refilled main fuel float & all CVehicleFuelComp tanks!", Duration::from_secs(3), true);
                 }
             }
             Action::ToggleVehInfFuel => {
@@ -6667,12 +6679,12 @@ impl MenyooState {
                 if self.veh_inf_fuel {
                     let _ = hook::enqueue(MainThreadCmd::RefillVehicleFuel);
                 }
-                self.push_toast("GTA Fuel", "Infinite Fuel", if self.veh_inf_fuel { "Real-time vehicle fuel tanks locked at 100%!" } else { "Normal fuel burn restored." }, Duration::from_secs(3), false);
+                self.push_toast("Sandbox Engine Fuel", "Infinite Fuel", if self.veh_inf_fuel { "Real-time vehicle fuel tanks locked at 100%!" } else { "Normal fuel burn restored." }, Duration::from_secs(3), false);
             }
             Action::SuperWashVehicle => {
                 self.veh_dirt_level = 0.0;
                 if hook::enqueue(MainThreadCmd::SuperWashVehicle) {
-                    self.push_toast("Menyoo Customs", "4-Layer Super Wash", "Wiped dirt, mud, blood & snow layers cleanly!", Duration::from_secs(3), true);
+                    self.push_toast("Apex Customs", "4-Layer Super Wash", "Wiped dirt, mud, blood & snow layers cleanly!", Duration::from_secs(3), true);
                 }
             }
             Action::ToggleVehHeadlights => {
@@ -6710,7 +6722,7 @@ impl MenyooState {
                     self.veh_mod_bits_mask &= !mask;
                 }
                 let _ = hook::enqueue(MainThreadCmd::SetVehicleModBit { bit, enable: next_on });
-                self.push_toast("Menyoo Customs", if next_on { "Mod Installed" } else { "Mod Removed" }, &format!("eVehicleModType bit #{bit} = {next_on}"), Duration::from_secs(3), next_on);
+                self.push_toast("Apex Customs", if next_on { "Mod Installed" } else { "Mod Removed" }, &format!("eVehicleModType bit #{bit} = {next_on}"), Duration::from_secs(3), next_on);
             }
             Action::AdjustVehSmokeR => {
                 self.veh_smoke_rgb[0] = (self.veh_smoke_rgb[0] as i32 + step_dir * 5).clamp(0, 255) as u8;
@@ -6755,21 +6767,21 @@ impl MenyooState {
                 if self.wep_no_degradation {
                     let _ = hook::enqueue(MainThreadCmd::CleanActiveWeapon);
                 }
-                self.push_toast("Ammu-Nation", "No Weapon Wear", if self.wep_no_degradation { "Locked weapon wear OFF + PCF 294 + auto-clean active gun!" } else { "Normal weapon wear restored." }, Duration::from_secs(4), false);
+                self.push_toast("Armory", "No Weapon Wear", if self.wep_no_degradation { "Locked weapon wear OFF + PCF 294 + auto-clean active gun!" } else { "Normal weapon wear restored." }, Duration::from_secs(4), false);
             }
             Action::CleanActiveWeapon => {
                 if hook::enqueue(MainThreadCmd::CleanActiveWeapon) {
-                    self.push_toast("Ammu-Nation", "Weapon Cleaned", "Zeroed active weapon rust, mud & soot to 0%!", Duration::from_secs(3), true);
+                    self.push_toast("Armory", "Weapon Cleaned", "Zeroed active weapon rust, mud & soot to 0%!", Duration::from_secs(3), true);
                 }
             }
             Action::ToggleFastReloadFlag => {
                 self.wep_fast_reload = !self.wep_fast_reload;
                 let _ = hook::enqueue(MainThreadCmd::SetPedConfigFlag { flag: 424, enable: self.wep_fast_reload });
-                self.push_toast("Ammu-Nation", "Fast Reloads", if self.wep_fast_reload { "PCF_DisableReloadMultiplier (424) ON!" } else { "Normal reload penalties restored." }, Duration::from_secs(3), false);
+                self.push_toast("Armory", "Fast Reloads", if self.wep_fast_reload { "PCF_DisableReloadMultiplier (424) ON!" } else { "Normal reload penalties restored." }, Duration::from_secs(3), false);
             }
             Action::CycleWeaponAmmoType => {
                 if hook::enqueue(MainThreadCmd::CycleWeaponAmmoType) {
-                    self.push_toast("Ammu-Nation", "Ammo Variant", "Cycled active weapon ammo type (Standard / Express / HP / AP)!", Duration::from_secs(3), true);
+                    self.push_toast("Armory", "Ammo Variant", "Cycled active weapon ammo type (Standard / Express / HP / AP)!", Duration::from_secs(3), true);
                 }
             }
 
@@ -6845,7 +6857,7 @@ impl MenyooState {
                     attackers: 3,
                 }) {
                     self.sync_hook_loops();
-                    self.push_toast("3v3 Gang War", "3v3 Shootout!", &format!("Deploying 3 Armed Defenders vs 3 Armed Attackers ({wep_name})!"), Duration::from_secs(4), true);
+                    self.push_toast("3v3 Squad Shootout", "3v3 Shootout!", &format!("Deploying 3 Armed Defenders vs 3 Armed Attackers ({wep_name})!"), Duration::from_secs(4), true);
                 } else {
                     self.push_toast("Squad AI", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
@@ -6892,7 +6904,7 @@ impl MenyooState {
                 self.push_toast(
                     "World Chaos",
                     if self.ped_riot_mode { "PED RIOT ON!" } else { "Ped Riot OFF" },
-                    if self.ped_riot_mode { "World NPCs are now brawling each other in the streets!" } else { "NPC riot loop disabled." },
+                    if self.ped_riot_mode { "Sandbox NPCs are now brawling each other in the streets!" } else { "NPC riot loop disabled." },
                     Duration::from_secs(4),
                     self.ped_riot_mode,
                 );
@@ -6925,7 +6937,7 @@ impl MenyooState {
                     let _ = hook::enqueue(MainThreadCmd::SetVehicleNeonEnabled(true));
                 }
                 self.sync_hook_loops();
-                self.push_toast("Menyoo Customs", "Rainbow Neon", if self.veh_rainbow_neon { "30 Hz HSV Rainbow Underglow Neon ON!" } else { "Rainbow Neon OFF." }, Duration::from_secs(3), false);
+                self.push_toast("Apex Customs", "Rainbow Neon", if self.veh_rainbow_neon { "30 Hz HSV Rainbow Underglow Neon ON!" } else { "Rainbow Neon OFF." }, Duration::from_secs(3), false);
             }
             Action::ToggleVehAutoFlip => {
                 self.veh_auto_flip = !self.veh_auto_flip;
@@ -6935,12 +6947,12 @@ impl MenyooState {
             Action::ToggleVehBulletproofTires => {
                 self.veh_bulletproof_tires = !self.veh_bulletproof_tires;
                 let _ = hook::enqueue(MainThreadCmd::SetVehicleBulletproofTires(self.veh_bulletproof_tires));
-                self.push_toast("Menyoo Customs", "Bulletproof Tires", if self.veh_bulletproof_tires { "Native SET_VEHICLE_TYRES_CAN_BURST(false) ON!" } else { "Normal burst-able tires restored." }, Duration::from_secs(3), self.veh_bulletproof_tires);
+                self.push_toast("Apex Customs", "Bulletproof Tires", if self.veh_bulletproof_tires { "Native SET_VEHICLE_TYRES_CAN_BURST(false) ON!" } else { "Normal burst-able tires restored." }, Duration::from_secs(3), self.veh_bulletproof_tires);
             }
             Action::ToggleVehDriftMode => {
                 self.veh_drift_mode = !self.veh_drift_mode;
                 let _ = hook::enqueue(MainThreadCmd::SetVehicleDriftMode(self.veh_drift_mode));
-                self.push_toast("Menyoo Customs", "Drift Tires", if self.veh_drift_mode { "Native SET_VEHICLE_REDUCE_GRIP(true) ON — Slide it!" } else { "Normal tire traction restored." }, Duration::from_secs(3), self.veh_drift_mode);
+                self.push_toast("Apex Customs", "Drift Tires", if self.veh_drift_mode { "Native SET_VEHICLE_REDUCE_GRIP(true) ON — Slide it!" } else { "Normal tire traction restored." }, Duration::from_secs(3), self.veh_drift_mode);
             }
             Action::AdjustVehGripMult => {
                 self.veh_grip_mult = ((self.veh_grip_mult + step_dir as f32 * 0.15) * 20.0).round() / 20.0;
@@ -7029,7 +7041,7 @@ impl MenyooState {
                 let _ = hook::enqueue(MainThreadCmd::SpoonerAdjustAttachOffset { dx: 0.0, dy: 0.0, dz: step_dir as f32 * 0.2 });
             }
 
-            // --- Schema v10.0 Complete MenyooSP + GTA Parity Handlers ---
+            // --- Schema v10.0 Complete MenyooSP + Sandbox Engine Parity Handlers ---
             Action::UseNearestScenario => {
                 if hook::enqueue(MainThreadCmd::UseNearestScenario) {
                     self.push_toast("World Scenarios", "LIVE AI", "Issued TASK_USE_NEAREST_SCENARIO_TO_POS!", Duration::from_secs(3), true);
@@ -7075,7 +7087,7 @@ impl MenyooState {
             }
             Action::AutoPilotDriveWander => {
                 if hook::enqueue(MainThreadCmd::AutoPilotDriveWander) {
-                    self.push_toast("Auto-Pilot AI", "Cruising GTA", "Native TASK_VEHICLE_DRIVE_WANDER engaged!", Duration::from_secs(4), true);
+                    self.push_toast("Auto-Pilot AI", "Cruising Metro", "Native TASK_VEHICLE_DRIVE_WANDER engaged!", Duration::from_secs(4), true);
                 }
             }
             Action::AutoPilotStop => {
@@ -7094,7 +7106,7 @@ impl MenyooState {
             Action::ToggleVehDriveOnWater => {
                 self.veh_drive_on_water = !self.veh_drive_on_water;
                 self.sync_hook_loops();
-                self.push_toast("Vehicle Hax", if self.veh_drive_on_water { "Drive On Water ON" } else { "Drive On Water OFF" }, if self.veh_drive_on_water { "Glide across GTA ocean & canals at chosen plane height!" } else { "Normal water buoyancy restored." }, Duration::from_secs(3), self.veh_drive_on_water);
+                self.push_toast("Vehicle Hax", if self.veh_drive_on_water { "Drive On Water ON" } else { "Drive On Water OFF" }, if self.veh_drive_on_water { "Glide across Metro ocean & canals at chosen plane height!" } else { "Normal water buoyancy restored." }, Duration::from_secs(3), self.veh_drive_on_water);
             }
             Action::AdjustWaterPlaneZ => {
                 self.water_plane_z = ((self.water_plane_z + step_dir as f32 * 0.5) * 10.0).round() / 10.0;
@@ -7128,17 +7140,17 @@ impl MenyooState {
             Action::ToggleAimbot => {
                 self.wep_aimbot = !self.wep_aimbot;
                 self.sync_hook_loops();
-                self.push_toast("Ammu-Nation", if self.wep_aimbot { "Soft-Lock Aimbot ON" } else { "Aimbot OFF" }, if self.wep_aimbot { "Hold RMB + LMB to lock lethal strikes onto aimed hostile peds!" } else { "Manual aim restored." }, Duration::from_secs(3), self.wep_aimbot);
+                self.push_toast("Armory", if self.wep_aimbot { "Soft-Lock Aimbot ON" } else { "Aimbot OFF" }, if self.wep_aimbot { "Hold RMB + LMB to lock lethal strikes onto aimed hostile peds!" } else { "Manual aim restored." }, Duration::from_secs(3), self.wep_aimbot);
             }
             Action::ToggleWeaponFlashlight => {
                 self.wep_flashlight = !self.wep_flashlight;
                 let _ = hook::enqueue(MainThreadCmd::SetWeaponFlashlight(self.wep_flashlight));
-                self.push_toast("Ammu-Nation", "Tactical Light", if self.wep_flashlight { "Enabled weapon flashlight/laser component!" } else { "Disabled weapon flashlight component." }, Duration::from_secs(3), false);
+                self.push_toast("Armory", "Tactical Light", if self.wep_flashlight { "Enabled weapon flashlight/laser component!" } else { "Disabled weapon flashlight component." }, Duration::from_secs(3), false);
             }
             Action::ToggleAntiGravTraffic => {
                 self.anti_grav_traffic = !self.anti_grav_traffic;
                 self.sync_hook_loops();
-                self.push_toast("World Chaos", if self.anti_grav_traffic { "ANTI-GRAV TRAFFIC ON!" } else { "Anti-Grav Traffic OFF" }, if self.anti_grav_traffic { "Nearby GTA traffic is floating into zero-G!" } else { "Normal traffic gravity restored." }, Duration::from_secs(3), self.anti_grav_traffic);
+                self.push_toast("World Chaos", if self.anti_grav_traffic { "ANTI-GRAV TRAFFIC ON!" } else { "Anti-Grav Traffic OFF" }, if self.anti_grav_traffic { "Nearby Metro traffic is floating into zero-G!" } else { "Normal traffic gravity restored." }, Duration::from_secs(3), self.anti_grav_traffic);
             }
             Action::ToggleRainbowTraffic => {
                 self.rainbow_traffic = !self.rainbow_traffic;
@@ -7170,18 +7182,18 @@ impl MenyooState {
             Action::WipeAllCrimeHeat => {
                 self.player_wanted_level = 0;
                 if hook::enqueue(MainThreadCmd::WipeAllCrimeHeat) {
-                    self.push_toast("GTA Stealth", "Crime Heat Wiped", "Cleared wanted stars, vehicle plate heat, hot zones & bounty!", Duration::from_secs(4), true);
+                    self.push_toast("Metro Stealth", "Crime Heat Wiped", "Cleared wanted stars, vehicle plate heat, hot zones & bounty!", Duration::from_secs(4), true);
                 }
             }
             Action::ToggleCctvStealthShield => {
                 self.player_cctv_shield = !self.player_cctv_shield;
                 let _ = hook::enqueue(MainThreadCmd::SetCctvStealthShield(self.player_cctv_shield));
-                self.push_toast("GTA Stealth", if self.player_cctv_shield { "CCTV Shield ON" } else { "CCTV Shield OFF" }, if self.player_cctv_shield { "Security cameras & witnesses cannot identify you!" } else { "Normal surveillance awareness restored." }, Duration::from_secs(3), self.player_cctv_shield);
+                self.push_toast("Metro Stealth", if self.player_cctv_shield { "CCTV Shield ON" } else { "CCTV Shield OFF" }, if self.player_cctv_shield { "Security cameras & witnesses cannot identify you!" } else { "Normal surveillance awareness restored." }, Duration::from_secs(3), self.player_cctv_shield);
             }
             Action::ToggleNoOpenCarryPanic => {
                 self.player_no_open_carry_panic = !self.player_no_open_carry_panic;
                 self.sync_hook_loops();
-                self.push_toast("GTA Stealth", if self.player_no_open_carry_panic { "Open-Carry Calm ON" } else { "Open-Carry Calm OFF" }, if self.player_no_open_carry_panic { "NPCs will not panic when you carry weapons openly!" } else { "Normal open-carry NPC reactions restored." }, Duration::from_secs(3), false);
+                self.push_toast("Metro Stealth", if self.player_no_open_carry_panic { "Open-Carry Calm ON" } else { "Open-Carry Calm OFF" }, if self.player_no_open_carry_panic { "NPCs will not panic when you carry weapons openly!" } else { "Normal open-carry NPC reactions restored." }, Duration::from_secs(3), false);
             }
             Action::ToggleBreatheFire => {
                 self.player_breathe_fire = !self.player_breathe_fire;
@@ -7288,7 +7300,7 @@ impl MenyooState {
             }
             Action::WarpToNearestTrain => {
                 if hook::enqueue(MainThreadCmd::WarpToNearestTrain) {
-                    self.push_toast("Rail Transport", "Warp To Train", "Scanned GTA rail pool & warped aboard nearest train/vehicle!", Duration::from_secs(3), true);
+                    self.push_toast("Rail Transport", "Warp To Train", "Scanned Metro rail pool & warped aboard nearest train/vehicle!", Duration::from_secs(3), true);
                 }
             }
             Action::ToggleVehNeonChannel(ch) => {
@@ -7386,12 +7398,12 @@ impl MenyooState {
             Action::ToggleTriggerbot => {
                 self.wep_triggerbot = !self.wep_triggerbot;
                 self.sync_hook_loops();
-                self.push_toast("Ammu-Nation", if self.wep_triggerbot { "Triggerbot ON" } else { "Triggerbot OFF" }, if self.wep_triggerbot { "Hold RMB over any hostile ped to auto-strike!" } else { "Triggerbot disabled." }, Duration::from_secs(3), self.wep_triggerbot);
+                self.push_toast("Armory", if self.wep_triggerbot { "Triggerbot ON" } else { "Triggerbot OFF" }, if self.wep_triggerbot { "Hold RMB over any hostile ped to auto-strike!" } else { "Triggerbot disabled." }, Duration::from_secs(3), self.wep_triggerbot);
             }
             Action::ToggleTranqRounds => {
                 self.wep_tranq_rounds = !self.wep_tranq_rounds;
                 self.sync_hook_loops();
-                self.push_toast("Ammu-Nation", if self.wep_tranq_rounds { "Tranq Rounds ON" } else { "Tranq Rounds OFF" }, if self.wep_tranq_rounds { "LMB knocks out & surrenders aimed NPCs non-lethally!" } else { "Standard rounds restored." }, Duration::from_secs(3), self.wep_tranq_rounds);
+                self.push_toast("Armory", if self.wep_tranq_rounds { "Tranq Rounds ON" } else { "Tranq Rounds OFF" }, if self.wep_tranq_rounds { "LMB knocks out & surrenders aimed NPCs non-lethally!" } else { "Standard rounds restored." }, Duration::from_secs(3), self.wep_tranq_rounds);
             }
             Action::AdjustWeaponSoot => {
                 self.wep_soot = ((self.wep_soot + step_dir as f32 * 0.1) * 10.0).round() / 10.0;
@@ -7417,7 +7429,7 @@ impl MenyooState {
                         item_hash32: att.item_hash32,
                         cat_hash32: att.cat_hash32,
                     }) {
-                        self.push_toast("Ammu-Nation", "Attachment Installed", &format!("Equipped {} [{}]!", att.name, att.slot_kind), Duration::from_secs(3), true);
+                        self.push_toast("Armory", "Attachment Installed", &format!("Equipped {} [{}]!", att.name, att.slot_kind), Duration::from_secs(3), true);
                     }
                 }
             }
@@ -7438,7 +7450,7 @@ impl MenyooState {
             }
             Action::LaunchFireworkShow => {
                 if hook::enqueue(MainThreadCmd::LaunchFireworkShow) {
-                    self.push_toast("Night Sky Show", "FIREWORKS!", "Launched 6-burst EXP_TAG_FIREWORK (21) show above GTA!", Duration::from_secs(4), true);
+                    self.push_toast("Vice Sky Show", "FIREWORKS!", "Launched 6-burst EXP_TAG_FIREWORK (21) show above Metro!", Duration::from_secs(4), true);
                 }
             }
             Action::AdjustCameraFov => {
@@ -7451,7 +7463,7 @@ impl MenyooState {
                 self.cam_fov_deg = 0.0;
                 let _ = hook::enqueue(MainThreadCmd::SetCameraFov(0.0));
                 self.sync_hook_loops();
-                self.push_toast("Camera FOV", "Unlocked", "Restored native GTA dynamic camera FOV.", Duration::from_secs(3), false);
+                self.push_toast("Camera FOV", "Unlocked", "Restored native Sandbox Engine dynamic camera FOV.", Duration::from_secs(3), false);
             }
             Action::SpoonerCycleAttachBone => {
                 let cur = i32::from(hook::spooner_attach_bone());
@@ -7658,7 +7670,7 @@ impl MenyooState {
                 Ok(_) => self.push_toast(
                     "",
                     "",
-                    "Saved menyooConfig.ini — faster than Engine announcing GTA PC.",
+                    "Saved menyooConfig.ini — faster than Engine announcing Sandbox Engine PC.",
                     Duration::from_secs(4),
                     true,
                 ),

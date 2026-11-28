@@ -86,7 +86,7 @@ pub struct MenyooTheme {
     pub font_breaks: MenuFont,
 }
 
-/// Full catalog: 1:1 Classic Menyoo Cyan default + GTA Vice themes + all 12 exact `Settings.cpp` MAFINS themes!
+/// Full catalog: 1:1 Classic Menyoo Cyan default + GTA Neon themes + all 12 exact `Settings.cpp` MAFINS themes!
 pub const THEMES: &[MenyooTheme] = &[
     // 0: Exact MAFINS Menu.cpp lines 150-158 1:1 original Menyoo PC default!
     MenyooTheme {
@@ -108,9 +108,9 @@ pub const THEMES: &[MenyooTheme] = &[
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
     },
-    // 1: GTA Vice Revamp (Cyan + Vice GTA magenta accent)
+    // 1: GTA Neon Revamp (Cyan + Neon magenta accent)
     MenyooTheme {
-        name: "GTA Vice Revamp",
+        name: "GTA Neon Revamp",
         gradients: true,
         rainbow: false,
         thin_line_over_footer: true,
@@ -917,10 +917,10 @@ fn parse_u8(v: &str, out: &mut u8) {
 
 /// Resolves the `menyooStuff` directory beside the configured data dir or exe.
 pub fn resolve_stuff_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("VICTORY_MENYOO_DIR").filter(|v| !v.is_empty()) {
+    if let Some(dir) = std::env::var_os("MENYOO_DX12_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
-    if let Some(data) = std::env::var_os("VICTORY_DATA_DIR").filter(|v| !v.is_empty()) {
+    if let Some(data) = std::env::var_os("MENYOO_DX12_DATA_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(data).join("menyooStuff");
     }
     std::env::current_exe()
