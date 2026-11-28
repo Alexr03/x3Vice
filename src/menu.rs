@@ -3128,7 +3128,7 @@ impl MenyooState {
                 items.push(MenuItem::option("Wipe All Crime Heat & ID", Action::WipeAllCrimeHeat, "Clears wanted stars, vehicle plate heat, hot-area timer & bounty!", true));
                 items.push(MenuItem::toggle("FreeCam (No-Clip Flight)", self.freecam_enabled, Action::ToggleFreeCam, "WASD + Space/Ctrl + Shift turbo 3D camera-aligned flight across Metro!", true));
                 items.push(MenuItem::slider("No-Clip Flight Speed", format!("{:.2}x", self.noclip_speed), Action::AdjustNoclipSpeed, "Adjust FreeCam/No-Clip flight speed (0.25x - 5.00x)", true));
-                items.push(MenuItem::sep("---Superpowers, Fire & Scale (LIVE)---"));
+                items.push(MenuItem::sep("---Superpowers & Scale (LIVE)---"));
                 items.push(MenuItem::toggle("Breathe Fire (Hold F / RB)", self.player_breathe_fire, Action::ToggleBreatheFire, "Classic Menyoo dragon breath: hold F or Gamepad RB on foot to breathe flame streams!", true));
                 items.push(MenuItem::toggle("Ghost Rider Mode", self.player_ghost_rider, Action::ToggleGhostRider, "Flaming player aura & blazing rear wheel trail when driving!", true));
                 items.push(MenuItem::toggle("Player Forcefield Aura", self.player_forcefield, Action::TogglePlayerForcefield, "Continuously repels nearby NPCs & vehicles radially outward!", true));
@@ -3419,7 +3419,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Vehicle Tow / Winch Magnet", tow_on, Action::ToggleVehTowMagnet, "Hooks & tows the nearest vehicle behind your rear bumper!", true));
                 items.push(MenuItem::toggle("PTFX Wheel Fire / Steam Trails", self.veh_wheel_fire_ptfx, Action::ToggleVehWheelFirePtfx, "Streams fiery exhaust / steam trails from both rear tires!", true));
                 items.push(MenuItem::toggle("High-Security Lock / Unlock", self.veh_locked, Action::ToggleVehLockState, "Native veh_set_lock_flag: unlocks ANY locked car or locks your ride!", true));
-                items.push(MenuItem::toggle("Engine Power (Native On/Off)", self.veh_engine_on, Action::ToggleVehEnginePower, "Native veh_set_engine_flag_handle + bit 220 engine power switch!", true));
+                items.push(MenuItem::toggle("Engine Power (Native On/Off)", self.veh_engine_on, Action::ToggleVehEnginePower, "Native veh_set_engine_bit_220 ([eng+0x220] bit 29) engine power switch!", true));
                 items.push(MenuItem::toggle("Engine Integrity (Healthy)", self.veh_alarm_on, Action::ToggleVehAlarm, "Native [eng+0x224] bit 4: ON = healthy engine, OFF = disable/destroy engine!", true));
                 items.push(MenuItem::toggle("Vehicle Radio Mute", self.veh_radio_muted, Action::ToggleVehRadioMute, "Native veh_set_engine_bit_228 radio mute toggle!", true));
                 items.push(MenuItem::option("Ignite Vehicle Engine", Action::IgniteVehicleEngine, "Ignites engine bay flames on current/last vehicle!", true));
@@ -5884,6 +5884,23 @@ impl MenyooState {
             }
             Action::ToggleEngineWeatherLock => {
                 self.engine_weather_locked = !self.engine_weather_locked;
+                let _ = hook::enqueue(MainThreadCmd::ForceWeather {
+                    prev: self.engine_weather_id,
+                    next: self.engine_weather_id,
+                    interp: 0.0,
+                    lock: self.engine_weather_locked,
+                });
+                self.push_toast(
+                    "Weather & Sky",
+                    if self.engine_weather_locked { "Lock ON" } else { "Lock OFF" },
+                    if self.engine_weather_locked {
+                        "Froze g_Weather transitions at current weather!"
+                    } else {
+                        "Unlocked dynamic weather transitions."
+                    },
+                    Duration::from_secs(3),
+                    false,
+                );
             }
             Action::ApplyEngineWeatherNow => {
                 if hook::enqueue(MainThreadCmd::ForceWeather {

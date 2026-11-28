@@ -575,6 +575,7 @@ static PED_DENSITY_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static VEH_DENSITY_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static RAINBOW_HUE_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 static METEOR_SEED: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+static MAIN_TICKS_SEQ: AtomicU64 = AtomicU64::new(0);
 static MAIN_TICKS: AtomicU64 = AtomicU64::new(0);
 static CMDS_EXECUTED: AtomicU64 = AtomicU64::new(0);
 static SPAWN_SUCCESSES: AtomicU64 = AtomicU64::new(0);
@@ -587,7 +588,6 @@ static PREV_DEL_KEY: AtomicBool = AtomicBool::new(false);
 static PREV_FIRE_KEY: AtomicBool = AtomicBool::new(false);
 static PREV_VEH_FIRE_KEY: AtomicBool = AtomicBool::new(false);
 static PREV_CAR_JUMP_KEY: AtomicBool = AtomicBool::new(false);
-static PROP_TOKEN_SEQ: AtomicU32 = AtomicU32::new(1);
 
 // Live readback diagnostics for `probe.rs` (zero overhead when idle).
 static DIAG_DAMAGE_COMP: AtomicU64 = AtomicU64::new(0);
@@ -985,6 +985,7 @@ pub fn set_fun_gun_mode(mode: u32) {
     if mode != 5 {
         GRAVITY_GUN_TARGET.store(0, Ordering::Relaxed);
     }
+    PREV_FIRE_KEY.store(false, Ordering::Relaxed);
     FUN_GUN_MODE.store(mode.min(17), Ordering::Relaxed);
 }
 
@@ -1555,7 +1556,7 @@ fn input_moving_on_foot() -> bool {
 
 /// Executes directly on the title's main simulation thread once per unpaused gameplay frame!
 extern "system" fn menyoo_main_tick_trampoline() {
-    let tick = MAIN_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    let tick = MAIN_TICKS_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
 
     let loops = LOOP_MASK.load(Ordering::Relaxed);
     let pending_spawn = HAS_PENDING_SPAWN.load(Ordering::Relaxed);
@@ -1670,15 +1671,22 @@ extern "system" fn menyoo_main_tick_trampoline() {
         && !pending_weps
         && !pending_text
     {
+        MAIN_TICKS.store(tick, Ordering::Release);
         return;
     }
 
     let (base, rvas) = match HOOK_STATE.try_lock() {
         Ok(g) => match g.as_ref() {
             Some(h) => (h.base, h.rvas.clone()),
-            None => return,
+            None => {
+                MAIN_TICKS.store(tick, Ordering::Release);
+                return;
+            }
         },
-        Err(_) => return,
+        Err(_) => {
+            MAIN_TICKS.store(tick, Ordering::Release);
+            return;
+        }
     };
 
     // 0a. Main-thread batch localization lookup (`theText::GetByHash`, 100% TLS-safe!).
@@ -1978,6 +1986,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
             apply_vehicle_invisible(base, &rvas, true);
         }
     }
+    MAIN_TICKS.store(tick, Ordering::Release);
 }
 
 fn read_local_ped(base: u64, rvas: &RvaTable) -> Option<u64> {
@@ -3426,7 +3435,9 @@ fn set_ped_config_flag(base: u64, rvas: &RvaTable, ped: u64, flag: u32, enable: 
     if comp < 0x10000 {
         return;
     }
-    DIAG_CONFIG_FLAGS_COMP.store(comp, Ordering::Relaxed);
+    if read_local_ped(base, rvas) == Some(ped) {
+        DIAG_CONFIG_FLAGS_COMP.store(comp, Ordering::Relaxed);
+    }
     let word_off = u64::from(flag >> 5) * 4;
     let bit = 1u32 << (flag & 31);
     for table_off in [rvas.ped_config_flags_base, rvas.ped_config_flags_override] {
@@ -3527,16 +3538,17 @@ fn update_inv_item_count_diag(inv: u64) -> u32 {
     if inv < 0x10000 {
         return 0;
     }
-    let Some(inner) = trainer::safe_read::<u64>((inv + 0x10) as usize) else {
+    let mut reader = trainer::FastSafeReader::new();
+    let Some(inner) = reader.read::<u64>((inv + 0x10) as usize) else {
         return 0;
     };
     if inner < 0x10000 {
         return 0;
     }
-    let Some(groups) = trainer::safe_read::<u32>((inner + 0x60) as usize) else {
+    let Some(groups) = reader.read::<u32>((inner + 0x60) as usize) else {
         return 0;
     };
-    let Some(table) = trainer::safe_read::<u64>((inner + 0x68) as usize) else {
+    let Some(table) = reader.read::<u64>((inner + 0x68) as usize) else {
         return 0;
     };
     if groups == 0 || groups > 4096 || table < 0x10000 {
@@ -3545,13 +3557,13 @@ fn update_inv_item_count_diag(inv: u64) -> u32 {
     let mut occupied = 0u32;
     for g in 0..u64::from(groups) {
         let g_addr = table + g * 0x190;
-        let Some(ctrl) = trainer::safe_read::<[u8; 16]>(g_addr as usize) else {
+        let Some(ctrl) = reader.read::<[u8; 16]>(g_addr as usize) else {
             break;
         };
         for (s, &c) in ctrl.iter().enumerate() {
             if (c & 0x80) == 0 {
                 let item_ptr_addr = g_addr + 0x10 + (s as u64) * 0x18 + 0x10;
-                if let Some(p) = trainer::safe_read::<u64>(item_ptr_addr as usize)
+                if let Some(p) = reader.read::<u64>(item_ptr_addr as usize)
                     && p > 0x10000
                 {
                     occupied += 1;
@@ -4091,7 +4103,7 @@ fn collect_weapon_slot_ptrs(mgr: u64, rvas: &RvaTable) -> Vec<u64> {
     if arr_ptr < 0x10000 {
         return slots;
     }
-    // 1. Walk all 18 attach points (`m_EquippedWeapons + 0x88 + ap`, verified in `0x5097680`):
+    // 1. Walk all 18 attach points (`m_EquippedWeapons + 0x88 + ap`):
     let eq_base = mgr + rvas.wep_mgr_active_slot;
     for ap in 0..18u64 {
         if let Some(idx) = trainer::safe_read::<u8>((eq_base + 0x88 + ap) as usize)
@@ -4162,7 +4174,7 @@ fn collect_equipped_weapon_objects(base: u64, rvas: &RvaTable) -> Vec<u64> {
             let resolve_obj: extern "system" fn(u64, u64) -> u64 =
                 unsafe { std::mem::transmute((base + rvas.fn_resolve_slot_weapon_obj) as usize) };
             for slot_entry in collect_weapon_slot_ptrs(mgr, rvas) {
-                // Verified from `0x4a98e44` & `0x50975c3`: `rdx = [slot_ptr]`, `rcx = slot_ptr + 0x80`.
+                // Layout: `rdx = [slot_ptr]`, `rcx = slot_ptr + 0x80`.
                 if let Some(owner_ent) = trainer::safe_read::<u64>(slot_entry as usize)
                     && owner_ent > 0x10000
                     && trainer::safe_read::<u32>((owner_ent + rvas.ped_entity_id) as usize).is_some()
@@ -4526,9 +4538,9 @@ fn finish_prop_spawn(
     if (model_id & 0x3F_FFFF) != 0x3F_FFFF {
         params.raw[0x4c..0x50].copy_from_slice(&model_id.to_le_bytes());
     }
-    // Unique non-zero token at `+0x6c`.
-    let tok = PROP_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-    params.raw[0x6c..0x70].copy_from_slice(&tok.to_le_bytes());
+    // Leave owning `scrThreadId` at `+0x6c..+0x70` zeroed (`0` = non-script world object):
+    // non-zero fake IDs make the background object worker look up an invalid script thread and AV!
+    params.raw[0x6c..0x70].fill(0);
     // Set dynamic/physics flag bits at `+0x91`/`+0x92`.
     params.raw[0x91] |= 1;
     let mut b92 = params.raw[0x92] & 0xf6;
@@ -5001,11 +5013,12 @@ fn apply_remove_all_weapons(base: u64, rvas: &RvaTable) {
     if let Some((_p, _id, inv)) = read_local_ped_inventory_alt(base, rvas) {
         // 1. Collect all weapon items from `[inv + 0x10]` SwissTable FIRST (never mutate while iterating!).
         let mut to_remove: Vec<([u64; 2], u64)> = Vec::new();
-        if let Some(inner) = trainer::safe_read::<u64>((inv + 0x10) as usize)
+        let mut reader = trainer::FastSafeReader::new();
+        if let Some(inner) = reader.read::<u64>((inv + 0x10) as usize)
             && inner > 0x10000
             && let (Some(groups), Some(table)) = (
-                trainer::safe_read::<u32>((inner + 0x60) as usize),
-                trainer::safe_read::<u64>((inner + 0x68) as usize),
+                reader.read::<u32>((inner + 0x60) as usize),
+                reader.read::<u64>((inner + 0x68) as usize),
             )
             && groups > 0
             && groups <= 4096
@@ -5013,7 +5026,7 @@ fn apply_remove_all_weapons(base: u64, rvas: &RvaTable) {
         {
             for g in 0..u64::from(groups) {
                 let g_addr = table + g * 0x190;
-                let Some(ctrl) = trainer::safe_read::<[u8; 16]>(g_addr as usize) else {
+                let Some(ctrl) = reader.read::<[u8; 16]>(g_addr as usize) else {
                     break;
                 };
                 for (s, &c) in ctrl.iter().enumerate() {
@@ -5022,9 +5035,9 @@ fn apply_remove_all_weapons(base: u64, rvas: &RvaTable) {
                     }
                     let slot = g_addr + 0x10 + (s as u64) * 0x18;
                     let (Some(guid_lo), Some(guid_hi), Some(item_ptr)) = (
-                        trainer::safe_read::<u64>(slot as usize),
-                        trainer::safe_read::<u64>((slot + 8) as usize),
-                        trainer::safe_read::<u64>((slot + 0x10) as usize),
+                        reader.read::<u64>(slot as usize),
+                        reader.read::<u64>((slot + 8) as usize),
+                        reader.read::<u64>((slot + 0x10) as usize),
                     ) else {
                         continue;
                     };
@@ -5032,9 +5045,9 @@ fn apply_remove_all_weapons(base: u64, rvas: &RvaTable) {
                         continue;
                     }
                     let mut is_weapon = false;
-                    if let Some(vt) = trainer::safe_read::<u64>(item_ptr as usize)
+                    if let Some(vt) = reader.read::<u64>(item_ptr as usize)
                         && vt > 0x10000
-                        && let Some(is_cat_addr) = trainer::safe_read::<u64>(vt as usize)
+                        && let Some(is_cat_addr) = reader.read::<u64>(vt as usize)
                         && is_cat_addr > 0x10000
                     {
                         // SAFETY: verified virtual `CInventoryItem::IsInCategory(item_ptr, cat_hash) -> u8`.
@@ -5365,6 +5378,14 @@ fn apply_clear_area(
         }
     }
     CLEAR_AREA_DELETED.fetch_add(deleted, Ordering::Relaxed);
+    if peds {
+        if let Ok(mut atks) = ATTACKERS.try_lock() {
+            atks.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
+        }
+        if let Ok(mut bgs) = BODYGUARDS.try_lock() {
+            bgs.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
+        }
+    }
 }
 
 fn apply_explode_nearby_vehicles(base: u64, rvas: &RvaTable, radius: f32) {
@@ -6109,16 +6130,17 @@ fn apply_add_story_cash(base: u64, rvas: &RvaTable, amount_dollars: i64, bank: b
     // 1. Locate live `CInventoryCurrencyItem` inside `[inv + 0x10]` SwissTable:
     //    `[[item + 0x38] + 0x08] == currency_cash_hash`, `[item + 0x40] == slot_hash32`, `[item + 0x18] == balance_cents: i64`.
     let mut cash_items: Vec<(u64, u32)> = Vec::new();
+    let mut reader = trainer::FastSafeReader::new();
     for &inv in &invs {
-        let Some(inner) = trainer::safe_read::<u64>((inv + 0x10) as usize) else {
+        let Some(inner) = reader.read::<u64>((inv + 0x10) as usize) else {
             continue;
         };
         if inner < 0x10000 {
             continue;
         }
         let (Some(groups), Some(table)) = (
-            trainer::safe_read::<u32>((inner + 0x60) as usize),
-            trainer::safe_read::<u64>((inner + 0x68) as usize),
+            reader.read::<u32>((inner + 0x60) as usize),
+            reader.read::<u64>((inner + 0x68) as usize),
         ) else {
             continue;
         };
@@ -6127,7 +6149,7 @@ fn apply_add_story_cash(base: u64, rvas: &RvaTable, amount_dollars: i64, bank: b
         }
         for g in 0..u64::from(groups) {
             let g_addr = table + g * 0x190;
-            let Some(ctrl) = trainer::safe_read::<[u8; 16]>(g_addr as usize) else {
+            let Some(ctrl) = reader.read::<[u8; 16]>(g_addr as usize) else {
                 break;
             };
             for (s, &c) in ctrl.iter().enumerate() {
@@ -6135,17 +6157,17 @@ fn apply_add_story_cash(base: u64, rvas: &RvaTable, amount_dollars: i64, bank: b
                     continue;
                 }
                 let slot_addr = g_addr + 0x10 + (s as u64) * 0x18;
-                let Some(item_ptr) = trainer::safe_read::<u64>((slot_addr + 0x10) as usize) else {
+                let Some(item_ptr) = reader.read::<u64>((slot_addr + 0x10) as usize) else {
                     continue;
                 };
                 if item_ptr < 0x10000 {
                     continue;
                 }
-                if let Some(meta) = trainer::safe_read::<u64>((item_ptr + 0x38) as usize)
+                if let Some(meta) = reader.read::<u64>((item_ptr + 0x38) as usize)
                     && meta > 0x10000
-                    && trainer::safe_read::<u32>((meta + 8) as usize) == Some(rvas.currency_cash_hash)
+                    && reader.read::<u32>((meta + 8) as usize) == Some(rvas.currency_cash_hash)
                 {
-                    let slot_h = trainer::safe_read::<u32>((item_ptr + 0x40) as usize).unwrap_or(0);
+                    let slot_h = reader.read::<u32>((item_ptr + 0x40) as usize).unwrap_or(0);
                     cash_items.push((item_ptr, slot_h));
                 }
             }
@@ -6429,7 +6451,13 @@ fn arm_ped_with_weapon(base: u64, rvas: &RvaTable, npc: u64, weapon_hash32: u32)
 
 /// Issues native `SCRIPT_TASK_COMBAT` (`TASK_COMBAT_PED`) from `ped` onto `target`.
 fn issue_task_combat_ped(base: u64, rvas: &RvaTable, ped: u64, target: u64) -> bool {
-    if rvas.fn_task_combat_ped == 0 || ped < 0x10000 || target < 0x10000 || ped == target {
+    if rvas.fn_task_combat_ped == 0
+        || ped < 0x10000
+        || target < 0x10000
+        || ped == target
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, target)
+    {
         return false;
     }
     let (Some(ped_h), Some(tgt_h)) = (
@@ -6460,7 +6488,13 @@ fn issue_task_follow_offset(
     leader: u64,
     offset: [f32; 3],
 ) -> bool {
-    if rvas.fn_task_follow_to_offset == 0 || ped < 0x10000 || leader < 0x10000 || ped == leader {
+    if rvas.fn_task_follow_to_offset == 0
+        || ped < 0x10000
+        || leader < 0x10000
+        || ped == leader
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, leader)
+    {
         return false;
     }
     let (Some(ped_h), Some(ldr_h)) = (
@@ -6487,7 +6521,10 @@ fn issue_task_follow_offset(
 
 /// Issues native `SCRIPT_TASK_HANDS_UP` onto any NPC ped.
 fn issue_task_hands_up(base: u64, rvas: &RvaTable, ped: u64, facing: u64, duration_ms: i32) -> bool {
-    if rvas.fn_task_hands_up == 0 || ped < 0x10000 {
+    if rvas.fn_task_hands_up == 0
+        || ped < 0x10000
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+    {
         return false;
     }
     let Some(ped_h) = get_entity_script_handle(base, rvas, ped) else {
@@ -6598,8 +6635,10 @@ fn configure_ped_role(
         let first_atk = ATTACKERS
             .try_lock()
             .ok()
-            .and_then(|v| v.first().copied())
-            .filter(|&p| p > 0x10000);
+            .and_then(|mut v| {
+                v.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
+                v.first().copied()
+            });
         if let Some(atk) = first_atk {
             let _ = issue_task_combat_ped(base, rvas, npc, atk);
         } else {
@@ -6640,17 +6679,16 @@ fn configure_ped_role(
         }
         DIAG_LAST_ATTACKER_PTR.store(npc, Ordering::Relaxed);
         let _ = issue_task_combat_ped(base, rvas, npc, player);
-        // Alert any active Defending Bodyguards to immediately engage this new threat!
+        // Alert any active live Defending Bodyguards to immediately engage this new threat!
         let defenders: Vec<u64> = BODYGUARDS
             .try_lock()
-            .map(|v| v.clone())
+            .map(|mut v| {
+                v.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
+                v.clone()
+            })
             .unwrap_or_default();
         for bg in defenders {
-            if bg > 0x10000
-                && trainer::safe_read::<u64>(bg as usize).is_some_and(|vt| vt > 0x10000)
-            {
-                let _ = issue_task_combat_ped(base, rvas, bg, npc);
-            }
+            let _ = issue_task_combat_ped(base, rvas, bg, npc);
         }
     }
     // Keep continuous Squad AI loop engaged whenever any Defenders or Attackers exist!
@@ -7163,17 +7201,22 @@ fn apply_command_defenders(base: u64, rvas: &RvaTable, mode: u8) {
     };
     let bgs: Vec<u64> = BODYGUARDS
         .try_lock()
-        .map(|v| v.clone())
+        .map(|mut v| {
+            v.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
+            v.clone()
+        })
         .unwrap_or_default();
     if bgs.is_empty() {
         return;
     }
-    // Find nearest threat (preferring tracked Attackers, else nearest world NPC).
+    // Find nearest threat (preferring live tracked Attackers, else nearest world NPC).
     let threat = ATTACKERS
         .try_lock()
         .ok()
-        .and_then(|v| v.first().copied())
-        .filter(|&p| p > 0x10000 && trainer::safe_read::<u64>(p as usize).is_some_and(|vt| vt > 0x10000))
+        .and_then(|mut v| {
+            v.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
+            v.first().copied()
+        })
         .or_else(|| {
             let mut excl = vec![player];
             excl.extend(bgs.iter().copied());
@@ -7220,12 +7263,13 @@ fn apply_command_defenders(base: u64, rvas: &RvaTable, mode: u8) {
 fn apply_arm_all_bodyguards(base: u64, rvas: &RvaTable, weapon_hash32: u32) {
     let bgs: Vec<u64> = BODYGUARDS
         .try_lock()
-        .map(|v| v.clone())
+        .map(|mut v| {
+            v.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
+            v.clone()
+        })
         .unwrap_or_default();
     for bg in bgs {
-        if bg > 0x10000 && trainer::safe_read::<u64>(bg as usize).is_some_and(|vt| vt > 0x10000) {
-            let _ = arm_ped_with_weapon(base, rvas, bg, weapon_hash32);
-        }
+        let _ = arm_ped_with_weapon(base, rvas, bg, weapon_hash32);
     }
 }
 
@@ -7237,7 +7281,7 @@ fn apply_clear_bodyguards(base: u64, rvas: &RvaTable) {
         let destroy: extern "system" fn(u64, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
         for bg in bgs.drain(..) {
-            if bg > 0x10000 && trainer::safe_read::<u64>(bg as usize).is_some_and(|vt| vt > 0x10000) {
+            if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, bg) {
                 destroy(bg, 0);
             }
         }
@@ -7254,7 +7298,7 @@ fn apply_clear_attackers(base: u64, rvas: &RvaTable) {
         let destroy: extern "system" fn(u64, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
         for atk in atks.drain(..) {
-            if atk > 0x10000 && trainer::safe_read::<u64>(atk as usize).is_some_and(|vt| vt > 0x10000) {
+            if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, atk) {
                 destroy(atk, 0);
             }
         }
@@ -7795,8 +7839,8 @@ fn spawn_placed_prop(
     if (model_id & 0x3F_FFFF) != 0x3F_FFFF {
         params.raw[0x4c..0x50].copy_from_slice(&model_id.to_le_bytes());
     }
-    let tok = PROP_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-    params.raw[0x6c..0x70].copy_from_slice(&tok.to_le_bytes());
+    // Keep owning `scrThreadId` at `+0x6c..+0x70` zeroed (`0` = non-script world object).
+    params.raw[0x6c..0x70].fill(0);
     params.raw[0x91] |= 1;
     let mut b92 = params.raw[0x92] & 0xf6;
     if dynamic {
@@ -8228,6 +8272,27 @@ fn apply_vehicle_mod_bit(base: u64, rvas: &RvaTable, bit: u32, enable: bool) {
         return;
     }
     DIAG_VEH_VAR_COMP.store(var_comp, Ordering::Relaxed);
+    if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+        if enable && rvas.fn_veh_set_toggle_mod_bit != 0 {
+            let f: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_set_toggle_mod_bit) as usize) };
+            f(&h, bit);
+        } else if !enable
+            && (rvas.fn_veh_clear_toggle_mod_bit != 0 || rvas.fn_veh_clear_extra_bit2 != 0)
+        {
+            if rvas.fn_veh_clear_toggle_mod_bit != 0 {
+                let f: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                    unsafe { std::mem::transmute((base + rvas.fn_veh_clear_toggle_mod_bit) as usize) };
+                f(&h, bit);
+            }
+            if rvas.fn_veh_clear_extra_bit2 != 0 {
+                let f2: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                    unsafe { std::mem::transmute((base + rvas.fn_veh_clear_extra_bit2) as usize) };
+                f2(&h, bit);
+            }
+            return;
+        }
+    }
     let word_off = u64::from(bit >> 5) * 4;
     let mask = 1u32 << (bit & 31);
     let var_addr = (var_comp + 0x3030 + word_off) as usize;
@@ -8250,7 +8315,7 @@ fn apply_vehicle_mod_bit(base: u64, rvas: &RvaTable, bit: u32, enable: bool) {
             }
         }
     }
-    if rvas.fn_veh_apply_variation != 0 {
+    if enable && rvas.fn_veh_apply_variation != 0 {
         let apply_var: extern "system" fn(u64, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_veh_apply_variation) as usize) };
         apply_var(var_comp, 1);
@@ -8441,23 +8506,24 @@ fn collect_degradation_components(base: u64, rvas: &RvaTable) -> Vec<u64> {
         let mut pool_deg_hits = 0u32;
         let mut near_hits = Vec::with_capacity(4);
         let mut unowned_hits = Vec::with_capacity(4);
+        let mut reader = trainer::FastSafeReader::new();
         for i in 0..max_count.min(4096) {
-            let fl = trainer::safe_read::<u32>((flags_ptr + u64::from(i) * 4) as usize).unwrap_or(0);
+            let fl = reader.read::<u32>((flags_ptr + u64::from(i) * 4) as usize).unwrap_or(0);
             if active_mask != 0 && (fl & active_mask) == 0 {
                 continue;
             }
             let comp = storage + u64::from(i) * u64::from(elem_size);
-            if trainer::safe_read::<u64>(comp as usize) != Some(want_vt) {
+            if reader.read::<u64>(comp as usize) != Some(want_vt) {
                 continue;
             }
             pool_deg_hits += 1;
             // Verified from `CWeaponComponent::ctor` (`<RVA>`), `<RVA>`, & `<RVA>`:
             // `[comp + 0x20]` = `CWeapon*` -> `fn_wep_get_owner_ped(wep)` returns exact owner `CPed*`!
-            let owner_wep = trainer::safe_read::<u64>((comp + 0x20) as usize).unwrap_or(0);
-            let owner_obj_direct = trainer::safe_read::<u64>((comp + 0x18) as usize).unwrap_or(0);
+            let owner_wep = reader.read::<u64>((comp + 0x20) as usize).unwrap_or(0);
+            let owner_obj_direct = reader.read::<u64>((comp + 0x18) as usize).unwrap_or(0);
             let owner_ped = if rvas.fn_wep_get_owner_ped != 0
                 && owner_wep > 0x10000
-                && trainer::safe_read::<u64>((owner_wep + 0x348) as usize).is_some_and(|p| p > 0x10000)
+                && reader.read::<u64>((owner_wep + 0x348) as usize).is_some_and(|p| p > 0x10000)
             {
                 let get_owner: extern "system" fn(u64) -> u64 =
                     unsafe { std::mem::transmute((base + rvas.fn_wep_get_owner_ped) as usize) };
@@ -8466,7 +8532,7 @@ fn collect_degradation_components(base: u64, rvas: &RvaTable) -> Vec<u64> {
                 0
             };
             let owner_obj_from_wep = (owner_wep > 0x10000)
-                .then(|| trainer::safe_read::<u64>((owner_wep + 0x340) as usize))
+                .then(|| reader.read::<u64>((owner_wep + 0x340) as usize))
                 .flatten()
                 .unwrap_or(0);
             let owner_obj = if owner_obj_from_wep > 0x10000
@@ -9857,15 +9923,22 @@ fn apply_set_wanted_level_6star(base: u64, rvas: &RvaTable, stars: i32) {
     }
 }
 
-/// Full Sandbox Engine Crime-ID, Vehicle Heat, Witness, Outfit-Match & Hot Area Wiper!
+/// Full Crime-ID, Vehicle Heat, Witness, Outfit-Match & Hot Area Wiper!
 fn apply_wipe_all_crime_heat(base: u64, rvas: &RvaTable) {
     apply_set_wanted_level_6star(base, rvas, 0);
     apply_clear_bounty_and_heat(base, rvas);
     apply_ped_clean_damage(base, rvas);
     if let Some(ped) = read_local_ped(base, rvas) {
-        // Clear witness / brandished / bounty flags cleanly
-        set_ped_config_flag(base, rvas, ped, 29, false); // HasBrandishedWeapon
-        set_ped_config_flag(base, rvas, ped, 83, true); // HasFinishedCrimeSceneCleanUp
+        // Verified `ePedScriptConfigFlags`: clear bounty & block crime scene investigation
+        set_ped_config_flag(base, rvas, ped, 5, false); // PCF_HasBounty
+        set_ped_config_flag(base, rvas, ped, 97, true); // PCF_DisablePoliceInvestigatingBody
+        if let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) {
+            for (_, npc) in
+                trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 45.0, &[ped], 24)
+            {
+                set_ped_config_flag(base, rvas, npc, 113, true); // PCF_CantWitnessCrimes
+            }
+        }
     }
     // Also super-wash & unlock/de-heat current vehicle!
     apply_super_wash_vehicle(base, rvas);
@@ -9873,13 +9946,21 @@ fn apply_wipe_all_crime_heat(base: u64, rvas: &RvaTable) {
     DIAG_CRIME_HEAT_WIPED.fetch_add(1, Ordering::Relaxed);
 }
 
-/// CCTV, Surveillance & Open-Carry Stealth Shield (blocks AI lock-on, witness triggers, and weapon panic!).
+/// CCTV, Surveillance & Open-Carry Stealth Shield (verified `ePedScriptConfigFlags`!).
 fn apply_cctv_stealth_shield(base: u64, rvas: &RvaTable, enable: bool) {
     if let Some(ped) = read_local_ped(base, rvas) {
-        set_ped_config_flag(base, rvas, ped, 33, enable); // CannotBeTargetedByAi
-        set_ped_config_flag(base, rvas, ped, 10, enable); // DisablePlayerLockon
-        set_ped_config_flag(base, rvas, ped, 111, !enable); // TargettableWithNoLos
-        set_ped_config_flag(base, rvas, ped, 94, enable); // PreventThreatResponseReactingAggressively
+        set_ped_config_flag(base, rvas, ped, 220, !enable); // PCF_TargettableWithNoLos
+        set_ped_config_flag(base, rvas, ped, 7, enable); // PCF_DontInfluenceWantedLevel
+        set_ped_config_flag(base, rvas, ped, 57, enable); // PCF_Avoidance_Ignored_by_All
+        set_ped_config_flag(base, rvas, ped, 97, enable); // PCF_DisablePoliceInvestigatingBody
+        set_ped_config_flag(base, rvas, ped, 193, enable); // PCF_DontAttackPlayerWithoutWantedLevel
+        if let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) {
+            for (_, npc) in
+                trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 45.0, &[ped], 24)
+            {
+                set_ped_config_flag(base, rvas, npc, 113, enable); // PCF_CantWitnessCrimes
+            }
+        }
     }
 }
 
@@ -10004,10 +10085,10 @@ fn apply_max_all_player_stats(base: u64, rvas: &RvaTable) {
                 unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_armor) as usize) };
             f(ped);
         }
-        // Clear stamina/weight/melee/reload penalties cleanly
-        set_ped_config_flag(base, rvas, ped, 424, true); // DisableReloadMultiplier
-        set_ped_config_flag(base, rvas, ped, 80, true); // DisableWeaponBlocking
-        set_ped_config_flag(base, rvas, ped, 294, true); // IgnoreWeaponDegradation
+        // Verified `ePedScriptConfigFlags`: clear reload/weapon-blocking/degradation penalties
+        set_ped_config_flag(base, rvas, ped, 424, true); // PCF_DisableReloadMultiplier
+        set_ped_config_flag(base, rvas, ped, 214, true); // PCF_DisableWeaponBlocking
+        set_ped_config_flag(base, rvas, ped, 294, true); // PCF_IgnoreWeaponDegradation
     }
 }
 
@@ -10046,12 +10127,12 @@ fn apply_player_emote_action(base: u64, rvas: &RvaTable, kind: u8) {
             }
         }
         3 => {
-            // Stealth / Crouch stance toggle
-            set_ped_config_flag(base, rvas, ped, 223, true);
+            // Stealth / Crouch stance toggle (`PCF_RequestStealthMovement` = 123)
+            set_ped_config_flag(base, rvas, ped, 123, true);
         }
         4 => {
-            // Prone / Low Crawl: forward low velocity impulse + crouch flag
-            set_ped_config_flag(base, rvas, ped, 223, true);
+            // Prone / Low Crawl: forward low velocity impulse + stealth crouch flag
+            set_ped_config_flag(base, rvas, ped, 123, true);
             if let Some((_, fwd, _, _)) = trainer::read_entity_basis_and_pos(ped, rvas) {
                 let len = fwd[0].hypot(fwd[1]).max(0.001);
                 set_entity_velocity_native(base, rvas, ped, [(fwd[0] / len) * 2.5, (fwd[1] / len) * 2.5, -1.5]);
@@ -10062,7 +10143,7 @@ fn apply_player_emote_action(base: u64, rvas: &RvaTable, kind: u8) {
             apply_force_player_ragdoll(base, rvas);
         }
         _ => {
-            set_ped_config_flag(base, rvas, ped, 223, false);
+            set_ped_config_flag(base, rvas, ped, 123, false);
             apply_clear_player_tasks(base, rvas);
         }
     }
@@ -10972,11 +11053,13 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         set_entity_velocity_native(base, rvas, ped, [(dir[0] / len) * spd, (dir[1] / len) * spd, -3.2]);
     }
 
-    // 6. Scuba / Unlimited Deep Dive: infinite breath + zero drown + underwater jet propulsion!
+    // 6. Scuba / Unlimited Deep Dive: verified `PCF_IsScuba` (206) + zero drown (211/213) + underwater jet!
     if (ex & LOOP_EX_SCUBA_DIVE) != 0 && tick % 4 == 0
         && let Some(ped) = read_local_ped(base, rvas)
     {
-        set_ped_config_flag(base, rvas, ped, 3, true); // NeverDrown
+        set_ped_config_flag(base, rvas, ped, 206, true); // PCF_IsScuba
+        set_ped_config_flag(base, rvas, ped, 211, false); // PCF_DrownsInWater
+        set_ped_config_flag(base, rvas, ped, 213, false); // PCF_DrownsInSinkingVehicle
         apply_ped_replenish_stamina_only(base, rvas);
         if !menu_open && input_forward_on_foot()
             && let Some((_, fwd, _, pos)) = trainer::read_entity_basis_and_pos(ped, rvas)
@@ -11210,12 +11293,21 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         }
     }
 
-    // 19. No Open-Carry Civilian Panic (keeps brandish flag cleared every 15 ticks!)
+    // 19. No Open-Carry Civilian Panic (verified `ePedScriptConfigFlags` every 15 ticks!)
     if (ex & LOOP_EX_NO_OPEN_CARRY_PANIC) != 0 && tick % 15 == 0
         && let Some(ped) = read_local_ped(base, rvas)
     {
-        set_ped_config_flag(base, rvas, ped, 29, false); // HasBrandishedWeapon
-        set_ped_config_flag(base, rvas, ped, 94, true); // PreventThreatResponseReactingAggressively
+        set_ped_config_flag(base, rvas, ped, 7, true); // PCF_DontInfluenceWantedLevel
+        set_ped_config_flag(base, rvas, ped, 193, true); // PCF_DontAttackPlayerWithoutWantedLevel
+        if let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) {
+            for (_, npc) in
+                trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 35.0, &[ped], 20)
+            {
+                set_ped_config_flag(base, rvas, npc, 113, true); // PCF_CantWitnessCrimes
+                set_ped_config_flag(base, rvas, npc, 224, true); // PCF_BlockGroupPedAimedAtResponse
+                set_ped_config_flag(base, rvas, npc, 69, true); // PCF_DisablePanicInVehicle
+            }
+        }
     }
 
     // 20. True 6-Star Wanted Scale Lock (maintains uncapped 6-star wanted level every tick until lowered/wiped!)

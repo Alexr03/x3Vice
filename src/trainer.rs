@@ -4106,7 +4106,7 @@ fn vehicle_type_category(vt: u8) -> &'static str {
 
 /// (collapses 100,000+ `VirtualQuery` syscalls into ~20 cached page lookups -> `< 2 ms`!).
 
-struct FastSafeReader {
+pub struct FastSafeReader {
 
     cache: [(usize, usize); 8],
 
@@ -4118,7 +4118,7 @@ struct FastSafeReader {
 
 impl FastSafeReader {
 
-    fn new() -> Self {
+    pub fn new() -> Self {
 
         Self {
 
@@ -4206,7 +4206,7 @@ impl FastSafeReader {
 
     #[inline]
 
-    fn read<T: Copy>(&mut self, addr: usize) -> Option<T> {
+    pub fn read<T: Copy>(&mut self, addr: usize) -> Option<T> {
 
         if !self.ensure_readable(addr, size_of::<T>()) {
 
@@ -8938,7 +8938,12 @@ pub fn is_entity_live_in_pool(base: u64, rvas: &RvaTable, pool_rva: u64, ent: u6
 
     }
 
-    safe_read::<u64>(ent as usize).is_some_and(|vt| vt > 0x10000)
+    safe_read::<u64>(ent as usize).is_some_and(|vt| {
+        vt > 0x10000
+            && vt < 0x0000_8000_0000_0000
+            && safe_read::<u64>((vt + 8) as usize)
+                .is_some_and(|fn_ptr| fn_ptr > 0x10000 && fn_ptr < 0x0000_8000_0000_0000)
+    })
 
 }
 
