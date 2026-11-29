@@ -119,6 +119,16 @@ function Stage-StuffDir([string]$TargetStuff) {
     }
 
     Copy-Item -LiteralPath "$RepoRoot\config\rvas.example.json" -Destination "$TargetStuff\rvas.example.json" -Force
+    $bundledRvas = "$RepoRoot\config\rvas.json"
+    $rvasDst = "$TargetStuff\rvas.json"
+    if (Test-Path -LiteralPath $bundledRvas) {
+        if (-not (Test-Path -LiteralPath $rvasDst)) {
+            Copy-Item -LiteralPath $bundledRvas -Destination $rvasDst -Force
+            Write-Host "[Schema] Installed ready-to-use rvas.json: $rvasDst" -ForegroundColor Green
+        } else {
+            Write-Host "[Schema] Preserved existing rvas.json: $rvasDst" -ForegroundColor Yellow
+        }
+    }
 }
 
 function Install-IntoGameFolder([string]$Dir) {
@@ -173,10 +183,15 @@ pause
     Write-Host "  Uninstaller          : $uninst" -ForegroundColor DarkGray
     Write-Host ""
     Write-Host "  NEXT STEPS:" -ForegroundColor Green
-    Write-Host "   1. (Optional for live trainer cheats) Put your rvas.json inside:" -ForegroundColor White
-    Write-Host "      $stuff\rvas.json" -ForegroundColor Yellow
-    Write-Host "   2. Launch your game normally." -ForegroundColor White
-    Write-Host "   3. Press F7 (or RB + D-Pad Left on controller) in-game!" -ForegroundColor White
+    if (Test-Path -LiteralPath "$stuff\rvas.json") {
+        Write-Host "   1. Launch your game normally." -ForegroundColor White
+        Write-Host "   2. Press F7 (or RB + D-Pad Left on controller) in-game!" -ForegroundColor White
+    } else {
+        Write-Host "   1. (Optional for live trainer cheats) Put your rvas.json inside:" -ForegroundColor White
+        Write-Host "      $stuff\rvas.json" -ForegroundColor Yellow
+        Write-Host "   2. Launch your game normally." -ForegroundColor White
+        Write-Host "   3. Press F7 (or RB + D-Pad Left on controller) in-game!" -ForegroundColor White
+    }
     Write-Host ""
 }
 

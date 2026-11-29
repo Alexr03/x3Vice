@@ -5,6 +5,7 @@
 param(
     [string]$Version = "v2.0.0",
     [string]$OutDir = "",
+    [string]$RvasPath = "",
     [switch]$SkipBuild
 )
 
@@ -35,19 +36,20 @@ Copy-Item "$RepoRoot\target\release\dxgi.dll"          "$stage\dxgi.dll" -Force
 Copy-Item "$RepoRoot\target\release\menyoo-preview.exe" "$stage\menyoo-preview.exe" -Force
 Copy-Item "$RepoRoot\config\menyooConfig.example.ini"  "$stage\config\menyooConfig.example.ini" -Force
 Copy-Item "$RepoRoot\config\rvas.example.json"         "$stage\config\rvas.example.json" -Force
+if ($RvasPath -and (Test-Path -LiteralPath $RvasPath)) {
+    Copy-Item -LiteralPath $RvasPath -Destination "$stage\config\rvas.json" -Force
+}
 Copy-Item "$RepoRoot\assets\Previews\*"                "$stage\assets\Previews" -Recurse -Force
 Copy-Item "$RepoRoot\LICENSE"                          "$stage\LICENSE" -Force
 
 @"
-MENYOO DX12 ($Version) - Quick Start (No Rust Needed!)
-======================================================
+MENYOO DX12 ($Version) - All-In-One Quick Start (No Rust Needed!)
+=================================================================
 
 1. Unzip this entire folder anywhere on your PC.
 2. Double-click Install-Menyoo.cmd and press 1.
 3. Select the folder that contains your DirectX 12 game or runner .exe.
-4. (Optional for live trainer cheats) Put your local rvas.json inside:
-   <that-folder>\menyooStuff\rvas.json
-5. Launch your game normally and press F7 (or RB + D-Pad Left on controller)!
+4. Launch your game normally and press F7 (or RB + D-Pad Left on controller)!
 
 - Press 2 in Install-Menyoo.cmd to preview the menu on desktop without a game.
 - To uninstall, double-click Uninstall-Menyoo.cmd inside your game folder.
