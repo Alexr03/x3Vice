@@ -27,12 +27,21 @@ $folders = @(
     "$TargetDir\Outfits",
     "$TargetDir\Vehicles",
     "$TargetDir\Spooner",
-    "$TargetDir\Sounds"
+    "$TargetDir\Sounds",
+    "$TargetDir\Fonts",
+    "$TargetDir\Previews",
+    "$TargetDir\Captures"
 )
 foreach ($f in $folders) {
     if (-not (Test-Path -LiteralPath $f)) {
         New-Item -ItemType Directory -Path $f -Force | Out-Null
     }
+}
+
+$srcPreviews = "$RepoRoot\assets\Previews"
+if (Test-Path -LiteralPath $srcPreviews) {
+    Copy-Item -Path "$srcPreviews\*" -Destination "$TargetDir\Previews" -Recurse -Force
+    Write-Host "[0/2] Staged studio preview PNG cards: $TargetDir\Previews" -ForegroundColor Green
 }
 
 $cfgDst = "$TargetDir\menyooConfig.ini"

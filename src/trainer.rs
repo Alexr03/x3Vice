@@ -622,9 +622,11 @@ pub struct RvaTable {
     pub wep_inf_ammo_byte: u64,
     pub item_info_hash: u64,
     pub item_info_wep_ptr: u64,
-    // Self-validating 5-byte `CALL rel32` main-thread tick hook RVAs
+    // Self-validating 5-byte `CALL rel32` main-thread tick & camera-FOV post-update hook RVAs
     pub main_tick_callsite: u64,
     pub main_tick_orig_target: u64,
+    pub cam_update_callsite: u64,
+    pub cam_update_orig_target: u64,
     // Function RVAs executed safely on the main simulation thread
     pub fn_get_model_id_from_hash64: u64,
     pub fn_spawn_cheat_vehicle: u64,
@@ -973,6 +975,8 @@ impl RvaTable {
 
         t.main_tick_callsite = parse_json_hex(&text, "main_tick_callsite").unwrap_or(0);
         t.main_tick_orig_target = parse_json_hex(&text, "main_tick_orig_target").unwrap_or(0);
+        t.cam_update_callsite = parse_json_hex(&text, "cam_update_callsite").unwrap_or(0);
+        t.cam_update_orig_target = parse_json_hex(&text, "cam_update_orig_target").unwrap_or(0);
 
         t.fn_get_model_id_from_hash64 =
             parse_json_hex(&text, "get_model_id_from_hash64").unwrap_or(0);
@@ -1247,6 +1251,8 @@ impl RvaTable {
             self.inv_add_item_req_vtable,
             self.main_tick_callsite,
             self.main_tick_orig_target,
+            self.cam_update_callsite,
+            self.cam_update_orig_target,
             self.fn_get_model_id_from_hash64,
             self.fn_spawn_cheat_vehicle,
             self.fn_replenish_and_repair,
@@ -2770,6 +2776,16 @@ pub fn scan_live_prop_catalog(base: u64, rvas: &RvaTable) -> Vec<PropCatalogEntr
                 continue;
             }
             let obj = storage + i * u64::from(elem_size);
+            // Only prioritize live world `CObject*` instances that actually have an active drawable
+            // (`draw_handler != 0`) so Spooner never picks invisible script/collision markers first!
+            if rvas.entity_draw_handler != 0
+                && reader
+                    .read::<u64>((obj + rvas.entity_draw_handler) as usize)
+                    .unwrap_or(0)
+                    <= 0x10000
+            {
+                continue;
+            }
             let Some(mi) = reader.read::<u64>((obj + 0x20) as usize) else {
                 continue;
             };
@@ -2791,11 +2807,40 @@ pub fn scan_live_prop_catalog(base: u64, rvas: &RvaTable) -> Vec<PropCatalogEntr
             }
             let inline_name = try_read_inline_vehicle_name(&mut reader, mi);
             let extents = read_model_extents(&mut reader, mi);
+            // Skip gigantic building shells (`> 14m`) from the top of the Spooner list.
+            if let Some(ext) = extents
+                && ext[0].max(ext[1]).max(ext[2]) > 14.0
+            {
+                continue;
+            }
             loaded_raw.push((mi, hash64, true, inline_name, extents));
-            if loaded_raw.len() >= 48 {
+            if loaded_raw.len() >= 128 {
                 break;
             }
         }
+        // Sort live drawable world props so clearly visible human-scale solid props (furniture,
+        // crates, planters, tables, barrels: 0.65m..4.5m max dim & >= 0.15m thickness) always
+        // appear first in Spooner instead of tiny clutter or zero-AABB helper props!
+        loaded_raw.sort_by(|a, b| {
+            let score = |ext: Option<[f32; 3]>| -> (u8, i32) {
+                match ext {
+                    Some(e) => {
+                        let max_d = e[0].max(e[1]).max(e[2]);
+                        let min_d = e[0].min(e[1]).min(e[2]);
+                        if (0.65..=4.5).contains(&max_d) && min_d >= 0.15 {
+                            // Ideal visible prop around ~1.6m tall/wide first!
+                            (0, ((max_d - 1.6).abs() * 100.0) as i32)
+                        } else if (0.35..=8.0).contains(&max_d) && min_d >= 0.08 {
+                            (1, ((max_d - 1.6).abs() * 100.0) as i32)
+                        } else {
+                            (2, (max_d * 100.0) as i32)
+                        }
+                    }
+                    None => (3, 0),
+                }
+            };
+            score(a.4).cmp(&score(b.4))
+        });
     }
 
     let buckets_base = base + rvas.model_info_buckets;
@@ -3837,6 +3882,64 @@ pub fn scan_live_weapon_attachments(base: u64, rvas: &RvaTable) -> Vec<WeaponAtt
 
 /// 100% safe, read-only walk of the local player ped's real `MetaPed` outfit table in
 /// `g_MetaPedOutfitStore` (`meta_ped_outfit_store`, verified in the configured RVA & the configured RVA).
+/// Looks up the first valid `outfit_hash` in `g_MetaPedOutfitStore` for any ped's `metaped_key`
+/// (`[CPedModelInfo + 0x21c]`), ensuring newly spawned MetaPed NPCs/bodyguards always receive
+/// a real drawable outfit instead of spawning invisible!
+pub fn first_metaped_outfit_for_key(base: u64, rvas: &RvaTable, metaped_key: u32) -> Option<u32> {
+    if base == 0 || !rvas.loaded || rvas.meta_ped_outfit_store == 0 || metaped_key == 0 {
+        return None;
+    }
+    let mut reader = FastSafeReader::new();
+    let store = reader.read::<u64>((base + rvas.meta_ped_outfit_store) as usize)?;
+    if store < 0x10000 {
+        return None;
+    }
+    let cap = reader.read::<u32>(store as usize)?;
+    let buckets = reader.read::<u64>((store + 0x08) as usize)?;
+    if cap == 0 || !cap.is_power_of_two() || cap > 65_536 || buckets < 0x10000 {
+        return None;
+    }
+    let mask = cap - 1;
+    let mut idx = metaped_key & mask;
+    let mut bucket_addr = None;
+    for _ in 0..cap.min(4096) {
+        let b = buckets + u64::from(idx) * 0x18;
+        let k = reader.read::<u32>(b as usize)?;
+        if k == 0 {
+            break;
+        }
+        if k == metaped_key {
+            bucket_addr = Some(b);
+            break;
+        }
+        idx = (idx + 1) & mask;
+    }
+    let b = bucket_addr?;
+    let count = reader.read::<u32>((b + 0x0c) as usize)?;
+    let arr = reader.read::<u64>((b + 0x10) as usize)?;
+    if count == 0 || arr < 0x10000 {
+        return None;
+    }
+    let mut fallback: Option<u32> = None;
+    for k in 0..count.min(128) {
+        let entry = arr + u64::from(k) * 0x20;
+        let Some(oh) = reader.read::<u32>(entry as usize) else {
+            break;
+        };
+        if oh == 0 {
+            continue;
+        }
+        let selectable = reader.read::<u8>((entry + 0x18) as usize).unwrap_or(0) != 0;
+        if selectable {
+            return Some(oh);
+        }
+        if fallback.is_none() {
+            fallback = Some(oh);
+        }
+    }
+    fallback
+}
+
 /// Looks up `[CPed + 0x20]` -> `[CPedModelInfo + 0x21c]` (`metaped_key`) in the open-addressing
 /// bucket table (stride `0x18`), enumerates every `0x20`-byte outfit entry (`+0x00 outfit_hash`,
 /// `+0x04 catalog_hash`, `+0x18 selectable_flag`), and resolves localized `.gxt2` names.
@@ -4224,6 +4327,17 @@ pub fn find_nearest_object_in_pool(
     max_dist: f32,
     exclude: &[u64],
 ) -> Option<u64> {
+    find_nearest_object_in_pool_by_hash(base, rvas, target, max_dist, exclude, 0)
+}
+
+pub fn find_nearest_object_in_pool_by_hash(
+    base: u64,
+    rvas: &RvaTable,
+    target: [f32; 3],
+    max_dist: f32,
+    exclude: &[u64],
+    required_hash64: u64,
+) -> Option<u64> {
     if base == 0 || !rvas.loaded || rvas.object_pool == 0 {
         return None;
     }
@@ -4271,6 +4385,14 @@ pub fn find_nearest_object_in_pool(
         if vtable < 0x10000 {
             continue;
         }
+        if required_hash64 != 0 {
+            let Some(mi) = reader.read::<u64>((ent + 0x20) as usize) else {
+                continue;
+            };
+            if mi < 0x10000 || reader.read::<u64>((mi + 0x60) as usize) != Some(required_hash64) {
+                continue;
+            }
+        }
         let Some(raw_pos) = reader.read::<[u32; 4]>((ent + rvas.ped_pos_packed) as usize) else {
             continue;
         };
@@ -4287,6 +4409,82 @@ pub fn find_nearest_object_in_pool(
         }
     }
     best.map(|(_, ptr)| ptr)
+}
+
+/// Collects all existing live `CObject*` pointers matching `required_hash64` within `max_dist`
+/// of `target` so Spooner prop spawning never mistakes a pre-existing world prop for a newly
+/// created one.
+pub fn collect_objects_in_pool_by_hash(
+    base: u64,
+    rvas: &RvaTable,
+    target: [f32; 3],
+    max_dist: f32,
+    required_hash64: u64,
+) -> Vec<u64> {
+    let mut out = Vec::new();
+    if base == 0 || !rvas.loaded || rvas.object_pool == 0 {
+        return out;
+    }
+    let mut reader = FastSafeReader::new();
+    let Some(pool) = reader.read::<u64>((base + rvas.object_pool) as usize) else {
+        return out;
+    };
+    if pool < 0x10000 {
+        return out;
+    }
+    let (Some(storage), Some(elem_size), Some(max_count), Some(flags_ptr)) = (
+        reader.read::<u64>((pool + rvas.pool_storage) as usize),
+        reader.read::<u32>((pool + rvas.pool_elem_size) as usize),
+        reader.read::<u32>((pool + rvas.pool_max_count) as usize),
+        reader.read::<u64>((pool + rvas.pool_flags) as usize),
+    ) else {
+        return out;
+    };
+    let valid_mask = reader.read::<u32>((pool + 0x30) as usize).unwrap_or(0);
+    if storage < 0x10000
+        || flags_ptr < 0x10000
+        || !(64..=8192).contains(&elem_size)
+        || max_count == 0
+        || max_count > 32_768
+    {
+        return out;
+    }
+    let max_d2 = max_dist * max_dist;
+    for i in 0..max_count as u64 {
+        let Some(fl) = reader.read::<u32>((flags_ptr + i * 4) as usize) else {
+            break;
+        };
+        if valid_mask != 0 {
+            if (fl & valid_mask) != valid_mask {
+                continue;
+            }
+        } else if fl == 0 {
+            continue;
+        }
+        let ent = storage + i * u64::from(elem_size);
+        if required_hash64 != 0 {
+            let Some(mi) = reader.read::<u64>((ent + 0x20) as usize) else {
+                continue;
+            };
+            if mi < 0x10000 || reader.read::<u64>((mi + 0x60) as usize) != Some(required_hash64) {
+                continue;
+            }
+        }
+        let Some(raw_pos) = reader.read::<[u32; 4]>((ent + rvas.ped_pos_packed) as usize) else {
+            continue;
+        };
+        let pos = unpack_sector_pos(raw_pos);
+        if !pos.iter().all(|v| v.is_finite() && v.abs() < 80_000.0) {
+            continue;
+        }
+        let dx = pos[0] - target[0];
+        let dy = pos[1] - target[1];
+        let dz = pos[2] - target[2];
+        if dx * dx + dy * dy + dz * dz <= max_d2 {
+            out.push(ent);
+        }
+    }
+    out
 }
 
 /// Safely walks `g_NetPlayerPool` (read-only) to locate the active local `CNetGamePlayer*`
@@ -4997,6 +5195,32 @@ pub fn scan_live_ped_catalog(base: u64, rvas: &RvaTable) -> Vec<PedCatalogEntry>
         };
         world_peds.push(PedCatalogEntry { name, hash64 });
     }
+    // Sort loaded distinct humanoids ahead of local player & Wildlife/Animals so default Bodyguard
+    // spawns pick a real visible NPC (while Clone Player stays its own dedicated option)!
+    let local_player_h64 = (rvas.local_player_ped != 0)
+        .then(|| reader.read::<u64>((base + rvas.local_player_ped) as usize))
+        .flatten()
+        .filter(|&p| p > 0x10000)
+        .and_then(|p| reader.read::<u64>((p + 0x20) as usize))
+        .filter(|&mi| mi > 0x10000)
+        .and_then(|mi| reader.read::<u64>((mi + 0x60) as usize))
+        .unwrap_or(0);
+    world_peds.sort_by_key(|p| {
+        let is_wildlife = p.name.contains("Wildlife / Animal");
+        let is_loaded = p.name.contains("[Loaded]");
+        let is_law = p.name.contains("[Law]") || p.name.contains("Law Officer");
+        let is_self = local_player_h64 != 0 && p.hash64 == local_player_h64;
+        match (is_loaded, is_wildlife, is_self, is_law) {
+            (true, false, false, true) => 0u8,
+            (true, false, false, false) => 1u8,
+            (true, false, true, _) => 2u8,
+            (false, false, false, true) => 3u8,
+            (false, false, false, false) => 4u8,
+            (false, false, true, _) => 5u8,
+            (true, true, _, _) => 6u8,
+            (false, true, _, _) => 7u8,
+        }
+    });
     append_name_scan_diag(&format!("ped_named={ped_named}/{}", world_peds.len()));
     world_peds
 }

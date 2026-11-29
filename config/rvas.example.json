@@ -123,7 +123,9 @@
   },
   "hooks": {
     "main_tick_callsite": "0x0",
-    "main_tick_orig_target": "0x0"
+    "main_tick_orig_target": "0x0",
+    "cam_update_callsite": "0x0",
+    "cam_update_orig_target": "0x0"
   },
   "functions": {
     "get_model_id_from_hash64": "0x0",

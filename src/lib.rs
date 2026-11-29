@@ -47,11 +47,17 @@ use postfx::PostFxParams;
 use render::{CANVAS_H, CANVAS_W, MenyooRenderer};
 
 static PREVIEW_FORCED: AtomicBool = AtomicBool::new(false);
+static HOST_NOTES_PRESENT: AtomicBool = AtomicBool::new(false);
 static PENDING_WHEEL: AtomicI32 = AtomicI32::new(0);
 static START_INSTANT: OnceLock<Instant> = OnceLock::new();
 
 pub(crate) fn push_mouse_wheel(delta: i32) {
     PENDING_WHEEL.fetch_add(delta, Ordering::Relaxed);
+}
+
+/// Forwards host `WM_MOUSEWHEEL` deltas from the host window proc into Menyoo.
+pub fn notify_mouse_wheel(delta: i32) {
+    push_mouse_wheel(delta);
 }
 
 /// Opt-in gate: `MENYOO_DX12=1` (default OFF).
@@ -680,6 +686,33 @@ pub fn live_postfx_params() -> Option<PostFxParams> {
     params.is_active().then_some(params)
 }
 
+/// Advances Menyoo's presented-frame counter once per swapchain Present (even when closed).
+pub fn note_present_frame() {
+    if enabled() {
+        ensure_input_thread();
+        HOST_NOTES_PRESENT.store(true, Ordering::Relaxed);
+        BRIDGE.frame_count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Records the active Vision Hax full-screen Post-FX shader pass directly onto the swapchain
+/// backbuffer (if a filter is enabled). Expects `back` in `D3D12_RESOURCE_STATE_RENDER_TARGET`
+/// and returns it in `D3D12_RESOURCE_STATE_RENDER_TARGET`.
+pub fn record_present_postfx(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    format: DXGI_FORMAT,
+) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let Some(params) = live_postfx_params() else {
+        return false;
+    };
+    d3d12_quad::record_postfx_on_backbuffer(device, list, back, format, params)
+}
+
 /// True if Menyoo has anything to composite on top of this frame.
 /// Uses a single lock-free `AtomicBool` so closed-state overhead is ~0.5 ns (`0.00 ms` GPU!).
 pub fn has_overlay_to_draw() -> bool {
@@ -687,11 +720,11 @@ pub fn has_overlay_to_draw() -> bool {
         return false;
     }
     ensure_input_thread();
-    BRIDGE.overlay_active.load(Ordering::Acquire)
+    BRIDGE.overlay_active.load(Ordering::Acquire) || gpu::composited_png_pending()
 }
 
-/// Called inside `host.rs::present_now()` right before `Present()` while `back` is
-/// in `D3D12_RESOURCE_STATE_RENDER_TARGET`!
+/// Called inside the host's swapchain Present path while `back` is in
+/// `D3D12_RESOURCE_STATE_RENDER_TARGET`.
 pub fn record_present_overlay(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
@@ -703,12 +736,18 @@ pub fn record_present_overlay(
         return false;
     }
     ensure_input_thread();
-    BRIDGE.frame_count.fetch_add(1, Ordering::Relaxed);
+    if !HOST_NOTES_PRESENT.load(Ordering::Relaxed) {
+        BRIDGE.frame_count.fetch_add(1, Ordering::Relaxed);
+    }
 
     let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     rt.state.tick_animations(now);
     if !rt.state.has_visible_hud() {
+        drop(rt);
+        if gpu::composited_png_pending() {
+            gpu::step_composited_snapshot_only(device, list, back);
+        }
         return false;
     }
     // Re-rasterize on dirty flag, throttled to ~30 Hz for continuous glare/clock animations.

@@ -11,11 +11,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC,
-    CreateDIBSection, CreateFontW, DIB_RGB_COLORS, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE,
-    DeleteDC, DeleteObject, DrawTextW, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
-    FONT_QUALITY, FW_HEAVY, FW_NORMAL, FW_SEMIBOLD, GetTextExtentPoint32W, HBITMAP, HDC,
-    HFONT, HGDIOBJ, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    ANTIALIASED_QUALITY, AddFontResourceExW, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DIB_RGB_COLORS, DT_LEFT, DT_NOCLIP,
+    DT_NOPREFIX, DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, FONT_CHARSET,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FR_PRIVATE, FW_HEAVY, FW_NORMAL,
+    FW_SEMIBOLD, GetTextExtentPoint32W, GetTextFaceW, HBITMAP, HDC, HFONT, HGDIOBJ, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::core::PCWSTR;
 
@@ -64,6 +65,108 @@ fn blend_premul(dst: u32, r: u8, g: u8, b: u8, a: u8) -> u32 {
     let og = (sg + (dg * inv + 127) / 255).min(255);
     let ob = (sb + (db * inv + 127) / 255).min(255);
     (oa << 24) | (or << 16) | (og << 8) | ob
+}
+
+/// One candidate face for a GTA font slot.
+struct FaceChoice {
+    face: &'static str,
+    weight: i32,
+    italic: u32,
+    /// Size multiplier that makes this face match the stand-in face's visual size.
+    scale: f32,
+}
+
+/// Candidate faces per GTA font slot, real Menyoo faces first. The last entry is a stock
+/// Windows 10/11 face and is always used when nothing earlier is installed.
+fn face_chain(style: MenuFont, bold: bool) -> Vec<FaceChoice> {
+    let normal = FW_NORMAL.0 as i32;
+    let semibold = FW_SEMIBOLD.0 as i32;
+    let body = if bold { semibold } else { normal };
+    let fc = |face, weight, italic, scale| FaceChoice { face, weight, italic, scale };
+    match style {
+        // GTA font 7: Pricedown (Menyoo titles). Pricedown's caps are shorter than Impact's.
+        MenuFont::Pricedown => vec![
+            fc("Pricedown Bl", normal, 0, 1.16),
+            fc("Pricedown", normal, 0, 1.16),
+            fc("Impact", FW_HEAVY.0 as i32, 0, 1.0),
+        ],
+        // GTA font 4: Chalet Comprime Cologne (Menyoo option rows).
+        MenuFont::Impact => vec![
+            fc("Chalet Comprime Cologne", body, 0, 1.0),
+            fc("Chalet Comprime", body, 0, 1.0),
+            fc("ChaletComprime-CologneSixty", body, 0, 1.0),
+            fc("Bahnschrift SemiCondensed", body, 0, 1.0),
+        ],
+        // GTA font 1: HouseScript (Menyoo section breaks).
+        MenuFont::Italic => vec![
+            fc("HouseScript", normal, 0, 1.0),
+            fc("House Script", normal, 0, 1.0),
+            fc("Segoe Script", normal, 1, 1.0),
+        ],
+        MenuFont::Caps => vec![fc("Bahnschrift SemiCondensed", semibold, 0, 1.0)],
+        // GTA font 0: Chalet London (values, option count, instructional buttons).
+        MenuFont::Arial => vec![
+            fc("Chalet London", body, 0, 1.0),
+            fc("Chalet-LondonNineteenSixty", body, 0, 1.0),
+            fc("Segoe UI", body, 0, 1.0),
+        ],
+    }
+}
+
+fn create_gdi_font(face: &str, px_h: i32, weight: i32, italic: u32) -> HFONT {
+    let wide: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: creating a Win32 logical font from a NUL-terminated UTF-16 face name.
+    unsafe {
+        CreateFontW(
+            -px_h,
+            0,
+            0,
+            0,
+            weight,
+            italic,
+            0,
+            0,
+            FONT_CHARSET(0),
+            FONT_OUTPUT_PRECISION(0),
+            FONT_CLIP_PRECISION(0),
+            FONT_QUALITY(ANTIALIASED_QUALITY.0),
+            0,
+            PCWSTR(wide.as_ptr()),
+        )
+    }
+}
+
+/// Registers every `.ttf` / `.otf` in `menyooStuff/Fonts/` as a process-private GDI font,
+/// so dropping in Pricedown (or other GTA font files you own) gives the exact Menyoo look.
+/// Runs once per process; returns how many font files were registered.
+pub fn register_private_fonts(stuff_dir: &std::path::Path) -> usize {
+    static REGISTERED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *REGISTERED.get_or_init(|| {
+        let Ok(entries) = std::fs::read_dir(stuff_dir.join("Fonts")) else {
+            return 0;
+        };
+        let mut count = 0;
+        for path in entries.flatten().map(|e| e.path()) {
+            let is_font = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf"));
+            if !is_font {
+                continue;
+            }
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: registering a font file privately for this process only.
+            if unsafe { AddFontResourceExW(PCWSTR(wide.as_ptr()), FR_PRIVATE, None) } > 0 {
+                count += 1;
+            }
+        }
+        count
+    })
 }
 
 /// Reusable Win32 GDI anti-aliased text rasterizer into a black scratch DIB.
@@ -140,48 +243,50 @@ impl TextRasterizer {
         }
     }
 
+    /// Resolves a GTA font slot to a GDI font: the real Menyoo/GTA face when it is installed
+    /// (system-wide or dropped into `menyooStuff/Fonts/`), else the closest stock Windows face.
+    /// `px_h` is in stand-in units; a real face applies its own `scale` so sizes stay matched.
     fn font(&mut self, style: MenuFont, px_h: i32, bold: bool) -> HFONT {
         let key = (style as u8, px_h, bold);
         if let Some(&f) = self.fonts.get(&key) {
             return f;
         }
-        let (face, weight, italic) = match style {
-            MenuFont::Pricedown => ("Impact\0", FW_HEAVY.0 as i32, 0u32),
-            MenuFont::Impact => (
-                "Bahnschrift SemiCondensed\0",
-                if bold { FW_SEMIBOLD.0 } else { FW_NORMAL.0 } as i32,
-                0u32,
-            ),
-            MenuFont::Italic => ("Segoe Script\0", FW_NORMAL.0 as i32, 1u32),
-            MenuFont::Caps => ("Bahnschrift SemiCondensed\0", FW_SEMIBOLD.0 as i32, 0u32),
-            MenuFont::Arial => (
-                "Segoe UI\0",
-                if bold { FW_SEMIBOLD.0 } else { FW_NORMAL.0 } as i32,
-                0u32,
-            ),
+        let chain = face_chain(style, bold);
+        let mut chosen = HFONT::default();
+        for (i, choice) in chain.iter().enumerate() {
+            let px = ((px_h as f32) * choice.scale).round().max(1.0) as i32;
+            let hfont = create_gdi_font(choice.face, px, choice.weight, choice.italic);
+            if i + 1 == chain.len() || self.face_matches(hfont, choice.face) {
+                chosen = hfont;
+                break;
+            }
+            // SAFETY: discarding a font we just created and never selected for drawing.
+            unsafe {
+                let _ = DeleteObject(hfont.into());
+            }
+        }
+        self.fonts.insert(key, chosen);
+        chosen
+    }
+
+    /// True when GDI actually realised `want` (not a silent substitute face).
+    fn face_matches(&self, f: HFONT, want: &str) -> bool {
+        if self.hdc.is_invalid() || f.is_invalid() {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        // SAFETY: temporarily selecting a font into our private DC to read its realised face.
+        let n = unsafe {
+            let old = SelectObject(self.hdc, f.into());
+            let n = GetTextFaceW(self.hdc, Some(&mut buf));
+            SelectObject(self.hdc, old);
+            n
         };
-        let wide: Vec<u16> = face.encode_utf16().collect();
-        // SAFETY: creating a cached Win32 logical font.
-        let hfont = unsafe {
-            CreateFontW(
-                -px_h,
-                0,
-                0,
-                0,
-                weight,
-                italic,
-                0,
-                0,
-                FONT_CHARSET(0),
-                FONT_OUTPUT_PRECISION(0),
-                FONT_CLIP_PRECISION(0),
-                FONT_QUALITY(ANTIALIASED_QUALITY.0),
-                0,
-                PCWSTR(wide.as_ptr()),
-            )
-        };
-        self.fonts.insert(key, hfont);
-        hfont
+        if n <= 0 {
+            return false;
+        }
+        let got = String::from_utf16_lossy(&buf[..(n as usize).min(buf.len())]);
+        got.trim_end_matches('\0').eq_ignore_ascii_case(want)
     }
 
     fn measure(&mut self, text: &str, style: MenuFont, px_h: i32, bold: bool) -> (i32, i32) {
@@ -432,8 +537,8 @@ impl Canvas {
         let hf = h.max(1) as f32;
         for py in y0..y1 {
             let t = ((py as i32 - y) as f32 / hf).clamp(0.0, 1.0);
-            // Authentic CommonMenu/Gradient_Nav: crisp top (1.03x) smoothly tapering to rich bottom (0.76x).
-            let mul = 1.03 - 0.27 * t;
+            // CommonMenu/Gradient_Nav reads almost flat in-game: a gentle 1.00x -> 0.86x falloff.
+            let mul = 1.0 - 0.14 * t;
             let r = (f32::from(base.r) * mul).clamp(0.0, 255.0) as u8;
             let g = (f32::from(base.g) * mul).clamp(0.0, 255.0) as u8;
             let b = (f32::from(base.b) * mul).clamp(0.0, 255.0) as u8;
@@ -457,8 +562,9 @@ impl Canvas {
         let hf = h.max(1) as f32;
         for py in y0..y1 {
             let t = ((py as i32 - y) as f32 / hf).clamp(0.0, 1.0);
-            // Smooth top-darker to bottom-softer translucent charcoal gradient like CommonMenu/Gradient_Bgd.
-            let a = (f32::from(base.a) * (1.02 - 0.16 * t)).clamp(0.0, 255.0) as u8;
+            // CommonMenu/Gradient_Bgd carries its own alpha: the world stays clearly visible
+            // through the list in real Menyoo (~70% at the top easing to ~60% at the bottom).
+            let a = (f32::from(base.a) * (0.90 - 0.14 * t)).clamp(0.0, 255.0) as u8;
             let row = &mut self.pixels[py * CANVAS_W + x0..py * CANVAS_W + x1];
             for px in row {
                 *px = blend_premul(*px, 0, 0, 0, a);
@@ -466,7 +572,10 @@ impl Canvas {
         }
     }
 
-    /// Authentic GTA V Scaleform `MP_MENU_GLARE` halftone dot-matrix spinning globe + soft glare wash!
+    /// Scaleform `MP_MENU_GLARE` as seen on Menyoo's titlebox: a large wireframe globe
+    /// (rim, equator, two latitudes, curved meridians) in thick translucent darker strokes,
+    /// sitting right of centre and clipped by the box, under a soft diagonal sheen.
+    /// The meridians turn slowly (in-game they follow the camera heading).
     pub fn draw_titlebox_glare(&mut self, x: i32, y: i32, w: i32, h: i32, phase: f32) {
         let x0 = x.max(0);
         let y0 = y.max(0);
@@ -475,50 +584,51 @@ impl Canvas {
         let wf = w.max(1) as f32;
         let hf = h.max(1) as f32;
 
-        // Soft upper-right glare bloom + gentle sweeping light beam (Scaleform MP_MENU_GLARE).
-        let sweep = ((phase * 0.14) % 2.2) - 0.6;
-        let gx = x as f32 + wf * 0.72;
-        let gy = y as f32 + hf * 0.52;
-        let gr = hf * 0.88;
+        let gx = x as f32 + wf * 0.80;
+        let gy = y as f32 + hf * 0.47;
+        let gr = hf * 0.64;
+        let half_stroke = (hf * 0.026).max(1.2);
+        let spin = phase * 0.25;
+        // Visible meridian offsets (front hemisphere only), 60 degrees apart.
+        let meridians: Vec<f32> = (0..6)
+            .map(|k| spin + k as f32 * std::f32::consts::FRAC_PI_3)
+            .filter(|lon| lon.cos() > 0.0)
+            .map(f32::sin)
+            .collect();
 
         for py in y0..y1 {
             let v = (py - y) as f32 / hf;
+            let dy = py as f32 + 0.5 - gy;
+            let chord = (gr * gr - dy * dy).max(0.0).sqrt();
             for px in x0..x1 {
                 let u = (px - x) as f32 / wf;
-                // Soft ambient diagonal glare wash
-                let diag = u - v * 0.55 - sweep;
-                let wash = (-diag * diag * 16.0).exp() * 0.20;
-                let corner_glow = (1.0 - ((u - 0.82).hypot((v - 0.25) * 0.8) * 1.35)).max(0.0).powi(2) * 0.24;
 
-                // Pixelated halftone dotted globe (authentic GTA Online MP_MENU_GLARE look!)
-                let dx = px as f32 - gx;
-                let dy = py as f32 - gy;
-                let d = dx.hypot(dy);
-                let mut dots = 0.0f32;
-                if d <= gr {
-                    let nx = dx / gr;
-                    let ny = dy / gr;
-                    let nz = (1.0 - (nx * nx + ny * ny)).max(0.0).sqrt();
-                    let cell = 6.0f32;
-                    let cx = (px as f32 / cell).fract() - 0.5;
-                    let cy = (py as f32 / cell).fract() - 0.5;
-                    let dot_r = cx.hypot(cy);
-                    if dot_r < 0.34 {
-                        let lon = nx.atan2(nz) + phase * 0.32;
-                        let lat = ny.asin();
-                        // Stylized rotating continent pattern in dotted halftone
-                        let land = ((lon * 2.3 + 0.4).sin() * (lat * 3.1).cos()
-                            + 0.45 * (lon * 5.0 - lat * 2.0).sin())
-                            .clamp(0.0, 1.0);
-                        let rim = ((d / gr - 0.82) * 5.5).clamp(0.0, 1.0) * 0.45;
-                        let dot_cov = ((0.34 - dot_r) / 0.14).clamp(0.0, 1.0);
-                        dots = dot_cov * ((0.10 + 0.32 * land + rim) * (0.35 + 0.65 * nz));
-                    }
+                // Soft sheen: brighter upper band plus a broad diagonal highlight.
+                let top = (1.0 - v).powi(3) * 0.10;
+                let diag = u * 0.8 + v * 0.6 - 0.55;
+                let sheen = (-diag * diag * 7.0).exp() * 0.08;
+                let light = top + sheen;
+                if light > 0.01 {
+                    self.blend_px(px, py, 255, 255, 255, (light * 255.0) as u8);
                 }
 
-                let a = ((wash + corner_glow + dots).min(0.48) * 255.0) as u8;
-                if a > 2 {
-                    self.blend_px(px, py, 255, 255, 255, a);
+                // Wireframe globe strokes (distance-to-line coverage, anti-aliased).
+                let dx = px as f32 + 0.5 - gx;
+                let d = dx.hypot(dy);
+                if d > gr + half_stroke + 1.0 {
+                    continue;
+                }
+                let mut dist = (d - gr).abs();
+                if d < gr {
+                    dist = dist.min(dy.abs()); // equator
+                    dist = dist.min((dy.abs() - gr * 0.5).abs()); // latitudes
+                    for s in &meridians {
+                        dist = dist.min((dx - s * chord).abs());
+                    }
+                }
+                let cov = (half_stroke + 0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_px(px, py, 0, 0, 0, (cov * 34.0) as u8);
                 }
             }
         }
@@ -542,48 +652,65 @@ impl Canvas {
         }
     }
 
-    /// Menyoo's iconic `mprankbadge / rankglobe_21x21_colour` ON (green) / OFF (red) graphic globe!
-    /// Exact `Menu.cpp` lines 1304 & 1314 colours: ON=(102,255,102,250), OFF=(255,102,102,250).
+    /// Menyoo's `mprankbadge / rankglobe_21x21_colour` ON (green) / OFF (red) toggle globe.
+    /// Colours from `Menu.cpp` lines 1304 & 1314: ON=(102,255,102,250), OFF=(255,102,102,250).
+    /// The square 21x21 texture is stretched into Menyoo's 0.022 x 0.030 sprite box, so the
+    /// globe reads as a slightly wide oval: a solid tinted disc with darker grid lines.
     pub fn draw_rank_globe(&mut self, cx: f32, cy: f32, radius: f32, on: bool) {
         let (r, g, b): (u8, u8, u8) = if on { (102, 255, 102) } else { (255, 102, 102) };
-        let x0 = (cx - radius - 1.5).floor() as i32;
-        let y0 = (cy - radius - 1.5).floor() as i32;
-        let x1 = (cx + radius + 1.5).ceil() as i32;
-        let y1 = (cy + radius + 1.5).ceil() as i32;
-        // Subtle crisp dark edge behind the rankglobe so green ON globe pops cleanly on the white selection bar
-        self.fill_circle(cx, cy, radius + 0.8, Rgba::new(0, 0, 0, 95));
+        let (lr, lg, lb) = (
+            (f32::from(r) * 0.58) as u8,
+            (f32::from(g) * 0.58) as u8,
+            (f32::from(b) * 0.58) as u8,
+        );
+        let ry = radius;
+        let rx = radius * 1.3;
+        let half_line = 0.85f32; // px
+        let x0 = (cx - rx - 1.5).floor() as i32;
+        let y0 = (cy - ry - 1.5).floor() as i32;
+        let x1 = (cx + rx + 1.5).ceil() as i32;
+        let y1 = (cy + ry + 1.5).ceil() as i32;
         for py in y0..=y1 {
             for px in x0..=x1 {
                 let dx = px as f32 + 0.5 - cx;
                 let dy = py as f32 + 0.5 - cy;
-                let dist = dx.hypot(dy);
-                let cov = (radius - dist + 0.5).clamp(0.0, 1.0);
+                let nx = dx / rx;
+                let ny = dy / ry;
+                let n = nx.hypot(ny);
+                // Approximate pixel distance to the oval edge for anti-aliasing.
+                let edge_px = (1.0 - n) * ry;
+                let cov = (edge_px + 0.5).clamp(0.0, 1.0);
                 if cov <= 0.0 {
                     continue;
                 }
-                let nx = dx / radius;
-                let ny = dy / radius;
-                // Flat GTA Online rankglobe_21x21_colour silhouette:
-                // crisp outer ring + equator + two latitude arcs + curved meridian arcs.
-                let on_rim = dist >= radius - 1.85;
-                let on_eq = ny.abs() < 0.13;
-                let on_lat = (ny.abs() - 0.52).abs() < 0.11;
-                let on_mer0 = nx.abs() < 0.13;
-                let mer_x = 0.52 * (1.0 - ny * ny).max(0.0).sqrt();
-                let on_mer1 = (nx.abs() - mer_x).abs() < 0.12;
-                let wire = on_rim || on_eq || on_lat || on_mer0 || on_mer1;
+                self.blend_px(px, py, r, g, b, (250.0 * cov) as u8);
 
-                // Subtle translucent fill inside the globe + bright solid wireframe strokes
-                let (alpha_f, bright) = if wire {
-                    (248.0, 1.0)
-                } else {
-                    (92.0, 0.85)
-                };
-                let pr = (f32::from(r) * bright).clamp(0.0, 255.0) as u8;
-                let pg = (f32::from(g) * bright).clamp(0.0, 255.0) as u8;
-                let pb = (f32::from(b) * bright).clamp(0.0, 255.0) as u8;
-                self.blend_px(px, py, pr, pg, pb, (alpha_f * cov) as u8);
+                // Grid: rim, equator, two latitudes, centre meridian, two curved meridians.
+                let half_w = (1.0 - ny * ny).max(0.0).sqrt();
+                let mut d = edge_px.abs();
+                d = d.min(dy.abs());
+                d = d.min((dy.abs() - ry * 0.5).abs());
+                d = d.min(dx.abs());
+                d = d.min((dx.abs() - rx * 0.55 * half_w).abs());
+                let line = (half_line + 0.5 - d).clamp(0.0, 1.0) * cov;
+                if line > 0.0 {
+                    self.blend_px(px, py, lr, lg, lb, (235.0 * line) as u8);
+                }
             }
+        }
+    }
+
+    /// `CommonMenu/shop_arrows_upANDdown`: a flat outline `^` over a `v`, centred on `(cx, cy)`.
+    pub fn draw_scroll_arrows(&mut self, cx: f32, cy: f32, c: Rgba) {
+        const HALF_W: f32 = 8.0;
+        const HALF_H: f32 = 2.6;
+        const OFFSET: f32 = 5.0;
+        const STROKE: f32 = 2.2;
+        for (mid, tip_dir) in [(cy - OFFSET, -1.0f32), (cy + OFFSET, 1.0)] {
+            let tip = mid + tip_dir * HALF_H;
+            let base = mid - tip_dir * HALF_H;
+            self.draw_line(cx - HALF_W, base, cx, tip, STROKE, c);
+            self.draw_line(cx, tip, cx + HALF_W, base, STROKE, c);
         }
     }
 
@@ -691,6 +818,8 @@ pub struct MenyooRenderer {
 
 impl MenyooRenderer {
     pub fn new() -> Self {
+        // Must run before the first font is created (fonts are cached per size).
+        register_private_fonts(&super::config::resolve_stuff_dir());
         Self {
             canvas: Canvas::new(),
             text: TextRasterizer::new(),
@@ -821,13 +950,9 @@ impl MenyooRenderer {
                 cfg.titlebox,
                 cfg.gradients,
             );
-            // Exact `Menu.cpp` line 1136: small crisp centered title inside lower 22px stripe
+            // `Menu.cpp` line 1136: small centered title in the lower stripe. Menyoo calls
+            // `setupdraw(font_title, 0.26, centred, !right, outline = false, ...)`, so no outline here.
             let (tw, th) = self.text.measure(&title, cfg.font_title, 16, true);
-            let outline = if cfg.titletext.r > 240 && cfg.titletext.g > 240 && cfg.titletext.b > 240 {
-                Some((Rgba::new(0, 0, 0, 210), 1))
-            } else {
-                None
-            };
             self.text.draw(
                 &mut self.canvas,
                 &title,
@@ -837,7 +962,7 @@ impl MenyooRenderer {
                 16,
                 true,
                 cfg.titletext,
-                outline,
+                None,
             );
             shop_y
         } else {
@@ -855,15 +980,17 @@ impl MenyooRenderer {
                 self.canvas
                     .draw_titlebox_glare(menu_x, hy, menu_w, banner_h, phase);
             }
-            // Exact `AddTitle` (`Menu.cpp` lines 1141-1173): Pricedown + crisp black outline when white!
+            // `AddTitle` (`Menu.cpp` lines 1141-1173): Pricedown, scale 0.75 / 0.62 / 0.51 by
+            // title length, thin black `SET_TEXT_OUTLINE()` when the title colour is white.
+            // Sizes are in Impact units; real Pricedown is scaled up to the same cap height.
             let title_px = if title.len() < 15 {
-                54
+                41
             } else if title.len() < 19 {
-                44
+                34
             } else if title.len() < 23 {
-                36
-            } else {
                 28
+            } else {
+                23
             };
             let (tw, th) = self.text.measure(&title, cfg.font_title, title_px, true);
             let tx = if cfg.centre_title {
@@ -871,9 +998,10 @@ impl MenyooRenderer {
             } else {
                 menu_x + 12
             };
-            let ty = hy + (banner_h - th) / 2 - 1;
+            // Menyoo anchors the title a little below the box's middle (`y = 0.1 + offset`).
+            let ty = hy + (banner_h - th) / 2 + 3;
             let outline = if cfg.titletext.r > 240 && cfg.titletext.g > 240 && cfg.titletext.b > 240 {
-                Some((Rgba::new(0, 0, 0, 245), 2))
+                Some((Rgba::new(0, 0, 0, 235), if title_px >= 34 { 2 } else { 1 }))
             } else {
                 None
             };
@@ -959,8 +1087,9 @@ impl MenyooRenderer {
 
             let row_font = if is_sel { cfg.font_selection } else { cfg.font_options };
             let text_col = if is_sel { cfg.selectedtext } else { cfg.optiontext };
-            // Exact `Menu.cpp` line 1210: Font 0 (`Arial`) scales slightly smaller (0.33 vs 0.40).
-            let opt_px = if matches!(row_font, MenuFont::Arial) { 20 } else { 25 };
+            // Font 4 at scale 0.40 has a ~14px cap height at 1080p in real Menyoo; `Menu.cpp`
+            // line 1210 drops Font 0 (`Arial`) to 0.33.
+            let opt_px = if matches!(row_font, MenuFont::Arial) { 17 } else { 21 };
             let (lw, lh) = self.text.measure(&item.label, row_font, opt_px, false);
             let lx = if cfg.centre_options {
                 menu_x + (menu_w - lw) / 2
@@ -1007,9 +1136,9 @@ impl MenyooRenderer {
                     );
                 }
                 ItemRight::ToggleGlobe(on) => {
-                    // Exact `Menu.cpp` lines 1300-1315: right-aligned `rankglobe_21x21_colour`!
+                    // `Menu.cpp` lines 1300-1315: centre sits 0.002 + 0.011 (25px) in from the edge.
                     self.canvas
-                        .draw_rank_globe((right_edge - 14) as f32, cy, 10.5, *on);
+                        .draw_rank_globe((right_edge - 17) as f32, cy, 10.5, *on);
                 }
                 ItemRight::Tick(active) => {
                     if *active {
@@ -1028,7 +1157,7 @@ impl MenyooRenderer {
                 ItemRight::Slider { text, adjustable } => {
                     // Exact `AddNumber`/`AddTexter` (`Menu.cpp` lines 1455-1484):
                     // Font 0 (`ChaletLondon`) at compact scale 0.26 (~17px) + solid `arrowleft`/`arrowright`!
-                    let (vw, vh) = self.text.measure(text, MenuFont::Arial, 17, false);
+                    let (vw, vh) = self.text.measure(text, MenuFont::Arial, 15, false);
                     let vy = ry + (row_h - vh) / 2;
                     if is_sel && *adjustable {
                         let vx = right_edge - vw - 16;
@@ -1039,7 +1168,7 @@ impl MenyooRenderer {
                             vx,
                             vy,
                             MenuFont::Arial,
-                            17,
+                            15,
                             false,
                             text_col,
                             None,
@@ -1052,7 +1181,7 @@ impl MenyooRenderer {
                             right_edge - vw - 4,
                             vy,
                             MenuFont::Arial,
-                            17,
+                            15,
                             false,
                             text_col,
                             None,
@@ -1060,7 +1189,7 @@ impl MenyooRenderer {
                     }
                 }
                 ItemRight::Tag(tag) => {
-                    let (vw, vh) = self.text.measure(tag, MenuFont::Arial, 17, false);
+                    let (vw, vh) = self.text.measure(tag, MenuFont::Arial, 15, false);
                     let col = if is_sel { cfg.selectedtext } else { cfg.optiontext };
                     self.text.draw(
                         &mut self.canvas,
@@ -1068,7 +1197,7 @@ impl MenyooRenderer {
                         right_edge - vw - 4,
                         ry + (row_h - vh) / 2,
                         MenuFont::Arial,
-                        17,
+                        15,
                         false,
                         col,
                         None,
@@ -1094,24 +1223,23 @@ impl MenyooRenderer {
             cfg.gradients,
         );
 
-        // Centered solid `shop_arrows_upANDdown` double triangle ONLY when list scrolls (`total > 14`)
+        // Centered `shop_arrows_upANDdown` (two outline chevrons) only when the list scrolls.
         if total > MENU_MAXOP {
             let fcx = (menu_x + menu_w / 2) as f32;
             let fcy = footer_y as f32 + footer_h as f32 * 0.5;
-            self.canvas.draw_chevron(fcx, fcy - 5.5, 5.8, 0, cfg.optioncount);
-            self.canvas.draw_chevron(fcx, fcy + 5.5, 5.8, 1, cfg.optioncount);
+            self.canvas.draw_scroll_arrows(fcx, fcy, cfg.optioncount);
         }
 
-        // Right-aligned option count (`1 / 10`) in exact `GTAfont::Arial` scale 0.26 (`17px`)!
+        // Right-aligned option count (`1 / 10`) in `GTAfont::Arial` scale 0.26.
         let count_str = format!("{} / {}", state.current_op + 1, total);
-        let (cw, ch) = self.text.measure(&count_str, MenuFont::Arial, 17, false);
+        let (cw, ch) = self.text.measure(&count_str, MenuFont::Arial, 16, false);
         self.text.draw(
             &mut self.canvas,
             &count_str,
             menu_x + menu_w - cw - 8,
             footer_y + (footer_h - ch) / 2,
             MenuFont::Arial,
-            17,
+            16,
             false,
             cfg.optioncount,
             None,
@@ -1295,9 +1423,13 @@ impl MenyooRenderer {
 
     /// Classic GTA V `THEFEED` bottom-left feed notifications (`Game::Print::PrintBottomLeft`).
     fn draw_toasts(&mut self, state: &MenyooState, now: Instant) {
-        let base_x = 34i32;
         let card_w = 348i32;
-        let mut cur_y = CANVAS_H as i32 - 224; // Classic GTA bottom-left stack above minimap zone
+        // Keep toasts clear of the menu panel/footer while Menyoo is open; classic bottom-left when closed.
+        let (base_x, mut cur_y) = if state.is_open {
+            (CANVAS_W as i32 - card_w - 34, CANVAS_H as i32 - 86)
+        } else {
+            (34i32, CANVAS_H as i32 - 224)
+        };
 
         for toast in state.toasts.iter().rev() {
             let alpha = toast.alpha(now);
@@ -1483,7 +1615,7 @@ impl MenyooRenderer {
             "MENYOO DX12 FOR GTA  |  PURE RUST OVERLAY",
             "DIRECTX 12 SWAPCHAIN OVERLAY  |  PRESS F7 TO TOGGLE",
             "0.00ms GPU OVERHEAD WHEN CLOSED  |  16 BUILT-IN THEMES",
-            "3D OBJECT SPOONER  •  18 FUN GUNS  •  SCHEMA v11.0",
+            "3D OBJECT SPOONER  •  18 FUN GUNS  •  SCHEMA v12.0",
         ];
         let idx = ((phase as usize) / 6) % messages.len();
         let text = if state.geofence_alert_mode {
@@ -2252,4 +2384,28 @@ pub fn write_preview_bmp_over(
 
 pub fn write_preview_bmp(canvas: &Canvas, path: &std::path::Path) -> std::io::Result<()> {
     write_preview_bmp_over(canvas, None, PostFxParams::default(), path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_chain_detects_installed_faces_and_falls_back() {
+        let mut text = TextRasterizer::new();
+        let present = create_gdi_font("Segoe UI", 20, FW_NORMAL.0 as i32, 0);
+        let missing = create_gdi_font("Menyoo No Such Face 123", 20, FW_NORMAL.0 as i32, 0);
+        assert!(text.face_matches(present, "Segoe UI"));
+        assert!(!text.face_matches(missing, "Menyoo No Such Face 123"));
+        // SAFETY: deleting fonts created above that were never cached.
+        unsafe {
+            let _ = DeleteObject(present.into());
+            let _ = DeleteObject(missing.into());
+        }
+        // Every slot resolves to a usable font even with no GTA fonts installed.
+        for style in [MenuFont::Arial, MenuFont::Italic, MenuFont::Caps, MenuFont::Impact, MenuFont::Pricedown] {
+            assert!(!text.font(style, 20, false).is_invalid());
+            assert!(text.measure("Menyoo", style, 20, false).0 > 0);
+        }
+    }
 }

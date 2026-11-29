@@ -62,6 +62,15 @@ pub fn composited_png_pending() -> bool {
     SNAP_ACTIVE.load(Ordering::Acquire)
 }
 
+/// Runs only the backbuffer readback state machine (when the menu/HUD itself is hidden).
+pub(crate) fn step_composited_snapshot_only(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+) {
+    step_composited_snapshot(device, list, back);
+}
+
 fn png_chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     png.extend((data.len() as u32).to_be_bytes());
     let start = png.len();

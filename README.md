@@ -6,7 +6,7 @@
 
 [![Rust 2024](https://img.shields.io/badge/Rust-2024_Edition-f74c00?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![DirectX 12](https://img.shields.io/badge/DirectX_12-Native_Swapchain-00d4ff?style=for-the-badge&logo=windows&logoColor=white)](docs/INSTALL.md)
-[![Schema v12.0](https://img.shields.io/badge/External_Schema-v12.0_(208_RVAs)-ff2e9f?style=for-the-badge)](config/rvas.example.json)
+[![Schema v12.0](https://img.shields.io/badge/External_Schema-v12.0_(210_RVAs)-ff2e9f?style=for-the-badge)](config/rvas.example.json)
 [![Zero Overhead](https://img.shields.io/badge/Closed_Cost-0.00ms_GPU-00e676?style=for-the-badge)](#-architecture)
 [![License: MIT](https://img.shields.io/badge/License-MIT-7c4dff?style=for-the-badge)](LICENSE)
 
@@ -17,7 +17,8 @@
   <a href="#-complete-feature-matrix"><b>Feature Matrix</b></a> &nbsp;·&nbsp;
   <a href="#-architecture"><b>Architecture</b></a> &nbsp;·&nbsp;
   <a href="#-quick-install"><b>Quick Install</b></a> &nbsp;·&nbsp;
-  <a href="#-controls--keybinds"><b>Controls</b></a>
+  <a href="#-controls--keybinds"><b>Controls</b></a> &nbsp;·&nbsp;
+  <a href="docs/KNOWN_ISSUES.md"><b>Known Issues &amp; Troubleshooting</b></a>
 </p>
 
 </div>
@@ -27,7 +28,7 @@
 <table>
   <tr>
     <td align="center" width="16.6%"><h3><code>0.00 ms</code></h3><sub>Closed GPU Cost</sub></td>
-    <td align="center" width="16.6%"><h3><code>208</code></h3><sub>External Schema RVAs</sub></td>
+    <td align="center" width="16.6%"><h3><code>210</code></h3><sub>External Schema RVAs</sub></td>
     <td align="center" width="16.6%"><h3><code>18</code></h3><sub>Live 3D Fun Guns</sub></td>
     <td align="center" width="16.6%"><h3><code>69</code></h3><sub>Native Explosion Tags</sub></td>
     <td align="center" width="16.6%"><h3><code>16</code></h3><sub>Built-In Themes</sub></td>
@@ -129,9 +130,10 @@ Every image below shows **pure UI output** rendered directly by Menyoo DX12's na
   <img src="docs/architecture.svg" alt="Menyoo DX12 Architecture Diagram" width="100%"/>
 </div>
 
-- **Zero External UI Dependencies:** Custom anti-aliased GDI text + premultiplied-BGRA vector rasterizer (`render.rs`) with auto-fitting section headers, animated glare, rank-globe toggle orbs, and color swatches.
+- **Zero External UI Dependencies:** Custom anti-aliased GDI text + premultiplied-BGRA vector rasterizer (`render.rs`) with automatic `menyooStuff/Fonts/*.ttf/*.otf` private font loading, auto-fitting section headers, animated glare, rank-globe toggle orbs, floating `320×180` studio preview cards, and color swatches.
 - **0.00 ms Closed Overhead:** `has_overlay_to_draw()` checks a single relaxed `AtomicBool` (~0.5 ns) before touching any DirectX 12 command list.
-- **External Cleanroom Schema (`rvas.json`):** Zero hardcoded binary offsets in Rust. All 208 runtime globals, hooks, and functions (plus 46 struct offsets) load from an external JSON schema ([`config/rvas.example.json`](config/rvas.example.json)) with **`Ctrl + F7` live hot-reload** and O(1) pool liveness validation (`is_entity_live_in_pool`).
+- **Native DX12 Vision Hax Post-FX (`d3d12_quad.rs`):** Full-screen HLSL shader pass (`record_present_postfx`) supporting FLIR Thermal Vision, Night Vision (NVG), Noir, Sepia, and Retro CRT directly on the swapchain backbuffer.
+- **External Cleanroom Schema (`rvas.json`):** Zero hardcoded binary offsets in Rust. All 210 runtime globals, hooks (including optional post-camera-update FOV injection), and functions (plus 46 struct offsets) load from an external JSON schema ([`config/rvas.example.json`](config/rvas.example.json)) with **`Ctrl + F7` live hot-reload** and O(1) pool liveness validation (`is_entity_live_in_pool`).
 
 ---
 
@@ -149,7 +151,7 @@ cd menyoo-dx12
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -LaunchPreview
 ```
 
-Stages `menyooStuff/` (`Outfits/`, `Vehicles/`, `Spooner/`, `menyooConfig.ini`, `rvas.example.json`), builds the release binary (`menyoo-preview.exe`), and launches the live desktop preview window so you can explore every submenu, theme, and sound cue immediately.
+Stages `menyooStuff/` (`Outfits/`, `Vehicles/`, `Spooner/`, `Fonts/`, `Captures/`, 32 studio `Previews/*.png` cards, `menyooConfig.ini`, `rvas.example.json`), builds the release binary (`menyoo-preview.exe`), and launches the live desktop preview window so you can explore every submenu, theme, preview card, and sound cue immediately.
 
 ### Option 2 — Integrate into a DirectX 12 Swapchain Host
 
@@ -161,13 +163,19 @@ menyoo-dx12 = { git = "https://github.com/joeplenty/menyoo-dx12.git" }
 ```rust
 use menyoo_dx12::host_bridge::{HostPerfSnapshot, update_perf};
 
-// 1. Optional: push host telemetry for the non-overlapping top-right HUD
+// 1. Optional: push host telemetry & present tick for live FPS / HUD counters
+menyoo_dx12::note_present_frame();
 update_perf(HostPerfSnapshot {
     fps, frame_ms, gpu_ms, draws, vram_used_mb, vram_budget_mb,
     ..Default::default()
 });
 
-// 2. ~0.5 ns atomic fast-path when menu & HUD are hidden
+// 2. Optional: Vision Hax full-screen DX12 Post-FX (0.00 ms when stock/off)
+menyoo_dx12::record_present_postfx(
+    &device, &command_list, &backbuffer, backbuffer_format,
+);
+
+// 3. ~0.5 ns atomic fast-path when menu & HUD are hidden
 if menyoo_dx12::has_overlay_to_draw() {
     menyoo_dx12::record_present_overlay(
         &device,
@@ -179,7 +187,9 @@ if menyoo_dx12::has_overlay_to_draw() {
 }
 ```
 
-> 📖 See **[docs/INSTALL.md](docs/INSTALL.md)** for environment variables (`MENYOO_DX12`, `MENYOO_DX12_DIR`, `MENYOO_DX12_LIVE_HOOKS`), custom `.wav` sounds, and Schema v12.0 hot-reload instructions.
+> 📖 See **[docs/INSTALL.md](docs/INSTALL.md)** for environment variables (`MENYOO_DX12`, `MENYOO_DX12_DIR`, `MENYOO_DX12_LIVE_HOOKS`), custom `.wav` sounds, private `Fonts/`, and Schema v12.0 hot-reload instructions.
+>
+> 🛠️ Hitting an issue (invisible MetaPed bodyguards, FOV slider not zooming, safe-zone weapon restrictions, missing preview cards, or DX12 swapchain state)? Check **[docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)** for root causes, fixes, and the host integrator checklist.
 
 ---
 
@@ -208,6 +218,7 @@ cargo test
 - `trainer::tests::custom_vehicle_and_spooner_scene_roundtrip` — Full Schema v12.0 vehicle, outfit & attached 3D Spooner JSON persistence
 - `trainer::tests::weapon_categories_and_balanced_loadout` — Multi-class weapon classification & balanced wheel loadout
 - `tests::renders_menyoo_main_postfx_banners_and_mouse_cleanly` — Full 1080p UI rasterization, banners, Post-FX & mouse hit-testing
+- `render::tests::font_chain_detects_installed_faces_and_falls_back` — Private font-chain detection & Windows stock fallback resolution
 - `previews::tests::png_encode_decode_and_preview_cache_roundtrip` — Pure-Rust `zlib-rs` PNG codec
 - `sound::tests::all_synthesized_cues_are_nonempty_and_bounded` — Procedural WinMM PCM cue bounds
 

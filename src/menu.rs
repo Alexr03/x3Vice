@@ -6455,7 +6455,13 @@ impl MenyooState {
                     as usize;
                 self.sync_bridge();
             }
-            Action::ToggleShowNotifications => self.cfg.show_notifications = !self.cfg.show_notifications,
+            Action::ToggleShowNotifications => {
+                self.cfg.show_notifications = !self.cfg.show_notifications;
+                if !self.cfg.show_notifications {
+                    self.toasts.clear();
+                }
+                self.sync_bridge();
+            }
             Action::ToggleShowInstructional => self.cfg.show_instructional = !self.cfg.show_instructional,
             Action::ToggleShowDescriptionBar => self.cfg.show_description_bar = !self.cfg.show_description_bar,
 
@@ -6933,7 +6939,7 @@ impl MenyooState {
                 if self.live_peds.is_empty() {
                     self.rescan_live_peds(false);
                 }
-                let hash64 = self.live_peds.first().map_or(0, |p| p.hash64);
+                let hash64 = self.pick_humanoid_ped_hash(0);
                 let (wep_hash, wep_name) = self.selected_ped_weapon();
                 if hook::enqueue(MainThreadCmd::SpawnPedEx {
                     hash64,
@@ -6952,7 +6958,7 @@ impl MenyooState {
                 if self.live_peds.is_empty() {
                     self.rescan_live_peds(false);
                 }
-                let hash64 = self.live_peds.get(1).or_else(|| self.live_peds.first()).map_or(0, |p| p.hash64);
+                let hash64 = self.pick_humanoid_ped_hash(1);
                 let (wep_hash, wep_name) = self.selected_ped_weapon();
                 if hook::enqueue(MainThreadCmd::SpawnPedEx {
                     hash64,
@@ -6971,7 +6977,7 @@ impl MenyooState {
                 if self.live_peds.is_empty() {
                     self.rescan_live_peds(false);
                 }
-                let hash64 = self.live_peds.first().map_or(0, |p| p.hash64);
+                let hash64 = self.pick_humanoid_ped_hash(0);
                 let (wep_hash, wep_name) = self.selected_ped_weapon();
                 if hook::enqueue(MainThreadCmd::SpawnGangWarSquad {
                     hash64,
@@ -7184,7 +7190,7 @@ impl MenyooState {
                 if self.live_peds.is_empty() {
                     self.rescan_live_peds(false);
                 }
-                let ped_h = self.live_peds.first().map_or(0, |p| p.hash64);
+                let ped_h = self.pick_humanoid_ped_hash(0);
                 let veh_h = self
                     .live_vehicles
                     .iter()
@@ -7869,6 +7875,22 @@ impl MenyooState {
             }
         }
     }
+    fn pick_humanoid_ped_hash(&self, skip: usize) -> u64 {
+        let humanoids: Vec<u64> = self
+            .live_peds
+            .iter()
+            .filter(|p| !p.name.contains("Wildlife / Animal"))
+            .map(|p| p.hash64)
+            .collect();
+        if !humanoids.is_empty() {
+            return humanoids[skip % humanoids.len()];
+        }
+        self.live_peds
+            .get(skip)
+            .or_else(|| self.live_peds.first())
+            .map_or(0, |p| p.hash64)
+    }
+
     fn push_live_clock_time(&self, h: i32, m: i32, s: i32) {
         if !hook::enqueue(MainThreadCmd::SetClockTime {
             hour: h,
