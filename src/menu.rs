@@ -9,7 +9,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use super::config::{MenuFont, MenyooConfig, OPEN_KEYS, PRESET_COLOURS, Rgba, THEMES, resolve_stuff_dir};
+use super::config::{
+    FREECAM_CYCLE_KEYS, MenuFont, MenyooConfig, OPEN_KEYS, PRESET_COLOURS, Rgba, THEMES,
+    resolve_stuff_dir, vk_name,
+};
 use super::hook::{self, MainThreadCmd};
 use super::postfx::PostFxParams;
 use super::previews::{
@@ -91,6 +94,15 @@ pub struct LiveBridge {
     pub bullet_time_on_aim: AtomicBool,
     pub bullet_time_scale_bits: AtomicU32,
     pub aim_held: AtomicBool,
+    /// Customizable FreeCam / No-Clip Win32 VK codes (0 = unbound).
+    pub fc_fwd_vk: AtomicU32,
+    pub fc_back_vk: AtomicU32,
+    pub fc_left_vk: AtomicU32,
+    pub fc_right_vk: AtomicU32,
+    pub fc_up_vk: AtomicU32,
+    pub fc_down_vk: AtomicU32,
+    pub fc_turbo_vk: AtomicU32,
+    pub fc_toggle_vk: AtomicU32,
 }
 
 impl LiveBridge {
@@ -140,6 +152,14 @@ impl LiveBridge {
             bullet_time_on_aim: AtomicBool::new(false),
             bullet_time_scale_bits: AtomicU32::new(0.35f32.to_bits()),
             aim_held: AtomicBool::new(false),
+            fc_fwd_vk: AtomicU32::new(0x57),
+            fc_back_vk: AtomicU32::new(0x53),
+            fc_left_vk: AtomicU32::new(0x41),
+            fc_right_vk: AtomicU32::new(0x44),
+            fc_up_vk: AtomicU32::new(0x20),
+            fc_down_vk: AtomicU32::new(0x11),
+            fc_turbo_vk: AtomicU32::new(0x10),
+            fc_toggle_vk: AtomicU32::new(0x00),
         }
     }
 }
@@ -193,6 +213,7 @@ pub enum SubmenuId {
     SettingsFontEdit(FontTarget),
     SettingsMenuPos,
     SettingsSound,
+    SettingsFreeCamBinds,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -496,6 +517,9 @@ pub enum Action {
     QuirkF8MuscleMemory,
     TriggerShaderCapture,
     SaveOverlayScreenshot,
+    RebindFreeCam(u8),
+    ApplyFreeCamPreset(u8),
+    ResetFreeCamBinds,
     CycleFpsCap,
     HotReloadAll,
     ToggleMainHook,
@@ -1381,6 +1405,8 @@ pub struct MenyooState {
     pub spooner_sel_scale: f32,
     pub spooner_sel_collision: bool,
     pub spooner_task_seq_idx: usize,
+    /// When `Some(slot)` (`0..=7`), the input thread captures the next pressed key to rebind FreeCam!
+    pub pending_rebind: Option<u8>,
 }
 
 impl MenyooState {
@@ -1644,6 +1670,7 @@ impl MenyooState {
             spooner_sel_scale: 1.0,
             spooner_sel_collision: true,
             spooner_task_seq_idx: 0,
+            pending_rebind: None,
         };
         state.sync_bridge();
         // Authentic Routine.cpp:94 compact Sandbox bottom-left load ticker (with a Sandbox Engine wink!)
@@ -1663,6 +1690,14 @@ impl MenyooState {
         BRIDGE
             .open_vk
             .store(u32::from(self.cfg.open_key_vk), Ordering::Relaxed);
+        BRIDGE.fc_fwd_vk.store(u32::from(self.cfg.freecam_fwd_vk), Ordering::Relaxed);
+        BRIDGE.fc_back_vk.store(u32::from(self.cfg.freecam_back_vk), Ordering::Relaxed);
+        BRIDGE.fc_left_vk.store(u32::from(self.cfg.freecam_left_vk), Ordering::Relaxed);
+        BRIDGE.fc_right_vk.store(u32::from(self.cfg.freecam_right_vk), Ordering::Relaxed);
+        BRIDGE.fc_up_vk.store(u32::from(self.cfg.freecam_up_vk), Ordering::Relaxed);
+        BRIDGE.fc_down_vk.store(u32::from(self.cfg.freecam_down_vk), Ordering::Relaxed);
+        BRIDGE.fc_turbo_vk.store(u32::from(self.cfg.freecam_turbo_vk), Ordering::Relaxed);
+        BRIDGE.fc_toggle_vk.store(u32::from(self.cfg.freecam_toggle_vk), Ordering::Relaxed);
         BRIDGE
             .ambient_level_bits
             .store(self.ambient_level.to_bits(), Ordering::Relaxed);
@@ -3137,6 +3172,7 @@ impl MenyooState {
             SubmenuId::SettingsFontEdit(t) => t.title().into(),
             SubmenuId::SettingsMenuPos => "Menu Position".into(),
             SubmenuId::SettingsSound => "Sound Settings".into(),
+            SubmenuId::SettingsFreeCamBinds => "FreeCam Keybinds".into(),
         }
     }
 
@@ -3218,8 +3254,9 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Never Wanted", self.player_never_wanted, Action::ToggleNeverWanted, "Clears & locks Metro PD wanted level at 0 stars", true));
                 items.push(MenuItem::slider("Wanted Level (6-Star Scale)", format!("{} / 6", self.player_wanted_level), Action::AdjustWantedLevel, "True 6-Star Metro Wanted Scale (0 - 6, uncapped max_wanted_level)!", true));
                 items.push(MenuItem::option("Wipe All Crime Heat & ID", Action::WipeAllCrimeHeat, "Clears wanted stars, vehicle plate heat, hot-area timer & bounty!", true));
-                items.push(MenuItem::toggle("FreeCam (No-Clip Flight)", self.freecam_enabled, Action::ToggleFreeCam, "WASD + Space/Ctrl + Shift turbo 3D camera-aligned flight across Metro!", true));
+                items.push(MenuItem::toggle("FreeCam (No-Clip Flight)", self.freecam_enabled, Action::ToggleFreeCam, "3D camera-aligned flight (customize binds in FreeCam Keybinds!)", true));
                 items.push(MenuItem::slider("No-Clip Flight Speed", format!("{:.2}x", self.noclip_speed), Action::AdjustNoclipSpeed, "Adjust FreeCam/No-Clip flight speed (0.25x - 5.00x)", true));
+                items.push(MenuItem::submenu("FreeCam Keybinds", SubmenuId::SettingsFreeCamBinds, "Customize Forward/Back/Left/Right/Up/Down/Turbo/Toggle keys & AZERTY presets", true));
                 items.push(MenuItem::sep("---Superpowers & Scale (LIVE)---"));
                 items.push(MenuItem::toggle("Breathe Fire (Hold F / RB)", self.player_breathe_fire, Action::ToggleBreatheFire, "Classic Menyoo dragon breath: hold F or Gamepad RB on foot to breathe flame streams!", true));
                 items.push(MenuItem::toggle("Ghost Rider Mode", self.player_ghost_rider, Action::ToggleGhostRider, "Flaming player aura & blazing rear wheel trail when driving!", true));
@@ -4595,6 +4632,7 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Menu Fonts", SubmenuId::SettingsFonts, "Switch Pricedown, Comprime, Chalet, HouseScript & Caps fonts", true));
                 items.push(MenuItem::submenu("Menu Position", SubmenuId::SettingsMenuPos, "Reposition menu freely anywhere on screen", true));
                 items.push(MenuItem::submenu("Sound Settings", SubmenuId::SettingsSound, "Volume, mute, audio cue tester & custom WAV folder", true));
+                items.push(MenuItem::submenu("FreeCam Keybinds", SubmenuId::SettingsFreeCamBinds, "Rebind FreeCam movement, Up/Down, Turbo & Quick Toggle (WASD / ZQSD / Arrows / Custom)", true));
                 items.push(MenuItem::slider("Open Keybind", self.cfg.open_key_label().into(), Action::CycleOpenKey, "Keyboard toggle hotkey (Gamepad is always RB + D-Pad Left)", true));
                 items.push(MenuItem::toggle("Gradients", self.cfg.gradients, Action::ToggleGradients, "Classic CommonMenu Gradient_Nav / Gradient_Bgd shading", true));
                 items.push(MenuItem::toggle("Titlebox Globe", self.cfg.titlebox_globe, Action::ToggleTitleboxGlobe, "Animated MP_MENU_GLARE halftone globe inside header", true));
@@ -4727,8 +4765,123 @@ impl MenyooState {
                     ));
                 }
             }
+
+            SubmenuId::SettingsFreeCamBinds => {
+                let row_lbl = |slot: u8, vk: u8| -> String {
+                    if self.pending_rebind == Some(slot) {
+                        "<Press Key...>".into()
+                    } else {
+                        vk_name(vk)
+                    }
+                };
+                items.push(MenuItem::sep("---Enter=Capture Key | Left/Right=Cycle---"));
+                items.push(MenuItem::slider("Move Forward", row_lbl(0, self.cfg.freecam_fwd_vk), Action::RebindFreeCam(0), "Press Enter then any key to bind (Esc=Cancel), or Left/Right to cycle", true));
+                items.push(MenuItem::slider("Move Backward", row_lbl(1, self.cfg.freecam_back_vk), Action::RebindFreeCam(1), "Press Enter then any key to bind (Esc=Cancel), or Left/Right to cycle", true));
+                items.push(MenuItem::slider("Strafe Left", row_lbl(2, self.cfg.freecam_left_vk), Action::RebindFreeCam(2), "Press Enter then any key to bind (Esc=Cancel), or Left/Right to cycle", true));
+                items.push(MenuItem::slider("Strafe Right", row_lbl(3, self.cfg.freecam_right_vk), Action::RebindFreeCam(3), "Press Enter then any key to bind (Esc=Cancel), or Left/Right to cycle", true));
+                items.push(MenuItem::slider("Move Up (Ascend)", row_lbl(4, self.cfg.freecam_up_vk), Action::RebindFreeCam(4), "Press Enter then any key to bind (Esc=Cancel), or Left/Right to cycle", true));
+                items.push(MenuItem::slider("Move Down (Descend)", row_lbl(5, self.cfg.freecam_down_vk), Action::RebindFreeCam(5), "Press Enter then any key to bind (Esc=Cancel), or Left/Right to cycle", true));
+                items.push(MenuItem::slider("Turbo Boost (4x)", row_lbl(6, self.cfg.freecam_turbo_vk), Action::RebindFreeCam(6), "Hold during FreeCam for 4x speed (Gamepad A always works too)", true));
+                items.push(MenuItem::slider("Quick Toggle Hotkey", row_lbl(7, self.cfg.freecam_toggle_vk), Action::RebindFreeCam(7), "Optional 1-key FreeCam toggle while menu is closed (Backspace=None)", true));
+                items.push(MenuItem::sep("---Instant Keyboard Presets---"));
+                items.push(MenuItem::option("Preset: WASD (QWERTY)", Action::ApplyFreeCamPreset(0), "W/S/A/D + Space/Ctrl + Shift", true));
+                items.push(MenuItem::option("Preset: ZQSD (AZERTY)", Action::ApplyFreeCamPreset(1), "Z/S/Q/D + Space/Ctrl + Shift (French/Belgian AZERTY)", true));
+                items.push(MenuItem::option("Preset: WASD + E / Q Vertical", Action::ApplyFreeCamPreset(2), "W/S/A/D + E (Up) / Q (Down) + Shift", true));
+                items.push(MenuItem::option("Preset: Arrows + PgUp / PgDn", Action::ApplyFreeCamPreset(3), "Arrow keys + PgUp/PgDn + Shift", true));
+                items.push(MenuItem::option("Preset: Numpad Flight", Action::ApplyFreeCamPreset(4), "Num8/Num2/Num4/Num6 + Num9/Num3 + Num+", true));
+                items.push(MenuItem::option("Reset FreeCam Keybinds", Action::ResetFreeCamBinds, "Restore default WASD + Space/Ctrl + Shift (Toggle: None)", true));
+            }
         }
         items
+    }
+
+    fn freecam_slot_name(slot: u8) -> &'static str {
+        match slot {
+            0 => "Move Forward",
+            1 => "Move Backward",
+            2 => "Strafe Left",
+            3 => "Strafe Right",
+            4 => "Move Up",
+            5 => "Move Down",
+            6 => "Turbo Boost",
+            7 => "Quick Toggle",
+            _ => "FreeCam",
+        }
+    }
+
+    pub fn freecam_vk(&self, slot: u8) -> u8 {
+        match slot {
+            0 => self.cfg.freecam_fwd_vk,
+            1 => self.cfg.freecam_back_vk,
+            2 => self.cfg.freecam_left_vk,
+            3 => self.cfg.freecam_right_vk,
+            4 => self.cfg.freecam_up_vk,
+            5 => self.cfg.freecam_down_vk,
+            6 => self.cfg.freecam_turbo_vk,
+            7 => self.cfg.freecam_toggle_vk,
+            _ => 0,
+        }
+    }
+
+    pub fn set_freecam_vk(&mut self, slot: u8, vk: u8) {
+        match slot {
+            0 => self.cfg.freecam_fwd_vk = vk,
+            1 => self.cfg.freecam_back_vk = vk,
+            2 => self.cfg.freecam_left_vk = vk,
+            3 => self.cfg.freecam_right_vk = vk,
+            4 => self.cfg.freecam_up_vk = vk,
+            5 => self.cfg.freecam_down_vk = vk,
+            6 => self.cfg.freecam_turbo_vk = vk,
+            7 => self.cfg.freecam_toggle_vk = vk,
+            _ => {}
+        }
+    }
+
+    /// Completes an interactive "Press Any Key" FreeCam rebind and persists it to `menyooConfig.ini`.
+    pub fn finish_rebind(&mut self, vk: u8) {
+        let Some(slot) = self.pending_rebind.take() else {
+            return;
+        };
+        // Normalize left/right modifier keys to unified VK_SHIFT / VK_CONTROL / VK_MENU.
+        let norm_vk = match vk {
+            0xA0 | 0xA1 => 0x10,
+            0xA2 | 0xA3 => 0x11,
+            0xA4 | 0xA5 => 0x12,
+            other => other,
+        };
+        self.set_freecam_vk(slot, norm_vk);
+        self.sync_bridge();
+        if self.cfg.sync_with_config {
+            let _ = self.cfg.save(&self.stuff_dir);
+        }
+        sound::play(MenuSound::Select);
+        let label = Self::freecam_slot_name(slot);
+        let key_str = vk_name(norm_vk);
+        self.push_toast(
+            "FreeCam Keybinds",
+            label,
+            &format!("Bound to {key_str} (saved)."),
+            Duration::from_secs(3),
+            true,
+        );
+        self.dirty = true;
+    }
+
+    pub fn cancel_rebind(&mut self) {
+        if self.pending_rebind.take().is_some() {
+            sound::play(MenuSound::Back);
+            self.dirty = true;
+        }
+    }
+
+    /// Toggles FreeCam via the optional customizable Quick Toggle hotkey while menu is closed.
+    pub fn trigger_freecam_toggle_hotkey(&mut self) {
+        if crate::is_proxy_mode() && !hook::is_installed() {
+            return;
+        }
+        self.execute(Action::ToggleFreeCam, 0);
+        sound::play(MenuSound::Select);
+        self.dirty = true;
     }
 
     fn colour_ref(&self, target: ColourTarget) -> Rgba {
@@ -7858,6 +8011,84 @@ impl MenyooState {
                 let next = ((cur as i32 + step_dir).rem_euclid(OPEN_KEYS.len() as i32)) as usize;
                 self.cfg.open_key_vk = OPEN_KEYS[next].1;
                 self.sync_bridge();
+            }
+            Action::RebindFreeCam(slot) => {
+                if step_dir == 0 {
+                    // Enter/Select: enter live "Press any key..." capture mode!
+                    self.pending_rebind = Some(slot);
+                    let label = Self::freecam_slot_name(slot);
+                    self.push_toast(
+                        "FreeCam Keybinds",
+                        label,
+                        "Press any key to bind (Esc = Cancel, Backspace = Unbind)...",
+                        Duration::from_secs(4),
+                        false,
+                    );
+                } else {
+                    let cur_vk = self.freecam_vk(slot);
+                    let idx = FREECAM_CYCLE_KEYS
+                        .iter()
+                        .position(|&k| k == cur_vk)
+                        .unwrap_or(0);
+                    let next = ((idx as i32 + step_dir)
+                        .rem_euclid(FREECAM_CYCLE_KEYS.len() as i32)) as usize;
+                    let new_vk = FREECAM_CYCLE_KEYS[next];
+                    self.set_freecam_vk(slot, new_vk);
+                    self.sync_bridge();
+                    if self.cfg.sync_with_config {
+                        let _ = self.cfg.save(&self.stuff_dir);
+                    }
+                }
+            }
+            Action::ApplyFreeCamPreset(preset) => {
+                let (name, binds): (&str, [u8; 7]) = match preset {
+                    1 => ("ZQSD (AZERTY)", [0x5A, 0x53, 0x51, 0x44, 0x20, 0x11, 0x10]),
+                    2 => ("WASD + E/Q Vertical", [0x57, 0x53, 0x41, 0x44, 0x45, 0x51, 0x10]),
+                    3 => ("Arrow Keys + PgUp/PgDn", [0x26, 0x28, 0x25, 0x27, 0x21, 0x22, 0x10]),
+                    4 => ("Numpad Flight", [0x68, 0x62, 0x64, 0x66, 0x69, 0x63, 0x6B]),
+                    _ => ("WASD (QWERTY)", [0x57, 0x53, 0x41, 0x44, 0x20, 0x11, 0x10]),
+                };
+                self.cfg.freecam_fwd_vk = binds[0];
+                self.cfg.freecam_back_vk = binds[1];
+                self.cfg.freecam_left_vk = binds[2];
+                self.cfg.freecam_right_vk = binds[3];
+                self.cfg.freecam_up_vk = binds[4];
+                self.cfg.freecam_down_vk = binds[5];
+                self.cfg.freecam_turbo_vk = binds[6];
+                self.pending_rebind = None;
+                self.sync_bridge();
+                if self.cfg.sync_with_config {
+                    let _ = self.cfg.save(&self.stuff_dir);
+                }
+                self.push_toast(
+                    "FreeCam Keybinds",
+                    name,
+                    "Applied preset and saved to menyooConfig.ini.",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::ResetFreeCamBinds => {
+                self.cfg.freecam_fwd_vk = 0x57;
+                self.cfg.freecam_back_vk = 0x53;
+                self.cfg.freecam_left_vk = 0x41;
+                self.cfg.freecam_right_vk = 0x44;
+                self.cfg.freecam_up_vk = 0x20;
+                self.cfg.freecam_down_vk = 0x11;
+                self.cfg.freecam_turbo_vk = 0x10;
+                self.cfg.freecam_toggle_vk = 0x00;
+                self.pending_rebind = None;
+                self.sync_bridge();
+                if self.cfg.sync_with_config {
+                    let _ = self.cfg.save(&self.stuff_dir);
+                }
+                self.push_toast(
+                    "FreeCam Keybinds",
+                    "Reset",
+                    "Restored WASD + Space/Ctrl + Shift defaults.",
+                    Duration::from_secs(3),
+                    true,
+                );
             }
             Action::ToggleSoundEnabled => {
                 self.cfg.sound_enabled = !self.cfg.sound_enabled;

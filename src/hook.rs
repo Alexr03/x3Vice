@@ -2606,28 +2606,36 @@ fn step_noclip_flight(base: u64, rvas: &RvaTable, menu_open: bool) {
     set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
     if !menu_open {
         let mut speed = 0.65 * f32::from_bits(NOCLIP_SPEED_BITS.load(Ordering::Relaxed));
-        if input_sprint_held() {
-            // Shift / Xbox A = 4x turbo flight
+        let vk_fwd = BRIDGE.fc_fwd_vk.load(Ordering::Relaxed) as i32;
+        let vk_back = BRIDGE.fc_back_vk.load(Ordering::Relaxed) as i32;
+        let vk_left = BRIDGE.fc_left_vk.load(Ordering::Relaxed) as i32;
+        let vk_right = BRIDGE.fc_right_vk.load(Ordering::Relaxed) as i32;
+        let vk_up = BRIDGE.fc_up_vk.load(Ordering::Relaxed) as i32;
+        let vk_down = BRIDGE.fc_down_vk.load(Ordering::Relaxed) as i32;
+        let vk_turbo = BRIDGE.fc_turbo_vk.load(Ordering::Relaxed) as i32;
+
+        if (vk_turbo != 0 && key_down(vk_turbo)) || pad_btn(PAD_A) {
+            // Custom Turbo bind (default Shift) / Xbox A = 4x turbo flight
             speed *= 4.0;
         }
         let (lx, ly) = pad_stick_axes();
-        let fwd_in = (if key_down(0x57) { 1.0 } else { 0.0 }
-            - if key_down(0x53) { 1.0 } else { 0.0 }
+        let fwd_in = (if vk_fwd != 0 && key_down(vk_fwd) { 1.0 } else { 0.0 }
+            - if vk_back != 0 && key_down(vk_back) { 1.0 } else { 0.0 }
             + ly)
             .clamp(-1.0, 1.0);
-        let right_in = (if key_down(0x44) { 1.0 } else { 0.0 }
-            - if key_down(0x41) { 1.0 } else { 0.0 }
+        let right_in = (if vk_right != 0 && key_down(vk_right) { 1.0 } else { 0.0 }
+            - if vk_left != 0 && key_down(vk_left) { 1.0 } else { 0.0 }
             + lx)
             .clamp(-1.0, 1.0);
         let dx = fwd[0] * (fwd_in * speed) + right[0] * (right_in * speed);
         let dy = fwd[1] * (fwd_in * speed) + right[1] * (right_in * speed);
         let mut dz = if cam_3d { fwd[2] * (fwd_in * speed) } else { 0.0 };
-        if key_down(0x20) || key_down(0x45) || pad_btn(PAD_RB) || pad_rt() {
-            // Space / E / RB / RT = ascend
+        if (vk_up != 0 && key_down(vk_up)) || pad_btn(PAD_RB) || pad_rt() {
+            // Custom Up bind (default Space) / RB / RT = ascend
             dz += speed * 0.75;
         }
-        if key_down(0x11) || key_down(0x51) || pad_btn(PAD_LB) || pad_lt() {
-            // Ctrl / Q / LB / LT = descend
+        if (vk_down != 0 && key_down(vk_down)) || pad_btn(PAD_LB) || pad_lt() {
+            // Custom Down bind (default Ctrl) / LB / LT = descend
             dz -= speed * 0.75;
         }
         if dx.abs() > 1e-4 || dy.abs() > 1e-4 || dz.abs() > 1e-4 {

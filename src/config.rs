@@ -492,6 +492,171 @@ pub struct MenyooConfig {
     pub category_banners: bool,
     pub show_previews: bool,
     pub fps_cap_idx: usize,
+
+    // Customizable FreeCam / No-Clip keybinds (Win32 VK codes; 0 = unbound).
+    pub freecam_fwd_vk: u8,
+    pub freecam_back_vk: u8,
+    pub freecam_left_vk: u8,
+    pub freecam_right_vk: u8,
+    pub freecam_up_vk: u8,
+    pub freecam_down_vk: u8,
+    pub freecam_turbo_vk: u8,
+    pub freecam_toggle_vk: u8,
+}
+
+/// Ordered list of common Win32 VK codes for Left/Right cycling FreeCam keybinds.
+pub const FREECAM_CYCLE_KEYS: &[u8] = &[
+    0x57, // W
+    0x53, // S
+    0x41, // A
+    0x44, // D
+    0x5A, // Z (AZERTY)
+    0x51, // Q (AZERTY / Descend)
+    0x45, // E (Ascend)
+    0x43, // C (Descend)
+    0x52, // R
+    0x46, // F
+    0x49, // I
+    0x4B, // K
+    0x4A, // J
+    0x4C, // L
+    0x55, // U
+    0x4F, // O
+    0x4E, // N
+    0x50, // P
+    0x56, // V
+    0x20, // Space
+    0x11, // Ctrl
+    0x10, // Shift
+    0x12, // Alt
+    0x09, // Tab
+    0x26, // Up
+    0x28, // Down
+    0x25, // Left
+    0x27, // Right
+    0x21, // PgUp
+    0x22, // PgDn
+    0x24, // Home
+    0x23, // End
+    0x2D, // Insert
+    0x68, // Num8
+    0x62, // Num2
+    0x64, // Num4
+    0x66, // Num6
+    0x69, // Num9
+    0x63, // Num3
+    0x6B, // Num+
+    0x6D, // Num-
+    0x6A, // Num*
+    0x72, // F3
+    0x73, // F4
+    0x74, // F5
+    0x75, // F6
+    0x77, // F8
+    0x78, // F9
+    0x79, // F10
+    0x7A, // F11
+    0x7B, // F12
+    0x00, // None (unbound)
+];
+
+/// Human-readable label for any Win32 virtual-key code (used in FreeCam UI & INI).
+pub fn vk_name(vk: u8) -> String {
+    match vk {
+        0 => "None".into(),
+        0x41..=0x5A => (vk as char).to_string(),
+        0x30..=0x39 => (vk as char).to_string(),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0x6A => "Num*".into(),
+        0x6B => "Num+".into(),
+        0x6D => "Num-".into(),
+        0x6F => "Num/".into(),
+        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        0x20 => "Space".into(),
+        0x11 | 0xA2 | 0xA3 => "Ctrl".into(),
+        0x10 | 0xA0 | 0xA1 => "Shift".into(),
+        0x12 | 0xA4 | 0xA5 => "Alt".into(),
+        0x09 => "Tab".into(),
+        0x14 => "CapsLock".into(),
+        0x26 => "Up".into(),
+        0x28 => "Down".into(),
+        0x25 => "Left".into(),
+        0x27 => "Right".into(),
+        0x21 => "PgUp".into(),
+        0x22 => "PgDn".into(),
+        0x24 => "Home".into(),
+        0x23 => "End".into(),
+        0x2D => "Insert".into(),
+        0x2E => "Delete".into(),
+        other => format!("0x{other:02X}"),
+    }
+}
+
+/// Parses a key name (`W`, `Z`, `SPACE`, `CTRL`, `PGUP`, `F9`, `NONE`), hex (`0x57`), or decimal VK.
+pub fn parse_vk_any(v: &str) -> Option<u8> {
+    let s = v.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return u8::from_str_radix(hex, 16).ok();
+    }
+    if let Ok(n) = s.parse::<u8>() {
+        return Some(n);
+    }
+    let up = s.to_ascii_uppercase();
+    if up.len() == 1 {
+        let b = up.as_bytes()[0];
+        if b.is_ascii_uppercase() || b.is_ascii_digit() {
+            return Some(b);
+        }
+    }
+    match up.as_str() {
+        "NONE" | "UNBOUND" | "OFF" => Some(0),
+        "SPACE" | "SPACEBAR" => Some(0x20),
+        "CTRL" | "CONTROL" | "LCTRL" | "RCTRL" => Some(0x11),
+        "SHIFT" | "LSHIFT" | "RSHIFT" => Some(0x10),
+        "ALT" | "MENU" | "LALT" | "RALT" => Some(0x12),
+        "TAB" => Some(0x09),
+        "CAPSLOCK" | "CAPS" => Some(0x14),
+        "UP" | "UPARROW" => Some(0x26),
+        "DOWN" | "DOWNARROW" => Some(0x28),
+        "LEFT" | "LEFTARROW" => Some(0x25),
+        "RIGHT" | "RIGHTARROW" => Some(0x27),
+        "PGUP" | "PAGEUP" => Some(0x21),
+        "PGDN" | "PAGEDOWN" => Some(0x22),
+        "HOME" => Some(0x24),
+        "END" => Some(0x23),
+        "INS" | "INSERT" => Some(0x2D),
+        "DEL" | "DELETE" => Some(0x2E),
+        "NUM0" | "NUMPAD0" => Some(0x60),
+        "NUM1" | "NUMPAD1" => Some(0x61),
+        "NUM2" | "NUMPAD2" => Some(0x62),
+        "NUM3" | "NUMPAD3" => Some(0x63),
+        "NUM4" | "NUMPAD4" => Some(0x64),
+        "NUM5" | "NUMPAD5" => Some(0x65),
+        "NUM6" | "NUMPAD6" => Some(0x66),
+        "NUM7" | "NUMPAD7" => Some(0x67),
+        "NUM8" | "NUMPAD8" => Some(0x68),
+        "NUM9" | "NUMPAD9" => Some(0x69),
+        "NUM*" | "NUMPAD*" | "MULTIPLY" => Some(0x6A),
+        "NUM+" | "NUMPAD+" | "ADD" => Some(0x6B),
+        "NUM-" | "NUMPAD-" | "SUB" | "SUBTRACT" => Some(0x6D),
+        "NUM/" | "NUMPAD/" | "DIV" | "DIVIDE" => Some(0x6F),
+        "F1" => Some(0x70),
+        "F2" => Some(0x71),
+        "F3" => Some(0x72),
+        "F4" => Some(0x73),
+        "F5" => Some(0x74),
+        "F6" => Some(0x75),
+        "F7" => Some(0x76),
+        "F8" => Some(0x77),
+        "F9" => Some(0x78),
+        "F10" => Some(0x79),
+        "F11" => Some(0x7A),
+        "F12" => Some(0x7B),
+        _ => None,
+    }
 }
 
 impl Default for MenyooConfig {
@@ -551,6 +716,14 @@ impl Default for MenyooConfig {
             category_banners: true,
             show_previews: false,
             fps_cap_idx: 0,
+            freecam_fwd_vk: 0x57,    // W
+            freecam_back_vk: 0x53,   // S
+            freecam_left_vk: 0x41,   // A
+            freecam_right_vk: 0x44,  // D
+            freecam_up_vk: 0x20,     // Space
+            freecam_down_vk: 0x11,   // Ctrl
+            freecam_turbo_vk: 0x10,  // Shift
+            freecam_toggle_vk: 0x00, // None
         }
     }
 }
@@ -789,6 +962,14 @@ impl MenyooConfig {
                 ("hud", "show_description_bar") => cfg.show_description_bar = b(),
                 ("hud", "uptime_badge") => cfg.uptime_badge = b(),
                 ("settings", "quick_hotkeys") => cfg.quick_hotkeys = b(),
+                ("freecam", "forward") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_fwd_vk = vk; },
+                ("freecam", "backward") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_back_vk = vk; },
+                ("freecam", "left") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_left_vk = vk; },
+                ("freecam", "right") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_right_vk = vk; },
+                ("freecam", "up") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_up_vk = vk; },
+                ("freecam", "down") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_down_vk = vk; },
+                ("freecam", "turbo") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_turbo_vk = vk; },
+                ("freecam", "toggle") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_toggle_vk = vk; },
                 _ => {}
             }
         }
@@ -879,7 +1060,16 @@ impl MenyooConfig {
              show_notifications = {}\n\
              show_instructional = {}\n\
              show_description_bar = {}\n\
-             uptime_badge = {}\n",
+             uptime_badge = {}\n\n\
+             [freecam]\n\
+             forward = {}\n\
+             backward = {}\n\
+             left = {}\n\
+             right = {}\n\
+             up = {}\n\
+             down = {}\n\
+             turbo = {}\n\
+             toggle = {}\n",
             b(self.sync_with_config),
             self.open_key_vk,
             self.menu_pos_x,
@@ -953,6 +1143,14 @@ impl MenyooConfig {
             b(self.show_instructional),
             b(self.show_description_bar),
             b(self.uptime_badge),
+            vk_name(self.freecam_fwd_vk),
+            vk_name(self.freecam_back_vk),
+            vk_name(self.freecam_left_vk),
+            vk_name(self.freecam_right_vk),
+            vk_name(self.freecam_up_vk),
+            vk_name(self.freecam_down_vk),
+            vk_name(self.freecam_turbo_vk),
+            vk_name(self.freecam_toggle_vk),
         );
         std::fs::write(&path, content)?;
         Ok(path)

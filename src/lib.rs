@@ -521,6 +521,45 @@ fn poll_keyboard_now() {
         rt.renderer.clear_preview_cache();
     }
 
+    // 0. If awaiting a live "Press Any Key" FreeCam keybind capture, wait for Enter release
+    //    then capture the very next pressed key (Esc cancels, Backspace clears to None)!
+    if rt.state.pending_rebind.is_some() {
+        static WAIT_RELEASE: AtomicBool = AtomicBool::new(true);
+        if WAIT_RELEASE.load(Ordering::Relaxed) {
+            if !key_down(0x0D) && !key_down(0x65) && !key_down(0x01) {
+                WAIT_RELEASE.store(false, Ordering::Relaxed);
+            }
+            return;
+        }
+        if key_down(0x1B) {
+            WAIT_RELEASE.store(true, Ordering::Relaxed);
+            rt.state.cancel_rebind();
+            return;
+        }
+        if key_down(0x08) {
+            WAIT_RELEASE.store(true, Ordering::Relaxed);
+            rt.state.finish_rebind(0);
+            return;
+        }
+        // Scan all standard keyboard virtual-key codes (skip mouse buttons 0x01..0x06, Enter, Esc, Backspace).
+        const CANDIDATE_VKS: &[u8] = &[
+            0x09, 0x10, 0x11, 0x12, 0x14, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+            0x2D, 0x2E, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x41, 0x42,
+            0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F, 0x50,
+            0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x60, 0x61, 0x62, 0x63,
+            0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6D, 0x6F, 0x70, 0x71, 0x72, 0x73,
+            0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B,
+        ];
+        for &vk in CANDIDATE_VKS {
+            if key_down(i32::from(vk)) {
+                WAIT_RELEASE.store(true, Ordering::Relaxed);
+                rt.state.finish_rebind(vk);
+                return;
+            }
+        }
+        return;
+    }
+
     // 1. If an in-menu keyboard text prompt is open, capture typing cleanly!
     if rt.state.text_prompt.is_some() {
         static PREV_KEYS: Mutex<[bool; 256]> = Mutex::new([false; 256]);
@@ -576,7 +615,17 @@ fn poll_keyboard_now() {
         return;
     }
 
-    // 2. Quick Hotkeys when menu is closed (`Alt+H/B/V/T`, toggleable in Settings).
+    // 2. Quick Hotkeys when menu is closed (`Alt+H/B/V/T` + optional custom FreeCam Toggle key).
+    if !rt.state.is_open {
+        let fc_tog_vk = BRIDGE.fc_toggle_vk.load(Ordering::Relaxed) as i32;
+        static PREV_FC_TOG: AtomicBool = AtomicBool::new(false);
+        let fc_down = fc_tog_vk != 0 && key_down(fc_tog_vk);
+        if fc_down && !PREV_FC_TOG.swap(fc_down, Ordering::Relaxed) {
+            rt.state.trigger_freecam_toggle_hotkey();
+        } else if !fc_down {
+            PREV_FC_TOG.store(false, Ordering::Relaxed);
+        }
+    }
     let alt = key_down(0x12);
     if alt && !rt.state.is_open && rt.state.cfg.quick_hotkeys {
         static PREV_QUICK: Mutex<[bool; 4]> = Mutex::new([false; 4]);
@@ -1344,5 +1393,26 @@ mod tests {
         SENTINEL.store(0x4996_02D3, Ordering::SeqCst);
         scanner.refine(trainer::ScanFilter::Changed);
         assert!(scanner.hits.iter().any(|h| h.addr == addr));
+    }
+
+    #[test]
+    fn freecam_keybinds_save_load_and_azerty_preset_work() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = config::MenyooConfig::default();
+        assert_eq!(cfg.freecam_fwd_vk, 0x57); // W
+        cfg.freecam_fwd_vk = 0x5A; // Z
+        cfg.freecam_left_vk = 0x51; // Q
+        cfg.freecam_up_vk = 0x45; // E
+        cfg.freecam_down_vk = 0x43; // C
+        cfg.freecam_toggle_vk = 0x78; // F9
+        cfg.save(tmp.path()).expect("save config");
+
+        let loaded = config::MenyooConfig::load(tmp.path());
+        assert_eq!(loaded.freecam_fwd_vk, 0x5A);
+        assert_eq!(loaded.freecam_left_vk, 0x51);
+        assert_eq!(loaded.freecam_up_vk, 0x45);
+        assert_eq!(loaded.freecam_down_vk, 0x43);
+        assert_eq!(loaded.freecam_toggle_vk, 0x78);
+        assert_eq!(config::vk_name(loaded.freecam_toggle_vk), "F9");
     }
 }
