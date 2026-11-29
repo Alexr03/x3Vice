@@ -47,7 +47,9 @@ use postfx::PostFxParams;
 use render::{CANVAS_H, CANVAS_W, MenyooRenderer};
 
 static PREVIEW_FORCED: AtomicBool = AtomicBool::new(false);
+static PROXY_MODE: AtomicBool = AtomicBool::new(false);
 static HOST_NOTES_PRESENT: AtomicBool = AtomicBool::new(false);
+static HOST_FEEDS_GAMEPAD: AtomicBool = AtomicBool::new(false);
 static PENDING_WHEEL: AtomicI32 = AtomicI32::new(0);
 static START_INSTANT: OnceLock<Instant> = OnceLock::new();
 
@@ -58,6 +60,100 @@ pub(crate) fn push_mouse_wheel(delta: i32) {
 /// Forwards host `WM_MOUSEWHEEL` deltas from the host window proc into Menyoo.
 pub fn notify_mouse_wheel(delta: i32) {
     push_mouse_wheel(delta);
+}
+
+/// Enables Menyoo automatically when loaded as a drop-in DX12 proxy (`dxgi.dll`),
+/// unless explicitly disabled via `MENYOO_DX12=0`.
+pub fn enable_proxy_mode(stuff_dir: Option<std::path::PathBuf>) -> bool {
+    if let Some(dir) = stuff_dir {
+        config::set_default_stuff_dir(dir);
+    }
+    if let Ok(v) = std::env::var("MENYOO_DX12") {
+        let t = v.trim();
+        if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("no") {
+            return false;
+        }
+    }
+    PROXY_MODE.store(true, Ordering::Release);
+    PREVIEW_FORCED.store(true, Ordering::Release);
+    ensure_input_thread();
+    true
+}
+
+/// Scans the current process (main executable first, then mapped PE images via `VirtualQuery`)
+/// to locate the image base matching `rvas.main_tick_callsite` -> `rvas.main_tick_orig_target`.
+/// Returns `None` if `rvas` has no hook callsite configured or no matching PE is mapped yet.
+pub fn auto_detect_title_image_base(rvas: &trainer::RvaTable) -> Option<usize> {
+    if !rvas.loaded || rvas.main_tick_callsite == 0 || rvas.main_tick_orig_target == 0 {
+        return None;
+    }
+    let matches_base = |base: usize| -> bool {
+        if base < 0x10000 {
+            return false;
+        }
+        let callsite = base.wrapping_add(rvas.main_tick_callsite as usize);
+        let expected = base.wrapping_add(rvas.main_tick_orig_target as usize);
+        if trainer::safe_read::<u8>(callsite) != Some(0xE8) {
+            return false;
+        }
+        let Some(rel32) = trainer::safe_read::<i32>(callsite + 1) else {
+            return false;
+        };
+        let actual = ((callsite + 5) as isize).wrapping_add(rel32 as isize) as usize;
+        actual == expected
+    };
+
+    // 1. Fast path: native host/game main executable (`GetModuleHandleW(NULL)`).
+    let main_mod = unsafe {
+        windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as usize
+    };
+    if matches_base(main_mod) {
+        return Some(main_mod);
+    }
+
+    // 2. Fallback: scan committed PE (`MZ` + `PE\0\0`) region bases (e.g. mapped guest images).
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    let mut cur: usize = 0x10000;
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let max_addr: usize = 0x0000_7FFF_FFFF_0000;
+    let mut probed = 0usize;
+    while cur < max_addr && probed < 65_536 {
+        probed += 1;
+        let n = unsafe {
+            VirtualQuery(
+                cur as *const _,
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if n == 0 || mbi.RegionSize == 0 {
+            break;
+        }
+        let region_base = mbi.BaseAddress as usize;
+        let alloc_base = mbi.AllocationBase as usize;
+        let readable = mbi.State == MEM_COMMIT
+            && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0
+            && mbi.Protect != 0;
+        if readable
+            && region_base == alloc_base
+            && region_base != main_mod
+            && trainer::safe_read::<u16>(region_base) == Some(0x5A4D)
+            && let Some(e_lfanew) = trainer::safe_read::<u32>(region_base + 0x3C)
+            && (0x40..0x4000).contains(&e_lfanew)
+            && trainer::safe_read::<u32>(region_base + e_lfanew as usize) == Some(0x0000_4550)
+            && matches_base(region_base)
+        {
+            return Some(region_base);
+        }
+        let next = region_base.saturating_add(mbi.RegionSize);
+        if next <= cur {
+            break;
+        }
+        cur = next;
+    }
+    None
 }
 
 /// Opt-in gate: `MENYOO_DX12=1` (default OFF).
@@ -291,6 +387,20 @@ fn poll_xinput_analog(focused: bool) {
             BRIDGE.pad_rt_u8.store(u32::from(state.gamepad.b_right_trigger), Ordering::Relaxed);
             BRIDGE.pad_lx_bits.store(norm_axis(state.gamepad.s_thumb_lx).to_bits(), Ordering::Relaxed);
             BRIDGE.pad_ly_bits.store(norm_axis(state.gamepad.s_thumb_ly).to_bits(), Ordering::Relaxed);
+            // When running via standalone proxy DLL (no host calling `feed_gamepad_buttons`),
+            // translate XInput buttons directly so `RB + D-Pad Left` works on any DX12 app!
+            if !HOST_FEEDS_GAMEPAD.load(Ordering::Relaxed) {
+                let xb = state.gamepad.w_buttons;
+                let mut mask = 0u32;
+                if (xb & 0x1000) != 0 { mask |= 0x4; }   // A
+                if (xb & 0x2000) != 0 { mask |= 0x8; }   // B
+                if (xb & 0x0001) != 0 { mask |= 0x40; }  // D-Pad Up
+                if (xb & 0x0002) != 0 { mask |= 0x80; }  // D-Pad Down
+                if (xb & 0x0004) != 0 { mask |= 0x100; } // D-Pad Left
+                if (xb & 0x0008) != 0 { mask |= 0x200; } // D-Pad Right
+                if (xb & 0x0200) != 0 { mask |= 0x800; } // RB
+                let _ = feed_gamepad_buttons_inner(mask, true);
+            }
             return;
         }
     }
@@ -298,6 +408,10 @@ fn poll_xinput_analog(focused: bool) {
     BRIDGE.pad_rt_u8.store(0, Ordering::Relaxed);
     BRIDGE.pad_lx_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
     BRIDGE.pad_ly_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+    if !HOST_FEEDS_GAMEPAD.load(Ordering::Relaxed) {
+        BRIDGE.pad_connected.store(false, Ordering::Relaxed);
+        BRIDGE.pad_buttons.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Starts a lightweight 120 Hz keyboard poller so Menyoo responds instantaneously
@@ -473,7 +587,10 @@ pub fn set_title_image_base(base: usize) {
     if enabled() && base != 0 {
         let stuff_dir = config::resolve_stuff_dir();
         let rvas = trainer::RvaTable::load(&stuff_dir);
-        let _hook_res = if hook::auto_install_env() {
+        let auto_hooks = hook::auto_install_env()
+            || (PROXY_MODE.load(Ordering::Relaxed)
+                && std::env::var("MENYOO_DX12_LIVE_HOOKS").ok().as_deref() != Some("0"));
+        let _hook_res = if auto_hooks {
             let res = hook::install(base as u64, &rvas);
             match res {
                 Ok(()) => tracing::info!(
@@ -490,10 +607,15 @@ pub fn set_title_image_base(base: usize) {
     }
 }
 
-/// Feeds real Gamepad controller button bitmask (from `gameinput.rs`) into Menyoo!
+/// Feeds real Gamepad controller button bitmask (from host input) into Menyoo.
 /// Exact classic Menyoo combo: `RB (0x800) + D-Pad Left (0x100)` toggles open/close.
 /// Returns `true` if Menyoo is currently open and the caller should suppress menu buttons.
 pub fn feed_gamepad_buttons(buttons: u32, pad_connected: bool) -> bool {
+    HOST_FEEDS_GAMEPAD.store(true, Ordering::Relaxed);
+    feed_gamepad_buttons_inner(buttons, pad_connected)
+}
+
+fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
     BRIDGE.pad_connected.store(pad_connected, Ordering::Relaxed);
     BRIDGE.pad_buttons.store(buttons, Ordering::Relaxed);
     if !enabled() {

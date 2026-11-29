@@ -915,13 +915,26 @@ fn parse_u8(v: &str, out: &mut u8) {
     }
 }
 
-/// Resolves the `menyooStuff` directory beside the configured data dir or exe.
+use std::sync::OnceLock;
+
+static DEFAULT_STUFF_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Sets a fallback `menyooStuff` directory (e.g. beside a loaded proxy DLL) used when
+/// `MENYOO_DX12_DIR` / `MENYOO_DX12_DATA_DIR` are unset.
+pub fn set_default_stuff_dir(dir: PathBuf) {
+    let _ = DEFAULT_STUFF_DIR.set(dir);
+}
+
+/// Resolves the `menyooStuff` directory beside the configured data dir, proxy DLL, or exe.
 pub fn resolve_stuff_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("MENYOO_DX12_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
     if let Some(data) = std::env::var_os("MENYOO_DX12_DATA_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(data).join("menyooStuff");
+    }
+    if let Some(dir) = DEFAULT_STUFF_DIR.get() {
+        return dir.clone();
     }
     std::env::current_exe()
         .ok()

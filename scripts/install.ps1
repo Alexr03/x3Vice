@@ -1,77 +1,239 @@
 ﻿<#
 .SYNOPSIS
-    One-command Windows installer for Menyoo DX12 (`menyoo-dx12`).
+    Universal Windows installer for Menyoo DX12 (`dxgi.dll` drop-in proxy + standalone preview).
 .DESCRIPTION
-    Stages the `menyooStuff` config & save directory (default INI settings and cleanroom
-    `rvas.example.json`), builds the release `menyoo-preview.exe` binary, and optionally
-    launches the interactive Win32 preview window.
+    Builds `dxgi.dll` and `menyoo-preview.exe`, stages `menyooStuff/` (config, 32 studio preview
+    PNGs, Fonts, Sounds, saves, and `rvas.example.json`), and installs drop-in `dxgi.dll` into
+    any DirectX 12 game or runner folder — or launches the standalone desktop preview window.
+.EXAMPLE
+    .\scripts\install.ps1 -Interactive
+.EXAMPLE
+    .\scripts\install.ps1 -GameDir "C:\Games\MyDX12Game"
+.EXAMPLE
+    .\scripts\install.ps1 -LaunchPreview
+.EXAMPLE
+    .\scripts\install.ps1 -Uninstall -GameDir "C:\Games\MyDX12Game"
 #>
 param(
-    [string]$InstallDir = "$PSScriptRoot\..\menyooStuff",
+    [string]$GameDir = "",
+    [string]$InstallDir = "",
+    [switch]$Interactive,
+    [switch]$Uninstall,
     [switch]$SkipBuild,
     [switch]$LaunchPreview
 )
 
 $ErrorActionPreference = 'Stop'
 $RepoRoot = (Resolve-Path "$PSScriptRoot\..").Path
-$TargetDir = [System.IO.Path]::GetFullPath($InstallDir)
 
-Write-Host ""
-Write-Host "  ==============================================" -ForegroundColor Cyan
-Write-Host "    MENYOO DX12 — DirectX 12 Overlay Installer" -ForegroundColor Cyan
-Write-Host "  ==============================================" -ForegroundColor Cyan
-Write-Host ""
+function Show-Banner {
+    Write-Host ""
+    Write-Host "  ================================================" -ForegroundColor Cyan
+    Write-Host "    MENYOO DX12 - Universal DirectX 12 Installer" -ForegroundColor Cyan
+    Write-Host "  ================================================" -ForegroundColor Cyan
+    Write-Host ""
+}
 
-$folders = @(
-    $TargetDir,
-    "$TargetDir\Outfits",
-    "$TargetDir\Vehicles",
-    "$TargetDir\Spooner",
-    "$TargetDir\Sounds",
-    "$TargetDir\Fonts",
-    "$TargetDir\Previews",
-    "$TargetDir\Captures"
-)
-foreach ($f in $folders) {
-    if (-not (Test-Path -LiteralPath $f)) {
-        New-Item -ItemType Directory -Path $f -Force | Out-Null
+function Pick-FolderDialog([string]$Title) {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms | Out-Null
+        $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dlg.Description = $Title
+        $dlg.ShowNewFolderButton = $false
+        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            return $dlg.SelectedPath
+        }
+    } catch {}
+    return ""
+}
+
+function Ensure-Built {
+    if ($SkipBuild) {
+        Write-Host "[Build] Skipped (-SkipBuild)." -ForegroundColor Yellow
+        return
     }
-}
-
-$srcPreviews = "$RepoRoot\assets\Previews"
-if (Test-Path -LiteralPath $srcPreviews) {
-    Copy-Item -Path "$srcPreviews\*" -Destination "$TargetDir\Previews" -Recurse -Force
-    Write-Host "[0/2] Staged studio preview PNG cards: $TargetDir\Previews" -ForegroundColor Green
-}
-
-$cfgDst = "$TargetDir\menyooConfig.ini"
-if (-not (Test-Path -LiteralPath $cfgDst)) {
-    Copy-Item -LiteralPath "$RepoRoot\config\menyooConfig.example.ini" -Destination $cfgDst -Force
-    Write-Host "[1/2] Created default config: $cfgDst" -ForegroundColor Green
-} else {
-    Write-Host "[1/2] Preserved existing config: $cfgDst" -ForegroundColor Yellow
-}
-
-Copy-Item -LiteralPath "$RepoRoot\config\rvas.example.json" -Destination "$TargetDir\rvas.example.json" -Force
-
-if (-not $SkipBuild) {
-    Write-Host "[2/2] Building release binary (`cargo build --release`)..." -ForegroundColor Green
+    $dllPath = "$RepoRoot\target\release\dxgi.dll"
+    $exePath = "$RepoRoot\target\release\menyoo-preview.exe"
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        throw "Rust/Cargo is not installed. Install Rust 1.88+ from https://rustup.rs/ and re-run Install-Menyoo.cmd."
+    }
+    Write-Host "[Build] Building dxgi.dll + menyoo-preview.exe (cargo build --release)..." -ForegroundColor Green
     Push-Location $RepoRoot
     try {
         & cargo build --release
-        if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed (exit $LASTEXITCODE)" }
     } finally {
         Pop-Location
     }
-} else {
-    Write-Host "[2/2] Skipped cargo build (-SkipBuild)." -ForegroundColor Yellow
+    if (-not (Test-Path -LiteralPath $dllPath)) { throw "Expected $dllPath after build." }
+    if (-not (Test-Path -LiteralPath $exePath)) { throw "Expected $exePath after build." }
 }
 
+function Stage-StuffDir([string]$TargetStuff) {
+    $folders = @(
+        $TargetStuff,
+        "$TargetStuff\Outfits",
+        "$TargetStuff\Vehicles",
+        "$TargetStuff\Spooner",
+        "$TargetStuff\Sounds",
+        "$TargetStuff\Fonts",
+        "$TargetStuff\Previews",
+        "$TargetStuff\Captures"
+    )
+    foreach ($f in $folders) {
+        if (-not (Test-Path -LiteralPath $f)) {
+            New-Item -ItemType Directory -Path $f -Force | Out-Null
+        }
+    }
+
+    $srcPreviews = "$RepoRoot\assets\Previews"
+    if (Test-Path -LiteralPath $srcPreviews) {
+        Copy-Item -Path "$srcPreviews\*" -Destination "$TargetStuff\Previews" -Recurse -Force
+    }
+
+    $cfgDst = "$TargetStuff\menyooConfig.ini"
+    if (-not (Test-Path -LiteralPath $cfgDst)) {
+        Copy-Item -LiteralPath "$RepoRoot\config\menyooConfig.example.ini" -Destination $cfgDst -Force
+        Write-Host "[Config] Created default config: $cfgDst" -ForegroundColor Green
+    } else {
+        Write-Host "[Config] Preserved existing config: $cfgDst" -ForegroundColor Yellow
+    }
+
+    Copy-Item -LiteralPath "$RepoRoot\config\rvas.example.json" -Destination "$TargetStuff\rvas.example.json" -Force
+}
+
+function Install-IntoGameFolder([string]$Dir) {
+    $Dir = $Dir.Trim().Trim('"')
+    if (-not $Dir -or -not (Test-Path -LiteralPath $Dir -PathType Container)) {
+        throw "Folder not found: '$Dir'"
+    }
+    $Dir = (Resolve-Path -LiteralPath $Dir).Path
+    Ensure-Built
+
+    $srcDll = "$RepoRoot\target\release\dxgi.dll"
+    $dstDll = Join-Path $Dir "dxgi.dll"
+    $marker = Join-Path $Dir "menyooStuff\.menyoo_dxgi_installed"
+
+    # Back up any non-Menyoo dxgi.dll already in the target folder.
+    if ((Test-Path -LiteralPath $dstDll) -and (-not (Test-Path -LiteralPath $marker))) {
+        $bak = "$dstDll.bak"
+        if (-not (Test-Path -LiteralPath $bak)) {
+            Copy-Item -LiteralPath $dstDll -Destination $bak -Force
+            Write-Host "[Backup] Existing dxgi.dll saved to $bak" -ForegroundColor Yellow
+        }
+    }
+
+    Copy-Item -LiteralPath $srcDll -Destination $dstDll -Force
+    $stuff = Join-Path $Dir "menyooStuff"
+    Stage-StuffDir $stuff
+    Set-Content -LiteralPath $marker -Value "menyoo-dx12-proxy" -Encoding ASCII
+
+    # Drop a 1-click uninstaller right into the target folder.
+    $uninst = Join-Path $Dir "Uninstall-Menyoo.cmd"
+    @"
+@echo off
+echo Removing Menyoo DX12 proxy (dxgi.dll)...
+if exist "%~dp0dxgi.dll" del /f /q "%~dp0dxgi.dll"
+if exist "%~dp0menyooStuff\.menyoo_dxgi_installed" del /f /q "%~dp0menyooStuff\.menyoo_dxgi_installed"
+if exist "%~dp0dxgi.dll.bak" (
+    ren "%~dp0dxgi.dll.bak" "dxgi.dll"
+    echo Restored previous dxgi.dll from backup.
+)
+echo Done! (Your menyooStuff\ config and saves were kept.)
+pause
+"@ | Set-Content -LiteralPath $uninst -Encoding ASCII
+
+    Write-Host ""
+    Write-Host "  Installed Menyoo DX12 successfully!" -ForegroundColor Cyan
+    Write-Host "  Game / Runner folder : $Dir" -ForegroundColor White
+    Write-Host "  Proxy DLL            : $dstDll" -ForegroundColor White
+    Write-Host "  Config & Previews    : $stuff" -ForegroundColor White
+    Write-Host "  Uninstaller          : $uninst" -ForegroundColor DarkGray
+    Write-Host ""
+    Write-Host "  NEXT STEPS:" -ForegroundColor Green
+    Write-Host "   1. (Optional for live trainer cheats) Put your rvas.json inside:" -ForegroundColor White
+    Write-Host "      $stuff\rvas.json" -ForegroundColor Yellow
+    Write-Host "   2. Launch your game normally." -ForegroundColor White
+    Write-Host "   3. Press F8 (or RB + D-Pad Left on controller) in-game!" -ForegroundColor White
+    Write-Host ""
+}
+
+function Uninstall-FromGameFolder([string]$Dir) {
+    $Dir = $Dir.Trim().Trim('"')
+    if (-not $Dir -or -not (Test-Path -LiteralPath $Dir -PathType Container)) {
+        throw "Folder not found: '$Dir'"
+    }
+    $dstDll = Join-Path $Dir "dxgi.dll"
+    $bak = "$dstDll.bak"
+    $marker = Join-Path $Dir "menyooStuff\.menyoo_dxgi_installed"
+    if (Test-Path -LiteralPath $dstDll) { Remove-Item -LiteralPath $dstDll -Force }
+    if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker -Force }
+    if (Test-Path -LiteralPath $bak) {
+        Move-Item -LiteralPath $bak -Destination $dstDll -Force
+        Write-Host "[Uninstall] Restored previous dxgi.dll from backup." -ForegroundColor Yellow
+    }
+    Write-Host "[Uninstall] Removed Menyoo DX12 proxy from $Dir (saved configs kept)." -ForegroundColor Green
+}
+
+Show-Banner
+
+if ($Uninstall) {
+    if (-not $GameDir) { $GameDir = Pick-FolderDialog "Pick the folder to uninstall Menyoo DX12 from" }
+    if (-not $GameDir) { $GameDir = Read-Host "Paste the game/runner folder path" }
+    Uninstall-FromGameFolder $GameDir
+    exit 0
+}
+
+if ($Interactive -and (-not $GameDir) -and (-not $InstallDir) -and (-not $LaunchPreview)) {
+    Write-Host "  Choose an option:" -ForegroundColor White
+    Write-Host "   [1] Install into ANY DirectX 12 game or runner (drop-in dxgi.dll)" -ForegroundColor Green
+    Write-Host "   [2] Launch Standalone Desktop Preview (test UI without a game)" -ForegroundColor Cyan
+    Write-Host "   [3] Uninstall dxgi.dll from a game folder" -ForegroundColor Yellow
+    Write-Host ""
+    $choice = Read-Host "  Enter 1, 2, or 3"
+    switch ($choice.Trim()) {
+        "1" {
+            Write-Host "  Pick the folder that contains your game or runner .exe..." -ForegroundColor Cyan
+            $picked = Pick-FolderDialog "Select the folder containing your DirectX 12 game or runner .exe"
+            if (-not $picked) {
+                $picked = Read-Host "  Paste the folder path containing your .exe"
+            }
+            Install-IntoGameFolder $picked
+            exit 0
+        }
+        "2" {
+            $LaunchPreview = $true
+        }
+        "3" {
+            $picked = Pick-FolderDialog "Select the folder to remove Menyoo dxgi.dll from"
+            if (-not $picked) {
+                $picked = Read-Host "  Paste the folder path to uninstall from"
+            }
+            Uninstall-FromGameFolder $picked
+            exit 0
+        }
+        default {
+            Write-Host "Cancelled." -ForegroundColor Yellow
+            exit 0
+        }
+    }
+}
+
+if ($GameDir) {
+    Install-IntoGameFolder $GameDir
+    exit 0
+}
+
+# Default / Legacy preview staging mode
+$TargetDir = if ($InstallDir) { [System.IO.Path]::GetFullPath($InstallDir) } else { [System.IO.Path]::GetFullPath("$RepoRoot\menyooStuff") }
+Stage-StuffDir $TargetDir
+Ensure-Built
+
 Write-Host ""
-Write-Host "  Installation complete!" -ForegroundColor Cyan
-Write-Host "  Config directory : $TargetDir" -ForegroundColor White
+Write-Host "  Ready!" -ForegroundColor Cyan
+Write-Host "  Proxy DLL        : $RepoRoot\target\release\dxgi.dll" -ForegroundColor White
 Write-Host "  Preview launcher : $RepoRoot\target\release\menyoo-preview.exe" -ForegroundColor White
-Write-Host "  Env variable     : `$env:MENYOO_DX12_DIR = '$TargetDir'" -ForegroundColor DarkGray
+Write-Host "  Config directory : $TargetDir" -ForegroundColor White
 Write-Host ""
 
 if ($LaunchPreview) {

@@ -1,3 +1,8 @@
+[workspace]
+members = [".", "proxy"]
+default-members = [".", "proxy"]
+resolver = "3"
+
 [package]
 name = "menyoo-dx12"
 version = "2.0.0"
