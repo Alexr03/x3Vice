@@ -47,15 +47,32 @@ function Pick-FolderDialog([string]$Title) {
     return ""
 }
 
+function Resolve-Binaries {
+    $dll = @(
+        "$RepoRoot\dxgi.dll",
+        "$RepoRoot\target\release\dxgi.dll"
+    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    $exe = @(
+        "$RepoRoot\menyoo-preview.exe",
+        "$RepoRoot\target\release\menyoo-preview.exe"
+    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    return @{ Dll = $dll; Exe = $exe }
+}
+
 function Ensure-Built {
+    $bins = Resolve-Binaries
+    if ($bins.Dll -and $bins.Exe) {
+        if ($bins.Dll -eq "$RepoRoot\dxgi.dll") {
+            Write-Host "[Ready] Using prebuilt Release dxgi.dll (no Rust required)." -ForegroundColor Green
+            return $bins
+        }
+    }
     if ($SkipBuild) {
         Write-Host "[Build] Skipped (-SkipBuild)." -ForegroundColor Yellow
-        return
+        return $bins
     }
-    $dllPath = "$RepoRoot\target\release\dxgi.dll"
-    $exePath = "$RepoRoot\target\release\menyoo-preview.exe"
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-        throw "Rust/Cargo is not installed. Install Rust 1.88+ from https://rustup.rs/ and re-run Install-Menyoo.cmd."
+        throw "No prebuilt dxgi.dll found and Rust/Cargo is not installed. Download the prebuilt Release .zip from GitHub Releases, or install Rust 1.88+ from https://rustup.rs/."
     }
     Write-Host "[Build] Building dxgi.dll + menyoo-preview.exe (cargo build --release)..." -ForegroundColor Green
     Push-Location $RepoRoot
@@ -65,8 +82,10 @@ function Ensure-Built {
     } finally {
         Pop-Location
     }
-    if (-not (Test-Path -LiteralPath $dllPath)) { throw "Expected $dllPath after build." }
-    if (-not (Test-Path -LiteralPath $exePath)) { throw "Expected $exePath after build." }
+    $bins = Resolve-Binaries
+    if (-not $bins.Dll) { throw "Expected dxgi.dll after build." }
+    if (-not $bins.Exe) { throw "Expected menyoo-preview.exe after build." }
+    return $bins
 }
 
 function Stage-StuffDir([string]$TargetStuff) {
@@ -108,9 +127,12 @@ function Install-IntoGameFolder([string]$Dir) {
         throw "Folder not found: '$Dir'"
     }
     $Dir = (Resolve-Path -LiteralPath $Dir).Path
-    Ensure-Built
+    $bins = Ensure-Built
 
-    $srcDll = "$RepoRoot\target\release\dxgi.dll"
+    $srcDll = $bins.Dll
+    if (-not $srcDll -or -not (Test-Path -LiteralPath $srcDll)) {
+        throw "Could not find dxgi.dll."
+    }
     $dstDll = Join-Path $Dir "dxgi.dll"
     $marker = Join-Path $Dir "menyooStuff\.menyoo_dxgi_installed"
 
@@ -154,7 +176,7 @@ pause
     Write-Host "   1. (Optional for live trainer cheats) Put your rvas.json inside:" -ForegroundColor White
     Write-Host "      $stuff\rvas.json" -ForegroundColor Yellow
     Write-Host "   2. Launch your game normally." -ForegroundColor White
-    Write-Host "   3. Press F8 (or RB + D-Pad Left on controller) in-game!" -ForegroundColor White
+    Write-Host "   3. Press F7 (or RB + D-Pad Left on controller) in-game!" -ForegroundColor White
     Write-Host ""
 }
 
@@ -227,16 +249,16 @@ if ($GameDir) {
 # Default / Legacy preview staging mode
 $TargetDir = if ($InstallDir) { [System.IO.Path]::GetFullPath($InstallDir) } else { [System.IO.Path]::GetFullPath("$RepoRoot\menyooStuff") }
 Stage-StuffDir $TargetDir
-Ensure-Built
+$bins = Ensure-Built
 
 Write-Host ""
 Write-Host "  Ready!" -ForegroundColor Cyan
-Write-Host "  Proxy DLL        : $RepoRoot\target\release\dxgi.dll" -ForegroundColor White
-Write-Host "  Preview launcher : $RepoRoot\target\release\menyoo-preview.exe" -ForegroundColor White
+Write-Host "  Proxy DLL        : $($bins.Dll)" -ForegroundColor White
+Write-Host "  Preview launcher : $($bins.Exe)" -ForegroundColor White
 Write-Host "  Config directory : $TargetDir" -ForegroundColor White
 Write-Host ""
 
 if ($LaunchPreview) {
     $env:MENYOO_DX12_DIR = $TargetDir
-    Start-Process -FilePath "$RepoRoot\target\release\menyoo-preview.exe"
+    Start-Process -FilePath $bins.Exe
 }

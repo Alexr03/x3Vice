@@ -1,12 +1,14 @@
 # Install Guide
 
-## 1. Easy Way (Works on Any DX12 Game or Runner)
-1. Install [Rust](https://rustup.rs/) (accept the default Visual Studio C++ Build Tools prompt if asked).
-2. Download or clone this repo and double-click **`Install-Menyoo.cmd`**.
-3. Choose **`1`** and pick the folder containing your DirectX 12 game `.exe` (or runner `.exe`).
-   - It automatically builds `dxgi.dll`, copies it next to your `.exe`, sets up `menyooStuff/` (config + 32 preview PNGs), and drops an `Uninstall-Menyoo.cmd` file there.
-4. *(Optional)* Drop your own `rvas.json` into `<that-folder>\menyooStuff\rvas.json` to enable live trainer cheats.
-5. Launch your game normally and press **`F8`** (or **`RB + D-Pad Left`** on controller).
+## 1. Easy Way (No Rust Needed — Prebuilt Release ZIP)
+1. Download **`Menyoo-DX12-v2.0.0-Windows-x64.zip`** from **[Releases](https://github.com/joeplenty/menyoo-dx12/releases)** and unzip it.
+2. Double-click **`Install-Menyoo.cmd`** and press **`1`**.
+3. Pick the folder containing your DirectX 12 game `.exe` (or runner `.exe`).
+   - Copies the prebuilt `dxgi.dll`, sets up `menyooStuff/` (config + 32 preview PNGs), and drops `Uninstall-Menyoo.cmd` there.
+4. *(Optional)* Put your own `rvas.json` into `<that-folder>\menyooStuff\rvas.json` for live trainer cheats.
+5. Launch your game normally and press **`F7`** (or **`RB + D-Pad Left`** on controller).
+
+*(If you cloned the source repo instead of downloading the Release zip, install [Rust](https://rustup.rs/) first and `Install-Menyoo.cmd` will build automatically.)*
 
 ### PowerShell One-Liner (Optional)
 ```powershell

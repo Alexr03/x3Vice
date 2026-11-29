@@ -387,7 +387,7 @@ fn poll_xinput_analog(focused: bool) {
             BRIDGE.pad_rt_u8.store(u32::from(state.gamepad.b_right_trigger), Ordering::Relaxed);
             BRIDGE.pad_lx_bits.store(norm_axis(state.gamepad.s_thumb_lx).to_bits(), Ordering::Relaxed);
             BRIDGE.pad_ly_bits.store(norm_axis(state.gamepad.s_thumb_ly).to_bits(), Ordering::Relaxed);
-            // When running via standalone proxy DLL (no host calling `feed_gamepad_buttons`),
+            // When running via standalone proxy DLL (or when host reports no connected pad),
             // translate XInput buttons directly so `RB + D-Pad Left` works on any DX12 app!
             if !HOST_FEEDS_GAMEPAD.load(Ordering::Relaxed) {
                 let xb = state.gamepad.w_buttons;
@@ -409,8 +409,7 @@ fn poll_xinput_analog(focused: bool) {
     BRIDGE.pad_lx_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
     BRIDGE.pad_ly_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
     if !HOST_FEEDS_GAMEPAD.load(Ordering::Relaxed) {
-        BRIDGE.pad_connected.store(false, Ordering::Relaxed);
-        BRIDGE.pad_buttons.store(0, Ordering::Relaxed);
+        let _ = feed_gamepad_buttons_inner(0, false);
     }
 }
 
@@ -611,7 +610,7 @@ pub fn set_title_image_base(base: usize) {
 /// Exact classic Menyoo combo: `RB (0x800) + D-Pad Left (0x100)` toggles open/close.
 /// Returns `true` if Menyoo is currently open and the caller should suppress menu buttons.
 pub fn feed_gamepad_buttons(buttons: u32, pad_connected: bool) -> bool {
-    HOST_FEEDS_GAMEPAD.store(true, Ordering::Relaxed);
+    HOST_FEEDS_GAMEPAD.store(pad_connected, Ordering::Relaxed);
     feed_gamepad_buttons_inner(buttons, pad_connected)
 }
 
@@ -638,6 +637,7 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
     let select = buttons & A != 0;
     let back = buttons & B != 0;
 
+    static PAD_PREV_OPEN: AtomicBool = AtomicBool::new(false);
     static PAD_TIMER: Mutex<PressTimer> = Mutex::new(PressTimer {
         prev_open: false,
         prev_up: false,
@@ -650,7 +650,8 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
         hold_started: None,
         last_repeat: None,
     });
-    if open || BRIDGE.menu_open.load(Ordering::Relaxed) {
+    let was_open_chord = PAD_PREV_OPEN.swap(open, Ordering::Relaxed);
+    if open || was_open_chord || BRIDGE.menu_open.load(Ordering::Relaxed) {
         let mut pt = PAD_TIMER.lock().unwrap_or_else(|e| e.into_inner());
         let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
         pt.step(open, up, down, left, right, select, back, true, &mut rt.state);
@@ -1225,5 +1226,33 @@ mod tests {
                 &dir.join("menyoo_1to1_vehicles.bmp"),
             );
         }
+    }
+
+    #[test]
+    fn gamepad_rb_dpad_left_toggles_open_and_close_repeatedly() {
+        PREVIEW_FORCED.store(true, Ordering::Release);
+        const RB_LEFT: u32 = 0x800 | 0x100;
+        const DOWN: u32 = 0x80;
+        // Start closed
+        with_state_mut(|s| s.close_menu());
+        assert!(!feed_gamepad_buttons_inner(0, true));
+
+        // Cycle 1: press RB+Left -> opens, release -> stays open, press Down -> stays open
+        assert!(feed_gamepad_buttons_inner(RB_LEFT, true));
+        assert!(feed_gamepad_buttons_inner(0, true));
+        assert!(feed_gamepad_buttons_inner(DOWN, true));
+        assert!(feed_gamepad_buttons_inner(0, true));
+
+        // Close with RB+Left, then release (previously stuck prev_open=true forever!)
+        assert!(!feed_gamepad_buttons_inner(RB_LEFT, true));
+        assert!(!feed_gamepad_buttons_inner(0, true));
+
+        // Cycle 2: press RB+Left again -> MUST re-open cleanly!
+        assert!(feed_gamepad_buttons_inner(RB_LEFT, true));
+        assert!(feed_gamepad_buttons_inner(0, true));
+
+        // Close cleanly
+        assert!(!feed_gamepad_buttons_inner(RB_LEFT, true));
+        assert!(!feed_gamepad_buttons_inner(0, true));
     }
 }

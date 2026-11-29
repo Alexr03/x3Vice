@@ -563,13 +563,72 @@ fn boot_menyoo_proxy_once() {
                         }
                         if let Some(base) = menyoo_dx12::auto_detect_title_image_base(&rvas) {
                             menyoo_dx12::set_title_image_base(base);
+                            maybe_run_proxy_verify(base);
                             return;
                         }
                         std::thread::sleep(Duration::from_millis(500));
                     }
+                    maybe_run_proxy_verify(0);
                 });
         }
     });
+}
+
+/// Optional default-OFF self-check (`MENYOO_DX12_PROXY_VERIFY_DIR=<dir>`) that exercises
+/// `RB + D-Pad Left` open/close/re-open and captures a GPU-composited PNG backbuffer proof.
+fn maybe_run_proxy_verify(base: usize) {
+    let Some(dir) = std::env::var_os("MENYOO_DX12_PROXY_VERIFY_DIR").filter(|v| !v.is_empty())
+    else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let _ = std::fs::create_dir_all(&dir);
+    // Wait briefly for first live game ticks & scene render.
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while Instant::now() < deadline && menyoo_dx12::hook::tick_count() < 120 {
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+
+    const RB_LEFT: u32 = 0x800 | 0x100;
+    const BTN_A: u32 = 0x4;
+    let wait_png = |name: &str| -> bool {
+        let p = dir.join(name);
+        let _ = std::fs::remove_file(&p);
+        menyoo_dx12::gpu::request_composited_png(p.clone());
+        let dl = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < dl && menyoo_dx12::gpu::composited_png_pending() {
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        p.is_file() && std::fs::metadata(&p).map_or(false, |m| m.len() > 20_000)
+    };
+
+    // 1. Open with RB + D-Pad Left, release, capture GPU backbuffer PNG.
+    let open1 = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
+    let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+    std::thread::sleep(Duration::from_millis(600));
+    let png1 = wait_png("proxy_01_main.png");
+
+    // 2. Press A to enter Players submenu (shows live XYZ & hook status), capture PNG.
+    let _ = menyoo_dx12::feed_gamepad_buttons(BTN_A, true);
+    let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+    std::thread::sleep(Duration::from_millis(700));
+    let png2 = wait_png("proxy_02_players.png");
+
+    // 3. Close with RB + D-Pad Left, release, and re-open with RB + D-Pad Left!
+    let closed = !menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
+    let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+    let reopen = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
+    let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+    let _ = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
+    let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+
+    let report = format!(
+        "base={base:#x}\nhook_installed={}\nticks={}\nrb_left_open1={open1}\nrb_left_close={closed}\nrb_left_reopen={reopen}\npng1={png1}\npng2={png2}\n",
+        menyoo_dx12::hook::is_installed(),
+        menyoo_dx12::hook::tick_count(),
+    );
+    let _ = std::fs::write(dir.join("proxy_verify.txt"), report);
 }
 
 fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void, hwnd: HWND) {

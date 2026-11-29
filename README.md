@@ -29,11 +29,13 @@ Universal DirectX 12 mod menu overlay & trainer framework in pure Rust. Drop-in 
 
 <img src="docs/screenshots/ui_04_world_themes.png" width="100%"/>
 
-## Install (3 Steps)
+## Install (3 Steps — No Rust Needed)
 
-1. Install [Rust](https://rustup.rs/) (with Visual Studio C++ Build Tools) once.
-2. Download this repo and double-click **`Install-Menyoo.cmd`**.
-3. Pick **`[1]`**, select the folder with your DX12 game or runner `.exe`, then launch your game normally and press **`F8`** (or **`RB + D-Pad Left`**).
+1. Download **`Menyoo-DX12-v2.0.0-Windows-x64.zip`** from **[Releases](https://github.com/joeplenty/menyoo-dx12/releases)** and unzip it.
+2. Double-click **`Install-Menyoo.cmd`** and press **`1`**.
+3. Pick the folder containing your DX12 game or runner `.exe`, then launch your game normally and press **`F7`** (or **`RB + D-Pad Left`**).
+
+*(Building from source instead? Install [Rust](https://rustup.rs/) and double-click `Install-Menyoo.cmd` — it builds automatically.)*
 
 - **Live trainer cheats:** Put your local `rvas.json` inside `<game-folder>\menyooStuff\` (auto-detected on launch; press `Ctrl+F7` to reload). Without it, the menu UI, themes, HUD, previews, and DX12 Vision Hax filters still work on any DX12 game.
 - **Uninstall:** Double-click `Uninstall-Menyoo.cmd` in your game folder (or delete `dxgi.dll`).
@@ -45,7 +47,7 @@ See **[docs/INSTALL.md](docs/INSTALL.md)** for CLI flags / Rust crate embedding 
 
 | Action | Keyboard | Controller |
 | :--- | :--- | :--- |
-| Open / Close | `F8` *(or `F7`)* | `RB + D-Pad Left` |
+| Open / Close | `F7` *(customizable)* | `RB + D-Pad Left` |
 | Navigate | Arrows / Numpad `8 2 4 6` | `D-Pad` |
 | Select / Back | `Enter` / `Backspace` | `A` / `B` |
 | Reload `rvas.json` | `Ctrl + F7` | — |
