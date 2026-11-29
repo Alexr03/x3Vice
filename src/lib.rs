@@ -131,9 +131,34 @@ pub fn auto_detect_title_image_base(rvas: &trainer::RvaTable) -> Option<usize> {
         return Some(main_mod);
     }
 
-    // 2. Fallback: scan committed PE (`MZ` + `PE\0\0`) headers across virtual memory
-    //    (covers both standalone mapped images and images mapped inside reserved memory arenas
-    //    where `region_base != alloc_base`).
+    // 2. Fast OS module-list scan (`K32EnumProcessModules`): finds `LoadLibraryExW`-mapped
+    //    guest/title images in ~0.05 ms regardless of virtual-memory heap fragmentation!
+    {
+        use windows_sys::Win32::System::ProcessStatus::K32EnumProcessModules;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut mods: Vec<*mut std::ffi::c_void> = vec![std::ptr::null_mut(); 2048];
+        let mut needed = 0u32;
+        let ok = unsafe {
+            K32EnumProcessModules(
+                GetCurrentProcess(),
+                mods.as_mut_ptr(),
+                (mods.len() * std::mem::size_of::<*mut std::ffi::c_void>()) as u32,
+                &mut needed,
+            ) != 0
+        };
+        if ok {
+            let count = (needed as usize / std::mem::size_of::<*mut std::ffi::c_void>()).min(mods.len());
+            for &h in &mods[..count] {
+                let b = h as usize;
+                if b >= 0x10000 && b != main_mod && matches_base(b) {
+                    return Some(b);
+                }
+            }
+        }
+    }
+
+    // 3. Fallback: scan committed PE (`MZ` + `PE\0\0`) headers across virtual memory
+    //    (covers custom non-LoadLibrary loaders & arena-mapped images where `region_base != alloc_base`).
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
@@ -150,7 +175,7 @@ pub fn auto_detect_title_image_base(rvas: &trainer::RvaTable) -> Option<usize> {
     let max_addr: usize = 0x0000_7FFF_FFFF_0000;
     let mut probed = 0usize;
     let mut last_alloc = 0usize;
-    while cur < max_addr && probed < 131_072 {
+    while cur < max_addr && probed < 524_288 {
         probed += 1;
         let n = unsafe {
             VirtualQuery(
@@ -623,11 +648,17 @@ pub fn set_title_image_base(base: usize) {
         let _hook_res = if auto_hooks {
             let res = hook::install(base as u64, &rvas);
             match res {
-                Ok(()) => tracing::info!(
-                    base = format_args!("{base:#x}"),
-                    callsite = format_args!("{:#x}", rvas.main_tick_callsite),
-                    "Menyoo 5-byte main-thread cheat dispatcher installed"
-                ),
+                Ok(()) => {
+                    tracing::info!(
+                        base = format_args!("{base:#x}"),
+                        callsite = format_args!("{:#x}", rvas.main_tick_callsite),
+                        "Menyoo 5-byte main-thread cheat dispatcher installed"
+                    );
+                    if let Ok(mut rt) = runtime().try_lock() {
+                        rt.state.rvas = rvas;
+                        rt.state.dirty = true;
+                    }
+                }
                 Err(e) => tracing::warn!(reason = e, "Menyoo main-thread cheat hook not installed"),
             }
             res

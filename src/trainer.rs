@@ -835,8 +835,31 @@ pub struct RvaTable {
 
 impl RvaTable {
     pub fn load(stuff_dir: &Path) -> Self {
-        let path = stuff_dir.join("rvas.json");
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let mut candidates: Vec<std::path::PathBuf> = vec![stuff_dir.join("rvas.json")];
+        if let Some(parent) = stuff_dir.parent() {
+            candidates.push(parent.join("rvas.json"));
+            candidates.push(parent.join("config").join("rvas.json"));
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            candidates.push(exe_dir.join("menyooStuff").join("rvas.json"));
+            candidates.push(exe_dir.join("config").join("rvas.json"));
+            candidates.push(exe_dir.join("rvas.json"));
+        }
+        let mut best_empty: Option<(std::path::PathBuf, String)> = None;
+        let mut chosen: Option<(std::path::PathBuf, String)> = None;
+        for cand in candidates {
+            if let Ok(text) = std::fs::read_to_string(&cand) {
+                if parse_json_hex(&text, "main_tick_callsite").unwrap_or(0) != 0 {
+                    chosen = Some((cand, text));
+                    break;
+                } else if best_empty.is_none() {
+                    best_empty = Some((cand, text));
+                }
+            }
+        }
+        let Some((path, text)) = chosen.or(best_empty) else {
             return Self::default();
         };
         let mut t = Self {

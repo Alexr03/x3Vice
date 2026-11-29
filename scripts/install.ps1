@@ -105,23 +105,35 @@ function Stage-StuffDir([string]$TargetStuff) {
         }
     }
 
-    $srcPreviews = "$RepoRoot\assets\Previews"
-    if (Test-Path -LiteralPath $srcPreviews) {
+    $srcPreviews = @(
+        "$RepoRoot\menyooStuff\Previews",
+        "$RepoRoot\assets\Previews"
+    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($srcPreviews) {
         Copy-Item -Path "$srcPreviews\*" -Destination "$TargetStuff\Previews" -Recurse -Force
     }
 
+    $srcCfg = @(
+        "$RepoRoot\config\menyooConfig.example.ini",
+        "$RepoRoot\menyooStuff\menyooConfig.ini"
+    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     $cfgDst = "$TargetStuff\menyooConfig.ini"
-    if (-not (Test-Path -LiteralPath $cfgDst)) {
-        Copy-Item -LiteralPath "$RepoRoot\config\menyooConfig.example.ini" -Destination $cfgDst -Force
+    if ($srcCfg -and (-not (Test-Path -LiteralPath $cfgDst))) {
+        Copy-Item -LiteralPath $srcCfg -Destination $cfgDst -Force
         Write-Host "[Config] Created default config: $cfgDst" -ForegroundColor Green
     } else {
         Write-Host "[Config] Preserved existing config: $cfgDst" -ForegroundColor Yellow
     }
 
-    Copy-Item -LiteralPath "$RepoRoot\config\rvas.example.json" -Destination "$TargetStuff\rvas.example.json" -Force
-    $bundledRvas = "$RepoRoot\config\rvas.json"
+    if (Test-Path -LiteralPath "$RepoRoot\config\rvas.example.json") {
+        Copy-Item -LiteralPath "$RepoRoot\config\rvas.example.json" -Destination "$TargetStuff\rvas.example.json" -Force
+    }
+    $bundledRvas = @(
+        "$RepoRoot\menyooStuff\rvas.json",
+        "$RepoRoot\config\rvas.json"
+    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     $rvasDst = "$TargetStuff\rvas.json"
-    if (Test-Path -LiteralPath $bundledRvas) {
+    if ($bundledRvas) {
         $needInstallRvas = -not (Test-Path -LiteralPath $rvasDst)
         if (-not $needInstallRvas) {
             $existingTxt = Get-Content -LiteralPath $rvasDst -Raw -ErrorAction SilentlyContinue
