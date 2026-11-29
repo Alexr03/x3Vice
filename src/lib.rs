@@ -1126,7 +1126,7 @@ mod tests {
         check_live(&mut state, menu::SubmenuId::PlayerOptions, "Ignored By Everyone");
         check_live(&mut state, menu::SubmenuId::VehicleOptions, "Seatbelt");
         check_live(&mut state, menu::SubmenuId::TeleportOptions, "Waypoint");
-        check_live(&mut state, menu::SubmenuId::WeaponOptions, "Give All Weapons");
+        check_live(&mut state, menu::SubmenuId::WeaponOptions, "Give Balanced Wheel Loadout");
         check_live(&mut state, menu::SubmenuId::WeaponOptions, "Infinite Ammo");
         check_live(&mut state, menu::SubmenuId::WeaponOptions, "No Reload");
         check_live(&mut state, menu::SubmenuId::WeaponOptions, "One-Hit Kill");

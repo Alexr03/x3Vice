@@ -3926,12 +3926,6 @@ impl MenyooState {
                     hash_hex: String::new(),
                     category_slug: "rifles".into(),
                 }));
-                let give_all_desc = if self.live_weapons.is_empty() {
-                    "Discovers all Sandbox Engine weapons from RAM & grants full arsenal into CPedInventory!".into()
-                } else {
-                    format!("LIVE grants all {} discovered Sandbox Engine weapons + ammo into CPedInventory & equips firearm!", self.live_weapons.len())
-                };
-                items.push(MenuItem::option("Give All Weapons", Action::GiveAllWeapons, &give_all_desc, true));
                 items.push(MenuItem::option("Refill All Ammo", Action::RefillAllAmmo, "Tops up active clip & carried reserve ammo via secondary ammo inventory!", true));
                 items.push(MenuItem::option("Remove All Weapons", Action::RemoveAllWeapons, "LIVE SwissTable weapon removal clearing carried weapons from CPedInventory!", true));
                 items.push(MenuItem::sep("---Weapon Maintenance & Wear---"));
@@ -5703,45 +5697,7 @@ impl MenyooState {
                 );
             }
             Action::GiveAllWeapons => {
-                if !self.live_weapons.is_empty() {
-                    let direct_valid: Vec<(u32, u32, u32)> = self
-                        .live_weapons
-                        .iter()
-                        .filter(|w| w.cat_direct_ok)
-                        .map(|w| (w.hash32, w.award_hash32, w.ammo_award_hash32))
-                        .collect();
-                    let items: Vec<(u32, u32, u32)> = if !direct_valid.is_empty() {
-                        direct_valid
-                    } else {
-                        let inv_valid: Vec<(u32, u32, u32)> = self
-                            .live_weapons
-                            .iter()
-                            .filter(|w| w.in_inv_db)
-                            .map(|w| (w.hash32, w.award_hash32, w.ammo_award_hash32))
-                            .collect();
-                        if !inv_valid.is_empty() {
-                            inv_valid
-                        } else {
-                            self.live_weapons
-                                .iter()
-                                .map(|w| (w.hash32, w.award_hash32, w.ammo_award_hash32))
-                                .collect()
-                        }
-                    };
-                    if hook::enqueue_give_weapon_list(&items) {
-                        self.push_toast(
-                            "Armory",
-                            "Give All Weapons",
-                            &format!("Granting {} inventory-valid Sandbox Engine weapons + ammo via CPedInventory!", items.len()),
-                            Duration::from_secs(4),
-                            true,
-                        );
-                    } else {
-                        self.push_toast("Weapon Options", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
-                    }
-                } else {
-                    self.rescan_live_weapons(false, true);
-                }
+                self.execute(Action::GiveTacticalLoadout, 0);
             }
             Action::ScanLiveWeapons => {
                 self.rescan_live_weapons(false, false);
