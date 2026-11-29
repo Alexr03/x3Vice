@@ -21,11 +21,11 @@ pub struct HostPerfSnapshot {
 }
 
 static PERF: Mutex<HostPerfSnapshot> = Mutex::new(HostPerfSnapshot {
-    fps: 60.0,
-    frame_ms: 16.67,
-    gpu_ms: 9.8,
+    fps: 0.0,
+    frame_ms: 0.0,
+    gpu_ms: 0.0,
     draws: 0,
-    card_busy_pct: 62.0,
+    card_busy_pct: 0.0,
     vram_used_mb: 0,
     vram_budget_mb: 0,
     ram_ws_mb: 0,

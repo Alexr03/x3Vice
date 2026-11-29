@@ -3,24 +3,42 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12CreateDevice,
-    ID3D12CommandQueue, ID3D12Device,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
+    D3D12CreateDevice, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory4, IDXGISwapChain1,
+    DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_PRESENT_TEST, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIFactory4, IDXGISwapChain1, IDXGISwapChain3,
 };
 use windows::core::{GUID, HRESULT, Interface};
+use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WS_OVERLAPPEDWINDOW, WNDCLASSW,
 };
+
+fn flush_queue(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+    unsafe {
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+        let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+        queue.Signal(&fence, 1).expect("Signal");
+        if fence.GetCompletedValue() < 1 {
+            fence.SetEventOnCompletion(1, HANDLE(ev)).expect("SetEventOnCompletion");
+            WaitForSingleObject(ev, INFINITE);
+        }
+        CloseHandle(ev);
+    }
+}
 
 #[test]
 fn live_dxgi_proxy_loads_forwards_and_presents_dx12_swapchain() {
@@ -38,11 +56,15 @@ fn live_dxgi_proxy_loads_forwards_and_presents_dx12_swapchain() {
         return;
     };
 
-    // Point MENYOO_DX12_DIR to a temp folder with `display_fps = true` so the proxy's real
-    // DX12 overlay shader path executes on the GPU backbuffer during Present!
+    // Point MENYOO_DX12_DIR to a temp folder with `display_fps = true` + `display_telemetry = true`
+    // + `vision_preset = 2` (Thermal FLIR) so BOTH Vision Hax Post-FX and the Menyoo DX12 overlay
+    // execute on real GPU backbuffers across SDR, BGRA, HDR10, and scRGB FP16 swapchains!
     let tmp = std::env::temp_dir().join(format!("menyoo_proxy_test_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
-    let _ = std::fs::write(tmp.join("menyooConfig.ini"), "display_fps = true\n");
+    let _ = std::fs::write(
+        tmp.join("menyooConfig.ini"),
+        "display_fps = true\ndisplay_telemetry = true\nvision_preset = 2\n",
+    );
     unsafe {
         std::env::set_var("MENYOO_DX12_DIR", &tmp);
     }
@@ -116,34 +138,101 @@ fn live_dxgi_proxy_loads_forwards_and_presents_dx12_swapchain() {
     };
     assert!(!hwnd.is_null(), "CreateWindowExW failed");
 
-    let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
-        Width: 640,
-        Height: 360,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: 2,
-        Scaling: DXGI_SCALING_STRETCH,
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
-        ..Default::default()
+    let make_sc = |q: &ID3D12CommandQueue, fmt: DXGI_FORMAT| -> IDXGISwapChain1 {
+        let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: 640,
+            Height: 360,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+            ..Default::default()
+        };
+        unsafe { factory.CreateSwapChainForHwnd(q, HWND(hwnd), &sc_desc, None, None) }
+            .unwrap_or_else(|e| panic!("CreateSwapChainForHwnd ({fmt:?}) failed: {e:?}"))
     };
-    let sc: IDXGISwapChain1 = unsafe {
-        factory.CreateSwapChainForHwnd(&queue, HWND(hwnd), &sc_desc, None, None)
-    }
-    .expect("CreateSwapChainForHwnd through dxgi.dll proxy failed");
 
-    // 5. Present 6 frames (exercises our proxy's Present hook, command list, barrier, and
-    //    real DX12 Menyoo overlay shader pass!), ResizeBuffers, then Present 4 more frames!
-    for i in 0..6 {
-        let phr = unsafe { sc.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)) };
-        assert!(phr.is_ok(), "Present #{i} failed: {phr:?}");
+    // 5a. Standard SDR R8G8B8A8_UNORM + Present + DXGI_PRESENT_TEST + ResizeBuffers!
+    {
+        let sc = make_sc(&queue, DXGI_FORMAT_R8G8B8A8_UNORM);
+        for i in 0..4 {
+            let phr = unsafe { sc.Present(0, DXGI_PRESENT(0)) };
+            assert!(phr.is_ok(), "SDR Present #{i} failed: {phr:?}");
+        }
+        let thr = unsafe { sc.Present(0, DXGI_PRESENT_TEST) };
+        assert!(thr.is_ok(), "DXGI_PRESENT_TEST failed: {thr:?}");
+        let rhr = unsafe { sc.ResizeBuffers(2, 800, 450, DXGI_FORMAT_R8G8B8A8_UNORM, Default::default()) };
+        assert!(rhr.is_ok(), "ResizeBuffers failed: {rhr:?}");
+        for i in 0..3 {
+            let phr = unsafe { sc.Present(0, DXGI_PRESENT(0)) };
+            assert!(phr.is_ok(), "Post-resize Present #{i} failed: {phr:?}");
+        }
+        flush_queue(&device, &queue);
     }
-    let rhr = unsafe { sc.ResizeBuffers(2, 800, 450, DXGI_FORMAT_R8G8B8A8_UNORM, Default::default()) };
-    assert!(rhr.is_ok(), "ResizeBuffers through dxgi.dll proxy failed: {rhr:?}");
-    for i in 0..4 {
-        let phr = unsafe { sc.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)) };
-        assert!(phr.is_ok(), "Post-resize Present #{i} failed: {phr:?}");
+
+    // 5b. BGRA SDR + Present1!
+    {
+        let sc = make_sc(&queue, DXGI_FORMAT_B8G8R8A8_UNORM);
+        let pp = DXGI_PRESENT_PARAMETERS::default();
+        for i in 0..3 {
+            let phr = unsafe { sc.Present1(0, DXGI_PRESENT(0), &pp) };
+            assert!(phr.is_ok(), "BGRA Present1 #{i} failed: {phr:?}");
+        }
+        flush_queue(&device, &queue);
+    }
+
+    // 5c. HDR10 R10G10B10A2_UNORM + IDXGISwapChain3::ResizeBuffers1!
+    {
+        let sc = make_sc(&queue, DXGI_FORMAT_R10G10B10A2_UNORM);
+        let sc3: IDXGISwapChain3 = sc.cast().expect("cast IDXGISwapChain3");
+        for i in 0..3 {
+            let phr = unsafe { sc3.Present(0, DXGI_PRESENT(0)) };
+            assert!(phr.is_ok(), "HDR10 Present #{i} failed: {phr:?}");
+        }
+        let masks = [0u32, 0u32];
+        let q_unk: windows::core::IUnknown = queue.cast().expect("queue IUnknown");
+        let queues = [Some(q_unk.clone()), Some(q_unk)];
+        let rhr = unsafe {
+            sc3.ResizeBuffers1(
+                2,
+                800,
+                450,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+                Default::default(),
+                masks.as_ptr(),
+                queues.as_ptr(),
+            )
+        };
+        assert!(rhr.is_ok(), "HDR10 ResizeBuffers1 failed: {rhr:?}");
+        for i in 0..3 {
+            let phr = unsafe { sc3.Present(0, DXGI_PRESENT(0)) };
+            assert!(phr.is_ok(), "HDR10 post-ResizeBuffers1 Present #{i} failed: {phr:?}");
+        }
+        flush_queue(&device, &queue);
+    }
+
+    // 5d. scRGB FP16 HDR on a SECOND independent ID3D12Device (proves multi-device safety)!
+    {
+        let mut dev2_opt: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev2_opt) }
+            .expect("second D3D12CreateDevice");
+        let dev2 = dev2_opt.unwrap();
+        let queue2: ID3D12CommandQueue = unsafe {
+            dev2.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+        }
+        .expect("second CreateCommandQueue");
+        let sc = make_sc(&queue2, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        for i in 0..4 {
+            let phr = unsafe { sc.Present(0, DXGI_PRESENT(0)) };
+            assert!(phr.is_ok(), "FP16 scRGB multi-device Present #{i} failed: {phr:?}");
+        }
+        flush_queue(&dev2, &queue2);
     }
 
     unsafe {

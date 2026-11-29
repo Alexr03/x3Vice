@@ -7,9 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM,
-    DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_TYPELESS,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_SAMPLE_DESC,
 };
 
 use super::menu::BRIDGE;
@@ -86,6 +88,31 @@ fn png_chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     png.extend((!crc).to_be_bytes());
 }
 
+fn f16_to_srgb_u8(h: u16) -> u8 {
+    let sign = (h >> 15) & 1;
+    let exp = (h >> 10) & 0x1F;
+    let frac = h & 0x3FF;
+    let val = if exp == 0 {
+        (frac as f32) * (1.0 / 16_777_216.0)
+    } else if exp == 31 {
+        if frac == 0 { f32::INFINITY } else { 0.0 }
+    } else {
+        let bits = ((exp as u32 + 112) << 23) | ((frac as u32) << 13);
+        f32::from_bits(bits)
+    };
+    let lin = if sign != 0 || !val.is_finite() {
+        0.0
+    } else {
+        val.clamp(0.0, 1.0)
+    };
+    let srgb = if lin <= 0.003_130_8 {
+        lin * 12.92
+    } else {
+        1.055 * lin.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
 fn save_inflight_png(snap: &InflightSnap) {
     let fp = snap.footprint.Footprint;
     let (w, h, pitch) = (fp.Width as usize, fp.Height as usize, fp.RowPitch as usize);
@@ -110,15 +137,19 @@ fn save_inflight_png(snap: &InflightSnap) {
             let read_rgb = |sx: usize, sy: usize| -> Option<[u8; 3]> {
                 let row = &rows[sy * pitch..];
                 match fp.Format {
-                    DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                    DXGI_FORMAT_B8G8R8A8_UNORM
+                    | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                    | DXGI_FORMAT_B8G8R8A8_TYPELESS => {
                         let p = &row[sx * 4..sx * 4 + 3];
                         Some([p[2], p[1], p[0]])
                     }
-                    DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+                    DXGI_FORMAT_R8G8B8A8_UNORM
+                    | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                    | DXGI_FORMAT_R8G8B8A8_TYPELESS => {
                         let p = &row[sx * 4..sx * 4 + 3];
                         Some([p[0], p[1], p[2]])
                     }
-                    DXGI_FORMAT_R10G10B10A2_UNORM => {
+                    DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R10G10B10A2_TYPELESS => {
                         let px = u32::from_le_bytes([
                             row[sx * 4],
                             row[sx * 4 + 1],
@@ -130,6 +161,13 @@ fn save_inflight_png(snap: &InflightSnap) {
                             ((((px >> 10) & 0x3FF) * 255 + 511) / 1023) as u8,
                             ((((px >> 20) & 0x3FF) * 255 + 511) / 1023) as u8,
                         ])
+                    }
+                    DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => {
+                        let o = sx * 8;
+                        let r = u16::from_le_bytes([row[o], row[o + 1]]);
+                        let g = u16::from_le_bytes([row[o + 2], row[o + 3]]);
+                        let b = u16::from_le_bytes([row[o + 4], row[o + 5]]);
+                        Some([f16_to_srgb_u8(r), f16_to_srgb_u8(g), f16_to_srgb_u8(b)])
                     }
                     _ => None,
                 }
@@ -180,18 +218,22 @@ fn save_inflight_png(snap: &InflightSnap) {
             raw.push(0); // PNG filter byte: None
             let row = &rows[y * pitch..];
             match fp.Format {
-                DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+                | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                | DXGI_FORMAT_B8G8R8A8_TYPELESS => {
                     for x in 0..w {
                         let p = &row[x * 4..x * 4 + 3];
                         raw.extend_from_slice(&[p[2], p[1], p[0]]);
                     }
                 }
-                DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+                DXGI_FORMAT_R8G8B8A8_UNORM
+                | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                | DXGI_FORMAT_R8G8B8A8_TYPELESS => {
                     for x in 0..w {
                         raw.extend_from_slice(&row[x * 4..x * 4 + 3]);
                     }
                 }
-                DXGI_FORMAT_R10G10B10A2_UNORM => {
+                DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R10G10B10A2_TYPELESS => {
                     for x in 0..w {
                         let px = u32::from_le_bytes([
                             row[x * 4],
@@ -203,6 +245,19 @@ fn save_inflight_png(snap: &InflightSnap) {
                         let g = ((((px >> 10) & 0x3FF) * 255 + 511) / 1023) as u8;
                         let b = ((((px >> 20) & 0x3FF) * 255 + 511) / 1023) as u8;
                         raw.extend_from_slice(&[r, g, b]);
+                    }
+                }
+                DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => {
+                    for x in 0..w {
+                        let o = x * 8;
+                        let r = u16::from_le_bytes([row[o], row[o + 1]]);
+                        let g = u16::from_le_bytes([row[o + 2], row[o + 3]]);
+                        let b = u16::from_le_bytes([row[o + 4], row[o + 5]]);
+                        raw.extend_from_slice(&[
+                            f16_to_srgb_u8(r),
+                            f16_to_srgb_u8(g),
+                            f16_to_srgb_u8(b),
+                        ]);
                     }
                 }
                 other => {
@@ -352,6 +407,7 @@ fn step_composited_snapshot(
 fn _keep_path_import(_: &Path) {}
 
 struct GpuSurface {
+    device_ptr: usize,
     texture: ID3D12Resource,
     upload: ID3D12Resource,
     mapped: *mut u8,
@@ -364,8 +420,17 @@ unsafe impl Send for GpuSurface {}
 
 static SURFACE: Mutex<Option<GpuSurface>> = Mutex::new(None);
 
+/// Returns `true` if `GpuSurface` has not yet been created for `device` (e.g. first frame
+/// or after a game recreated its DX12 device) so the caller forces a fresh texture upload.
+pub(crate) fn surface_needs_upload(device: &ID3D12Device) -> bool {
+    let dev_ptr = windows::core::Interface::as_raw(device) as usize;
+    let guard = SURFACE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().is_none_or(|s| s.device_ptr != dev_ptr)
+}
+
 impl GpuSurface {
     fn create(device: &ID3D12Device) -> windows::core::Result<Self> {
+        let device_ptr = windows::core::Interface::as_raw(device) as usize;
         let row_pitch = ((CANVAS_W as u32 * 4).div_ceil(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT))
             * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
         let upload_bytes = u64::from(row_pitch) * CANVAS_H as u64;
@@ -435,6 +500,7 @@ impl GpuSurface {
             let range = D3D12_RANGE { Begin: 0, End: 0 };
             upload.Map(0, Some(&range), Some(&mut mapped))?;
             Ok(Self {
+                device_ptr,
                 texture: texture.ok_or_else(windows::core::Error::empty)?,
                 upload,
                 mapped: mapped.cast::<u8>(),
@@ -474,8 +540,9 @@ pub(crate) fn record_overlay(
     size: (u32, u32),
     dirty_pixels: Option<&[u32]>,
 ) -> bool {
+    let dev_ptr = windows::core::Interface::as_raw(device) as usize;
     let mut guard = SURFACE.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_none() {
+    if guard.as_ref().is_none_or(|s| s.device_ptr != dev_ptr) {
         *guard = match GpuSurface::create(device) {
             Ok(s) => Some(s),
             Err(e) => {

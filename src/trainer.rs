@@ -1,5 +1,5 @@
 //! Cleanroom hot-reloadable RVA trainer engine, `Favourites.ini` persistence,
-//! and bounded Live Memory Scanner for Menyoo PC — Revamped for GTA.
+//! and bounded Live Memory Scanner for Menyoo DX12.
 //!
 //! Zero game-specific RVAs or hashes are hardcoded in source: all addresses are
 //! dynamically loaded (and hot-reloaded on `Ctrl+F7`) from `<menyooStuff>/rvas.json`.
@@ -4587,69 +4587,98 @@ impl Default for MemScanner {
 
 impl MemScanner {
     const MAX_HITS: usize = 256;
-    /// Scans writable committed `.data`/`.bss` pages inside `[base + 0x500_0000 .. base + 0xB80_0000]`
-    /// (bounded to <= 48 MB total read so it completes in <25 ms).
+    /// Scans writable committed `.data`/`.bss` pages inside the target PE image (dynamically
+    /// sized from `OptionalHeader.SizeOfImage`) plus private writable heap pages when needed
+    /// (bounded to <= 48 MB total read so it completes in <25 ms on any DX12 title).
     pub fn first_scan(&mut self, base: u64) {
         self.hits.clear();
         if base == 0 {
             self.last_status = "Preview mode: launch title to scan live RAM".into();
             return;
         }
-        let start = (base as usize).saturating_add(0x0670_0000);
-        let limit = (base as usize).saturating_add(0x0B00_0000);
-        let mut cur = start;
+        let base_usize = base as usize;
+        // Dynamically inspect PE SizeOfImage so this works on ANY Windows .exe size.
+        let image_size: usize = if safe_read::<u16>(base_usize) == Some(0x5A4D)
+            && let Some(e_lfanew) = safe_read::<u32>(base_usize + 0x3C)
+            && (0x40..0x4000).contains(&e_lfanew)
+            && safe_read::<u32>(base_usize + e_lfanew as usize) == Some(0x0000_4550)
+            && let Some(sz) = safe_read::<u32>(base_usize + e_lfanew as usize + 0x50)
+            && sz >= 0x10000
+        {
+            (sz as usize).min(0x2000_0000)
+        } else {
+            0x0B00_0000
+        };
+
         let mut scanned_bytes = 0usize;
         const MAX_SCAN_BYTES: usize = 48 * 1024 * 1024;
 
-        while cur < limit && scanned_bytes < MAX_SCAN_BYTES && self.hits.len() < Self::MAX_HITS {
-            let mut mbi = MEMORY_BASIC_INFORMATION::default();
-            // SAFETY: VM region query only.
-            let n = unsafe {
-                VirtualQuery(
-                    cur as *const _,
-                    &mut mbi,
-                    size_of::<MEMORY_BASIC_INFORMATION>(),
-                )
-            };
-            if n == 0 || mbi.RegionSize == 0 {
-                break;
-            }
-            let reg_end = (mbi.BaseAddress as usize)
-                .saturating_add(mbi.RegionSize)
-                .min(limit);
-            let writable = mbi.State == MEM_COMMIT
-                && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0)
-                && (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE) != 0);
-            if writable && reg_end > cur {
-                let len = (reg_end - cur).min(MAX_SCAN_BYTES - scanned_bytes);
-                let words = len / 4;
-                // SAFETY: verified committed + readable/writable for `words * 4` bytes.
-                let slice = unsafe { std::slice::from_raw_parts(cur as *const u32, words) };
-                for (i, &bits) in slice.iter().enumerate() {
-                    let matched = match self.scan_type {
-                        ScanType::Float32 => {
-                            let v = f32::from_bits(bits);
-                            v.is_finite() && (v - self.target_float).abs() < 0.05
-                        }
-                        ScanType::Int32 => (bits as i32) == self.target_int,
-                    };
-                    if matched {
-                        self.hits.push(ScanHit {
-                            addr: cur + i * 4,
-                            prev_bits: bits,
-                        });
-                        if self.hits.len() >= Self::MAX_HITS {
-                            break;
+        let mut scan_range = |start: usize, limit: usize, only_private: bool| {
+            let mut cur = start;
+            let mut probes = 0usize;
+            while cur < limit
+                && scanned_bytes < MAX_SCAN_BYTES
+                && self.hits.len() < Self::MAX_HITS
+                && probes < 16_384
+            {
+                probes += 1;
+                let mut mbi = MEMORY_BASIC_INFORMATION::default();
+                // SAFETY: VM region query only.
+                let n = unsafe {
+                    VirtualQuery(
+                        cur as *const _,
+                        &mut mbi,
+                        size_of::<MEMORY_BASIC_INFORMATION>(),
+                    )
+                };
+                if n == 0 || mbi.RegionSize == 0 {
+                    break;
+                }
+                let reg_end = (mbi.BaseAddress as usize)
+                    .saturating_add(mbi.RegionSize)
+                    .min(limit);
+                let type_ok = !only_private || mbi.Type == 0x20000; // MEM_PRIVATE
+                let writable = type_ok
+                    && mbi.State == MEM_COMMIT
+                    && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0)
+                    && (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE) != 0);
+                if writable && reg_end > cur {
+                    let len = (reg_end - cur).min(MAX_SCAN_BYTES - scanned_bytes);
+                    let words = len / 4;
+                    // SAFETY: verified committed + readable/writable for `words * 4` bytes.
+                    let slice = unsafe { std::slice::from_raw_parts(cur as *const u32, words) };
+                    for (i, &bits) in slice.iter().enumerate() {
+                        let matched = match self.scan_type {
+                            ScanType::Float32 => {
+                                let v = f32::from_bits(bits);
+                                v.is_finite() && (v - self.target_float).abs() < 0.05
+                            }
+                            ScanType::Int32 => (bits as i32) == self.target_int,
+                        };
+                        if matched {
+                            self.hits.push(ScanHit {
+                                addr: cur + i * 4,
+                                prev_bits: bits,
+                            });
+                            if self.hits.len() >= Self::MAX_HITS {
+                                break;
+                            }
                         }
                     }
+                    scanned_bytes += len;
                 }
-                scanned_bytes += len;
+                if reg_end <= cur {
+                    break;
+                }
+                cur = reg_end;
             }
-            if reg_end <= cur {
-                break;
-            }
-            cur = reg_end;
-        }
+        };
+
+        // Pass 1: writable `.data`/`.bss` inside the title's own PE image.
+        scan_range(base_usize, base_usize.saturating_add(image_size), false);
+        // Pass 2: if still under budget & hits, scan private writable heap regions (works on any game).
+        scan_range(0x0001_0000, 0x0000_7FFF_0000_0000, true);
+        drop(scan_range);
         self.last_status = format!(
             "First scan: {} hits ({:.1} MB scanned)",
             self.hits.len(),

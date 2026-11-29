@@ -2,12 +2,16 @@
 //!
 //! Drop `dxgi.dll` + `menyooStuff/` next to any DirectX 12 Windows `.exe`:
 //! - Transparently forwards all 19 `System32\dxgi.dll` exports with zero ABI loss.
-//! - Intercepts DX12 swapchain creation via COM vtable hooking (`CreateSwapChain` /
-//!   `CreateSwapChainForHwnd`) to capture the live `ID3D12CommandQueue` & `ID3D12Device`.
+//! - Intercepts DX12 swapchain creation via COM vtable hooking (`CreateSwapChain`,
+//!   `CreateSwapChainForHwnd`, `CreateSwapChainForCoreWindow`, and
+//!   `CreateSwapChainForComposition`) to capture the live `ID3D12CommandQueue` & `ID3D12Device`.
+//! - Leaves D3D11/D3D10/non-direct callers 100% untouched.
 //! - Composites Vision Hax Post-FX and the Menyoo DX12 overlay directly inside `Present` /
-//!   `Present1` with ~0.00 ms GPU overhead whenever the menu & HUD are hidden.
-//! - Subclasses the swapchain `HWND` to forward `WM_MOUSEWHEEL` smoothly.
-//! - Automatically detects the target image base when a local `menyooStuff/rvas.json` is present.
+//!   `Present1` across SDR, sRGB, typeless, HDR10 (`R10G10B10A2`), and scRGB (`FP16`) swapchains
+//!   with ~0.00 ms GPU overhead whenever the menu & HUD are hidden.
+//! - Handles `ResizeBuffers` & `ResizeBuffers1`, skips `DXGI_PRESENT_TEST`, enforces the
+//!   universal Frame Rate Cap, reports real VRAM/RAM telemetry, subclasses `HWND` for wheel +
+//!   open-menu key blocking, and enables Live Memory Scanning + optional `rvas.json` hooks.
 
 #![cfg(all(windows, target_arch = "x86_64"))]
 
@@ -28,26 +32,26 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_TRANSITION_BARRIER, ID3D12CommandAllocator, ID3D12CommandList,
     ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM,
-    DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_TYPELESS,
-    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-    DXGI_FORMAT_R16G16B16A16_TYPELESS,
-};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_PRESENT_PARAMETERS, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2,
+    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_PRESENT_PARAMETERS, DXGI_QUERY_VIDEO_MEMORY_INFO,
+    DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_DESC1, IDXGIAdapter3, IDXGIFactory2, IDXGIFactory4,
     IDXGISwapChain1, IDXGISwapChain3,
 };
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::{
-    DisableThreadLibraryCalls, GetModuleFileNameW, GetProcAddress, LoadLibraryW,
+    DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW,
 };
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, INFINITE, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, GWLP_WNDPROC, SetWindowLongPtrW, WM_MOUSEWHEEL,
+    CallWindowProcW, GWLP_WNDPROC, SetWindowLongPtrW, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
+    WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 const NUM_ALLOCS: usize = 4;
@@ -291,7 +295,7 @@ pub unsafe extern "system" fn CreateDXGIFactory2(
 }
 
 // ---------------------------------------------------------------------------
-// COM Vtable Hooks (Factory -> SwapChain -> Present / Present1 / ResizeBuffers)
+// COM Vtable Hooks (Factory -> SwapChain -> Present / Present1 / ResizeBuffers / ResizeBuffers1)
 // ---------------------------------------------------------------------------
 
 type CreateSwapChainFn = unsafe extern "system" fn(
@@ -311,19 +315,49 @@ type CreateSwapChainForHwndFn = unsafe extern "system" fn(
     *mut *mut c_void,
 ) -> HRESULT;
 
+type CreateSwapChainForCoreWindowFn = unsafe extern "system" fn(
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *const DXGI_SWAP_CHAIN_DESC1,
+    *mut c_void,
+    *mut *mut c_void,
+) -> HRESULT;
+
+type CreateSwapChainForCompositionFn = unsafe extern "system" fn(
+    *mut c_void,
+    *mut c_void,
+    *const DXGI_SWAP_CHAIN_DESC1,
+    *mut c_void,
+    *mut *mut c_void,
+) -> HRESULT;
+
 type PresentFn = unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT;
 type Present1Fn =
     unsafe extern "system" fn(*mut c_void, u32, u32, *const DXGI_PRESENT_PARAMETERS) -> HRESULT;
 type ResizeBuffersFn =
     unsafe extern "system" fn(*mut c_void, u32, u32, u32, DXGI_FORMAT, u32) -> HRESULT;
+type ResizeBuffers1Fn = unsafe extern "system" fn(
+    *mut c_void,
+    u32,
+    u32,
+    u32,
+    DXGI_FORMAT,
+    u32,
+    *const u32,
+    *const *mut c_void,
+) -> HRESULT;
 
 #[derive(Default)]
 struct VtableHooks {
     factory_create_sc: HashMap<usize, usize>,
     factory_create_sc_hwnd: HashMap<usize, usize>,
+    factory_create_sc_core: HashMap<usize, usize>,
+    factory_create_sc_comp: HashMap<usize, usize>,
     sc_present: HashMap<usize, usize>,
     sc_present1: HashMap<usize, usize>,
     sc_resize: HashMap<usize, usize>,
+    sc_resize1: HashMap<usize, usize>,
 }
 
 static VTABLE_HOOKS: OnceLock<Mutex<VtableHooks>> = OnceLock::new();
@@ -382,22 +416,49 @@ fn hook_factory_vtable(factory_raw: *mut c_void) {
         }
     }
 
-    // Check if the factory implements IDXGIFactory2 (Slot 15: CreateSwapChainForHwnd).
+    // Check if the factory implements IDXGIFactory2:
+    // Slot 15: CreateSwapChainForHwnd
+    // Slot 16: CreateSwapChainForCoreWindow (UWP / Game Pass PC)
+    // Slot 24: CreateSwapChainForComposition (DirectComposition)
     let unk = unsafe { IUnknown::from_raw_borrowed(&factory_raw) };
     if let Some(unk) = unk
         && let Ok(fac2) = unk.cast::<IDXGIFactory2>()
     {
         let vt2 = unsafe { *(fac2.as_raw() as *const *mut usize) };
         let vt2_key = vt2 as usize;
-        if !vt2.is_null() && !hooks.factory_create_sc_hwnd.contains_key(&vt2_key) {
-            if let Some(orig) = unsafe {
-                patch_vtable_slot(
-                    vt2,
-                    15,
-                    hooked_create_swapchain_for_hwnd as *const () as usize,
-                )
-            } {
-                hooks.factory_create_sc_hwnd.insert(vt2_key, orig);
+        if !vt2.is_null() {
+            if !hooks.factory_create_sc_hwnd.contains_key(&vt2_key) {
+                if let Some(orig) = unsafe {
+                    patch_vtable_slot(
+                        vt2,
+                        15,
+                        hooked_create_swapchain_for_hwnd as *const () as usize,
+                    )
+                } {
+                    hooks.factory_create_sc_hwnd.insert(vt2_key, orig);
+                }
+            }
+            if !hooks.factory_create_sc_core.contains_key(&vt2_key) {
+                if let Some(orig) = unsafe {
+                    patch_vtable_slot(
+                        vt2,
+                        16,
+                        hooked_create_swapchain_for_core_window as *const () as usize,
+                    )
+                } {
+                    hooks.factory_create_sc_core.insert(vt2_key, orig);
+                }
+            }
+            if !hooks.factory_create_sc_comp.contains_key(&vt2_key) {
+                if let Some(orig) = unsafe {
+                    patch_vtable_slot(
+                        vt2,
+                        24,
+                        hooked_create_swapchain_for_composition as *const () as usize,
+                    )
+                } {
+                    hooks.factory_create_sc_comp.insert(vt2_key, orig);
+                }
             }
         }
     }
@@ -406,6 +467,7 @@ fn hook_factory_vtable(factory_raw: *mut c_void) {
 thread_local! {
     static IN_CREATE_SC: Cell<bool> = const { Cell::new(false) };
     static IN_PRESENT: Cell<bool> = const { Cell::new(false) };
+    static LAST_FRAME_END: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 unsafe extern "system" fn hooked_create_swapchain(
@@ -484,14 +546,86 @@ unsafe extern "system" fn hooked_create_swapchain_for_hwnd(
     hr
 }
 
+unsafe extern "system" fn hooked_create_swapchain_for_core_window(
+    this: *mut c_void,
+    p_device: *mut c_void,
+    p_window: *mut c_void,
+    p_desc: *const DXGI_SWAP_CHAIN_DESC1,
+    p_restrict: *mut c_void,
+    pp_swapchain: *mut *mut c_void,
+) -> HRESULT {
+    let vt_key = unsafe { *(this as *const usize) };
+    let orig_ptr = vtable_hooks()
+        .lock()
+        .ok()
+        .and_then(|h| h.factory_create_sc_core.get(&vt_key).copied())
+        .unwrap_or(0);
+    if orig_ptr == 0 {
+        return HRESULT(-2147467259i32);
+    }
+    let orig: CreateSwapChainForCoreWindowFn = unsafe { std::mem::transmute(orig_ptr) };
+
+    let was_in = IN_CREATE_SC.with(|c| {
+        let prev = c.get();
+        c.set(true);
+        prev
+    });
+    let hr = unsafe { orig(this, p_device, p_window, p_desc, p_restrict, pp_swapchain) };
+    IN_CREATE_SC.with(|c| c.set(was_in));
+
+    if !was_in && hr.is_ok() && !pp_swapchain.is_null() {
+        let sc = unsafe { *pp_swapchain };
+        if !sc.is_null() && !p_device.is_null() {
+            try_register_dx12_swapchain(sc, p_device, std::ptr::null_mut());
+        }
+    }
+    hr
+}
+
+unsafe extern "system" fn hooked_create_swapchain_for_composition(
+    this: *mut c_void,
+    p_device: *mut c_void,
+    p_desc: *const DXGI_SWAP_CHAIN_DESC1,
+    p_restrict: *mut c_void,
+    pp_swapchain: *mut *mut c_void,
+) -> HRESULT {
+    let vt_key = unsafe { *(this as *const usize) };
+    let orig_ptr = vtable_hooks()
+        .lock()
+        .ok()
+        .and_then(|h| h.factory_create_sc_comp.get(&vt_key).copied())
+        .unwrap_or(0);
+    if orig_ptr == 0 {
+        return HRESULT(-2147467259i32);
+    }
+    let orig: CreateSwapChainForCompositionFn = unsafe { std::mem::transmute(orig_ptr) };
+
+    let was_in = IN_CREATE_SC.with(|c| {
+        let prev = c.get();
+        c.set(true);
+        prev
+    });
+    let hr = unsafe { orig(this, p_device, p_desc, p_restrict, pp_swapchain) };
+    IN_CREATE_SC.with(|c| c.set(was_in));
+
+    if !was_in && hr.is_ok() && !pp_swapchain.is_null() {
+        let sc = unsafe { *pp_swapchain };
+        if !sc.is_null() && !p_device.is_null() {
+            try_register_dx12_swapchain(sc, p_device, std::ptr::null_mut());
+        }
+    }
+    hr
+}
+
 // ---------------------------------------------------------------------------
 // Per-SwapChain DX12 Overlay Context
 // ---------------------------------------------------------------------------
 
 struct SwapChainOverlayCtx {
+    hwnd: usize,
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
-    swapchain3: IDXGISwapChain3,
+    adapter3: Option<IDXGIAdapter3>,
     allocs: [ID3D12CommandAllocator; NUM_ALLOCS],
     alloc_fence: [u64; NUM_ALLOCS],
     cmd_list: ID3D12GraphicsCommandList,
@@ -501,6 +635,7 @@ struct SwapChainOverlayCtx {
     frame_idx: usize,
     fps_last_time: Instant,
     fps_frames: u32,
+    mem_last_time: Instant,
 }
 
 // SAFETY: Access is serialized through `SWAPCHAINS` mutex on the host render thread.
@@ -536,10 +671,67 @@ impl SwapChainOverlayCtx {
     }
 }
 
-static SWAPCHAINS: OnceLock<Mutex<HashMap<usize, SwapChainOverlayCtx>>> = OnceLock::new();
+#[derive(Default)]
+struct SwapChainRegistry {
+    ctxs: HashMap<usize, SwapChainOverlayCtx>,
+    /// Fast alias map from any interface pointer (`IDXGISwapChain*` / `IDXGISwapChain3*`)
+    /// to its canonical COM `IUnknown` identity key in `ctxs`.
+    aliases: HashMap<usize, usize>,
+}
 
-fn swapchains() -> &'static Mutex<HashMap<usize, SwapChainOverlayCtx>> {
-    SWAPCHAINS.get_or_init(|| Mutex::new(HashMap::new()))
+impl SwapChainRegistry {
+    fn resolve_key(&mut self, sc_raw: *mut c_void) -> Option<usize> {
+        let ptr = sc_raw as usize;
+        if self.ctxs.contains_key(&ptr) {
+            return Some(ptr);
+        }
+        if let Some(&canon) = self.aliases.get(&ptr) {
+            if self.ctxs.contains_key(&canon) {
+                return Some(canon);
+            }
+        }
+        let unk = unsafe { IUnknown::from_raw_borrowed(&sc_raw) }?;
+        let canon = unk.cast::<IUnknown>().ok()?.as_raw() as usize;
+        if self.ctxs.contains_key(&canon) {
+            self.aliases.insert(ptr, canon);
+            Some(canon)
+        } else {
+            None
+        }
+    }
+}
+
+static SWAPCHAINS: OnceLock<Mutex<SwapChainRegistry>> = OnceLock::new();
+
+fn swapchains() -> &'static Mutex<SwapChainRegistry> {
+    SWAPCHAINS.get_or_init(|| Mutex::new(SwapChainRegistry::default()))
+}
+
+fn query_adapter3_for_device(device: &ID3D12Device) -> Option<IDXGIAdapter3> {
+    let create_fn = FN_CREATE_FACTORY1.load(Ordering::Acquire);
+    if create_fn == 0 {
+        return None;
+    }
+    let f: CreateDxgiFactoryFn = unsafe { std::mem::transmute(create_fn) };
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe { f(&IDXGIFactory4::IID, &mut raw) };
+    if hr.is_err() || raw.is_null() {
+        return None;
+    }
+    let fac4: IDXGIFactory4 = unsafe { IDXGIFactory4::from_raw(raw) };
+    let luid = unsafe { device.GetAdapterLuid() };
+    unsafe { fac4.EnumAdapterByLuid::<IDXGIAdapter3>(luid).ok() }
+}
+
+fn query_process_ram_mb() -> u32 {
+    let mut pmc = PROCESS_MEMORY_COUNTERS::default();
+    let sz = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, sz) != 0 };
+    if ok {
+        (pmc.WorkingSetSize / (1024 * 1024)) as u32
+    } else {
+        0
+    }
 }
 
 fn boot_menyoo_proxy_once() {
@@ -548,7 +740,13 @@ fn boot_menyoo_proxy_once() {
         if !menyoo_dx12::enable_proxy_mode(stuff_dir) {
             return;
         }
-        // Start a lightweight background thread to auto-detect the target image base when
+        // Always expose the main executable base read-only for the universal Live Memory Scanner
+        // so scanning works immediately on ANY DX12 game (never installs hooks by itself!).
+        let main_exe = unsafe { GetModuleHandleW(std::ptr::null()) as usize };
+        if main_exe != 0 {
+            menyoo_dx12::set_proxy_scan_base(main_exe);
+        }
+        // Start a lightweight background thread to auto-detect a matching PE image base when
         // a local `menyooStuff/rvas.json` has `main_tick_callsite` configured.
         if !BASE_SCAN_STARTED.swap(true, Ordering::Relaxed) {
             let _ = std::thread::Builder::new()
@@ -558,8 +756,8 @@ fn boot_menyoo_proxy_once() {
                         let stuff = menyoo_dx12::config::resolve_stuff_dir();
                         let rvas = menyoo_dx12::trainer::RvaTable::load(&stuff);
                         if !rvas.loaded || rvas.main_tick_callsite == 0 {
-                            std::thread::sleep(Duration::from_secs(2));
-                            continue;
+                            maybe_run_proxy_verify(0);
+                            return;
                         }
                         if let Some(base) = menyoo_dx12::auto_detect_title_image_base(&rvas) {
                             menyoo_dx12::set_title_image_base(base);
@@ -632,13 +830,17 @@ fn maybe_run_proxy_verify(base: usize) {
 }
 
 fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void, hwnd: HWND) {
-    // Only attach to DirectX 12 swapchains (where `pDevice` is an `ID3D12CommandQueue`).
+    // Only attach to DirectX 12 swapchains whose `pDevice` is a DIRECT `ID3D12CommandQueue`
+    // (leaves D3D11/D3D10/compute/copy callers 100% untouched!).
     let Some(dev_unk) = (unsafe { IUnknown::from_raw_borrowed(&device_or_queue) }) else {
         return;
     };
     let Ok(queue) = dev_unk.cast::<ID3D12CommandQueue>() else {
         return;
     };
+    if unsafe { queue.GetDesc().Type } != D3D12_COMMAND_LIST_TYPE_DIRECT {
+        return;
+    }
     let mut device_opt: Option<ID3D12Device> = None;
     if unsafe { queue.GetDevice(&mut device_opt) }.is_err() {
         return;
@@ -652,6 +854,9 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
     let Ok(swapchain3) = sc_unk.cast::<IDXGISwapChain3>() else {
         return;
     };
+    let canon_key = sc_unk
+        .cast::<IUnknown>()
+        .map_or(sc_raw as usize, |u| u.as_raw() as usize);
 
     boot_menyoo_proxy_once();
 
@@ -687,11 +892,19 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
         return;
     }
 
+    // If the caller created via CoreWindow or without passing HWND, still attempt `GetHwnd()`.
+    let hwnd = if !hwnd.is_null() {
+        hwnd
+    } else if let Ok(sc1) = sc_unk.cast::<IDXGISwapChain1>() {
+        unsafe { sc1.GetHwnd().map_or(std::ptr::null_mut(), |h| h.0 as HWND) }
+    } else {
+        std::ptr::null_mut()
+    };
     if !hwnd.is_null() {
         install_wheel_subclass(hwnd);
     }
 
-    // Hook IDXGISwapChain::Present (slot 8), ResizeBuffers (slot 13), and Present1 (slot 22).
+    // Hook IDXGISwapChain::Present (8), ResizeBuffers (13), Present1 (22), ResizeBuffers1 (39).
     if let Ok(mut hooks) = vtable_hooks().lock() {
         let vt = unsafe { *(sc_raw as *const *mut usize) };
         let vt_key = vt as usize;
@@ -722,15 +935,45 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
                 }
             }
         }
+        let vt3 = unsafe { *(swapchain3.as_raw() as *const *mut usize) };
+        let vt3_key = vt3 as usize;
+        if !vt3.is_null() && !hooks.sc_resize1.contains_key(&vt3_key) {
+            if let Some(orig) =
+                unsafe { patch_vtable_slot(vt3, 39, hooked_resize_buffers1 as *const () as usize) }
+            {
+                hooks.sc_resize1.insert(vt3_key, orig);
+            }
+        }
     }
 
-    if let Ok(mut map) = swapchains().lock() {
-        map.insert(
-            sc_raw as usize,
+    let adapter3 = query_adapter3_for_device(&device);
+    let sc3_raw = swapchain3.as_raw() as usize;
+    drop(swapchain3); // Never hold a strong COM ref on the game's swapchain!
+    let now = Instant::now();
+    let hwnd_key = hwnd as usize;
+    if let Ok(mut reg) = swapchains().lock() {
+        // Evict any superseded swapchain context on the same HWND (e.g. resolution/HDR recreate)
+        // so old GPU allocators & device refs are freed cleanly.
+        if hwnd_key != 0 {
+            let stale_keys: Vec<usize> = reg
+                .ctxs
+                .iter()
+                .filter_map(|(&k, v)| (v.hwnd == hwnd_key && k != canon_key).then_some(k))
+                .collect();
+            for k in stale_keys {
+                reg.ctxs.remove(&k);
+                reg.aliases.retain(|_, v| *v != k);
+            }
+        }
+        reg.aliases.insert(sc_raw as usize, canon_key);
+        reg.aliases.insert(sc3_raw, canon_key);
+        reg.ctxs.insert(
+            canon_key,
             SwapChainOverlayCtx {
+                hwnd: hwnd_key,
                 device,
                 queue,
-                swapchain3,
+                adapter3,
                 allocs,
                 alloc_fence: [0; NUM_ALLOCS],
                 cmd_list,
@@ -738,20 +981,11 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
                 fence_val: 0,
                 fence_event: HANDLE(ev_raw),
                 frame_idx: 0,
-                fps_last_time: Instant::now(),
+                fps_last_time: now,
                 fps_frames: 0,
+                mem_last_time: now - Duration::from_secs(1),
             },
         );
-    }
-}
-
-fn normalize_rtv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
-    match fmt {
-        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
-        DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
-        DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
-        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
-        other => other,
     }
 }
 
@@ -777,14 +1011,17 @@ fn transition_barrier(
 fn composite_on_swapchain(sc_raw: *mut c_void) {
     menyoo_dx12::note_present_frame();
 
-    let Ok(mut map) = swapchains().lock() else {
+    let Ok(mut reg) = swapchains().lock() else {
         return;
     };
-    let Some(ctx) = map.get_mut(&(sc_raw as usize)) else {
+    let Some(key) = reg.resolve_key(sc_raw) else {
+        return;
+    };
+    let Some(ctx) = reg.ctxs.get_mut(&key) else {
         return;
     };
 
-    // Keep live FPS/frametime HUD accurate without host code changes.
+    // Keep live FPS, frametime, VRAM & system RAM HUD accurate on every DX12 game!
     ctx.fps_frames = ctx.fps_frames.saturating_add(1);
     let elapsed = ctx.fps_last_time.elapsed();
     if elapsed >= Duration::from_millis(250) {
@@ -794,6 +1031,21 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
         let mut snap = menyoo_dx12::host_bridge::latest_perf();
         snap.fps = fps;
         snap.frame_ms = frame_ms;
+        if ctx.mem_last_time.elapsed() >= Duration::from_millis(500) {
+            if let Some(ref adapter) = ctx.adapter3 {
+                let mut vmi = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                if unsafe {
+                    adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut vmi)
+                }
+                .is_ok()
+                {
+                    snap.vram_used_mb = (vmi.CurrentUsage / (1024 * 1024)) as u32;
+                    snap.vram_budget_mb = (vmi.Budget / (1024 * 1024)) as u32;
+                }
+            }
+            snap.ram_ws_mb = query_process_ram_mb();
+            ctx.mem_last_time = Instant::now();
+        }
         menyoo_dx12::host_bridge::update_perf(snap);
         ctx.fps_last_time = Instant::now();
         ctx.fps_frames = 0;
@@ -808,12 +1060,18 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
     let slot = ctx.frame_idx % NUM_ALLOCS;
     ctx.wait_for(ctx.alloc_fence[slot]);
 
-    let back_idx = unsafe { ctx.swapchain3.GetCurrentBackBufferIndex() };
-    let Ok(back) = (unsafe { ctx.swapchain3.GetBuffer::<ID3D12Resource>(back_idx) }) else {
+    let Some(sc_unk) = (unsafe { IUnknown::from_raw_borrowed(&sc_raw) }) else {
+        return;
+    };
+    let Ok(swapchain3) = sc_unk.cast::<IDXGISwapChain3>() else {
+        return;
+    };
+    let back_idx = unsafe { swapchain3.GetCurrentBackBufferIndex() };
+    let Ok(back) = (unsafe { swapchain3.GetBuffer::<ID3D12Resource>(back_idx) }) else {
         return;
     };
     let desc = unsafe { back.GetDesc() };
-    let format = normalize_rtv_format(desc.Format);
+    let format = menyoo_dx12::d3d12_quad::normalize_rtv_format(desc.Format);
     let size = (desc.Width as u32, desc.Height);
     if size.0 == 0 || size.1 == 0 {
         return;
@@ -850,6 +1108,34 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
     }
 }
 
+/// Hybrid sleep + micro-spin frame pacer honoring Menyoo's universal Frame Rate Cap
+/// across every DirectX 12 title. Called after `Present` with zero locks held.
+fn pace_fps_cap() {
+    let cap = menyoo_dx12::fps_cap();
+    if cap == 0 {
+        LAST_FRAME_END.with(|c| c.set(None));
+        return;
+    }
+    let target = Duration::from_nanos(1_000_000_000 / u64::from(cap.max(1)));
+    let now = Instant::now();
+    let prev = LAST_FRAME_END.with(|c| c.get());
+    if let Some(prev) = prev {
+        let deadline = prev + target;
+        if deadline > now {
+            let rem = deadline - now;
+            if rem > Duration::from_millis(2) {
+                std::thread::sleep(rem - Duration::from_millis(2));
+            }
+            while Instant::now() < deadline {
+                std::hint::spin_loop();
+            }
+        }
+    }
+    LAST_FRAME_END.with(|c| c.set(Some(Instant::now())));
+}
+
+const DXGI_PRESENT_TEST_FLAG: u32 = 0x1;
+
 unsafe extern "system" fn hooked_present(
     this: *mut c_void,
     sync_interval: u32,
@@ -866,16 +1152,20 @@ unsafe extern "system" fn hooked_present(
     }
     let orig: PresentFn = unsafe { std::mem::transmute(orig_ptr) };
 
+    let is_test = (flags & DXGI_PRESENT_TEST_FLAG) != 0;
     let was_in = IN_PRESENT.with(|c| {
         let prev = c.get();
         c.set(true);
         prev
     });
-    if !was_in {
+    if !was_in && !is_test {
         composite_on_swapchain(this);
     }
     let hr = unsafe { orig(this, sync_interval, flags) };
     IN_PRESENT.with(|c| c.set(was_in));
+    if !was_in && !is_test && hr.is_ok() {
+        pace_fps_cap();
+    }
     hr
 }
 
@@ -896,17 +1186,30 @@ unsafe extern "system" fn hooked_present1(
     }
     let orig: Present1Fn = unsafe { std::mem::transmute(orig_ptr) };
 
+    let is_test = (flags & DXGI_PRESENT_TEST_FLAG) != 0;
     let was_in = IN_PRESENT.with(|c| {
         let prev = c.get();
         c.set(true);
         prev
     });
-    if !was_in {
+    if !was_in && !is_test {
         composite_on_swapchain(this);
     }
     let hr = unsafe { orig(this, sync_interval, flags, present_params) };
     IN_PRESENT.with(|c| c.set(was_in));
+    if !was_in && !is_test && hr.is_ok() {
+        pace_fps_cap();
+    }
     hr
+}
+
+fn drain_swapchain_before_resize(sc_raw: *mut c_void) {
+    if let Ok(mut reg) = swapchains().lock()
+        && let Some(key) = reg.resolve_key(sc_raw)
+        && let Some(ctx) = reg.ctxs.get(&key)
+    {
+        ctx.wait_idle();
+    }
 }
 
 unsafe extern "system" fn hooked_resize_buffers(
@@ -917,11 +1220,7 @@ unsafe extern "system" fn hooked_resize_buffers(
     new_format: DXGI_FORMAT,
     flags: u32,
 ) -> HRESULT {
-    if let Ok(map) = swapchains().lock()
-        && let Some(ctx) = map.get(&(this as usize))
-    {
-        ctx.wait_idle();
-    }
+    drain_swapchain_before_resize(this);
     let vt_key = unsafe { *(this as *const usize) };
     let orig_ptr = vtable_hooks()
         .lock()
@@ -935,8 +1234,43 @@ unsafe extern "system" fn hooked_resize_buffers(
     unsafe { orig(this, buffer_count, width, height, new_format, flags) }
 }
 
+unsafe extern "system" fn hooked_resize_buffers1(
+    this: *mut c_void,
+    buffer_count: u32,
+    width: u32,
+    height: u32,
+    new_format: DXGI_FORMAT,
+    swapchain_flags: u32,
+    p_creation_node_mask: *const u32,
+    pp_present_queue: *const *mut c_void,
+) -> HRESULT {
+    drain_swapchain_before_resize(this);
+    let vt_key = unsafe { *(this as *const usize) };
+    let orig_ptr = vtable_hooks()
+        .lock()
+        .ok()
+        .and_then(|h| h.sc_resize1.get(&vt_key).copied())
+        .unwrap_or(0);
+    if orig_ptr == 0 {
+        return HRESULT(-2147467259i32);
+    }
+    let orig: ResizeBuffers1Fn = unsafe { std::mem::transmute(orig_ptr) };
+    unsafe {
+        orig(
+            this,
+            buffer_count,
+            width,
+            height,
+            new_format,
+            swapchain_flags,
+            p_creation_node_mask,
+            pp_present_queue,
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
-// HWND Subclass for Smooth Mouse-Wheel Scrolling
+// HWND Subclass for Smooth Mouse-Wheel Scrolling & Open-Menu Key Suppression
 // ---------------------------------------------------------------------------
 
 static ORIG_WNDPROCS: OnceLock<Mutex<HashMap<usize, isize>>> = OnceLock::new();
@@ -968,6 +1302,17 @@ unsafe extern "system" fn proxy_wndproc(
     if msg == WM_MOUSEWHEEL {
         let delta = ((wparam >> 16) as u16) as i16 as i32;
         menyoo_dx12::notify_mouse_wheel(delta);
+        if menyoo_dx12::is_open() {
+            return 0;
+        }
+    }
+    if matches!(msg, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP) {
+        if menyoo_dx12::blocks_key((wparam & 0xFF) as u8) {
+            return 0;
+        }
+    }
+    if msg == WM_CHAR && menyoo_dx12::is_open() {
+        return 0;
     }
     let prev = orig_wndprocs()
         .lock()

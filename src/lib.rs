@@ -80,6 +80,19 @@ pub fn enable_proxy_mode(stuff_dir: Option<std::path::PathBuf>) -> bool {
     true
 }
 
+/// Returns `true` when loaded via the standalone drop-in `dxgi.dll` proxy.
+pub fn is_proxy_mode() -> bool {
+    PROXY_MODE.load(Ordering::Relaxed)
+}
+
+/// Records the host process main-module base strictly for read-only Live Memory Scanning
+/// on arbitrary DX12 titles without installing any game-specific hooks.
+pub fn set_proxy_scan_base(base: usize) {
+    if base != 0 && BRIDGE.title_image_base.load(Ordering::Relaxed) == 0 {
+        BRIDGE.title_image_base.store(base as u64, Ordering::Relaxed);
+    }
+}
+
 /// Scans the current process (main executable first, then mapped PE images via `VirtualQuery`)
 /// to locate the image base matching `rvas.main_tick_callsite` -> `rvas.main_tick_orig_target`.
 /// Returns `None` if `rvas` has no hook callsite configured or no matching PE is mapped yet.
@@ -870,11 +883,15 @@ pub fn record_present_overlay(
         drop(rt);
         if gpu::composited_png_pending() {
             gpu::step_composited_snapshot_only(device, list, back);
+            return true;
         }
         return false;
     }
-    // Re-rasterize on dirty flag, throttled to ~30 Hz for continuous glare/clock animations.
-    let should_render = rt.state.dirty && now.duration_since(rt.last_render) >= Duration::from_millis(32);
+    // Re-rasterize on dirty flag (throttled to ~30 Hz), or immediately if the GPU surface
+    // was just created / recreated on a new DX12 device so the new texture is populated.
+    let need_gpu_upload = gpu::surface_needs_upload(device);
+    let should_render = need_gpu_upload
+        || (rt.state.dirty && now.duration_since(rt.last_render) >= Duration::from_millis(32));
     if should_render {
         rt.state.dirty = false;
         rt.last_render = now;
@@ -1254,5 +1271,29 @@ mod tests {
         // Close cleanly
         assert!(!feed_gamepad_buttons_inner(RB_LEFT, true));
         assert!(!feed_gamepad_buttons_inner(0, true));
+    }
+
+    #[test]
+    fn universal_memory_scanner_finds_live_data_in_any_exe() {
+        static SENTINEL: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0x4996_02D2); // 1234567890
+        let addr = (&SENTINEL as *const std::sync::atomic::AtomicU32) as usize;
+        let base = unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as u64
+        };
+        assert_ne!(base, 0);
+        let mut scanner = trainer::MemScanner::default();
+        scanner.scan_type = trainer::ScanType::Int32;
+        scanner.target_int = 0x4996_02D2;
+        scanner.first_scan(base);
+        assert!(
+            scanner.hits.iter().any(|h| h.addr == addr),
+            "expected universal scanner to find static .data sentinel at {addr:#x}, status={}",
+            scanner.last_status
+        );
+        // Refine after mutating the sentinel -> Changed filter keeps our address!
+        SENTINEL.store(0x4996_02D3, Ordering::SeqCst);
+        scanner.refine(trainer::ScanFilter::Changed);
+        assert!(scanner.hits.iter().any(|h| h.addr == addr));
     }
 }

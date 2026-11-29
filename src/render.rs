@@ -1679,14 +1679,25 @@ impl MenyooRenderer {
         }
 
         if state.cfg.display_telemetry {
-            let line = format!(
-                "DRAWS {:.0}  |  GPU {:.0}%  |  VRAM {:.1}/{:.1} GB  |  RAM {:.1} GB",
-                snap.draws,
-                snap.card_busy_pct,
-                snap.vram_used_mb as f64 / 1024.0,
-                snap.vram_budget_mb as f64 / 1024.0,
-                snap.ram_ws_mb as f64 / 1024.0,
-            );
+            let line = if snap.draws > 0 || snap.card_busy_pct > 0.0 {
+                format!(
+                    "DRAWS {:.0}  |  GPU {:.0}%  |  VRAM {:.1}/{:.1} GB  |  RAM {:.1} GB",
+                    snap.draws,
+                    snap.card_busy_pct,
+                    snap.vram_used_mb as f64 / 1024.0,
+                    snap.vram_budget_mb as f64 / 1024.0,
+                    snap.ram_ws_mb as f64 / 1024.0,
+                )
+            } else {
+                format!(
+                    "FPS {:.1} ({:.1} ms)  |  VRAM {:.1}/{:.1} GB  |  RAM {:.1} GB",
+                    snap.fps,
+                    snap.frame_ms,
+                    snap.vram_used_mb as f64 / 1024.0,
+                    snap.vram_budget_mb as f64 / 1024.0,
+                    snap.ram_ws_mb as f64 / 1024.0,
+                )
+            };
             let (w, h) = self.text.measure(&line, MenuFont::Arial, 17, true);
             self.canvas
                 .fill_rect(right - w - 20, y - 4, w + 20, h + 8, Rgba::new(8, 10, 16, 185));

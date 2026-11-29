@@ -63,10 +63,10 @@ struct QuadPipeline {
 unsafe impl Send for QuadPipeline {}
 
 #[cfg(windows)]
-static PIPELINE: Mutex<Option<QuadPipeline>> = Mutex::new(None);
+static PIPELINE: Mutex<Vec<QuadPipeline>> = Mutex::new(Vec::new());
 
 #[cfg(windows)]
-static POSTFX_PIPELINE: Mutex<Option<QuadPipeline>> = Mutex::new(None);
+static POSTFX_PIPELINE: Mutex<Vec<QuadPipeline>> = Mutex::new(Vec::new());
 
 #[cfg(windows)]
 struct ScratchCopy {
@@ -81,7 +81,7 @@ struct ScratchCopy {
 unsafe impl Send for ScratchCopy {}
 
 #[cfg(windows)]
-static POSTFX_SCRATCH: Mutex<Option<ScratchCopy>> = Mutex::new(None);
+static POSTFX_SCRATCH: Mutex<Vec<ScratchCopy>> = Mutex::new(Vec::new());
 
 #[cfg(windows)]
 const POSTFX_SHADER_SRC: &str = r#"
@@ -496,6 +496,20 @@ fn create_postfx_pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> Option<
     }
 }
 
+/// Normalizes typeless swapchain backbuffer formats to a concrete RTV/SRV/PSO-compatible format
+/// so SDR, sRGB, typeless, HDR10 (`R10G10B10A2_UNORM`), and scRGB (`R16G16B16A16_FLOAT`) games
+/// all render without `CreateGraphicsPipelineState` or `CreateRenderTargetView` failures.
+#[cfg(windows)]
+pub fn normalize_rtv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+    match fmt {
+        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        other => other,
+    }
+}
+
 /// Alpha-blends `texture` fullscreen onto `back` (`D3D12_RESOURCE_STATE_RENDER_TARGET`).
 #[cfg(windows)]
 pub fn record_fullscreen_quad(
@@ -507,28 +521,41 @@ pub fn record_fullscreen_quad(
 ) -> bool {
     let dev_ptr = windows::core::Interface::as_raw(device) as usize;
     let back_desc = unsafe { back.GetDesc() };
+    let rtv_fmt = normalize_rtv_format(back_desc.Format);
     let mut guard = PIPELINE.lock().unwrap_or_else(|e| e.into_inner());
-    let need_rebuild = guard
-        .as_ref()
-        .is_none_or(|p| p.device_ptr != dev_ptr || p.rtv_format != back_desc.Format);
-    if need_rebuild {
-        *guard = create_pipeline(device, back_desc.Format);
-    }
-    let Some(pipe) = guard.as_mut() else {
-        return false;
+    guard.retain(|p| p.device_ptr == dev_ptr);
+    let idx = if let Some(i) = guard.iter().position(|p| p.rtv_format == rtv_fmt) {
+        i
+    } else {
+        let Some(new_p) = create_pipeline(device, rtv_fmt) else {
+            return false;
+        };
+        guard.push(new_p);
+        guard.len() - 1
     };
+    let pipe = &mut guard[idx];
     let slot = pipe.next % QUAD_RING;
     pipe.next = pipe.next.wrapping_add(1);
 
     unsafe {
         let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: tex_format,
+            Format: normalize_rtv_format(tex_format),
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 Texture2D: D3D12_TEX2D_SRV {
                     MipLevels: 1,
                     ..Default::default()
+                },
+            },
+        };
+        let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: pipe.rtv_format,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_RTV {
+                    MipSlice: 0,
+                    PlaneSlice: 0,
                 },
             },
         };
@@ -545,7 +572,7 @@ pub fn record_fullscreen_quad(
                 + (slot * pipe.rtv_step) as usize,
         };
         device.CreateShaderResourceView(texture, Some(&srv_desc), srv_cpu);
-        device.CreateRenderTargetView(back, None, rtv_cpu);
+        device.CreateRenderTargetView(back, Some(&rtv_desc), rtv_cpu);
 
         let vp = D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -588,28 +615,41 @@ pub fn record_postfx(
 ) -> bool {
     let dev_ptr = windows::core::Interface::as_raw(device) as usize;
     let back_desc = unsafe { back.GetDesc() };
+    let rtv_fmt = normalize_rtv_format(back_desc.Format);
     let mut guard = POSTFX_PIPELINE.lock().unwrap_or_else(|e| e.into_inner());
-    let need_rebuild = guard
-        .as_ref()
-        .is_none_or(|p| p.device_ptr != dev_ptr || p.rtv_format != back_desc.Format);
-    if need_rebuild {
-        *guard = create_postfx_pipeline(device, back_desc.Format);
-    }
-    let Some(pipe) = guard.as_mut() else {
-        return false;
+    guard.retain(|p| p.device_ptr == dev_ptr);
+    let idx = if let Some(i) = guard.iter().position(|p| p.rtv_format == rtv_fmt) {
+        i
+    } else {
+        let Some(new_p) = create_postfx_pipeline(device, rtv_fmt) else {
+            return false;
+        };
+        guard.push(new_p);
+        guard.len() - 1
     };
+    let pipe = &mut guard[idx];
     let slot = pipe.next % QUAD_RING;
     pipe.next = pipe.next.wrapping_add(1);
 
     unsafe {
         let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: scene_format,
+            Format: normalize_rtv_format(scene_format),
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 Texture2D: D3D12_TEX2D_SRV {
                     MipLevels: 1,
                     ..Default::default()
+                },
+            },
+        };
+        let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: pipe.rtv_format,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_RTV {
+                    MipSlice: 0,
+                    PlaneSlice: 0,
                 },
             },
         };
@@ -626,7 +666,7 @@ pub fn record_postfx(
                 + (slot * pipe.rtv_step) as usize,
         };
         device.CreateShaderResourceView(scene, Some(&srv_desc), srv_cpu);
-        device.CreateRenderTargetView(back, None, rtv_cpu);
+        device.CreateRenderTargetView(back, Some(&rtv_desc), rtv_cpu);
 
         let vp = D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -691,22 +731,20 @@ pub fn record_postfx_on_backbuffer(
 ) -> bool {
     let dev_ptr = windows::core::Interface::as_raw(device) as usize;
     let back_desc = unsafe { back.GetDesc() };
-    let srv_fmt = match format {
-        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
-        DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
-        DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
-        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
-        other => other,
-    };
+    let srv_fmt = normalize_rtv_format(if format == DXGI_FORMAT_UNKNOWN {
+        back_desc.Format
+    } else {
+        format
+    });
 
     let mut scratch_guard = POSTFX_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let need_alloc = scratch_guard.as_ref().is_none_or(|s| {
-        s.device_ptr != dev_ptr
-            || s.width != back_desc.Width
-            || s.height != back_desc.Height
-            || s.format != srv_fmt
-    });
-    if need_alloc {
+    scratch_guard.retain(|s| s.device_ptr == dev_ptr);
+    let s_idx = if let Some(i) = scratch_guard
+        .iter()
+        .position(|s| s.width == back_desc.Width && s.height == back_desc.Height && s.format == srv_fmt)
+    {
+        i
+    } else {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -736,13 +774,17 @@ pub fn record_postfx_on_backbuffer(
         };
         match (ok, tex) {
             (Ok(()), Some(t)) => {
-                *scratch_guard = Some(ScratchCopy {
+                if scratch_guard.len() >= 4 {
+                    scratch_guard.remove(0);
+                }
+                scratch_guard.push(ScratchCopy {
                     tex: t,
                     width: back_desc.Width,
                     height: back_desc.Height,
                     format: srv_fmt,
                     device_ptr: dev_ptr,
                 });
+                scratch_guard.len() - 1
             }
             (Err(e), _) => {
                 tracing::warn!(error = %e, "Menyoo Vision Hax scratch copy creation failed");
@@ -750,10 +792,8 @@ pub fn record_postfx_on_backbuffer(
             }
             _ => return false,
         }
-    }
-    let Some(scratch) = scratch_guard.as_ref() else {
-        return false;
     };
+    let scratch = &scratch_guard[s_idx];
 
     unsafe {
         let mut b_to_src = quad_barrier(

@@ -495,6 +495,7 @@ pub enum Action {
     QuirkMetroManHeadline,
     QuirkF8MuscleMemory,
     TriggerShaderCapture,
+    SaveOverlayScreenshot,
     CycleFpsCap,
     HotReloadAll,
     ToggleMainHook,
@@ -2616,12 +2617,14 @@ impl MenyooState {
         if !self.cfg.quick_hotkeys {
             return;
         }
+        let proxy = crate::is_proxy_mode();
+        let has_trainer = !proxy || hook::is_installed();
         match code {
-            0 => {
+            0 if has_trainer => {
                 // Alt+H: Instant Heal + Repair Vehicle!
                 self.execute(Action::ReplenishPlayer, 0);
             }
-            1 => {
+            1 if !proxy => {
                 // Alt+B: Toggle Bullet Time (0.35x <-> 1.00x)
                 if (self.timescale - 1.0).abs() < 0.05 {
                     self.timescale = self.bullet_time_scale;
@@ -2635,17 +2638,17 @@ impl MenyooState {
                 sound::play(MenuSound::Select);
             }
             2 => {
-                // Alt+V: Cycle Vision Hax Shader
+                // Alt+V: Cycle Vision Hax Shader (100% universal across all DX12 games!)
                 let next = (self.cfg.vision_preset + 1) % VISION_PRESETS.len();
                 self.execute(Action::SelectVisionPreset(next), 0);
                 sound::play(MenuSound::NavLeftRight);
             }
-            3 => {
+            3 if has_trainer => {
                 // Alt+T: Teleport Forward +5m
                 self.execute(Action::TeleportForward, 0);
                 sound::play(MenuSound::Select);
             }
-            _ => {}
+            _ => return,
         }
         self.dirty = true;
     }
@@ -3133,42 +3136,63 @@ impl MenyooState {
     /// Builds the full item list for the active submenu (1:1 MAFINS MenyooSP structure!).
     pub fn build_items(&self) -> Vec<MenuItem> {
         let mut items = Vec::with_capacity(24);
+        let proxy = crate::is_proxy_mode();
+        let has_trainer = !proxy || hook::is_installed();
         match self.current_sub {
-            // Exact 1:1 original `MainMenu.cpp` order & labels!
+            // Exact 1:1 original `MainMenu.cpp` order when game trainer hooks are active;
+            // clean zero-dead-button Universal DX12 menu on any other DX12 game!
             SubmenuId::MainMenu => {
-                items.push(MenuItem::submenu("Players", SubmenuId::Players, "Active Metro session & hardware status", true));
-                items.push(MenuItem::submenu("Player Options", SubmenuId::PlayerOptions, "God Mode, Invisibility, Seatbelt, Ignored, Wanted, No-Clip & Super Run", true));
-                items.push(MenuItem::submenu("Vehicle Options", SubmenuId::VehicleOptions, "All-Vehicles Spawner, Rainbow/RGB Customs, Seatbelt, Horn Boost & Fly", true));
-                items.push(MenuItem::submenu("Teleport Options", SubmenuId::TeleportOptions, "Waypoint Teleport, Metro landmarks, custom XYZ & favourites", true));
-                items.push(MenuItem::submenu("Weapon Options", SubmenuId::WeaponOptions, "Give All Weapons, Infinite Ammo, No Reload, One-Hit Kill & Explosive", true));
-                items.push(MenuItem::submenu("Weather Options", SubmenuId::WeatherLighting, "Engine weather, real-time ambient GI & SSAO", true));
-                items.push(MenuItem::submenu("Time Options", SubmenuId::TimeOptions, "World clock, Game speed, bullet time & clock HUD", true));
-                items.push(MenuItem::submenu("Object Spooner", SubmenuId::ObjectSpooner, "LIVE world prop spawner, move/rotate/freeze/god-mode & deletion", true));
-                items.push(MenuItem::submenu("Misc Options", SubmenuId::MiscOptions, "Meteor Shower, Studio Presets, Vision Hax, Population Density & Tools", true));
-                items.push(MenuItem::submenu("Settings", SubmenuId::Settings, "Themes, colours, fonts, sounds & INI config", true));
+                if has_trainer {
+                    items.push(MenuItem::submenu("Players", SubmenuId::Players, "Active session & hardware status", true));
+                    items.push(MenuItem::submenu("Player Options", SubmenuId::PlayerOptions, "God Mode, Invisibility, Seatbelt, Ignored, Wanted, No-Clip & Super Run", true));
+                    items.push(MenuItem::submenu("Vehicle Options", SubmenuId::VehicleOptions, "All-Vehicles Spawner, Rainbow/RGB Customs, Seatbelt, Horn Boost & Fly", true));
+                    items.push(MenuItem::submenu("Teleport Options", SubmenuId::TeleportOptions, "Waypoint Teleport, landmarks, custom XYZ & favourites", true));
+                    items.push(MenuItem::submenu("Weapon Options", SubmenuId::WeaponOptions, "Balanced Loadout, Weapon Browser, Infinite Ammo, No Reload & Explosive", true));
+                    items.push(MenuItem::submenu("Weather Options", SubmenuId::WeatherLighting, if proxy { "Live world weather presets" } else { "Engine weather, real-time ambient GI & SSAO" }, true));
+                    items.push(MenuItem::submenu("Time Options", SubmenuId::TimeOptions, if proxy { "Live world clock, sunrise/sunset presets & clock HUD" } else { "World clock, Game speed, bullet time & clock HUD" }, true));
+                    items.push(MenuItem::submenu("Object Spooner", SubmenuId::ObjectSpooner, "LIVE world prop spawner, move/rotate/freeze/god-mode & deletion", true));
+                    items.push(MenuItem::submenu("Misc Options", SubmenuId::MiscOptions, "Meteor Shower, Studio Presets, Vision Hax, Population Density & Tools", true));
+                    items.push(MenuItem::submenu("Settings", SubmenuId::Settings, "Themes, colours, fonts, sounds & INI config", true));
+                } else {
+                    items.push(MenuItem::submenu("Vision Hax (GPU Shaders)", SubmenuId::VisionHax, "16 live DirectX 12 HLSL screen filters + Exposure, Contrast & Saturation", true));
+                    items.push(MenuItem::submenu("HUD & Crosshair Options", SubmenuId::HudOptions, "Live FPS, VRAM/RAM Telemetry Bar, Clocks, Letterbox & Crosshairs", true));
+                    items.push(MenuItem::submenu("Live Memory Scanner", SubmenuId::MemoryScanner, "Scan & edit Float32/Int32 values live in any DX12 game's RAM", true));
+                    items.push(MenuItem::submenu("DX12 Tools & Frame Cap", SubmenuId::EngineTools, "Universal FPS Cap, PNG Screenshot, Hot-Reload & Live GPU/RAM Stats", true));
+                    items.push(MenuItem::submenu("Settings & Themes", SubmenuId::Settings, "16 Themes, custom colours, fonts, position, sounds & INI config", true));
+                    items.push(MenuItem::submenu("Session & Game Info", SubmenuId::Players, "Active DirectX 12 overlay status, input mode & optional rvas.json", true));
+                }
             }
 
             SubmenuId::Players => {
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                 let pad = BRIDGE.pad_connected.load(Ordering::Relaxed);
-                items.push(MenuItem::tag("Active Player", "Metro SP (Host)".into(), "Offline single-player session (OFFLINE_MODE=1)", true));
+                let mode_str = if !proxy {
+                    "Integrated Host"
+                } else if has_trainer {
+                    "DX12 Proxy + Live Trainer"
+                } else {
+                    "Universal DX12 Overlay"
+                };
+                items.push(MenuItem::tag("Overlay Mode", mode_str.into(), "Active Menyoo DX12 attachment mode", true));
                 items.push(MenuItem::tag("Input Mode", if pad { "Gamepad Pad + KB/M" } else { "PC Keyboard & Mouse" }.into(), "Detected active input controller", true));
-                items.push(MenuItem::tag("Title Image Base", if base != 0 { format!("0x{base:X}") } else { "Preview Mode".into() }, "Mapped virtual base of game executable in Host", true));
-                items.push(MenuItem::tag("Presented Frames", format!("{}", BRIDGE.frame_count.load(Ordering::Relaxed)), "Live frames presented through Host swapchain", true));
-                items.push(MenuItem::sep("---Live World (rvas.json)---"));
-                let xyz_str = self.world.player_xyz.map_or_else(
-                    || if base == 0 { "Preview Mode".into() } else { "Waiting for ped".into() },
-                    |[x, y, z]| format!("{x:.1}, {y:.1}, {z:.1}"),
-                );
-                items.push(MenuItem::tag("Player XYZ", xyz_str, "Live CPed position read via hot-reloadable rvas.json", true));
-                let clk_str = self.world.clock_hms.map_or_else(
-                    || format!("{:02}:{:02} (Preview)", self.time_hour, self.time_minute),
-                    |(h, m, s)| format!("{h:02}:{m:02}:{s:02}{}", if self.world.clock_paused { " [PAUSED]" } else { "" }),
-                );
-                items.push(MenuItem::tag("World Clock", clk_str, "Live g_Clock world time read from RAM", true));
-                items.push(MenuItem::tag("World Pools", format!("Peds {}/{}  Vehs {}/{}", self.world.peds_active, self.world.peds_max, self.world.vehs_active, self.world.vehs_max), "Active ped & vehicle pool occupancy", true));
-                items.push(MenuItem::tag("RVA Map Loaded", if self.rvas.loaded { format!("{} RVAs (Ctrl+F7)", self.rvas.populated_count()) } else { "Not Found".into() }, "Hot-reloadable menyooStuff/rvas.json status", true));
-                items.push(MenuItem::tag("Menyoo Version", "v2.1 Sandbox Engine Revamp".into(), "Classic MAFINS Menyoo PC redesigned for Sandbox Engine", true));
+                items.push(MenuItem::tag("Process Image Base", if base != 0 { format!("0x{base:X}") } else { "Preview Mode".into() }, "Mapped virtual base address for scanner / hooks", true));
+                items.push(MenuItem::tag("Presented Frames", format!("{}", BRIDGE.frame_count.load(Ordering::Relaxed)), "Live frames presented through DX12 swapchain", true));
+                if has_trainer {
+                    items.push(MenuItem::sep("---Live World (rvas.json)---"));
+                    let xyz_str = self.world.player_xyz.map_or_else(
+                        || if base == 0 { "Preview Mode".into() } else { "Waiting for ped".into() },
+                        |[x, y, z]| format!("{x:.1}, {y:.1}, {z:.1}"),
+                    );
+                    items.push(MenuItem::tag("Player XYZ", xyz_str, "Live CPed position read via hot-reloadable rvas.json", true));
+                    let clk_str = self.world.clock_hms.map_or_else(
+                        || format!("{:02}:{:02} (Preview)", self.time_hour, self.time_minute),
+                        |(h, m, s)| format!("{h:02}:{m:02}:{s:02}{}", if self.world.clock_paused { " [PAUSED]" } else { "" }),
+                    );
+                    items.push(MenuItem::tag("World Clock", clk_str, "Live g_Clock world time read from RAM", true));
+                    items.push(MenuItem::tag("World Pools", format!("Peds {}/{}  Vehs {}/{}", self.world.peds_active, self.world.peds_max, self.world.vehs_active, self.world.vehs_max), "Active ped & vehicle pool occupancy", true));
+                }
+                items.push(MenuItem::tag("RVA Trainer Map", if has_trainer && self.rvas.loaded { format!("{} RVAs (Ctrl+F7)", self.rvas.populated_count()) } else { "None (Universal Mode)".into() }, "Drop a matching menyooStuff/rvas.json to unlock game trainer tabs", true));
+                items.push(MenuItem::tag("Menyoo Version", "v2.0 Universal DX12".into(), "Pure-Rust DirectX 12 Overlay, Vision Hax & Trainer", true));
             }
 
             SubmenuId::PlayerOptions => {
@@ -3464,15 +3488,17 @@ impl MenyooState {
                 items.push(MenuItem::sep("---Live Camera Vertical FOV---"));
                 items.push(MenuItem::slider("Camera Vertical FOV", fov_lbl, Action::AdjustCameraFov, "Live cam_fov_deg override (35 deg Zoom - 115 deg Ultra-Wide, 0 = Default)!", true));
                 items.push(MenuItem::option("Reset Default Camera FOV", Action::ResetCameraFov, "Unlocks camera FOV back to native Sandbox Engine gameplay default!", true));
-                items.push(MenuItem::sep("---PC Keyboard & Mouse---"));
-                items.push(MenuItem::toggle("PC Mouse-Look Mode", look, Action::ToggleMouseLookLive, "Toggle cursor-locked gameplay Mouse-Look (F9 / Mid-Click)", true));
-                items.push(MenuItem::slider("Mouse Sensitivity", format!("{:.2}", self.mouse_sens), Action::AdjustMouseSens, "Right-stick mouse-look speed multiplier", true));
-                items.push(MenuItem::slider("Mouse Deadzone Lift", format!("{:.2}", self.mouse_deadzone), Action::AdjustMouseDeadzone, "Inner right-stick deadzone compensation", true));
-                items.push(MenuItem::toggle("Invert Mouse Y-Axis", self.mouse_invert_y, Action::ToggleMouseInvertY, "Invert vertical camera look", true));
-                items.push(MenuItem::sep("---Input Assists---"));
-                items.push(MenuItem::toggle("Auto-Sprint Hold", self.auto_sprint, Action::ToggleAutoSprint, "Auto-holds sprint when pushing Left Stick forward", true));
-                items.push(MenuItem::toggle("Disable Controller Rumble", self.disable_rumble, Action::ToggleDisableRumble, "Mutes all XInput vibration motors", true));
-                items.push(MenuItem::option("Test Controller Rumble", Action::TestRumble, "Sends a 250ms dual-motor rumble pulse to slot 0", true));
+                if !proxy {
+                    items.push(MenuItem::sep("---PC Keyboard & Mouse---"));
+                    items.push(MenuItem::toggle("PC Mouse-Look Mode", look, Action::ToggleMouseLookLive, "Toggle cursor-locked gameplay Mouse-Look (F9 / Mid-Click)", true));
+                    items.push(MenuItem::slider("Mouse Sensitivity", format!("{:.2}", self.mouse_sens), Action::AdjustMouseSens, "Right-stick mouse-look speed multiplier", true));
+                    items.push(MenuItem::slider("Mouse Deadzone Lift", format!("{:.2}", self.mouse_deadzone), Action::AdjustMouseDeadzone, "Inner right-stick deadzone compensation", true));
+                    items.push(MenuItem::toggle("Invert Mouse Y-Axis", self.mouse_invert_y, Action::ToggleMouseInvertY, "Invert vertical camera look", true));
+                    items.push(MenuItem::sep("---Input Assists---"));
+                    items.push(MenuItem::toggle("Auto-Sprint Hold", self.auto_sprint, Action::ToggleAutoSprint, "Auto-holds sprint when pushing Left Stick forward", true));
+                    items.push(MenuItem::toggle("Disable Controller Rumble", self.disable_rumble, Action::ToggleDisableRumble, "Mutes all XInput vibration motors", true));
+                    items.push(MenuItem::option("Test Controller Rumble", Action::TestRumble, "Sends a 250ms dual-motor rumble pulse to slot 0", true));
+                }
             }
 
             SubmenuId::VehicleOptions => {
@@ -3526,7 +3552,9 @@ impl MenyooState {
                 items.push(MenuItem::option("Auto-Pilot: Stop / Cancel", Action::AutoPilotStop, "Cancels active AI Auto-Pilot driving immediately (CLEAR_PED_TASKS)", true));
                 items.push(MenuItem::slider("Auto-Pilot Speed", format!("{:.0} m/s", self.autopilot_speed), Action::AdjustAutoPilotSpeed, "Target Auto-Pilot cruise speed (12 - 85 m/s)", true));
                 items.push(MenuItem::slider("Auto-Pilot Style", AUTOPILOT_STYLES[(self.autopilot_style as usize) % AUTOPILOT_STYLES.len()].into(), Action::CycleAutoPilotStyle, "Driving behavior: Normal / Careful / Rush / Ignore Red Lights", true));
-                items.push(MenuItem::toggle("Auto-Drive Cruise (RT)", self.auto_drive, Action::ToggleAutoDrive, "Holds Right Trigger smoothly for highway cruising", true));
+                if !proxy {
+                    items.push(MenuItem::toggle("Auto-Drive Cruise (RT)", self.auto_drive, Action::ToggleAutoDrive, "Holds Right Trigger smoothly for highway cruising", true));
+                }
                 items.push(MenuItem::toggle("Speedometer HUD", self.cfg.display_speedo, Action::ToggleDisplaySpeedo, "Bottom-right MPH/KPH speedometer gauge", true));
                 items.push(MenuItem::sep("---Vehicle Stunts & Launches---"));
                 items.push(MenuItem::option("Stunt: Nitro Boost Forward", Action::VehicleStunt(0), "Blasts your vehicle forward at 36 m/s!", true));
@@ -3904,8 +3932,10 @@ impl MenyooState {
 
             SubmenuId::WeaponOptions => {
                 items.push(MenuItem::sep("---Trigger & Reticle---"));
-                items.push(MenuItem::toggle("Rapid-Fire Trigger", self.rapid_fire, Action::ToggleRapidFire, "Pulses RT automatically while firing", true));
-                items.push(MenuItem::slider("Rapid-Fire Rate", format!("{} Hz", self.rapid_fire_hz), Action::AdjustRapidFireHz, "Trigger pulse rate (4 - 25 Hz)", true));
+                if !proxy {
+                    items.push(MenuItem::toggle("Rapid-Fire Trigger", self.rapid_fire, Action::ToggleRapidFire, "Pulses RT automatically while firing", true));
+                    items.push(MenuItem::slider("Rapid-Fire Rate", format!("{} Hz", self.rapid_fire_hz), Action::AdjustRapidFireHz, "Trigger pulse rate (4 - 25 Hz)", true));
+                }
                 items.push(MenuItem::slider("Custom Reticle", CROSSHAIR_STYLES[self.cfg.crosshair_style].into(), Action::CycleCrosshair, "On-screen custom crosshair overlay", true));
                 items.push(MenuItem::sep("---Live Ammo & Melee Hax---"));
                 items.push(MenuItem::toggle("Explosive Ammo", self.wep_explosive, Action::ToggleExplosiveBullets, "LIVE native PLAYER_RESET_FLAG_EXPLOSIVE_AMMO_ON every frame!", true));
@@ -4093,34 +4123,36 @@ impl MenyooState {
                         }));
                     }
                 }
-                items.push(MenuItem::sep("---Mood Presets---"));
-                for (idx, p) in LIGHTING_PRESETS.iter().enumerate() {
-                    let w_slug = weather_category_slug(p.name);
-                    items.push(MenuItem::tick(
-                        p.name,
-                        self.active_lighting_preset == Some(idx) && !self.emp_blackout,
-                        Action::ApplyLightingPreset(idx),
-                        p.desc,
-                        true,
-                    ).with_preview_spec(PreviewSpec {
-                        kind: PreviewKind::Weather,
-                        title: p.name.to_owned(),
-                        subtitle: p.desc.to_owned(),
-                        badge: "LIGHTING".into(),
-                        exact_slug: slugify(p.name),
-                        hash_hex: String::new(),
-                        category_slug: w_slug.into(),
-                    }));
+                if !proxy {
+                    items.push(MenuItem::sep("---Mood Presets---"));
+                    for (idx, p) in LIGHTING_PRESETS.iter().enumerate() {
+                        let w_slug = weather_category_slug(p.name);
+                        items.push(MenuItem::tick(
+                            p.name,
+                            self.active_lighting_preset == Some(idx) && !self.emp_blackout,
+                            Action::ApplyLightingPreset(idx),
+                            p.desc,
+                            true,
+                        ).with_preview_spec(PreviewSpec {
+                            kind: PreviewKind::Weather,
+                            title: p.name.to_owned(),
+                            subtitle: p.desc.to_owned(),
+                            badge: "LIGHTING".into(),
+                            exact_slug: slugify(p.name),
+                            hash_hex: String::new(),
+                            category_slug: w_slug.into(),
+                        }));
+                    }
+                    items.push(MenuItem::sep("---Ambient GI & SSAO---"));
+                    items.push(MenuItem::slider("Ambient Brightness", format!("{:.2}", self.ambient_level), Action::AdjustAmbientLevel, "Indirect diffuse bounce brightness", true));
+                    items.push(MenuItem::submenu("Ambient Sky Tint", SubmenuId::WeatherTint, "R/G/B sky light colour with swatch preview", true)
+                        .with_preview(Rgba::new(self.ambient_tint[0], self.ambient_tint[1], self.ambient_tint[2], 255)));
+                    items.push(MenuItem::slider("SSAO Strength", format!("{:.2}", self.ssao_strength), Action::AdjustSsaoStrength, "Screen-space crease shadow intensity", true));
+                    items.push(MenuItem::slider("SSAO Radius", format!("{:.2} m", self.ssao_radius), Action::AdjustSsaoRadius, "World-space ambient occlusion radius", true));
+                    items.push(MenuItem::toggle("Hemisphere Bounce", self.ambient_hemi, Action::ToggleAmbientHemi, "View-normal sky/ground lighting modulation", true));
+                    items.push(MenuItem::toggle("EMP / Blackout", self.emp_blackout, Action::ToggleEmpBlackout, "Drops indirect GI light to pitch-black 0.00", true));
+                    items.push(MenuItem::option("Reset Lighting", Action::ResetLighting, "Restore Run12 balanced cinematic lighting", true));
                 }
-                items.push(MenuItem::sep("---Ambient GI & SSAO---"));
-                items.push(MenuItem::slider("Ambient Brightness", format!("{:.2}", self.ambient_level), Action::AdjustAmbientLevel, "Indirect diffuse bounce brightness", true));
-                items.push(MenuItem::submenu("Ambient Sky Tint", SubmenuId::WeatherTint, "R/G/B sky light colour with swatch preview", true)
-                    .with_preview(Rgba::new(self.ambient_tint[0], self.ambient_tint[1], self.ambient_tint[2], 255)));
-                items.push(MenuItem::slider("SSAO Strength", format!("{:.2}", self.ssao_strength), Action::AdjustSsaoStrength, "Screen-space crease shadow intensity", true));
-                items.push(MenuItem::slider("SSAO Radius", format!("{:.2} m", self.ssao_radius), Action::AdjustSsaoRadius, "World-space ambient occlusion radius", true));
-                items.push(MenuItem::toggle("Hemisphere Bounce", self.ambient_hemi, Action::ToggleAmbientHemi, "View-normal sky/ground lighting modulation", true));
-                items.push(MenuItem::toggle("EMP / Blackout", self.emp_blackout, Action::ToggleEmpBlackout, "Drops indirect GI light to pitch-black 0.00", true));
-                items.push(MenuItem::option("Reset Lighting", Action::ResetLighting, "Restore Run12 balanced cinematic lighting", true));
             }
 
             SubmenuId::WeatherTint => {
@@ -4153,11 +4185,13 @@ impl MenyooState {
                 items.push(MenuItem::option("Noon (12:00)", Action::ApplyTimePreset(12, 0), "Set world clock to high noon", true));
                 items.push(MenuItem::option("Vice Sunset (18:45)", Action::ApplyTimePreset(18, 45), "Set world clock to golden Metro City sunset", true));
                 items.push(MenuItem::option("Midnight (00:00)", Action::ApplyTimePreset(0, 0), "Set world clock to neon midnight", true));
-                items.push(MenuItem::sep("---Game Speed---"));
-                items.push(MenuItem::slider("Game Speed", format!("{:.2}x", self.timescale), Action::AdjustGameSpeed, "Monotonic QueryPerformanceCounter timescale (0.15x - 3.00x)", true));
-                items.push(MenuItem::toggle("Bullet Time On Aim", self.bullet_time_on_aim, Action::ToggleBulletTimeOnAim, "Slows game speed automatically while holding LT / Right-Click", true));
-                items.push(MenuItem::slider("Bullet Time Scale", format!("{:.2}x", self.bullet_time_scale), Action::AdjustBulletTimeScale, "Target timescale while aiming (0.15x - 0.75x)", true));
-                items.push(MenuItem::option("Reset Game Speed", Action::ResetGameSpeed, "Restore normal 1.00x real-time speed", true));
+                if !proxy {
+                    items.push(MenuItem::sep("---Game Speed---"));
+                    items.push(MenuItem::slider("Game Speed", format!("{:.2}x", self.timescale), Action::AdjustGameSpeed, "Monotonic QueryPerformanceCounter timescale (0.15x - 3.00x)", true));
+                    items.push(MenuItem::toggle("Bullet Time On Aim", self.bullet_time_on_aim, Action::ToggleBulletTimeOnAim, "Slows game speed automatically while holding LT / Right-Click", true));
+                    items.push(MenuItem::slider("Bullet Time Scale", format!("{:.2}x", self.bullet_time_scale), Action::AdjustBulletTimeScale, "Target timescale while aiming (0.15x - 0.75x)", true));
+                    items.push(MenuItem::option("Reset Game Speed", Action::ResetGameSpeed, "Restore normal 1.00x real-time speed", true));
+                }
                 items.push(MenuItem::sep("---Clock HUD---"));
                 items.push(MenuItem::toggle("Display Clock", self.cfg.display_clock, Action::ToggleDisplayClock, "Digital clock in top-right", true));
                 items.push(MenuItem::toggle("24-Hour Format", self.cfg.clock_24h, Action::ToggleClock24h, "Switch between 24h and AM/PM clock display", true));
@@ -4378,7 +4412,9 @@ impl MenyooState {
                 items.push(MenuItem::option("Clear Nearby Props (50m)", Action::ClearNearbyProps, "Safely clears dynamic props around you via DestroyEntity", true));
                 items.push(MenuItem::option("Clear Entire Area (All)", Action::ClearAreaAll, "Clears nearby NPC vehicles, peds & props in one click!", true));
                 items.push(MenuItem::sep("---World & Population (LIVE)---"));
-                items.push(MenuItem::toggle("EMP / Blackout Mode", self.emp_blackout, Action::ToggleEmpBlackout, "Blackout indirect lighting across Metro City", true));
+                if !proxy {
+                    items.push(MenuItem::toggle("EMP / Blackout Mode", self.emp_blackout, Action::ToggleEmpBlackout, "Blackout indirect lighting across Metro City", true));
+                }
                 items.push(MenuItem::toggle("FreeCam (No-Clip Flight)", self.freecam_enabled, Action::ToggleFreeCam, "WASD + Space/Ctrl + Shift turbo free flight across Metro", true));
                 items.push(MenuItem::toggle("Jump-Around Mode", self.jump_around, Action::ToggleJumpAround, "Hydraulic lowrider bounce on your current vehicle!", true));
                 items.push(MenuItem::toggle("Decreased Ped Population", self.decrease_peds, Action::ToggleDecreasePeds, "LIVE sets CPedPopulation density globals to 0.15x (restores 1.0x OFF)", true));
@@ -4403,14 +4439,16 @@ impl MenyooState {
             }
 
             SubmenuId::VisionHax => {
-                let fov_lbl = if self.cam_fov_deg <= 1.0 {
-                    "Default".into()
-                } else {
-                    format!("{:.0} deg", self.cam_fov_deg)
-                };
-                items.push(MenuItem::toggle("Native Sandbox Engine Night Vision FX", self.native_nightvision, Action::ToggleNativeNightVision, "Engine-native gfx_set_nightvision_fx hardware night vision!", true));
-                items.push(MenuItem::toggle("Native Sandbox Engine Thermal FX", self.native_thermalvision, Action::ToggleNativeThermalVision, "Engine-native gfx_set_thermal_fx hardware FLIR heat vision!", true));
-                items.push(MenuItem::slider("Live Camera FOV", fov_lbl, Action::AdjustCameraFov, "Live cam_fov_deg vertical FOV override (35-115 deg, 0 = Default)!", true));
+                if has_trainer {
+                    let fov_lbl = if self.cam_fov_deg <= 1.0 {
+                        "Default".into()
+                    } else {
+                        format!("{:.0} deg", self.cam_fov_deg)
+                    };
+                    items.push(MenuItem::toggle("Native Sandbox Engine Night Vision FX", self.native_nightvision, Action::ToggleNativeNightVision, "Engine-native gfx_set_nightvision_fx hardware night vision!", true));
+                    items.push(MenuItem::toggle("Native Sandbox Engine Thermal FX", self.native_thermalvision, Action::ToggleNativeThermalVision, "Engine-native gfx_set_thermal_fx hardware FLIR heat vision!", true));
+                    items.push(MenuItem::slider("Live Camera FOV", fov_lbl, Action::AdjustCameraFov, "Live cam_fov_deg vertical FOV override (35-115 deg, 0 = Default)!", true));
+                }
                 items.push(MenuItem::sep("---D3D12 HLSL Color Grading---"));
                 items.push(MenuItem::slider("Filter Intensity", format!("{}%", (self.cfg.vision_strength * 100.0).round() as u32), Action::AdjustVisionStrength, "HLSL Post-FX filter blend strength (10% - 100%)", true));
                 items.push(MenuItem::slider("Exposure (EV)", format!("{:+.2}", self.cfg.vision_exposure), Action::AdjustVisionExposure, "HLSL exposure stops (-1.00 to +1.50 EV)", true));
@@ -4436,17 +4474,21 @@ impl MenyooState {
                     _ => "Default",
                 };
                 items.push(MenuItem::toggle("Display FPS Counter", self.cfg.display_fps, Action::ToggleDisplayFps, "Classic Menyoo FPS & frame-time counter (top-right)", true));
-                items.push(MenuItem::toggle("Display Telemetry Bar", self.cfg.display_telemetry, Action::ToggleDisplayTelemetry, "Compact GPU/VRAM/RAM/Draws HUD bar", true));
-                items.push(MenuItem::slider("Host PerfMon", pm_label.into(), Action::CyclePerfmonWindow, "Show or hide the top-left Win32 PerfMon overlay", true));
+                items.push(MenuItem::toggle("Display Telemetry Bar", self.cfg.display_telemetry, Action::ToggleDisplayTelemetry, "Compact FPS/VRAM/RAM live HUD bar", true));
+                if !proxy {
+                    items.push(MenuItem::slider("Host PerfMon", pm_label.into(), Action::CyclePerfmonWindow, "Show or hide the top-left Win32 PerfMon overlay", true));
+                }
                 items.push(MenuItem::toggle("Display Clock", self.cfg.display_clock, Action::ToggleDisplayClock, "Digital clock HUD in top-right", true));
                 items.push(MenuItem::toggle("Analogue Clock Face", self.cfg.display_analogue_clock, Action::ToggleAnalogueClock, "Classic Menyoo circular analogue watch face", true));
-                items.push(MenuItem::toggle("Digital Speedometer", self.cfg.display_speedo, Action::ToggleDisplaySpeedo, "Bottom-right MPH/KPH speedometer gauge", true));
-                items.push(MenuItem::slider("Speedo Unit", if self.cfg.speedo_kph { "KPH" } else { "MPH" }.into(), Action::ToggleSpeedoKph, "Switch speedometer between MPH and KPH", true));
-                items.push(MenuItem::toggle("Compass Heading", self.cfg.display_compass, Action::ToggleCompass, "Top-center N/E/S/W compass strip", true));
-                items.push(MenuItem::toggle("Display Coords (XYZH)", self.cfg.display_xyzh, Action::ToggleDisplayXyzh, "Classic Menyoo top-right X / Y / Z / Heading live readout", true));
+                if has_trainer {
+                    items.push(MenuItem::toggle("Digital Speedometer", self.cfg.display_speedo, Action::ToggleDisplaySpeedo, "Bottom-right MPH/KPH speedometer gauge", true));
+                    items.push(MenuItem::slider("Speedo Unit", if self.cfg.speedo_kph { "KPH" } else { "MPH" }.into(), Action::ToggleSpeedoKph, "Switch speedometer between MPH and KPH", true));
+                    items.push(MenuItem::toggle("Compass Heading", self.cfg.display_compass, Action::ToggleCompass, "Top-center N/E/S/W compass strip", true));
+                    items.push(MenuItem::toggle("Display Coords (XYZH)", self.cfg.display_xyzh, Action::ToggleDisplayXyzh, "Classic Menyoo top-right X / Y / Z / Heading live readout", true));
+                }
                 items.push(MenuItem::toggle("Cinematic Bars (2.39:1)", self.cfg.cinematic_bars, Action::ToggleCinematicBars, "Widescreen film letterbox bars", true));
                 items.push(MenuItem::slider("Custom Crosshair", CROSSHAIR_STYLES[self.cfg.crosshair_style].into(), Action::CycleCrosshair, "Centre-screen aiming reticle", true));
-                items.push(MenuItem::toggle("Feed Notifications", self.cfg.show_notifications, Action::ToggleShowNotifications, "Show classic bottom-left Sandbox feed popups", true));
+                items.push(MenuItem::toggle("Feed Notifications", self.cfg.show_notifications, Action::ToggleShowNotifications, "Show classic bottom-left feed popups", true));
                 items.push(MenuItem::toggle("Instructional Buttons", self.cfg.show_instructional, Action::ToggleShowInstructional, "Show bottom-right Select / Back / Exit legend", true));
                 items.push(MenuItem::toggle("Show Description Bar", self.cfg.show_description_bar, Action::ToggleShowDescriptionBar, "Optional tooltip box under menu footer (OFF = pure 1:1 Menyoo)", true));
             }
@@ -4457,16 +4499,24 @@ impl MenyooState {
                     .get(self.cfg.fps_cap_idx)
                     .map_or("Uncapped", |&(_, l)| l);
                 items.push(MenuItem::option("Hot-Reload Config & RVAs (Ctrl+F7)", Action::HotReloadAll, "Reloads menyooConfig.ini, rvas.json, Favourites.ini & WAVs live", true));
-                items.push(MenuItem::submenu("Live Memory Scanner", SubmenuId::MemoryScanner, "Scan & edit Float32/Int32 values in guest RAM while in-game", true));
+                items.push(MenuItem::submenu("Live Memory Scanner", SubmenuId::MemoryScanner, "Scan & edit Float32/Int32 values in live game RAM", true));
                 items.push(MenuItem::submenu("RVA Bridge Inspector", SubmenuId::RvaInspector, "Inspect hot-loaded rvas.json pointers & main-thread cheat hook", true));
-                items.push(MenuItem::option("Capture Frame + Targets (F8)", Action::TriggerShaderCapture, "Triggers Host shader_capture report + PNG dump", true));
-                items.push(MenuItem::slider("Frame Rate Cap", cap_label.into(), Action::CycleFpsCap, "Swapchain frame-pacer cap (Uncapped / 30 / 45 / 60 / 90 / 120)", true));
-                items.push(MenuItem::sep("---Host Stats---"));
-                items.push(MenuItem::tag("Frame Rate", format!("{:.1} FPS", snap.fps), "Real-time smoothed frame rate", true));
-                items.push(MenuItem::tag("Draws / Frame", format!("{:.0} ({:.0}%)", snap.draws, snap.card_busy_pct), "Submitted draw calls & GPU utilization", true));
+                if proxy {
+                    items.push(MenuItem::option("Save Screenshot (PNG)", Action::SaveOverlayScreenshot, "Captures full-res DX12 backbuffer PNG to menyooStuff/Screenshots/ (SDR & HDR)", true));
+                } else {
+                    items.push(MenuItem::option("Capture Frame + Targets (F8)", Action::TriggerShaderCapture, "Triggers Host shader_capture report + PNG dump", true));
+                }
+                items.push(MenuItem::slider("Frame Rate Cap", cap_label.into(), Action::CycleFpsCap, "Universal swapchain frame-pacer cap (Uncapped / 30 / 45 / 60 / 90 / 120)", true));
+                items.push(MenuItem::sep("---Live DX12 Stats---"));
+                items.push(MenuItem::tag("Frame Rate", format!("{:.1} FPS ({:.1} ms)", snap.fps, snap.frame_ms), "Real-time smoothed frame rate & frametime", true));
+                if !proxy || snap.draws > 0 {
+                    items.push(MenuItem::tag("Draws / Frame", format!("{:.0} ({:.0}%)", snap.draws, snap.card_busy_pct), "Submitted draw calls & GPU utilization", true));
+                }
                 items.push(MenuItem::tag("VRAM Usage", format!("{:.1}/{:.1} GB", snap.vram_used_mb as f64 / 1024.0, snap.vram_budget_mb as f64 / 1024.0), "Dedicated GPU memory vs DXGI budget", true));
                 items.push(MenuItem::tag("System RAM", format!("{:.1} GB", snap.ram_ws_mb as f64 / 1024.0), "Process working set", true));
-                items.push(MenuItem::tag("Textures", format!("{} MB", snap.tex_uploaded_mb), "Bindless texture heap residency", true));
+                if !proxy || snap.tex_uploaded_mb > 0 {
+                    items.push(MenuItem::tag("Textures", format!("{} MB", snap.tex_uploaded_mb), "Bindless texture heap residency", true));
+                }
             }
 
             SubmenuId::MemoryScanner => {
@@ -6536,6 +6586,21 @@ impl MenyooState {
             Action::TriggerShaderCapture => {
                 BRIDGE.capture_requested.store(true, Ordering::Release);
                 self.push_toast("Host Capture", "Frame Dump", "Queued next frame + render target capture.", Duration::from_secs(4), true);
+            }
+            Action::SaveOverlayScreenshot => {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let name = format!("shot_{ts}.png");
+                let path = self.stuff_dir.join("Screenshots").join(&name);
+                crate::gpu::request_composited_png(path);
+                self.push_toast(
+                    "Screenshot",
+                    "Saved PNG",
+                    &format!("Captured menyooStuff/Screenshots/{name}"),
+                    Duration::from_secs(4),
+                    true,
+                );
             }
             Action::CycleFpsCap => {
                 self.cfg.fps_cap_idx = ((self.cfg.fps_cap_idx as i32 + step_dir)
