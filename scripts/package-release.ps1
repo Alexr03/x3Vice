@@ -2,6 +2,7 @@
 .SYNOPSIS
     Packages a standalone prebuilt Release .zip (zero Rust required for end users).
 #>
+[CmdletBinding()]
 param(
     [string]$Version = "v2.0.0",
     [string]$OutDir = "",
@@ -36,8 +37,24 @@ Copy-Item "$RepoRoot\target\release\dxgi.dll"          "$stage\dxgi.dll" -Force
 Copy-Item "$RepoRoot\target\release\menyoo-preview.exe" "$stage\menyoo-preview.exe" -Force
 Copy-Item "$RepoRoot\config\menyooConfig.example.ini"  "$stage\config\menyooConfig.example.ini" -Force
 Copy-Item "$RepoRoot\config\rvas.example.json"         "$stage\config\rvas.example.json" -Force
-if ($RvasPath -and (Test-Path -LiteralPath $RvasPath)) {
+if ($RvasPath) {
+    if (-not (Test-Path -LiteralPath $RvasPath)) {
+        throw "RvasPath not found: $RvasPath"
+    }
+    $rvaJson = Get-Content -LiteralPath $RvasPath -Raw | ConvertFrom-Json
+    $nzCount = 0
+    foreach ($sec in @("globals", "functions", "hooks")) {
+        if ($rvaJson.$sec) {
+            foreach ($p in $rvaJson.$sec.PSObject.Properties) {
+                if ($p.Value -and ($p.Value -ne "0x0") -and ($p.Value -ne 0)) { $nzCount++ }
+            }
+        }
+    }
+    if ($nzCount -lt 10) {
+        throw "Refusing to bundle empty rvas.json ($nzCount non-zero entries): $RvasPath"
+    }
     Copy-Item -LiteralPath $RvasPath -Destination "$stage\config\rvas.json" -Force
+    Write-Host "[Bundle] Bundled rvas.json ($nzCount active RVAs)." -ForegroundColor Green
 }
 Copy-Item "$RepoRoot\assets\Previews\*"                "$stage\assets\Previews" -Recurse -Force
 Copy-Item "$RepoRoot\LICENSE"                          "$stage\LICENSE" -Force
@@ -48,8 +65,10 @@ MENYOO DX12 ($Version) - All-In-One Quick Start (No Rust Needed!)
 
 1. Unzip this entire folder anywhere on your PC.
 2. Double-click Install-Menyoo.cmd and press 1.
-3. Select the folder that contains your DirectX 12 game or runner .exe.
-4. Launch your game normally and press F7 (or RB + D-Pad Left on controller)!
+3. Select the folder that contains your Windows DirectX 12 runner or game .exe
+   (if using a runner/emulator, pick the RUNNER .exe folder, NOT the game data folder!).
+4. Launch normally and press F7 (or RB + D-Pad Left on controller)!
+5. If nothing opens, check menyooStuff\menyoo_proxy.log inside that folder.
 
 - Press 2 in Install-Menyoo.cmd to preview the menu on desktop without a game.
 - To uninstall, double-click Uninstall-Menyoo.cmd inside your game folder.

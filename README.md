@@ -33,7 +33,7 @@ Universal DirectX 12 mod menu overlay & trainer framework in pure Rust. Drop-in 
 
 1. Download **`Menyoo-DX12-v2.0.0-Windows-x64.zip`** from **[Releases](https://github.com/joeplenty/menyoo-dx12/releases)** and unzip it.
 2. Double-click **`Install-Menyoo.cmd`** and press **`1`**.
-3. Pick the folder containing your DX12 game or runner `.exe`, then launch your game normally and press **`F7`** (or **`RB + D-Pad Left`**).
+3. Pick the folder containing your Windows DirectX 12 **runner / game `.exe`** *(if using an emulator/runner, pick the **runner `.exe` folder**, NOT the game data folder)*, then launch normally and press **`F7`** (or **`RB + D-Pad Left`**).
 
 - **Everything is included** in the Release zip (`dxgi.dll`, `rvas.json`, `menyooConfig.ini`, 32 studio preview cards, and `Uninstall-Menyoo.cmd`).
 - **Uninstall:** Double-click `Uninstall-Menyoo.cmd` in your game folder (or delete `dxgi.dll`).

@@ -1774,6 +1774,13 @@ impl MenyooState {
         self.cfg = MenyooConfig::load(&self.stuff_dir);
         self.rvas = RvaTable::load(&self.stuff_dir);
         hook::refresh_rvas(&self.rvas);
+        if !hook::is_installed()
+            && self.rvas.loaded
+            && self.rvas.main_tick_callsite != 0
+            && let Some(base) = crate::auto_detect_title_image_base(&self.rvas)
+        {
+            crate::set_title_image_base(base);
+        }
         self.live_vehicles_scanned = false;
         self.live_vehicles_named = false;
         self.live_props_scanned = false;

@@ -122,11 +122,19 @@ function Stage-StuffDir([string]$TargetStuff) {
     $bundledRvas = "$RepoRoot\config\rvas.json"
     $rvasDst = "$TargetStuff\rvas.json"
     if (Test-Path -LiteralPath $bundledRvas) {
-        if (-not (Test-Path -LiteralPath $rvasDst)) {
+        $needInstallRvas = -not (Test-Path -LiteralPath $rvasDst)
+        if (-not $needInstallRvas) {
+            $existingTxt = Get-Content -LiteralPath $rvasDst -Raw -ErrorAction SilentlyContinue
+            if (-not $existingTxt -or ($existingTxt -match '"main_tick_callsite"\s*:\s*"?0x0"?')) {
+                $needInstallRvas = $true
+                Write-Host "[Schema] Replacing empty template rvas.json with working Release rvas.json..." -ForegroundColor Yellow
+            }
+        }
+        if ($needInstallRvas) {
             Copy-Item -LiteralPath $bundledRvas -Destination $rvasDst -Force
             Write-Host "[Schema] Installed ready-to-use rvas.json: $rvasDst" -ForegroundColor Green
         } else {
-            Write-Host "[Schema] Preserved existing rvas.json: $rvasDst" -ForegroundColor Yellow
+            Write-Host "[Schema] Preserved existing populated rvas.json: $rvasDst" -ForegroundColor Yellow
         }
     }
 }
@@ -137,6 +145,29 @@ function Install-IntoGameFolder([string]$Dir) {
         throw "Folder not found: '$Dir'"
     }
     $Dir = (Resolve-Path -LiteralPath $Dir).Path
+
+    # Clear Windows Mark-of-the-Web (Zone.Identifier) on downloaded Release binaries so LoadLibrary never blocks dxgi.dll.
+    try {
+        Get-ChildItem -LiteralPath $RepoRoot -Include "dxgi.dll","menyoo-preview.exe","*.ps1","*.cmd" -Recurse -ErrorAction SilentlyContinue |
+            Unblock-File -ErrorAction SilentlyContinue
+    } catch {}
+
+    # Warn if user picked a console/Xbox content folder (MicrosoftGame.Config) instead of their PC runner .exe folder!
+    $hasMsGameCfg = Test-Path -LiteralPath (Join-Path $Dir "MicrosoftGame.Config")
+    $exes = @(Get-ChildItem -LiteralPath $Dir -Filter "*.exe" -File -ErrorAction SilentlyContinue)
+    if ($hasMsGameCfg) {
+        Write-Host ""
+        Write-Host "  [!] WARNING: MicrosoftGame.Config detected in '$Dir'!" -ForegroundColor Yellow
+        Write-Host "      If you launch this game through a PC runner/emulator," -ForegroundColor Yellow
+        Write-Host "      you MUST install dxgi.dll into the RUNNER .exe folder (NOT the game data folder)!" -ForegroundColor Yellow
+        Write-Host ""
+    } elseif ($exes.Count -eq 0) {
+        Write-Host ""
+        Write-Host "  [!] WARNING: No .exe found in '$Dir'!" -ForegroundColor Yellow
+        Write-Host "      dxgi.dll MUST sit in the EXACT folder as your game or runner .exe." -ForegroundColor Yellow
+        Write-Host ""
+    }
+
     $bins = Ensure-Built
 
     $srcDll = $bins.Dll
@@ -156,6 +187,7 @@ function Install-IntoGameFolder([string]$Dir) {
     }
 
     Copy-Item -LiteralPath $srcDll -Destination $dstDll -Force
+    try { Unblock-File -LiteralPath $dstDll -ErrorAction SilentlyContinue } catch {}
     $stuff = Join-Path $Dir "menyooStuff"
     Stage-StuffDir $stuff
     Set-Content -LiteralPath $marker -Value "menyoo-dx12-proxy" -Encoding ASCII

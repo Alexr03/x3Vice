@@ -734,12 +734,62 @@ fn query_process_ram_mb() -> u32 {
     }
 }
 
+static PROXY_LOG_INIT: Once = Once::new();
+static FIRST_PRESENT_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn proxy_log(line: &str) {
+    let stuff = menyoo_dx12::config::resolve_stuff_dir();
+    let path = stuff.join("menyoo_proxy.log");
+    let _ = std::fs::create_dir_all(&stuff);
+    let mut fresh = false;
+    PROXY_LOG_INIT.call_once(|| {
+        fresh = true;
+    });
+    use std::io::Write;
+    let file = if fresh {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+    } else {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+    };
+    if let Ok(mut f) = file {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn current_exe_name() -> String {
+    let mut buf = [0u16; 1024];
+    let n = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) as usize };
+    if n > 0 && n < buf.len() {
+        String::from_utf16_lossy(&buf[..n])
+    } else {
+        "<unknown>".into()
+    }
+}
+
 fn boot_menyoo_proxy_once() {
     PROXY_BOOTED.call_once(|| {
         let stuff_dir = DLL_DIR.get().map(|d| d.join("menyooStuff"));
         if !menyoo_dx12::enable_proxy_mode(stuff_dir) {
             return;
         }
+        let open_vk = menyoo_dx12::open_key_vk();
+        let stuff = menyoo_dx12::config::resolve_stuff_dir();
+        let rvas_init = menyoo_dx12::trainer::RvaTable::load(&stuff);
+        proxy_log(&format!(
+            "[Menyoo DX12] Attached pid={} exe={} stuff={} open_vk={open_vk} (0x{open_vk:02X}) rvas_loaded={} rvas_count={}",
+            std::process::id(),
+            current_exe_name(),
+            stuff.display(),
+            rvas_init.loaded,
+            rvas_init.populated_count(),
+        ));
         // Always expose the main executable base read-only for the universal Live Memory Scanner
         // so scanning works immediately on ANY DX12 game (never installs hooks by itself!).
         let main_exe = unsafe { GetModuleHandleW(std::ptr::null()) as usize };
@@ -748,25 +798,45 @@ fn boot_menyoo_proxy_once() {
         }
         // Start a lightweight background thread to auto-detect a matching PE image base when
         // a local `menyooStuff/rvas.json` has `main_tick_callsite` configured.
+        // Never gives up during slow shader compilation: polls 500 ms for 60 s, then 2 s cleanly.
         if !BASE_SCAN_STARTED.swap(true, Ordering::Relaxed) {
             let _ = std::thread::Builder::new()
                 .name("menyoo-dx12-base-scan".into())
                 .spawn(|| {
-                    for _ in 0..180 {
+                    let mut attempts = 0u32;
+                    let mut verify_ran = false;
+                    loop {
+                        if menyoo_dx12::hook::is_installed() {
+                            return;
+                        }
                         let stuff = menyoo_dx12::config::resolve_stuff_dir();
                         let rvas = menyoo_dx12::trainer::RvaTable::load(&stuff);
                         if !rvas.loaded || rvas.main_tick_callsite == 0 {
+                            proxy_log("[Menyoo DX12] Universal DX12 Mode (no active rvas.json hook configured).");
                             maybe_run_proxy_verify(0);
                             return;
                         }
                         if let Some(base) = menyoo_dx12::auto_detect_title_image_base(&rvas) {
                             menyoo_dx12::set_title_image_base(base);
+                            proxy_log(&format!(
+                                "[Menyoo DX12] Matched target PE base=0x{base:X} hook_installed={}",
+                                menyoo_dx12::hook::is_installed()
+                            ));
                             maybe_run_proxy_verify(base);
                             return;
                         }
-                        std::thread::sleep(Duration::from_millis(500));
+                        attempts = attempts.saturating_add(1);
+                        if attempts == 120 && !verify_ran {
+                            verify_ran = true;
+                            proxy_log("[Menyoo DX12] Target PE not mapped yet after 60s; continuing slow scan every 2s...");
+                            maybe_run_proxy_verify(0);
+                        }
+                        std::thread::sleep(if attempts < 120 {
+                            Duration::from_millis(500)
+                        } else {
+                            Duration::from_secs(2)
+                        });
                     }
-                    maybe_run_proxy_verify(0);
                 });
         }
     });
@@ -1010,6 +1080,9 @@ fn transition_barrier(
 
 fn composite_on_swapchain(sc_raw: *mut c_void) {
     menyoo_dx12::note_present_frame();
+    if !FIRST_PRESENT_LOGGED.swap(true, Ordering::Relaxed) {
+        proxy_log("[Menyoo DX12] SwapChain Present active — overlay ready! Press your open key (default F7) or RB + D-Pad Left.");
+    }
 
     let Ok(mut reg) = swapchains().lock() else {
         return;

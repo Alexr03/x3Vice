@@ -76,8 +76,15 @@ pub fn enable_proxy_mode(stuff_dir: Option<std::path::PathBuf>) -> bool {
     }
     PROXY_MODE.store(true, Ordering::Release);
     PREVIEW_FORCED.store(true, Ordering::Release);
+    // Load `menyooConfig.ini` immediately so custom `open_key` / `startup_key` takes effect on frame 0.
+    let _ = runtime();
     ensure_input_thread();
     true
+}
+
+/// Returns the active Win32 virtual-key code configured to toggle Menyoo (e.g. `0x76` = F7).
+pub fn open_key_vk() -> u32 {
+    BRIDGE.open_vk.load(Ordering::Relaxed)
 }
 
 /// Returns `true` when loaded via the standalone drop-in `dxgi.dll` proxy.
@@ -124,15 +131,26 @@ pub fn auto_detect_title_image_base(rvas: &trainer::RvaTable) -> Option<usize> {
         return Some(main_mod);
     }
 
-    // 2. Fallback: scan committed PE (`MZ` + `PE\0\0`) region bases (e.g. mapped guest images).
+    // 2. Fallback: scan committed PE (`MZ` + `PE\0\0`) headers across virtual memory
+    //    (covers both standalone mapped images and images mapped inside reserved memory arenas
+    //    where `region_base != alloc_base`).
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    let check_pe = |cand: usize| -> bool {
+        cand >= 0x10000
+            && cand != main_mod
+            && trainer::safe_read::<u16>(cand) == Some(0x5A4D)
+            && trainer::safe_read::<u32>(cand + 0x3C)
+                .is_some_and(|e| (0x40..0x4000).contains(&e) && trainer::safe_read::<u32>(cand + e as usize) == Some(0x0000_4550))
+            && matches_base(cand)
     };
     let mut cur: usize = 0x10000;
     let mut mbi = MEMORY_BASIC_INFORMATION::default();
     let max_addr: usize = 0x0000_7FFF_FFFF_0000;
     let mut probed = 0usize;
-    while cur < max_addr && probed < 65_536 {
+    let mut last_alloc = 0usize;
+    while cur < max_addr && probed < 131_072 {
         probed += 1;
         let n = unsafe {
             VirtualQuery(
@@ -149,16 +167,16 @@ pub fn auto_detect_title_image_base(rvas: &trainer::RvaTable) -> Option<usize> {
         let readable = mbi.State == MEM_COMMIT
             && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0
             && mbi.Protect != 0;
-        if readable
-            && region_base == alloc_base
-            && region_base != main_mod
-            && trainer::safe_read::<u16>(region_base) == Some(0x5A4D)
-            && let Some(e_lfanew) = trainer::safe_read::<u32>(region_base + 0x3C)
-            && (0x40..0x4000).contains(&e_lfanew)
-            && trainer::safe_read::<u32>(region_base + e_lfanew as usize) == Some(0x0000_4550)
-            && matches_base(region_base)
-        {
-            return Some(region_base);
+        if readable {
+            if check_pe(region_base) {
+                return Some(region_base);
+            }
+            if alloc_base != region_base && alloc_base != last_alloc {
+                last_alloc = alloc_base;
+                if check_pe(alloc_base) {
+                    return Some(alloc_base);
+                }
+            }
         }
         let next = region_base.saturating_add(mbi.RegionSize);
         if next <= cur {

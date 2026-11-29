@@ -423,6 +423,10 @@ pub const OPEN_KEYS: &[(&str, u8)] = &[
     ("F4", 0x73),
     ("F5", 0x74),
     ("F6", 0x75),
+    ("F9", 0x78),
+    ("F10", 0x79),
+    ("F11", 0x7A),
+    ("F12", 0x7B),
     ("Insert", 0x2D),
     ("Numpad *", 0x6A),
 ];
@@ -596,14 +600,52 @@ impl MenyooConfig {
 
     pub fn open_key_short(&self) -> &'static str {
         match self.open_key_vk {
+            0x70 => "F1",
+            0x71 => "F2",
+            0x72 => "F3",
             0x73 => "F4",
             0x74 => "F5",
             0x75 => "F6",
             0x76 => "F7",
             0x77 => "F8",
+            0x78 => "F9",
+            0x79 => "F10",
+            0x7A => "F11",
+            0x7B => "F12",
             0x2D => "INS",
+            0x24 => "HOME",
+            0x23 => "END",
             0x6A => "NUM*",
-            _ => "F7",
+            _ => "KEY",
+        }
+    }
+
+    fn parse_vk(v: &str) -> Option<u8> {
+        let s = v.trim();
+        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            return u8::from_str_radix(hex, 16).ok().filter(|&k| k != 0);
+        }
+        if let Ok(n) = s.parse::<u8>() {
+            return (n != 0).then_some(n);
+        }
+        match s.to_ascii_uppercase().as_str() {
+            "F1" => Some(0x70),
+            "F2" => Some(0x71),
+            "F3" => Some(0x72),
+            "F4" => Some(0x73),
+            "F5" => Some(0x74),
+            "F6" => Some(0x75),
+            "F7" => Some(0x76),
+            "F8" => Some(0x77),
+            "F9" => Some(0x78),
+            "F10" => Some(0x79),
+            "F11" => Some(0x7A),
+            "F12" => Some(0x7B),
+            "INS" | "INSERT" => Some(0x2D),
+            "HOME" => Some(0x24),
+            "END" => Some(0x23),
+            "NUM*" | "MULTIPLY" | "NUMPAD*" => Some(0x6A),
+            _ => None,
         }
     }
 
@@ -631,8 +673,8 @@ impl MenyooConfig {
             let b = || matches!(v, "1" | "true" | "True" | "TRUE");
             match (section.as_str(), k) {
                 ("settings", "sync_with_config_at_intervals") => cfg.sync_with_config = b(),
-                ("settings", "open_key") => {
-                    if let Ok(vk) = v.parse::<u8>() {
+                ("settings", "open_key") | ("settings", "startup_key") | ("", "open_key") | ("", "startup_key") => {
+                    if let Some(vk) = Self::parse_vk(v) {
                         cfg.open_key_vk = vk;
                     }
                 }
@@ -647,9 +689,17 @@ impl MenyooConfig {
                     }
                 }
                 ("settings", "Titlebox_Globe") => cfg.titlebox_globe = b(),
-                ("settings", "centre_title") => cfg.centre_title = b(),
-                ("settings", "centre_options") => cfg.centre_options = b(),
-                ("settings", "centre_breaks") => cfg.centre_breaks = b(),
+                ("settings", "centre_title") | ("settings", "center_title") => cfg.centre_title = b(),
+                ("settings", "centre_options") | ("settings", "center_options") => cfg.centre_options = b(),
+                ("settings", "centre_breaks") | ("settings", "center_breaks") => cfg.centre_breaks = b(),
+                ("settings", "sounds") => cfg.sound_enabled = b(),
+                ("settings", "button_instructions") => cfg.show_instructional = b(),
+                ("settings", "rainbow_theme") => cfg.rainbow_mode = b(),
+                ("settings", "display_fps") => cfg.display_fps = b(),
+                ("settings", "display_telemetry") => cfg.display_telemetry = b(),
+                ("settings", "display_clock") => cfg.display_clock = b(),
+                ("settings", "display_xyzh") => cfg.display_xyzh = b(),
+                ("settings", "cinematic_bars") => cfg.cinematic_bars = b(),
                 ("settings", "mouse_support") => cfg.mouse_support = b(),
                 ("settings", "category_banners") => cfg.category_banners = b(),
                 ("settings", "show_previews") => cfg.show_previews = b(),
