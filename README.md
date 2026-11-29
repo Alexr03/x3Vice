@@ -5,9 +5,10 @@
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-f74c00?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![DirectX 12](https://img.shields.io/badge/DirectX_12-Overlay-00d4ff?style=flat-square&logo=windows&logoColor=white)](docs/INSTALL.md)
 [![Schema v12](https://img.shields.io/badge/Schema-v12_(210_RVAs)-ff2e9f?style=flat-square)](config/rvas.example.json)
+[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/P5yrCNCDFT)
 [![MIT](https://img.shields.io/badge/License-MIT-7c4dff?style=flat-square)](LICENSE)
 
-[Gallery](#-gallery) · [Install](#-install) · [Controls](#-controls) · [Known Issues](docs/KNOWN_ISSUES.md)
+[Gallery](#gallery) · [Install](#install) · [Controls](#controls) · [Known Issues](docs/KNOWN_ISSUES.md) · [Discord](https://discord.gg/P5yrCNCDFT)
 
 </div>
 
