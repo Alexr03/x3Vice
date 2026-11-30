@@ -103,6 +103,8 @@ pub struct LiveBridge {
     pub fc_down_vk: AtomicU32,
     pub fc_turbo_vk: AtomicU32,
     pub fc_toggle_vk: AtomicU32,
+    /// True while `<Press Key...>` FreeCam rebind capture is active (swallows all keys from game!).
+    pub awaiting_rebind: AtomicBool,
 }
 
 impl LiveBridge {
@@ -160,6 +162,7 @@ impl LiveBridge {
             fc_down_vk: AtomicU32::new(0x11),
             fc_turbo_vk: AtomicU32::new(0x10),
             fc_toggle_vk: AtomicU32::new(0x00),
+            awaiting_rebind: AtomicBool::new(false),
         }
     }
 }
@@ -520,6 +523,15 @@ pub enum Action {
     RebindFreeCam(u8),
     ApplyFreeCamPreset(u8),
     ResetFreeCamBinds,
+    ToggleFirstPerson,
+    ToggleFpHidePed,
+    AdjustFpEyeZ,
+    AdjustFpFwdOff,
+    AdjustFpFov,
+    CycleFpVehMode,
+    ResetFirstPersonSettings,
+    ToggleDetachedCam,
+    TeleportPlayerToPhotoCam,
     CycleFpsCap,
     HotReloadAll,
     ToggleMainHook,
@@ -1407,6 +1419,13 @@ pub struct MenyooState {
     pub spooner_task_seq_idx: usize,
     /// When `Some(slot)` (`0..=7`), the input thread captures the next pressed key to rebind FreeCam!
     pub pending_rebind: Option<u8>,
+    pub first_person_mode: bool,
+    pub fp_eye_z: f32,
+    pub fp_fwd_off: f32,
+    pub fp_fov_deg: f32,
+    pub fp_hide_ped: bool,
+    pub fp_veh_mode: u32,
+    pub detached_cam_mode: bool,
 }
 
 impl MenyooState {
@@ -1671,6 +1690,13 @@ impl MenyooState {
             spooner_sel_collision: true,
             spooner_task_seq_idx: 0,
             pending_rebind: None,
+            first_person_mode: false,
+            fp_eye_z: 0.66,
+            fp_fwd_off: 0.14,
+            fp_fov_deg: 82.0,
+            fp_hide_ped: true,
+            fp_veh_mode: 0,
+            detached_cam_mode: false,
         };
         state.sync_bridge();
         // Authentic Routine.cpp:94 compact Sandbox bottom-left load ticker (with a Sandbox Engine wink!)
@@ -1698,6 +1724,7 @@ impl MenyooState {
         BRIDGE.fc_down_vk.store(u32::from(self.cfg.freecam_down_vk), Ordering::Relaxed);
         BRIDGE.fc_turbo_vk.store(u32::from(self.cfg.freecam_turbo_vk), Ordering::Relaxed);
         BRIDGE.fc_toggle_vk.store(u32::from(self.cfg.freecam_toggle_vk), Ordering::Relaxed);
+        BRIDGE.awaiting_rebind.store(self.pending_rebind.is_some(), Ordering::Relaxed);
         BRIDGE
             .ambient_level_bits
             .store(self.ambient_level.to_bits(), Ordering::Relaxed);
@@ -1928,7 +1955,16 @@ impl MenyooState {
         if self.veh_slipstream { mask_ex |= hook::LOOP_EX_VEH_SLIPSTREAM; }
         if self.player_no_open_carry_panic { mask_ex |= hook::LOOP_EX_NO_OPEN_CARRY_PANIC; }
         if self.cam_fov_deg > 10.0 { mask_ex |= hook::LOOP_EX_CAM_FOV_LOCK; }
+        if self.first_person_mode { mask_ex |= hook::LOOP_EX_FIRST_PERSON; }
+        if self.detached_cam_mode { mask_ex |= hook::LOOP_EX_DETACHED_CAM; }
         hook::set_loop_mask_ex(mask_ex);
+        hook::set_first_person_params(
+            self.fp_eye_z,
+            self.fp_fwd_off,
+            self.fp_fov_deg,
+            self.fp_hide_ped,
+            self.fp_veh_mode,
+        );
 
         hook::set_explosion_tag(EXPLOSION_TAGS[self.explosion_tag_idx % EXPLOSION_TAGS.len()].0);
         hook::set_veh_max_speed(self.veh_max_speed);
@@ -3136,7 +3172,7 @@ impl MenyooState {
             SubmenuId::PlayerAnimations => "Animations & Stances".into(),
             SubmenuId::PlayerProofs => "Damage Proofs".into(),
             SubmenuId::PedSpawner => "Peds, Squad & AI".into(),
-            SubmenuId::PlayerControls => "Controls & Camera".into(),
+            SubmenuId::PlayerControls => "First-Person & Camera".into(),
             SubmenuId::VehicleOptions => "Vehicle Options".into(),
             SubmenuId::VehicleTechSystems => "Vehicle Tech Systems".into(),
             SubmenuId::VehicleSpawner => "Vehicle Spawner".into(),
@@ -3243,7 +3279,7 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Cash / Wallet & Bank", SubmenuId::CashEditor, "Read live Story Mode Wallet & Bank balances & add cash (CURRENCY_CASH)", true));
                 items.push(MenuItem::submenu("Wardrobe & Saved Outfits", SubmenuId::WardrobeOutfits, "6 Per-Slot Wardrobe/Grooming dials, deterministic seeds & Outfits/*.json", true));
                 items.push(MenuItem::submenu("Animations, Stances & Carry", SubmenuId::PlayerAnimations, "World Scenarios, Hands Up, Guard, Crouch, Prone, Restrain & Body Carry!", true));
-                items.push(MenuItem::submenu("Controls & Camera (FOV)", SubmenuId::PlayerControls, "Live Camera FOV override (35-115 deg), Mouse-Look, sensitivity & rumble", true));
+                items.push(MenuItem::submenu("First-Person & Camera", SubmenuId::PlayerControls, "True First-Person Mode (On-Foot & Vehicle POV), Photo/Drone FreeCam & Live FOV!", true));
                 items.push(MenuItem::submenu("Damage Proofs", SubmenuId::PlayerProofs, "Toggle individual Bullet, Fire, Collision, Melee, Explosion & Projectile proofs", true));
                 items.push(MenuItem::submenu("Peds, Pets & Bodyguards", SubmenuId::PedSpawner, "Armed Defenders/Attackers, Pet Companion, Animal Riding & Train Warp!", true));
                 items.push(MenuItem::sep("---Main-Thread Cheats---"));
@@ -3254,6 +3290,8 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Never Wanted", self.player_never_wanted, Action::ToggleNeverWanted, "Clears & locks Metro PD wanted level at 0 stars", true));
                 items.push(MenuItem::slider("Wanted Level (6-Star Scale)", format!("{} / 6", self.player_wanted_level), Action::AdjustWantedLevel, "True 6-Star Metro Wanted Scale (0 - 6, uncapped max_wanted_level)!", true));
                 items.push(MenuItem::option("Wipe All Crime Heat & ID", Action::WipeAllCrimeHeat, "Clears wanted stars, vehicle plate heat, hot-area timer & bounty!", true));
+                items.push(MenuItem::toggle("First-Person Mode", self.first_person_mode, Action::ToggleFirstPerson, "True First-Person POV on foot & inside vehicles (tune height/FOV in First-Person & Camera!)", true));
+                items.push(MenuItem::toggle("Photo / Drone Cam (Detached)", self.detached_cam_mode, Action::ToggleDetachedCam, "Detaches ONLY the camera to fly freely while your character stays posed!", true));
                 items.push(MenuItem::toggle("FreeCam (No-Clip Flight)", self.freecam_enabled, Action::ToggleFreeCam, "3D camera-aligned flight (customize binds in FreeCam Keybinds!)", true));
                 items.push(MenuItem::slider("No-Clip Flight Speed", format!("{:.2}x", self.noclip_speed), Action::AdjustNoclipSpeed, "Adjust FreeCam/No-Clip flight speed (0.25x - 5.00x)", true));
                 items.push(MenuItem::submenu("FreeCam Keybinds", SubmenuId::SettingsFreeCamBinds, "Customize Forward/Back/Left/Right/Up/Down/Turbo/Toggle keys & AZERTY presets", true));
@@ -3529,6 +3567,24 @@ impl MenyooState {
                 } else {
                     format!("{:.0} deg", self.cam_fov_deg)
                 };
+                let veh_pov_lbl = match self.fp_veh_mode {
+                    1 => "Hood Cam",
+                    2 => "Bumper Cam",
+                    _ => "Driver Seat",
+                };
+                items.push(MenuItem::sep("---First-Person Mode (LIVE)---"));
+                items.push(MenuItem::toggle("First-Person Mode", self.first_person_mode, Action::ToggleFirstPerson, "Live First-Person POV on foot & in vehicles (uses native mouse/stick look!)", true));
+                items.push(MenuItem::slider("First-Person FOV", format!("{:.0} deg", self.fp_fov_deg), Action::AdjustFpFov, "Vertical FOV while First-Person Mode is active (50 - 115 deg, default 82 deg)", true));
+                items.push(MenuItem::slider("Vehicle FP View", veh_pov_lbl.into(), Action::CycleFpVehMode, "Camera position when driving in First-Person: Driver Seat / Hood Cam / Bumper Cam", true));
+                items.push(MenuItem::slider("FP Eye Height", format!("{:+.2} m", self.fp_eye_z), Action::AdjustFpEyeZ, "Vertical eye height offset (+0.25m to +1.35m, default +0.66m)", true));
+                items.push(MenuItem::slider("FP Forward Offset", format!("{:+.2} m", self.fp_fwd_off), Action::AdjustFpFwdOff, "Forward eye/lens offset (-0.35m to +0.85m, default +0.14m)", true));
+                items.push(MenuItem::toggle("Auto-Hide Body In FP", self.fp_hide_ped, Action::ToggleFpHidePed, "Hides local player ped while in First-Person so hair/head never clips into lens", true));
+                items.push(MenuItem::option("Reset First-Person Settings", Action::ResetFirstPersonSettings, "Restore default FP FOV (82 deg), Eye Height (+0.66m) & Driver Seat POV", true));
+                items.push(MenuItem::sep("---Photo / Drone FreeCam (LIVE)---"));
+                items.push(MenuItem::toggle("Detached Photo / Drone Cam", self.detached_cam_mode, Action::ToggleDetachedCam, "Flies camera freely using FreeCam Keybinds while your player stays in place!", true));
+                items.push(MenuItem::slider("Camera Fly Speed", format!("{:.2}x", self.noclip_speed), Action::AdjustNoclipSpeed, "Adjust Detached Photo Cam & No-Clip flight speed (0.25x - 5.00x)", true));
+                items.push(MenuItem::option("Teleport Player To Photo Cam", Action::TeleportPlayerToPhotoCam, "Warps your character/vehicle directly to the current Photo Cam position!", true));
+                items.push(MenuItem::submenu("FreeCam Keybinds", SubmenuId::SettingsFreeCamBinds, "Rebind Forward/Back/Left/Right/Up/Down/Turbo/Toggle & AZERTY presets", true));
                 items.push(MenuItem::sep("---Live Camera Vertical FOV---"));
                 items.push(MenuItem::slider("Camera Vertical FOV", fov_lbl, Action::AdjustCameraFov, "Live cam_fov_deg override (35 deg Zoom - 115 deg Ultra-Wide, 0 = Default)!", true));
                 items.push(MenuItem::option("Reset Default Camera FOV", Action::ResetCameraFov, "Unlocks camera FOV back to native Sandbox Engine gameplay default!", true));
@@ -4632,7 +4688,9 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Menu Fonts", SubmenuId::SettingsFonts, "Switch Pricedown, Comprime, Chalet, HouseScript & Caps fonts", true));
                 items.push(MenuItem::submenu("Menu Position", SubmenuId::SettingsMenuPos, "Reposition menu freely anywhere on screen", true));
                 items.push(MenuItem::submenu("Sound Settings", SubmenuId::SettingsSound, "Volume, mute, audio cue tester & custom WAV folder", true));
-                items.push(MenuItem::submenu("FreeCam Keybinds", SubmenuId::SettingsFreeCamBinds, "Rebind FreeCam movement, Up/Down, Turbo & Quick Toggle (WASD / ZQSD / Arrows / Custom)", true));
+                if has_trainer {
+                    items.push(MenuItem::submenu("FreeCam Keybinds", SubmenuId::SettingsFreeCamBinds, "Rebind FreeCam movement, Up/Down, Turbo & Quick Toggle (WASD / ZQSD / Arrows / Custom)", true));
+                }
                 items.push(MenuItem::slider("Open Keybind", self.cfg.open_key_label().into(), Action::CycleOpenKey, "Keyboard toggle hotkey (Gamepad is always RB + D-Pad Left)", true));
                 items.push(MenuItem::toggle("Gradients", self.cfg.gradients, Action::ToggleGradients, "Classic CommonMenu Gradient_Nav / Gradient_Bgd shading", true));
                 items.push(MenuItem::toggle("Titlebox Globe", self.cfg.titlebox_globe, Action::ToggleTitleboxGlobe, "Animated MP_MENU_GLARE halftone globe inside header", true));
@@ -4869,6 +4927,7 @@ impl MenyooState {
 
     pub fn cancel_rebind(&mut self) {
         if self.pending_rebind.take().is_some() {
+            BRIDGE.awaiting_rebind.store(false, Ordering::Relaxed);
             sound::play(MenuSound::Back);
             self.dirty = true;
         }
@@ -8016,6 +8075,7 @@ impl MenyooState {
                 if step_dir == 0 {
                     // Enter/Select: enter live "Press any key..." capture mode!
                     self.pending_rebind = Some(slot);
+                    BRIDGE.awaiting_rebind.store(true, Ordering::Relaxed);
                     let label = Self::freecam_slot_name(slot);
                     self.push_toast(
                         "FreeCam Keybinds",
@@ -8089,6 +8149,99 @@ impl MenyooState {
                     Duration::from_secs(3),
                     true,
                 );
+            }
+            Action::ToggleFirstPerson => {
+                self.first_person_mode = !self.first_person_mode;
+                if self.first_person_mode {
+                    self.detached_cam_mode = false;
+                }
+                self.sync_hook_loops();
+                self.push_toast(
+                    "First-Person Mode",
+                    if self.first_person_mode { "ON" } else { "OFF" },
+                    if self.first_person_mode {
+                        "Live First-Person POV active (on foot & in vehicles)!"
+                    } else {
+                        "Restored native third-person camera."
+                    },
+                    Duration::from_secs(3),
+                    self.first_person_mode,
+                );
+            }
+            Action::ToggleFpHidePed => {
+                self.fp_hide_ped = !self.fp_hide_ped;
+                self.sync_hook_loops();
+            }
+            Action::AdjustFpEyeZ => {
+                self.fp_eye_z = (self.fp_eye_z + step_dir as f32 * 0.02).clamp(0.25, 1.35);
+                self.sync_hook_loops();
+            }
+            Action::AdjustFpFwdOff => {
+                self.fp_fwd_off = (self.fp_fwd_off + step_dir as f32 * 0.02).clamp(-0.35, 0.85);
+                self.sync_hook_loops();
+            }
+            Action::AdjustFpFov => {
+                self.fp_fov_deg = (self.fp_fov_deg + step_dir as f32 * 2.0).clamp(50.0, 115.0);
+                self.sync_hook_loops();
+            }
+            Action::CycleFpVehMode => {
+                self.fp_veh_mode = ((self.fp_veh_mode as i32 + step_dir).rem_euclid(3)) as u32;
+                self.sync_hook_loops();
+            }
+            Action::ResetFirstPersonSettings => {
+                self.fp_eye_z = 0.66;
+                self.fp_fwd_off = 0.14;
+                self.fp_fov_deg = 82.0;
+                self.fp_hide_ped = true;
+                self.fp_veh_mode = 0;
+                self.sync_hook_loops();
+                self.push_toast(
+                    "First-Person Mode",
+                    "Reset",
+                    "Restored 82 deg FOV, +0.66m eye height & Driver Seat POV.",
+                    Duration::from_secs(3),
+                    false,
+                );
+            }
+            Action::ToggleDetachedCam => {
+                self.detached_cam_mode = !self.detached_cam_mode;
+                if self.detached_cam_mode {
+                    self.first_person_mode = false;
+                    self.freecam_enabled = false;
+                    hook::reset_detached_cam_seed();
+                }
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Photo / Drone Cam",
+                    if self.detached_cam_mode { "Detached ON" } else { "OFF" },
+                    if self.detached_cam_mode {
+                        "Camera detached! Fly freely using your FreeCam Keybinds."
+                    } else {
+                        "Re-attached camera to player."
+                    },
+                    Duration::from_secs(3),
+                    self.detached_cam_mode,
+                );
+            }
+            Action::TeleportPlayerToPhotoCam => {
+                if let Some(pos) = hook::detached_cam_pos() {
+                    hook::enqueue(MainThreadCmd::Teleport(pos));
+                    self.push_toast(
+                        "Photo / Drone Cam",
+                        "Teleported!",
+                        &format!("Warped player to {:.1}, {:.1}, {:.1}", pos[0], pos[1], pos[2]),
+                        Duration::from_secs(3),
+                        true,
+                    );
+                } else {
+                    self.push_toast(
+                        "Photo / Drone Cam",
+                        "Not Active",
+                        "Enable Detached Photo / Drone Cam first.",
+                        Duration::from_secs(3),
+                        false,
+                    );
+                }
             }
             Action::ToggleSoundEnabled => {
                 self.cfg.sound_enabled = !self.cfg.sound_enabled;

@@ -85,6 +85,8 @@ static mut PASSTHRU_PIX_STATE: usize = 0;
 static mut PASSTHRU_SET_APPCOMPAT: usize = 0;
 static mut PASSTHRU_UPDATE_HMD: usize = 0;
 
+static CHAINED_BACKEND: OnceLock<String> = OnceLock::new();
+
 extern "system" fn init_real_dxgi_exports() {
     INIT_EXPORTS_ONCE.call_once(|| {
         // Resolve the folder containing this proxy DLL (safe outside DllMain).
@@ -102,24 +104,55 @@ extern "system" fn init_real_dxgi_exports() {
             }
         }
 
-        // Load genuine `%SystemRoot%\System32\dxgi.dll` so we never recurse into ourselves.
+        // Load genuine `%SystemRoot%\System32\dxgi.dll` as our guaranteed fallback for all 19 exports.
         let mut sys = [0u16; 512];
         let n = unsafe { GetSystemDirectoryW(sys.as_mut_ptr(), sys.len() as u32) as usize };
         if n == 0 || n >= sys.len() - 12 {
             return;
         }
-        let mut wide: Vec<u16> = sys[..n].to_vec();
+        let mut sys_wide: Vec<u16> = sys[..n].to_vec();
         for ch in "\\dxgi.dll\0".encode_utf16() {
-            wide.push(ch);
+            sys_wide.push(ch);
         }
-        let h = unsafe { LoadLibraryW(wide.as_ptr()) };
-        if h.is_null() {
+        let sys_h = unsafe { LoadLibraryW(sys_wide.as_ptr()) };
+        if sys_h.is_null() {
             return;
         }
-        REAL_DXGI.store(h as usize, Ordering::Release);
+
+        // Optional ReShade / OptiScaler / Special K chain-loading: if `dxgi_chain.dll` or
+        // `dxgi.dll.bak` exists next to our proxy DLL, chain into it first while falling back to
+        // `System32\dxgi.dll` for any internal exports the chained DLL does not provide!
+        let mut primary_h = sys_h;
+        if let Some(dir) = DLL_DIR.get() {
+            for cand_name in ["dxgi_chain.dll", "dxgi.dll.bak"] {
+                let cand = dir.join(cand_name);
+                if cand.is_file() {
+                    let wide: Vec<u16> = cand
+                        .as_os_str()
+                        .to_string_lossy()
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let ch = unsafe { LoadLibraryW(wide.as_ptr()) };
+                    if !ch.is_null()
+                        && (ch as usize) != hmod
+                        && unsafe { GetProcAddress(ch, b"CreateDXGIFactory1\0".as_ptr()).is_some() }
+                    {
+                        primary_h = ch;
+                        let _ = CHAINED_BACKEND.set(cand_name.to_owned());
+                        break;
+                    }
+                }
+            }
+        }
+        REAL_DXGI.store(primary_h as usize, Ordering::Release);
 
         let resolve = |name: &[u8]| -> usize {
-            unsafe { GetProcAddress(h, name.as_ptr()).map_or(0, |f| f as usize) }
+            unsafe {
+                GetProcAddress(primary_h, name.as_ptr())
+                    .or_else(|| GetProcAddress(sys_h, name.as_ptr()))
+                    .map_or(0, |f| f as usize)
+            }
         };
         FN_CREATE_FACTORY.store(resolve(b"CreateDXGIFactory\0"), Ordering::Release);
         FN_CREATE_FACTORY1.store(resolve(b"CreateDXGIFactory1\0"), Ordering::Release);
@@ -783,10 +816,11 @@ fn boot_menyoo_proxy_once() {
         let stuff = menyoo_dx12::config::resolve_stuff_dir();
         let rvas_init = menyoo_dx12::trainer::RvaTable::load(&stuff);
         proxy_log(&format!(
-            "[Menyoo DX12] Attached pid={} exe={} stuff={} open_vk={open_vk} (0x{open_vk:02X}) rvas_loaded={} rvas_count={}",
+            "[Menyoo DX12] Attached pid={} exe={} stuff={} chain={} open_vk={open_vk} (0x{open_vk:02X}) rvas_loaded={} rvas_count={}",
             std::process::id(),
             current_exe_name(),
             stuff.display(),
+            CHAINED_BACKEND.get().map_or("System32\\dxgi.dll", String::as_str),
             rvas_init.loaded,
             rvas_init.populated_count(),
         ));
@@ -851,12 +885,22 @@ fn maybe_run_proxy_verify(base: usize) {
     };
     let dir = PathBuf::from(dir);
     let _ = std::fs::create_dir_all(&dir);
-    // Wait briefly for first live game ticks & scene render.
-    let deadline = Instant::now() + Duration::from_secs(45);
-    while Instant::now() < deadline && menyoo_dx12::hook::tick_count() < 120 {
-        std::thread::sleep(Duration::from_millis(250));
+    // Wait for live 3D gameplay ticks & valid player ped before capturing proof screenshots.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while Instant::now() < deadline {
+        let ticks = menyoo_dx12::hook::tick_count();
+        let stuff = menyoo_dx12::config::resolve_stuff_dir();
+        let rvas = menyoo_dx12::trainer::RvaTable::load(&stuff);
+        let has_ped = base != 0
+            && rvas.local_player_ped != 0
+            && menyoo_dx12::trainer::safe_read::<u64>(base + rvas.local_player_ped as usize)
+                .is_some_and(|p| p > 0x10000);
+        if ticks >= 180 && has_ped {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
     }
-    std::thread::sleep(Duration::from_secs(3));
+    std::thread::sleep(Duration::from_secs(4));
 
     const RB_LEFT: u32 = 0x800 | 0x100;
     const BTN_A: u32 = 0x4;
@@ -891,8 +935,47 @@ fn maybe_run_proxy_verify(base: usize) {
     let _ = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
     let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
 
+    // 4. Optional First-Person Mode before/during/after live GPU visual proof!
+    let mut fp_report = String::new();
+    if std::env::var_os("MENYOO_DX12_PROXY_VERIFY_FP").is_some()
+        && menyoo_dx12::hook::is_installed()
+    {
+        // Wait until live 3rd-person gameplay begins (camera lands < 15m behind local player ped!).
+        let stuff = menyoo_dx12::config::resolve_stuff_dir();
+        let rvas = menyoo_dx12::trainer::RvaTable::load(&stuff);
+        let fp_dl = Instant::now() + Duration::from_secs(75);
+        while Instant::now() < fp_dl {
+            if let Some((_, _, _, cam_p)) = menyoo_dx12::trainer::read_camera_mat34(base as u64, &rvas)
+                && let Some(ped) = menyoo_dx12::trainer::safe_read::<u64>(base + rvas.local_player_ped as usize)
+                && ped > 0x10000
+                && let Some((_, _, _, ped_p)) = menyoo_dx12::trainer::read_entity_basis_and_pos(ped, &rvas)
+            {
+                let d2 = (cam_p[0] - ped_p[0]).powi(2)
+                    + (cam_p[1] - ped_p[1]).powi(2)
+                    + (cam_p[2] - ped_p[2]).powi(2);
+                if d2 < 225.0 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        let fp1 = wait_png("fp_01_third_person.png");
+        let w0 = menyoo_dx12::hook::first_person_write_count();
+        menyoo_dx12::hook::set_first_person_params(0.66, 0.14, 82.0, true, 0);
+        let prev_ex = menyoo_dx12::hook::active_loop_mask_ex();
+        menyoo_dx12::hook::set_loop_mask_ex(prev_ex | menyoo_dx12::hook::LOOP_EX_FIRST_PERSON);
+        std::thread::sleep(Duration::from_millis(1600));
+        let fp2 = wait_png("fp_02_first_person.png");
+        let w1 = menyoo_dx12::hook::first_person_write_count();
+        menyoo_dx12::hook::set_loop_mask_ex(prev_ex);
+        std::thread::sleep(Duration::from_millis(1500));
+        let fp3 = wait_png("fp_03_restored.png");
+        fp_report = format!("fp1={fp1}\nfp2={fp2}\nfp3={fp3}\nfp_writes={}\n", w1.saturating_sub(w0));
+    }
+
     let report = format!(
-        "base={base:#x}\nhook_installed={}\nticks={}\nrb_left_open1={open1}\nrb_left_close={closed}\nrb_left_reopen={reopen}\npng1={png1}\npng2={png2}\n",
+        "base={base:#x}\nhook_installed={}\nticks={}\nrb_left_open1={open1}\nrb_left_close={closed}\nrb_left_reopen={reopen}\npng1={png1}\npng2={png2}\n{fp_report}",
         menyoo_dx12::hook::is_installed(),
         menyoo_dx12::hook::tick_count(),
     );

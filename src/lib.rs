@@ -780,6 +780,9 @@ pub fn blocks_key(vk: u8) -> bool {
     if !enabled() {
         return false;
     }
+    if BRIDGE.awaiting_rebind.load(Ordering::Relaxed) {
+        return true;
+    }
     if u32::from(vk) == BRIDGE.open_vk.load(Ordering::Relaxed) {
         return true;
     }

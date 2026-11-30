@@ -109,6 +109,8 @@ pub const LOOP_EX_VEH_SLIPSTREAM: u64 = 1 << 18;
 pub const LOOP_EX_NO_OPEN_CARRY_PANIC: u64 = 1 << 19;
 pub const LOOP_EX_SIX_STAR_LOCK: u64 = 1 << 20;
 pub const LOOP_EX_PLAYER_SCALE: u64 = 1 << 21;
+pub const LOOP_EX_FIRST_PERSON: u64 = 1 << 22;
+pub const LOOP_EX_DETACHED_CAM: u64 = 1 << 23;
 
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
@@ -512,6 +514,61 @@ struct TextResolveRequest {
 static HOOK_STATE: Mutex<Option<ActiveHook>> = Mutex::new(None);
 static CAM_HOOK_STATE: Mutex<Option<ActiveCamHook>> = Mutex::new(None);
 static CAM_FOV_ADDR: AtomicU64 = AtomicU64::new(0);
+static CAM_MAT_ADDR: AtomicU64 = AtomicU64::new(0);
+static CAM_LOCAL_PED_ADDR: AtomicU64 = AtomicU64::new(0);
+static CAM_CURR_VEH_ADDR: AtomicU64 = AtomicU64::new(0);
+static CAM_ENT_RIGHT_OFF: AtomicU64 = AtomicU64::new(0x10);
+static CAM_ENT_FWD_OFF: AtomicU64 = AtomicU64::new(0x20);
+static CAM_ENT_UP_OFF: AtomicU64 = AtomicU64::new(0x30);
+static CAM_ENT_POS_OFF: AtomicU64 = AtomicU64::new(0x40);
+static FP_EYE_Z_BITS: AtomicU32 = AtomicU32::new(0.66f32.to_bits());
+static FP_FWD_OFF_BITS: AtomicU32 = AtomicU32::new(0.14f32.to_bits());
+static FP_FOV_BITS: AtomicU32 = AtomicU32::new(82.0f32.to_bits());
+static FP_HIDE_PED: AtomicBool = AtomicBool::new(true);
+static FP_VEH_MODE: AtomicU32 = AtomicU32::new(0); // 0=Driver Seat, 1=Hood, 2=Bumper
+static FP_PED_HIDDEN: AtomicBool = AtomicBool::new(false);
+static DETACHED_CAM_SEEDED: AtomicBool = AtomicBool::new(false);
+static DETACHED_CAM_X_BITS: AtomicU32 = AtomicU32::new(0);
+static DETACHED_CAM_Y_BITS: AtomicU32 = AtomicU32::new(0);
+static DETACHED_CAM_Z_BITS: AtomicU32 = AtomicU32::new(0);
+static FP_WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Number of frames where First-Person Mode actively injected the eye position into `cam_mat_base`.
+pub fn first_person_write_count() -> u64 {
+    FP_WRITE_COUNT.load(Ordering::Relaxed)
+}
+
+/// Updates live First-Person camera geometry & visibility settings atomically.
+pub fn set_first_person_params(
+    eye_z: f32,
+    fwd_off: f32,
+    fp_fov: f32,
+    hide_ped: bool,
+    veh_mode: u32,
+) {
+    FP_EYE_Z_BITS.store(eye_z.clamp(0.25, 1.35).to_bits(), Ordering::Relaxed);
+    FP_FWD_OFF_BITS.store(fwd_off.clamp(-0.35, 0.85).to_bits(), Ordering::Relaxed);
+    FP_FOV_BITS.store(fp_fov.clamp(45.0, 118.0).to_bits(), Ordering::Relaxed);
+    FP_HIDE_PED.store(hide_ped, Ordering::Relaxed);
+    FP_VEH_MODE.store(veh_mode.min(2), Ordering::Relaxed);
+}
+
+/// Clears Detached Photo/Drone Cam seed so the next activation snaps smoothly to the live camera.
+pub fn reset_detached_cam_seed() {
+    DETACHED_CAM_SEEDED.store(false, Ordering::Release);
+}
+
+/// Returns the current Detached Photo/Drone Cam world XYZ if active & seeded.
+pub fn detached_cam_pos() -> Option<[f32; 3]> {
+    if !DETACHED_CAM_SEEDED.load(Ordering::Acquire) {
+        return None;
+    }
+    Some([
+        f32::from_bits(DETACHED_CAM_X_BITS.load(Ordering::Relaxed)),
+        f32::from_bits(DETACHED_CAM_Y_BITS.load(Ordering::Relaxed)),
+        f32::from_bits(DETACHED_CAM_Z_BITS.load(Ordering::Relaxed)),
+    ])
+}
 static CMD_QUEUE: Mutex<VecDeque<MainThreadCmd>> = Mutex::new(VecDeque::new());
 static PENDING_SPAWN: Mutex<Option<PendingSpawn>> = Mutex::new(None);
 static PENDING_VEH_DROP: Mutex<Option<PendingVehDrop>> = Mutex::new(None);
@@ -1438,13 +1495,131 @@ pub fn install(base: u64, rvas: &RvaTable) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Lock-free post-camera-update callback: injects custom vertical FOV directly into `cam_fov_deg`
-/// right before `grcViewport::Perspective` computes the rendered 3D projection matrix!
+/// Lock-free post-camera-update callback: runs EVERY frame right after the engine camera system
+/// updates `g_RenderedCamFrame` (`cam_mat_base`) and right before `grcViewport` renders 3D!
+/// Drives True First-Person Mode (On-Foot + Vehicle POV), Detached Photo/Drone Cam, and Live FOV!
 extern "system" fn menyoo_cam_fov_post_update() {
-    if (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_CAM_FOV_LOCK) == 0 {
+    let mask = LOOP_MASK_EX.load(Ordering::Relaxed);
+    let want_fov = (mask & LOOP_EX_CAM_FOV_LOCK) != 0;
+    let want_fp = (mask & LOOP_EX_FIRST_PERSON) != 0;
+    let want_detached = (mask & LOOP_EX_DETACHED_CAM) != 0;
+    if !want_fov && !want_fp && !want_detached {
         return;
     }
-    let fov = f32::from_bits(CAM_FOV_OVERRIDE_BITS.load(Ordering::Relaxed));
+
+    let cam_mat = CAM_MAT_ADDR.load(Ordering::Relaxed) as usize;
+    if cam_mat > 0x10000 {
+        if want_detached && DETACHED_CAM_SEEDED.load(Ordering::Acquire) {
+            let pos = [
+                f32::from_bits(DETACHED_CAM_X_BITS.load(Ordering::Relaxed)),
+                f32::from_bits(DETACHED_CAM_Y_BITS.load(Ordering::Relaxed)),
+                f32::from_bits(DETACHED_CAM_Z_BITS.load(Ordering::Relaxed)),
+            ];
+            if pos.iter().all(|v| v.is_finite() && v.abs() < 80_000.0) {
+                let packed = trainer::pack_sector_pos(pos);
+                unsafe {
+                    std::ptr::write_volatile((cam_mat + 0x30) as *mut [u32; 4], packed);
+                }
+            }
+        } else if want_fp {
+            // Read native camera forward vector & position (preserving 100% native mouse/stick look!).
+            if let (Some(cf_raw), Some(cp_raw)) = (
+                trainer::safe_read::<[f32; 4]>(cam_mat + 0x10),
+                trainer::safe_read::<[u32; 4]>(cam_mat + 0x30),
+            ) {
+                let flen = (cf_raw[0] * cf_raw[0] + cf_raw[1] * cf_raw[1] + cf_raw[2] * cf_raw[2]).sqrt();
+                let cam_pos = trainer::unpack_sector_pos(cp_raw);
+                if (0.5..=1.5).contains(&flen) && cam_pos.iter().all(|v| v.is_finite()) {
+                    let cf = [cf_raw[0] / flen, cf_raw[1] / flen, cf_raw[2] / flen];
+                    let eye_z = f32::from_bits(FP_EYE_Z_BITS.load(Ordering::Relaxed));
+                    let fwd_off = f32::from_bits(FP_FWD_OFF_BITS.load(Ordering::Relaxed));
+                    let r_off = CAM_ENT_RIGHT_OFF.load(Ordering::Relaxed);
+                    let f_off = CAM_ENT_FWD_OFF.load(Ordering::Relaxed);
+                    let u_off = CAM_ENT_UP_OFF.load(Ordering::Relaxed);
+                    let p_off = CAM_ENT_POS_OFF.load(Ordering::Relaxed);
+
+                    let veh_global = CAM_CURR_VEH_ADDR.load(Ordering::Relaxed) as usize;
+                    let ped_global = CAM_LOCAL_PED_ADDR.load(Ordering::Relaxed) as usize;
+                    let veh_ptr = if veh_global > 0x10000 {
+                        trainer::safe_read::<u64>(veh_global).filter(|&p| p > 0x10000)
+                    } else {
+                        None
+                    };
+
+                    let target_eye: Option<[f32; 3]> = if let Some(veh) = veh_ptr {
+                        if let (Some(vr), Some(vf), Some(vu), Some(vp_raw)) = (
+                            trainer::safe_read::<[f32; 3]>((veh + r_off) as usize),
+                            trainer::safe_read::<[f32; 3]>((veh + f_off) as usize),
+                            trainer::safe_read::<[f32; 3]>((veh + u_off) as usize),
+                            trainer::safe_read::<[u32; 4]>((veh + p_off) as usize),
+                        ) {
+                            let vp = trainer::unpack_sector_pos(vp_raw);
+                            let d2 = (vp[0] - cam_pos[0]).powi(2)
+                                + (vp[1] - cam_pos[1]).powi(2)
+                                + (vp[2] - cam_pos[2]).powi(2);
+                            if d2 < 2500.0 {
+                                // Cutscene/map-view guard: only override when camera is near vehicle (<50m).
+                                let vmode = FP_VEH_MODE.load(Ordering::Relaxed);
+                                let (rx, fy, uz) = match vmode {
+                                    1 => (0.0f32, 1.15 + fwd_off, eye_z + 0.08), // Hood Cam
+                                    2 => (0.0f32, 2.25 + fwd_off, 0.25),         // Bumper Cam
+                                    _ => (-0.42f32, 0.14 + fwd_off, eye_z - 0.08), // Driver Seat Interior
+                                };
+                                Some([
+                                    vp[0] + vr[0] * rx + vf[0] * fy + vu[0] * uz,
+                                    vp[1] + vr[1] * rx + vf[1] * fy + vu[1] * uz,
+                                    vp[2] + vr[2] * rx + vf[2] * fy + vu[2] * uz,
+                                ])
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else if ped_global > 0x10000
+                        && let Some(ped) = trainer::safe_read::<u64>(ped_global).filter(|&p| p > 0x10000)
+                        && let Some(pp_raw) = trainer::safe_read::<[u32; 4]>((ped + p_off) as usize)
+                    {
+                        let pp = trainer::unpack_sector_pos(pp_raw);
+                        let d2 = (pp[0] - cam_pos[0]).powi(2)
+                            + (pp[1] - cam_pos[1]).powi(2)
+                            + (pp[2] - cam_pos[2]).powi(2);
+                        if d2 < 1600.0 {
+                            // Cutscene guard (<40m from player): place camera smoothly at eye height!
+                            Some([
+                                pp[0] + cf[0] * fwd_off,
+                                pp[1] + cf[1] * fwd_off,
+                                pp[2] + eye_z + cf[2] * fwd_off,
+                            ])
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some(eye) = target_eye
+                        && eye.iter().all(|v| v.is_finite() && v.abs() < 80_000.0)
+                    {
+                        let packed = trainer::pack_sector_pos(eye);
+                        unsafe {
+                            std::ptr::write_volatile((cam_mat + 0x30) as *mut [u32; 4], packed);
+                        }
+                        FP_WRITE_COUNT.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    // Apply live Vertical FOV (manual override wins; otherwise First-Person uses configurable FP FOV!).
+    let fov = if want_fov {
+        f32::from_bits(CAM_FOV_OVERRIDE_BITS.load(Ordering::Relaxed))
+    } else if want_fp {
+        f32::from_bits(FP_FOV_BITS.load(Ordering::Relaxed))
+    } else {
+        return;
+    };
     if !(10.0..=125.0).contains(&fov) {
         return;
     }
@@ -1495,6 +1670,19 @@ fn install_cam_fov_hook(base: u64, rvas: &RvaTable) {
         return;
     };
     CAM_FOV_ADDR.store(base + rvas.cam_fov_deg, Ordering::Release);
+    if rvas.cam_mat_base != 0 {
+        CAM_MAT_ADDR.store(base + rvas.cam_mat_base, Ordering::Release);
+    }
+    if rvas.local_player_ped != 0 {
+        CAM_LOCAL_PED_ADDR.store(base + rvas.local_player_ped, Ordering::Release);
+    }
+    if rvas.current_vehicle != 0 {
+        CAM_CURR_VEH_ADDR.store(base + rvas.current_vehicle, Ordering::Release);
+    }
+    CAM_ENT_RIGHT_OFF.store(rvas.ped_right_vec, Ordering::Release);
+    CAM_ENT_FWD_OFF.store(rvas.ped_forward_vec, Ordering::Release);
+    CAM_ENT_UP_OFF.store(rvas.ped_up_vec, Ordering::Release);
+    CAM_ENT_POS_OFF.store(rvas.ped_pos_packed, Ordering::Release);
     let mut old_prot = 0u32;
     let patched = unsafe {
         if VirtualProtect(callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
@@ -2080,7 +2268,10 @@ extern "system" fn menyoo_main_tick_trampoline() {
         step_meteor_shower(base, &rvas, tick);
     }
 
-    // 5c. Schema v11.0 Extended Loops (Player Powers, Eagle Eye, Animal Ride, Carry, Tow, Slam, Triggerbot,
+    // 5c. First-Person ped visibility hygiene & Detached Photo/Drone FreeCam movement.
+    step_first_person_and_detached_cam(base, &rvas, loops, loops_ex, tick, menu_open);
+
+    // 5d. Schema v11.0 Extended Loops (Player Powers, Eagle Eye, Animal Ride, Carry, Tow, Slam, Triggerbot,
     //     Tranq Rounds, PTFX Flame/Wheel Trails, Teleporter Portals, Live FOV Lock, Rope Tether, Task Seq)!
     if loops_ex != 0 {
         step_extended_loops_v11(base, &rvas, loops_ex, tick, menu_open);
@@ -2694,6 +2885,85 @@ fn step_veh_horn_boost(base: u64, rvas: &RvaTable) {
     }
 }
 
+fn step_first_person_and_detached_cam(
+    base: u64,
+    rvas: &RvaTable,
+    loops: u64,
+    loops_ex: u64,
+    tick: u64,
+    menu_open: bool,
+) {
+    let want_fp = (loops_ex & LOOP_EX_FIRST_PERSON) != 0;
+    let want_detached = (loops_ex & LOOP_EX_DETACHED_CAM) != 0;
+
+    // 1. Auto-hide own ped in First-Person (zero head/hair clipping) & restore cleanly when exiting!
+    let should_hide = want_fp && !want_detached && FP_HIDE_PED.load(Ordering::Relaxed);
+    if should_hide {
+        if !FP_PED_HIDDEN.swap(true, Ordering::Relaxed) || tick % 30 == 0 {
+            apply_player_invisible(base, rvas, true);
+        }
+    } else if FP_PED_HIDDEN.swap(false, Ordering::Relaxed) && (loops & LOOP_INVISIBLE) == 0 {
+        apply_player_invisible(base, rvas, false);
+    }
+
+    // 2. Detached Photo / Drone FreeCam: flies ONLY the camera using customizable FreeCam binds!
+    if want_detached {
+        if !DETACHED_CAM_SEEDED.load(Ordering::Acquire) {
+            if let Some((_r, _f, _u, pos)) = trainer::read_camera_mat34(base, rvas) {
+                DETACHED_CAM_X_BITS.store(pos[0].to_bits(), Ordering::Relaxed);
+                DETACHED_CAM_Y_BITS.store(pos[1].to_bits(), Ordering::Relaxed);
+                DETACHED_CAM_Z_BITS.store(pos[2].to_bits(), Ordering::Relaxed);
+                DETACHED_CAM_SEEDED.store(true, Ordering::Release);
+            }
+            return;
+        }
+        if !menu_open
+            && let Some((right, fwd, _up, _)) = trainer::read_camera_mat34(base, rvas)
+        {
+            let mut speed = 0.55 * f32::from_bits(NOCLIP_SPEED_BITS.load(Ordering::Relaxed));
+            let vk_fwd = BRIDGE.fc_fwd_vk.load(Ordering::Relaxed) as i32;
+            let vk_back = BRIDGE.fc_back_vk.load(Ordering::Relaxed) as i32;
+            let vk_left = BRIDGE.fc_left_vk.load(Ordering::Relaxed) as i32;
+            let vk_right = BRIDGE.fc_right_vk.load(Ordering::Relaxed) as i32;
+            let vk_up = BRIDGE.fc_up_vk.load(Ordering::Relaxed) as i32;
+            let vk_down = BRIDGE.fc_down_vk.load(Ordering::Relaxed) as i32;
+            let vk_turbo = BRIDGE.fc_turbo_vk.load(Ordering::Relaxed) as i32;
+
+            if (vk_turbo != 0 && key_down(vk_turbo)) || pad_btn(PAD_A) {
+                speed *= 4.0;
+            }
+            let (lx, ly) = pad_stick_axes();
+            let fwd_in = (if vk_fwd != 0 && key_down(vk_fwd) { 1.0 } else { 0.0 }
+                - if vk_back != 0 && key_down(vk_back) { 1.0 } else { 0.0 }
+                + ly)
+                .clamp(-1.0, 1.0);
+            let right_in = (if vk_right != 0 && key_down(vk_right) { 1.0 } else { 0.0 }
+                - if vk_left != 0 && key_down(vk_left) { 1.0 } else { 0.0 }
+                + lx)
+                .clamp(-1.0, 1.0);
+            let dx = fwd[0] * (fwd_in * speed) + right[0] * (right_in * speed);
+            let dy = fwd[1] * (fwd_in * speed) + right[1] * (right_in * speed);
+            let mut dz = fwd[2] * (fwd_in * speed);
+            if (vk_up != 0 && key_down(vk_up)) || pad_btn(PAD_RB) || pad_rt() {
+                dz += speed * 0.75;
+            }
+            if (vk_down != 0 && key_down(vk_down)) || pad_btn(PAD_LB) || pad_lt() {
+                dz -= speed * 0.75;
+            }
+            if dx.abs() > 1e-4 || dy.abs() > 1e-4 || dz.abs() > 1e-4 {
+                let nx = f32::from_bits(DETACHED_CAM_X_BITS.load(Ordering::Relaxed)) + dx;
+                let ny = f32::from_bits(DETACHED_CAM_Y_BITS.load(Ordering::Relaxed)) + dy;
+                let nz = f32::from_bits(DETACHED_CAM_Z_BITS.load(Ordering::Relaxed)) + dz;
+                DETACHED_CAM_X_BITS.store(nx.to_bits(), Ordering::Relaxed);
+                DETACHED_CAM_Y_BITS.store(ny.to_bits(), Ordering::Relaxed);
+                DETACHED_CAM_Z_BITS.store(nz.to_bits(), Ordering::Relaxed);
+            }
+        }
+    } else if DETACHED_CAM_SEEDED.load(Ordering::Relaxed) {
+        DETACHED_CAM_SEEDED.store(false, Ordering::Release);
+    }
+}
+
 fn step_veh_fly(base: u64, rvas: &RvaTable) {
     let Some(veh) = read_current_vehicle(base, rvas) else {
         return;
@@ -2702,7 +2972,10 @@ fn step_veh_fly(base: u64, rvas: &RvaTable) {
         return;
     };
     let mut speed = 0.85f32;
-    if input_sprint_held() {
+    let vk_up = BRIDGE.fc_up_vk.load(Ordering::Relaxed) as i32;
+    let vk_down = BRIDGE.fc_down_vk.load(Ordering::Relaxed) as i32;
+    let vk_turbo = BRIDGE.fc_turbo_vk.load(Ordering::Relaxed) as i32;
+    if (vk_turbo != 0 && key_down(vk_turbo)) || pad_btn(PAD_A) {
         speed *= 2.5;
     }
     let mut moved = false;
@@ -2716,11 +2989,11 @@ fn step_veh_fly(base: u64, rvas: &RvaTable) {
         pos[1] -= fwd[1] * speed * 0.6;
         moved = true;
     }
-    if key_down(0x20) || pad_btn(PAD_RB) {
+    if (vk_up != 0 && key_down(vk_up)) || pad_btn(PAD_RB) {
         pos[2] += speed * 0.65;
         moved = true;
     }
-    if key_down(0x11) || pad_btn(PAD_LB) {
+    if (vk_down != 0 && key_down(vk_down)) || pad_btn(PAD_LB) {
         pos[2] -= speed * 0.65;
         moved = true;
     }
