@@ -532,6 +532,15 @@ pub enum Action {
     ResetFirstPersonSettings,
     ToggleDetachedCam,
     TeleportPlayerToPhotoCam,
+    ToggleMayhemTraffic,
+    LaunchLookedAtVehicle,
+    ExplodeLookedAtVehicle,
+    StealNearestVehicle,
+    HulkGroundSlamNow,
+    ToggleHulkSlamLoop,
+    ToggleGrapplePull,
+    OrbitalStrikeAtCrosshair,
+    ToggleFreezeWorldPhoto,
     CycleFpsCap,
     HotReloadAll,
     ToggleMainHook,
@@ -1426,6 +1435,10 @@ pub struct MenyooState {
     pub fp_hide_ped: bool,
     pub fp_veh_mode: u32,
     pub detached_cam_mode: bool,
+    pub mayhem_traffic: bool,
+    pub hulk_slam_loop: bool,
+    pub grapple_pull_mode: bool,
+    pub freeze_world_photo: bool,
 }
 
 impl MenyooState {
@@ -1697,6 +1710,10 @@ impl MenyooState {
             fp_hide_ped: true,
             fp_veh_mode: 0,
             detached_cam_mode: false,
+            mayhem_traffic: false,
+            hulk_slam_loop: false,
+            grapple_pull_mode: false,
+            freeze_world_photo: false,
         };
         state.sync_bridge();
         // Authentic Routine.cpp:94 compact Sandbox bottom-left load ticker (with a Sandbox Engine wink!)
@@ -1957,6 +1974,10 @@ impl MenyooState {
         if self.cam_fov_deg > 10.0 { mask_ex |= hook::LOOP_EX_CAM_FOV_LOCK; }
         if self.first_person_mode { mask_ex |= hook::LOOP_EX_FIRST_PERSON; }
         if self.detached_cam_mode { mask_ex |= hook::LOOP_EX_DETACHED_CAM; }
+        if self.mayhem_traffic { mask_ex |= hook::LOOP_EX_MAYHEM_TRAFFIC; }
+        if self.hulk_slam_loop { mask_ex |= hook::LOOP_EX_HULK_SLAM; }
+        if self.grapple_pull_mode { mask_ex |= hook::LOOP_EX_GRAPPLE_PULL; }
+        if self.freeze_world_photo { mask_ex |= hook::LOOP_EX_FREEZE_WORLD; }
         hook::set_loop_mask_ex(mask_ex);
         hook::set_first_person_params(
             self.fp_eye_z,
@@ -3296,6 +3317,10 @@ impl MenyooState {
                 items.push(MenuItem::slider("No-Clip Flight Speed", format!("{:.2}x", self.noclip_speed), Action::AdjustNoclipSpeed, "Adjust FreeCam/No-Clip flight speed (0.25x - 5.00x)", true));
                 items.push(MenuItem::submenu("FreeCam Keybinds", SubmenuId::SettingsFreeCamBinds, "Customize Forward/Back/Left/Right/Up/Down/Turbo/Toggle keys & AZERTY presets", true));
                 items.push(MenuItem::sep("---Superpowers & Scale (LIVE)---"));
+                items.push(MenuItem::option("Orbital Strike At Crosshair", Action::OrbitalStrikeAtCrosshair, "Drops a 5-stage sky-to-ground orbital beam directly on your crosshair target!", true));
+                items.push(MenuItem::option("Hulk Ground Slam Now", Action::HulkGroundSlamNow, "Blasts a 44m radial shockwave + perimeter impact ring launching cars & NPCs skyward!", true));
+                items.push(MenuItem::toggle("Hulk Slam Hotkey (Space+E / LB+X)", self.hulk_slam_loop, Action::ToggleHulkSlamLoop, "Press Space+E or LB+X on foot anytime to unleash a Hulk Ground Slam!", true));
+                items.push(MenuItem::toggle("Grapple / Web Pull (Hold G / LB+RB)", self.grapple_pull_mode, Action::ToggleGrapplePull, "Hold G or LB+RB to zip/swing rapidly along your crosshair vector!", true));
                 items.push(MenuItem::toggle("Breathe Fire (Hold F / RB)", self.player_breathe_fire, Action::ToggleBreatheFire, "Classic Menyoo dragon breath: hold F or Gamepad RB on foot to breathe flame streams!", true));
                 items.push(MenuItem::toggle("Ghost Rider Mode", self.player_ghost_rider, Action::ToggleGhostRider, "Flaming player aura & blazing rear wheel trail when driving!", true));
                 items.push(MenuItem::toggle("Player Forcefield Aura", self.player_forcefield, Action::TogglePlayerForcefield, "Continuously repels nearby NPCs & vehicles radially outward!", true));
@@ -3582,6 +3607,7 @@ impl MenyooState {
                 items.push(MenuItem::option("Reset First-Person Settings", Action::ResetFirstPersonSettings, "Restore default FP FOV (82 deg), Eye Height (+0.66m) & Driver Seat POV", true));
                 items.push(MenuItem::sep("---Photo / Drone FreeCam (LIVE)---"));
                 items.push(MenuItem::toggle("Detached Photo / Drone Cam", self.detached_cam_mode, Action::ToggleDetachedCam, "Flies camera freely using FreeCam Keybinds while your player stays in place!", true));
+                items.push(MenuItem::toggle("Freeze World (Mannequin Photo Mode)", self.freeze_world_photo, Action::ToggleFreezeWorldPhoto, "Freezes nearby NPCs, traffic & world clock mid-action for cinematic Photo Cam shots!", true));
                 items.push(MenuItem::slider("Camera Fly Speed", format!("{:.2}x", self.noclip_speed), Action::AdjustNoclipSpeed, "Adjust Detached Photo Cam & No-Clip flight speed (0.25x - 5.00x)", true));
                 items.push(MenuItem::option("Teleport Player To Photo Cam", Action::TeleportPlayerToPhotoCam, "Warps your character/vehicle directly to the current Photo Cam position!", true));
                 items.push(MenuItem::submenu("FreeCam Keybinds", SubmenuId::SettingsFreeCamBinds, "Rebind Forward/Back/Left/Right/Up/Down/Turbo/Toggle & AZERTY presets", true));
@@ -3612,6 +3638,9 @@ impl MenyooState {
                 items.push(MenuItem::option("Fix & Clean Vehicle", Action::VehicleRepair, "Instantly repairs body, engine & washes dirt on main thread", true));
                 items.push(MenuItem::option("Flip Vehicle Upright", Action::FlipVehicleUpright, "Levels vehicle right-side up & settles tires cleanly onto road", true));
                 items.push(MenuItem::option("Warp Into Last Spawned Car", Action::WarpIntoLastVehicle, "Direct CPed->CVehicle driver-seat warp into your last spawned car!", true));
+                items.push(MenuItem::option("Steal Nearest Car Instantly", Action::StealNearestVehicle, "Unlocks & warps you directly into the driver seat of the closest vehicle!", true));
+                items.push(MenuItem::option("Launch Looked-At Car", Action::LaunchLookedAtVehicle, "Raycasts your crosshair and blasts the vehicle you're looking at skyward!", true));
+                items.push(MenuItem::option("Explode Looked-At Car", Action::ExplodeLookedAtVehicle, "Raycasts your crosshair and detonates the vehicle you're looking at!", true));
                 items.push(MenuItem::option("Toggle Vehicle Engine", Action::ToggleVehicleEngine, "Toggles vehicle engine state flag & callback on main thread", true));
                 items.push(MenuItem::option("Delete Current Vehicle", Action::DeleteCurrentVehicle, "Safely exits & removes current/last spawned vehicle via DestroyEntity", true));
                 items.push(MenuItem::toggle("Invincibility (God Mode)", self.veh_invincible, Action::ToggleVehInvincible, "True native DPF_NotDamagedByAnything + auto-repair on vehicle", true));
@@ -4490,6 +4519,11 @@ impl MenyooState {
                 items.push(MenuItem::submenu("HUD Options", SubmenuId::HudOptions, "FPS counter, Speedometer, Analogue Clock, Compass & Bars", true));
                 items.push(MenuItem::submenu("Host Engine Tools", SubmenuId::EngineTools, "Frame Cap, Memory Scanner, RVA Inspector & Capture", true));
                 items.push(MenuItem::sep("---World Physics & Chaos (LIVE)---"));
+                items.push(MenuItem::toggle("Mayhem / Aggressive Traffic", self.mayhem_traffic, Action::ToggleMayhemTraffic, "Floors nearby NPC traffic forward at high speed for wild street mayhem!", true));
+                items.push(MenuItem::toggle("Freeze World (Mannequin Photo Mode)", self.freeze_world_photo, Action::ToggleFreezeWorldPhoto, "Freezes nearby NPCs, traffic & world clock mid-action for Photo Cam shots!", true));
+                items.push(MenuItem::option("Orbital Strike At Crosshair", Action::OrbitalStrikeAtCrosshair, "Fires a 5-stage cascading sky-to-ground orbital beam at your crosshair!", true));
+                items.push(MenuItem::option("Launch Looked-At Car", Action::LaunchLookedAtVehicle, "Launches the exact vehicle under your crosshair +24 m/s skyward!", true));
+                items.push(MenuItem::option("Explode Looked-At Car", Action::ExplodeLookedAtVehicle, "Detonates the exact vehicle under your crosshair!", true));
                 items.push(MenuItem::toggle("Moon Gravity (0.25x)", self.moon_gravity, Action::ToggleMoonGravity, "LIVE CPhysics::SetGravityScale(0.25) across the entire Metro physics pool!", true));
                 items.push(MenuItem::slider("World Gravity Scale", format!("{:.2}x", self.world_gravity), Action::AdjustWorldGravity, "LIVE physics gravity scale (0.05x Zero-G - 2.50x Heavy Earth)", true));
                 items.push(MenuItem::option("Reset Gravity (1.00x)", Action::ResetWorldGravity, "Restores standard Earth gravity (9.8 m/s^2)", true));
@@ -8242,6 +8276,78 @@ impl MenyooState {
                         false,
                     );
                 }
+            }
+            Action::ToggleMayhemTraffic => {
+                self.mayhem_traffic = !self.mayhem_traffic;
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Traffic Chaos",
+                    if self.mayhem_traffic { "Mayhem ON!" } else { "Mayhem OFF" },
+                    if self.mayhem_traffic {
+                        "Nearby NPC traffic is flooring it!"
+                    } else {
+                        "Restored normal street traffic."
+                    },
+                    Duration::from_secs(3),
+                    self.mayhem_traffic,
+                );
+            }
+            Action::LaunchLookedAtVehicle => {
+                hook::enqueue(MainThreadCmd::LaunchLookedAtVehicle);
+                self.push_toast("Vehicle Chaos", "Launched!", "Blasted looked-at car skyward!", Duration::from_secs(2), true);
+            }
+            Action::ExplodeLookedAtVehicle => {
+                hook::enqueue(MainThreadCmd::ExplodeLookedAtVehicle);
+                self.push_toast("Vehicle Chaos", "Detonated!", "Exploded looked-at car!", Duration::from_secs(2), true);
+            }
+            Action::StealNearestVehicle => {
+                hook::enqueue(MainThreadCmd::StealNearestVehicle);
+                self.push_toast("Vehicle", "Instant Steal", "Warped into nearest vehicle driver seat!", Duration::from_secs(2), true);
+            }
+            Action::HulkGroundSlamNow => {
+                hook::enqueue(MainThreadCmd::HulkGroundSlam);
+                self.push_toast("Superpowers", "Hulk Slam!", "Unleashed 44m shockwave & perimeter blast!", Duration::from_secs(3), true);
+            }
+            Action::ToggleHulkSlamLoop => {
+                self.hulk_slam_loop = !self.hulk_slam_loop;
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Superpowers",
+                    if self.hulk_slam_loop { "Hulk Slam ON" } else { "Hulk Slam OFF" },
+                    if self.hulk_slam_loop { "Press Space+E or LB+X to slam anytime!" } else { "Disabled Hulk Slam hotkey." },
+                    Duration::from_secs(3),
+                    self.hulk_slam_loop,
+                );
+            }
+            Action::ToggleGrapplePull => {
+                self.grapple_pull_mode = !self.grapple_pull_mode;
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Superpowers",
+                    if self.grapple_pull_mode { "Grapple ON" } else { "Grapple OFF" },
+                    if self.grapple_pull_mode { "Hold G or LB+RB to zip along crosshair!" } else { "Disabled Grapple Pull." },
+                    Duration::from_secs(3),
+                    self.grapple_pull_mode,
+                );
+            }
+            Action::OrbitalStrikeAtCrosshair => {
+                hook::enqueue(MainThreadCmd::OrbitalStrikeAtCrosshair);
+                self.push_toast("Orbital Cannon", "Strike Fired!", "5-stage sky-to-ground beam incoming!", Duration::from_secs(3), true);
+            }
+            Action::ToggleFreezeWorldPhoto => {
+                self.freeze_world_photo = !self.freeze_world_photo;
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Photo Mode",
+                    if self.freeze_world_photo { "World Frozen" } else { "World Resumed" },
+                    if self.freeze_world_photo {
+                        "Froze nearby NPCs, traffic & world clock!"
+                    } else {
+                        "Unfroze NPCs, traffic & resumed clock."
+                    },
+                    Duration::from_secs(3),
+                    self.freeze_world_photo,
+                );
             }
             Action::ToggleSoundEnabled => {
                 self.cfg.sound_enabled = !self.cfg.sound_enabled;

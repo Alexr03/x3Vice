@@ -111,6 +111,10 @@ pub const LOOP_EX_SIX_STAR_LOCK: u64 = 1 << 20;
 pub const LOOP_EX_PLAYER_SCALE: u64 = 1 << 21;
 pub const LOOP_EX_FIRST_PERSON: u64 = 1 << 22;
 pub const LOOP_EX_DETACHED_CAM: u64 = 1 << 23;
+pub const LOOP_EX_MAYHEM_TRAFFIC: u64 = 1 << 24;
+pub const LOOP_EX_HULK_SLAM: u64 = 1 << 25;
+pub const LOOP_EX_GRAPPLE_PULL: u64 = 1 << 26;
+pub const LOOP_EX_FREEZE_WORLD: u64 = 1 << 27;
 
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
@@ -370,6 +374,13 @@ pub enum MainThreadCmd {
     RemoveWeaponAttachment { item_hash32: u32 },
     ApplyPedOutfitHandle(u32),
     SetActiveWeaponClip(i32),
+    // Vehicle Chaos, Superpowers & Photo Mode extras
+    LaunchLookedAtVehicle,
+    ExplodeLookedAtVehicle,
+    StealNearestVehicle,
+    HulkGroundSlam,
+    GrapplePullNow,
+    OrbitalStrikeAtCrosshair,
 }
 
 /// Live Object Spooner HUD telemetry read by `render.rs` without stalling gameplay.
@@ -2268,8 +2279,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
         step_meteor_shower(base, &rvas, tick);
     }
 
-    // 5c. First-Person ped visibility hygiene & Detached Photo/Drone FreeCam movement.
+    // 5c. First-Person ped visibility hygiene, Detached Photo/Drone Cam, & Extra Chaos/Powers/Photo Freeze.
     step_first_person_and_detached_cam(base, &rvas, loops, loops_ex, tick, menu_open);
+    step_extra_powers_and_photo_freeze(base, &rvas, loops_ex, tick, menu_open);
 
     // 5d. Schema v11.0 Extended Loops (Player Powers, Eagle Eye, Animal Ride, Carry, Tow, Slam, Triggerbot,
     //     Tranq Rounds, PTFX Flame/Wheel Trails, Teleporter Portals, Live FOV Lock, Rope Tether, Task Seq)!
@@ -2961,6 +2973,159 @@ fn step_first_person_and_detached_cam(
         }
     } else if DETACHED_CAM_SEEDED.load(Ordering::Relaxed) {
         DETACHED_CAM_SEEDED.store(false, Ordering::Release);
+    }
+}
+
+static WORLD_FROZEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HULK_SLAM_PREV_KEY: AtomicBool = AtomicBool::new(false);
+
+fn step_extra_powers_and_photo_freeze(
+    base: u64,
+    rvas: &RvaTable,
+    loops_ex: u64,
+    tick: u64,
+    menu_open: bool,
+) {
+    // 1. Freeze World (Mannequin Photo Mode): freezes nearby NPC peds/vehicles + pauses world clock,
+    //    then cleanly unfreezes everything & resumes clock the instant it turns OFF!
+    let want_freeze = (loops_ex & LOOP_EX_FREEZE_WORLD) != 0;
+    if want_freeze {
+        let entered = !WORLD_FROZEN_ACTIVE.swap(true, Ordering::Relaxed);
+        if entered || tick % 20 == 0 {
+            apply_freeze_nearby_vehicles(base, rvas, 95.0, true);
+            apply_freeze_nearby_peds(base, rvas, 95.0, true);
+            if rvas.clock_pause_flag != 0 {
+                let _ = trainer::safe_write::<u8>((base + rvas.clock_pause_flag) as usize, 1);
+            }
+        }
+    } else if WORLD_FROZEN_ACTIVE.swap(false, Ordering::Relaxed) {
+        apply_freeze_nearby_vehicles(base, rvas, 120.0, false);
+        apply_freeze_nearby_peds(base, rvas, 120.0, false);
+        if rvas.clock_pause_flag != 0 {
+            let _ = trainer::safe_write::<u8>((base + rvas.clock_pause_flag) as usize, 0);
+        }
+    }
+
+    // 2. Mayhem / Aggressive Traffic Loop: floors nearby NPC vehicles forward at high speed!
+    if (loops_ex & LOOP_EX_MAYHEM_TRAFFIC) != 0 && tick % 2 == 0 {
+        if let Some(ped) = read_local_ped(base, rvas)
+            && let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+        {
+            let mut exclude = Vec::new();
+            if let Some(cur_v) = read_current_vehicle(base, rvas) {
+                exclude.push(cur_v);
+            }
+            let vehs = trainer::find_nearby_entities_in_pool(
+                base,
+                rvas,
+                rvas.vehicle_pool,
+                ppos,
+                85.0,
+                &exclude,
+                16,
+            );
+            for (_d, v) in vehs {
+                if let Some((_vr, vf, _vu, _vp)) = trainer::read_entity_basis_and_pos(v, rvas) {
+                    let len = vf[0].hypot(vf[1]).max(0.001);
+                    let nx = vf[0] / len;
+                    let ny = vf[1] / len;
+                    set_entity_velocity_native(base, rvas, v, [nx * 26.0, ny * 26.0, 0.35]);
+                }
+            }
+        }
+    }
+
+    if menu_open {
+        return;
+    }
+
+    // 3. Hulk Ground Slam Hotkey Loop (`E` on foot with Space/airborne, or `LB + X` on controller)!
+    if (loops_ex & LOOP_EX_HULK_SLAM) != 0 {
+        let trigger = (key_down(0x45) && key_down(0x20)) || (pad_btn(PAD_LB) && pad_btn(PAD_X));
+        let prev = HULK_SLAM_PREV_KEY.swap(trigger, Ordering::Relaxed);
+        if trigger && !prev {
+            apply_hulk_ground_slam(base, rvas);
+        }
+    }
+
+    // 4. Grapple / Web Pull Loop (Hold `G` or `LB + RB` to zip along crosshair vector)!
+    if (loops_ex & LOOP_EX_GRAPPLE_PULL) != 0
+        && (key_down(0x47) || (pad_btn(PAD_LB) && pad_btn(PAD_RB)))
+    {
+        apply_grapple_pull_step(base, rvas);
+    }
+}
+
+fn apply_looked_at_vehicle_action(base: u64, rvas: &RvaTable, explode: bool) {
+    let Some((_cr, cf, _cu, cp)) = trainer::read_camera_mat34(base, rvas) else {
+        return;
+    };
+    let mut exclude = Vec::new();
+    if let Some(cur_v) = read_current_vehicle(base, rvas) {
+        exclude.push(cur_v);
+    }
+    let Some((_dist, veh)) =
+        trainer::find_entity_along_ray(base, rvas, rvas.vehicle_pool, cp, cf, 120.0, 4.0, &exclude)
+    else {
+        return;
+    };
+    if explode {
+        if let Some((_r, _f, _u, vpos)) = trainer::read_entity_basis_and_pos(veh, rvas) {
+            spawn_explosion_at(base, rvas, 1, vpos);
+        }
+    } else {
+        set_entity_velocity_native(base, rvas, veh, [cf[0] * 14.0, cf[1] * 14.0, 24.0]);
+    }
+}
+
+fn apply_hulk_ground_slam(base: u64, rvas: &RvaTable) {
+    apply_force_push_shockwave(base, rvas, 44.0, 26.0);
+    if let Some(ped) = read_local_ped(base, rvas)
+        && let Some((_r, _f, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+    {
+        // Drop a 4-point shockwave ring 9m out around the player so the street erupts cleanly!
+        for &(dx, dy) in &[(9.0f32, 0.0), (-9.0, 0.0), (0.0, 9.0), (0.0, -9.0)] {
+            spawn_explosion_at(base, rvas, 1, [pos[0] + dx, pos[1] + dy, pos[2] + 0.3]);
+        }
+    }
+}
+
+fn apply_grapple_pull_step(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_cr, cf, _cu, _cp)) = trainer::read_camera_mat34(base, rvas) else {
+        return;
+    };
+    let target = read_current_vehicle(base, rvas).unwrap_or(ped);
+    set_entity_velocity_native(
+        base,
+        rvas,
+        target,
+        [cf[0] * 26.0, cf[1] * 26.0, (cf[2] * 26.0 + 5.5).clamp(-12.0, 28.0)],
+    );
+}
+
+fn apply_orbital_strike_at_crosshair(base: u64, rvas: &RvaTable) {
+    let Some((_cr, cf, _cu, cp)) = trainer::read_camera_mat34(base, rvas) else {
+        return;
+    };
+    let mut exclude = Vec::new();
+    if let Some(ped) = read_local_ped(base, rvas) {
+        exclude.push(ped);
+    }
+    if let Some(cur_v) = read_current_vehicle(base, rvas) {
+        exclude.push(cur_v);
+    }
+    // Lock onto looked-at vehicle or ped along crosshair, or drop 34m ahead on the street!
+    let target_pos = trainer::find_entity_along_ray(base, rvas, rvas.vehicle_pool, cp, cf, 140.0, 4.5, &exclude)
+        .or_else(|| trainer::find_entity_along_ray(base, rvas, rvas.ped_pool, cp, cf, 120.0, 2.5, &exclude))
+        .and_then(|(_, ent)| trainer::read_entity_basis_and_pos(ent, rvas).map(|(_, _, _, p)| p))
+        .unwrap_or_else(|| [cp[0] + cf[0] * 34.0, cp[1] + cf[1] * 34.0, (cp[2] + cf[2] * 34.0).max(cp[2] - 4.0)]);
+
+    // 5-stage cascading sky-to-ground orbital beam!
+    for &dz in &[32.0f32, 22.0, 14.0, 6.0, 0.5] {
+        spawn_explosion_at(base, rvas, 1, [target_pos[0], target_pos[1], target_pos[2] + dz]);
     }
 }
 
@@ -3909,6 +4074,12 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::SetActiveWeaponClip(clip) => {
             apply_set_active_weapon_clip(base, rvas, clip);
         }
+        MainThreadCmd::LaunchLookedAtVehicle => apply_looked_at_vehicle_action(base, rvas, false),
+        MainThreadCmd::ExplodeLookedAtVehicle => apply_looked_at_vehicle_action(base, rvas, true),
+        MainThreadCmd::StealNearestVehicle => apply_teleport_into_nearest_vehicle(base, rvas),
+        MainThreadCmd::HulkGroundSlam => apply_hulk_ground_slam(base, rvas),
+        MainThreadCmd::GrapplePullNow => apply_grapple_pull_step(base, rvas),
+        MainThreadCmd::OrbitalStrikeAtCrosshair => apply_orbital_strike_at_crosshair(base, rvas),
     }
 }
 
