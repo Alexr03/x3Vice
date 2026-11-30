@@ -580,6 +580,20 @@ pub fn detached_cam_pos() -> Option<[f32; 3]> {
         f32::from_bits(DETACHED_CAM_Z_BITS.load(Ordering::Relaxed)),
     ])
 }
+
+/// Nudges the seeded Detached Photo/Drone Cam position (used by automated visual verification).
+pub fn nudge_detached_cam(dx: f32, dy: f32, dz: f32) -> bool {
+    if !DETACHED_CAM_SEEDED.load(Ordering::Acquire) {
+        return false;
+    }
+    let nx = f32::from_bits(DETACHED_CAM_X_BITS.load(Ordering::Relaxed)) + dx;
+    let ny = f32::from_bits(DETACHED_CAM_Y_BITS.load(Ordering::Relaxed)) + dy;
+    let nz = f32::from_bits(DETACHED_CAM_Z_BITS.load(Ordering::Relaxed)) + dz;
+    DETACHED_CAM_X_BITS.store(nx.to_bits(), Ordering::Relaxed);
+    DETACHED_CAM_Y_BITS.store(ny.to_bits(), Ordering::Relaxed);
+    DETACHED_CAM_Z_BITS.store(nz.to_bits(), Ordering::Relaxed);
+    true
+}
 static CMD_QUEUE: Mutex<VecDeque<MainThreadCmd>> = Mutex::new(VecDeque::new());
 static PENDING_SPAWN: Mutex<Option<PendingSpawn>> = Mutex::new(None);
 static PENDING_VEH_DROP: Mutex<Option<PendingVehDrop>> = Mutex::new(None);
@@ -1571,16 +1585,46 @@ extern "system" fn menyoo_cam_fov_post_update() {
                             if d2 < 2500.0 {
                                 // Cutscene/map-view guard: only override when camera is near vehicle (<50m).
                                 let vmode = FP_VEH_MODE.load(Ordering::Relaxed);
-                                let (rx, fy, uz) = match vmode {
-                                    1 => (0.0f32, 1.15 + fwd_off, eye_z + 0.08), // Hood Cam
-                                    2 => (0.0f32, 2.25 + fwd_off, 0.25),         // Bumper Cam
-                                    _ => (-0.42f32, 0.14 + fwd_off, eye_z - 0.08), // Driver Seat Interior
-                                };
-                                Some([
-                                    vp[0] + vr[0] * rx + vf[0] * fy + vu[0] * uz,
-                                    vp[1] + vr[1] * rx + vf[1] * fy + vu[1] * uz,
-                                    vp[2] + vr[2] * rx + vf[2] * fy + vu[2] * uz,
-                                ])
+                                if vmode == 0
+                                    && ped_global > 0x10000
+                                    && let Some(ped) =
+                                        trainer::safe_read::<u64>(ped_global).filter(|&p| p > 0x10000)
+                                    && let Some(pp_raw) =
+                                        trainer::safe_read::<[u32; 4]>((ped + p_off) as usize)
+                                {
+                                    // Driver Seat POV: anchor directly to the seated ped's live world position
+                                    // so LHD cars, RHD cars, center-seat bikes/motorcycles, boats & helis all align!
+                                    let pp = trainer::unpack_sector_pos(pp_raw);
+                                    let pd2 = (pp[0] - vp[0]).powi(2)
+                                        + (pp[1] - vp[1]).powi(2)
+                                        + (pp[2] - vp[2]).powi(2);
+                                    if pd2 < 25.0 {
+                                        let uz = eye_z - 0.06;
+                                        Some([
+                                            pp[0] + vu[0] * uz + cf[0] * fwd_off,
+                                            pp[1] + vu[1] * uz + cf[1] * fwd_off,
+                                            pp[2] + vu[2] * uz + cf[2] * fwd_off,
+                                        ])
+                                    } else {
+                                        let (rx, fy, uz) = (-0.42f32, 0.14 + fwd_off, eye_z - 0.08);
+                                        Some([
+                                            vp[0] + vr[0] * rx + vf[0] * fy + vu[0] * uz,
+                                            vp[1] + vr[1] * rx + vf[1] * fy + vu[1] * uz,
+                                            vp[2] + vr[2] * rx + vf[2] * fy + vu[2] * uz,
+                                        ])
+                                    }
+                                } else {
+                                    let (rx, fy, uz) = match vmode {
+                                        1 => (0.0f32, 1.15 + fwd_off, eye_z + 0.08), // Hood Cam
+                                        2 => (0.0f32, 2.25 + fwd_off, 0.25),         // Bumper Cam
+                                        _ => (-0.42f32, 0.14 + fwd_off, eye_z - 0.08), // Driver Seat Fallback
+                                    };
+                                    Some([
+                                        vp[0] + vr[0] * rx + vf[0] * fy + vu[0] * uz,
+                                        vp[1] + vr[1] * rx + vf[1] * fy + vu[1] * uz,
+                                        vp[2] + vr[2] * rx + vf[2] * fy + vu[2] * uz,
+                                    ])
+                                }
                             } else {
                                 None
                             }
@@ -2052,7 +2096,10 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let one_bits = 1.0f32.to_bits();
     let need_density = ped_dens_bits != one_bits || veh_dens_bits != one_bits;
     let loops_ex = LOOP_MASK_EX.load(Ordering::Acquire);
-    let need_ex = loops_ex != 0;
+    let need_ex_teardown = FP_PED_HIDDEN.load(Ordering::Relaxed)
+        || DETACHED_CAM_SEEDED.load(Ordering::Relaxed)
+        || WORLD_FROZEN_ACTIVE.load(Ordering::Relaxed);
+    let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
 
     let need_per_tick = (loops & PER_TICK_MASK) != 0 || need_density || need_ex || need_custom_grip;
@@ -2911,7 +2958,7 @@ fn step_first_person_and_detached_cam(
     // 1. Auto-hide own ped in First-Person (zero head/hair clipping) & restore cleanly when exiting!
     let should_hide = want_fp && !want_detached && FP_HIDE_PED.load(Ordering::Relaxed);
     if should_hide {
-        if !FP_PED_HIDDEN.swap(true, Ordering::Relaxed) || tick % 30 == 0 {
+        if !FP_PED_HIDDEN.swap(true, Ordering::Relaxed) || tick % 10 == 0 {
             apply_player_invisible(base, rvas, true);
         }
     } else if FP_PED_HIDDEN.swap(false, Ordering::Relaxed) && (loops & LOOP_INVISIBLE) == 0 {
@@ -2994,16 +3041,12 @@ fn step_extra_powers_and_photo_freeze(
         if entered || tick % 20 == 0 {
             apply_freeze_nearby_vehicles(base, rvas, 95.0, true);
             apply_freeze_nearby_peds(base, rvas, 95.0, true);
-            if rvas.clock_pause_flag != 0 {
-                let _ = trainer::safe_write::<u8>((base + rvas.clock_pause_flag) as usize, 1);
-            }
+            let _ = trainer::direct_set_clock_paused(base, rvas, true);
         }
     } else if WORLD_FROZEN_ACTIVE.swap(false, Ordering::Relaxed) {
-        apply_freeze_nearby_vehicles(base, rvas, 120.0, false);
-        apply_freeze_nearby_peds(base, rvas, 120.0, false);
-        if rvas.clock_pause_flag != 0 {
-            let _ = trainer::safe_write::<u8>((base + rvas.clock_pause_flag) as usize, 0);
-        }
+        apply_freeze_nearby_vehicles(base, rvas, 140.0, false);
+        apply_freeze_nearby_peds(base, rvas, 140.0, false);
+        let _ = trainer::direct_set_clock_paused(base, rvas, false);
     }
 
     // 2. Mayhem / Aggressive Traffic Loop: floors nearby NPC vehicles forward at high speed!
@@ -3064,16 +3107,29 @@ fn apply_looked_at_vehicle_action(base: u64, rvas: &RvaTable, explode: bool) {
     if let Some(cur_v) = read_current_vehicle(base, rvas) {
         exclude.push(cur_v);
     }
-    let Some((_dist, veh)) =
-        trainer::find_entity_along_ray(base, rvas, rvas.vehicle_pool, cp, cf, 120.0, 4.0, &exclude)
-    else {
+    let target = trainer::find_entity_along_ray(base, rvas, rvas.vehicle_pool, cp, cf, 130.0, 5.5, &exclude)
+        .map(|(_, v)| v)
+        .or_else(|| {
+            // Friendly fallback: nearest vehicle within 35m in front of the camera cone.
+            let near = trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, cp, 35.0, &exclude, 6);
+            near.into_iter().find_map(|(_, v)| {
+                let (_, _, _, vp) = trainer::read_entity_basis_and_pos(v, rvas)?;
+                let dot = (vp[0] - cp[0]) * cf[0] + (vp[1] - cp[1]) * cf[1] + (vp[2] - cp[2]) * cf[2];
+                (dot > 1.0).then_some(v)
+            })
+        });
+    let Some(veh) = target else {
         return;
     };
     if explode {
         if let Some((_r, _f, _u, vpos)) = trainer::read_entity_basis_and_pos(veh, rvas) {
-            spawn_explosion_at(base, rvas, 1, vpos);
+            spawn_explosion_at(base, rvas, 1, [vpos[0], vpos[1], vpos[2] + 0.4]);
         }
     } else {
+        if let Some((_r, _f, _u, mut vpos)) = trainer::read_entity_basis_and_pos(veh, rvas) {
+            vpos[2] += 0.35;
+            let _ = teleport_entity_native(base, rvas, veh, vpos, None, false);
+        }
         set_entity_velocity_native(base, rvas, veh, [cf[0] * 14.0, cf[1] * 14.0, 24.0]);
     }
 }
@@ -3097,7 +3153,20 @@ fn apply_grapple_pull_step(base: u64, rvas: &RvaTable) {
     let Some((_cr, cf, _cu, _cp)) = trainer::read_camera_mat34(base, rvas) else {
         return;
     };
-    let target = read_current_vehicle(base, rvas).unwrap_or(ped);
+    let cur_veh = read_current_vehicle(base, rvas);
+    let target = cur_veh.unwrap_or(ped);
+    if cur_veh.is_none() && rvas.fn_clear_ped_tasks != 0 {
+        let clr: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+        clr(ped);
+    }
+    if let Some((_r, _f, _u, mut pos)) = trainer::read_entity_basis_and_pos(target, rvas) {
+        let step = if cur_veh.is_some() { 1.15f32 } else { 0.85f32 };
+        pos[0] += cf[0] * step;
+        pos[1] += cf[1] * step;
+        pos[2] += (cf[2] * step + 0.18).clamp(-0.6, 1.2);
+        let _ = teleport_entity_native(base, rvas, target, pos, None, false);
+    }
     set_entity_velocity_native(
         base,
         rvas,
@@ -6141,14 +6210,62 @@ fn apply_teleport_into_nearest_vehicle(base: u64, rvas: &RvaTable) {
     let Some((_r, _f, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
         return;
     };
+    if rvas.fn_clear_ped_tasks != 0 {
+        let clr: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+        clr(ped);
+    }
     let mut excl = Vec::new();
     if let Some(cur) = read_current_vehicle(base, rvas) {
         excl.push(cur);
     }
     let nearby =
-        trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, pos, 140.0, &excl, 4);
-    if let Some(&(_d, veh)) = nearby.first() {
-        let _ = warp_local_ped_into_vehicle(base, rvas, veh, 0);
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, pos, 220.0, &excl, 8);
+    for (dist, veh) in nearby {
+        // Unlock target car so locked/NPC vehicles accept instant driver-seat warp!
+        if rvas.fn_veh_set_lock_flag != 0
+            && let Some(h) = get_entity_script_handle(base, rvas, veh)
+        {
+            let unlock: extern "system" fn(*const trainer::ScriptHandle, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
+            unlock(&h, 0);
+        }
+        if let Some((vr, _vf, _vu, vpos)) = trainer::read_entity_basis_and_pos(veh, rvas) {
+            // Clear any NPC driver currently occupying seat 0 so warp always wins!
+            let seat_peds = trainer::find_nearby_entities_in_pool(
+                base,
+                rvas,
+                rvas.ped_pool,
+                vpos,
+                2.6,
+                &[ped],
+                4,
+            );
+            for (_pd, npc) in seat_peds {
+                if rvas.fn_clear_ped_tasks != 0 {
+                    let clr: extern "system" fn(u64) =
+                        unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+                    clr(npc);
+                }
+                let eject = [vpos[0] + vr[0] * 2.8, vpos[1] + vr[1] * 2.8, vpos[2] + 0.6];
+                let _ = teleport_entity_native(base, rvas, npc, eject, None, true);
+            }
+            if dist > 18.0 {
+                let _ = teleport_entity_native(
+                    base,
+                    rvas,
+                    ped,
+                    [vpos[0], vpos[1], vpos[2] + 1.4],
+                    None,
+                    true,
+                );
+            }
+        }
+        if warp_local_ped_into_vehicle(base, rvas, veh, 0)
+            && read_current_vehicle(base, rvas) == Some(veh)
+        {
+            return;
+        }
     }
 }
 

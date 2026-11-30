@@ -935,7 +935,7 @@ fn maybe_run_proxy_verify(base: usize) {
     let _ = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
     let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
 
-    // 4. Optional First-Person Mode before/during/after live GPU visual proof!
+    // 4. Optional First-Person Mode + Full New Features live GPU visual proof!
     let mut fp_report = String::new();
     if std::env::var_os("MENYOO_DX12_PROXY_VERIFY_FP").is_some()
         && menyoo_dx12::hook::is_installed()
@@ -959,19 +959,126 @@ fn maybe_run_proxy_verify(base: usize) {
             }
             std::thread::sleep(Duration::from_millis(300));
         }
-        std::thread::sleep(Duration::from_secs(2));
-        let fp1 = wait_png("fp_01_third_person.png");
+        // Let fade-in finish completely into bright daylight 3D gameplay!
+        std::thread::sleep(Duration::from_secs(5));
+
+        let read_ped_pos = || -> Option<[f32; 3]> {
+            let ped = menyoo_dx12::trainer::safe_read::<u64>(base + rvas.local_player_ped as usize)?;
+            (ped > 0x10000)
+                .then(|| menyoo_dx12::trainer::read_entity_basis_and_pos(ped, &rvas).map(|t| t.3))
+                .flatten()
+        };
+        let read_clock_paused = || -> u8 {
+            if rvas.clock_pause_flag != 0 {
+                menyoo_dx12::trainer::safe_read::<u8>(base + rvas.clock_pause_flag as usize).unwrap_or(255)
+            } else {
+                255
+            }
+        };
+
+        // 4a. Third-Person baseline -> First-Person On-Foot -> Solo OFF Teardown Verify!
+        let fp1 = wait_png("t01_third_person.png");
         let w0 = menyoo_dx12::hook::first_person_write_count();
         menyoo_dx12::hook::set_first_person_params(0.66, 0.14, 82.0, true, 0);
         let prev_ex = menyoo_dx12::hook::active_loop_mask_ex();
         menyoo_dx12::hook::set_loop_mask_ex(prev_ex | menyoo_dx12::hook::LOOP_EX_FIRST_PERSON);
-        std::thread::sleep(Duration::from_millis(1600));
-        let fp2 = wait_png("fp_02_first_person.png");
+        std::thread::sleep(Duration::from_millis(1200));
+        let fp2 = wait_png("t02_first_person.png");
         let w1 = menyoo_dx12::hook::first_person_write_count();
         menyoo_dx12::hook::set_loop_mask_ex(prev_ex);
-        std::thread::sleep(Duration::from_millis(1500));
-        let fp3 = wait_png("fp_03_restored.png");
-        fp_report = format!("fp1={fp1}\nfp2={fp2}\nfp3={fp3}\nfp_writes={}\n", w1.saturating_sub(w0));
+        std::thread::sleep(Duration::from_millis(900));
+        let fp_restored = wait_png("t02b_fp_restored.png");
+
+        // 4b. Detached Photo / Drone FreeCam (detach + rise +7.5m!)
+        menyoo_dx12::hook::reset_detached_cam_seed();
+        menyoo_dx12::hook::set_loop_mask_ex(prev_ex | menyoo_dx12::hook::LOOP_EX_DETACHED_CAM);
+        std::thread::sleep(Duration::from_millis(500));
+        let det_seeded = menyoo_dx12::hook::detached_cam_pos().is_some();
+        let det_nudged = menyoo_dx12::hook::nudge_detached_cam(0.0, 0.0, 7.5);
+        std::thread::sleep(Duration::from_millis(700));
+        let fp_det = wait_png("t03_detached_photo_cam.png");
+        menyoo_dx12::hook::set_loop_mask_ex(prev_ex);
+        std::thread::sleep(Duration::from_millis(600));
+
+        // 4c. Freeze World (Mannequin Photo Mode) ON -> verify clock=1 -> Solo OFF -> verify clock=0!
+        menyoo_dx12::hook::set_loop_mask_ex(prev_ex | menyoo_dx12::hook::LOOP_EX_FREEZE_WORLD);
+        std::thread::sleep(Duration::from_millis(600));
+        let freeze_clk_on = read_clock_paused();
+        menyoo_dx12::hook::set_loop_mask_ex(prev_ex);
+        std::thread::sleep(Duration::from_millis(700));
+        let freeze_clk_off = read_clock_paused();
+
+        // 4d. Enable Player God Mode, then test Grapple Pull + Orbital Strike + Hulk Ground Slam!
+        menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::SetPlayerGodMode(true));
+        std::thread::sleep(Duration::from_millis(300));
+        let exec_before = menyoo_dx12::hook::executed_count();
+
+        let pos_before_grapple = read_ped_pos();
+        for _ in 0..8 {
+            menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::GrapplePullNow);
+            std::thread::sleep(Duration::from_millis(75));
+        }
+        std::thread::sleep(Duration::from_millis(350));
+        let pos_after_grapple = read_ped_pos();
+        let grapple_dist = match (pos_before_grapple, pos_after_grapple) {
+            (Some(a), Some(b)) => ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt(),
+            _ => 0.0,
+        };
+
+        menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::OrbitalStrikeAtCrosshair);
+        std::thread::sleep(Duration::from_millis(350));
+        let fp_orb = wait_png("t04_orbital_strike.png");
+
+        menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::HulkGroundSlam);
+        std::thread::sleep(Duration::from_millis(500));
+
+        // 4e. Steal Nearest Car FIRST (before blowing up nearby cars!) + Vehicle Driver & Hood First-Person POV!
+        let nearby_veh_count = read_ped_pos()
+            .map(|p| {
+                menyoo_dx12::trainer::find_nearby_entities_in_pool(
+                    base as u64,
+                    &rvas,
+                    rvas.vehicle_pool,
+                    p,
+                    220.0,
+                    &[],
+                    16,
+                )
+                .len()
+            })
+            .unwrap_or(0);
+        menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::StealNearestVehicle);
+        std::thread::sleep(Duration::from_millis(2000));
+        let in_veh_after_steal = rvas.current_vehicle != 0
+            && menyoo_dx12::trainer::safe_read::<u64>(base + rvas.current_vehicle as usize)
+                .is_some_and(|v| v > 0x10000);
+        // Capture Vehicle Driver-Seat First-Person (mode=0) AND Hood Cam (mode=1)!
+        menyoo_dx12::hook::set_first_person_params(0.66, 0.14, 82.0, true, 0);
+        menyoo_dx12::hook::set_loop_mask_ex(prev_ex | menyoo_dx12::hook::LOOP_EX_FIRST_PERSON);
+        std::thread::sleep(Duration::from_millis(1200));
+        let fp_veh_driver = wait_png("t05_vehicle_driver_fp.png");
+        menyoo_dx12::hook::set_first_person_params(0.66, 0.14, 82.0, true, 1);
+        std::thread::sleep(Duration::from_millis(700));
+        let fp_veh_hood = wait_png("t06_vehicle_hood_fp.png");
+        menyoo_dx12::hook::set_loop_mask_ex(prev_ex);
+        std::thread::sleep(Duration::from_millis(500));
+
+        // 4f. Mayhem Traffic + Launch Looked-At Car + Explode Looked-At Car!
+        menyoo_dx12::hook::set_loop_mask_ex(prev_ex | menyoo_dx12::hook::LOOP_EX_MAYHEM_TRAFFIC);
+        std::thread::sleep(Duration::from_millis(800));
+        menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::LaunchLookedAtVehicle);
+        std::thread::sleep(Duration::from_millis(300));
+        menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::ExplodeLookedAtVehicle);
+        std::thread::sleep(Duration::from_millis(450));
+        menyoo_dx12::hook::set_loop_mask_ex(prev_ex);
+        std::thread::sleep(Duration::from_millis(400));
+        let exec_after = menyoo_dx12::hook::executed_count();
+
+        fp_report = format!(
+            "fp1={fp1}\nfp2={fp2}\nfp_restored={fp_restored}\nfp_writes={}\ndet_seeded={det_seeded}\ndet_nudged={det_nudged}\nfp_det={fp_det}\nfreeze_clk_on={freeze_clk_on}\nfreeze_clk_off={freeze_clk_off}\ngrapple_dist_m={grapple_dist:.2}\nfp_orb={fp_orb}\nnearby_veh_count={nearby_veh_count}\nin_veh_after_steal={in_veh_after_steal}\nfp_veh_driver={fp_veh_driver}\nfp_veh_hood={fp_veh_hood}\ncmds_executed={}\n",
+            w1.saturating_sub(w0),
+            exec_after.saturating_sub(exec_before),
+        );
     }
 
     let report = format!(

@@ -5338,13 +5338,16 @@ impl MenyooState {
             }
             Action::ToggleFreeCam => {
                 self.freecam_enabled = !self.freecam_enabled;
+                if self.freecam_enabled {
+                    self.detached_cam_mode = false;
+                }
                 self.sync_hook_loops();
                 let _ = hook::enqueue(MainThreadCmd::SetEntityFrozen(self.freecam_enabled));
                 self.push_toast(
                     "",
                     "",
                     if self.freecam_enabled {
-                        "FreeCam No-Clip ON — Close menu & fly with WASD + Space/Ctrl + Shift!"
+                        "FreeCam No-Clip ON — Close menu & fly with your FreeCam Keybinds!"
                     } else {
                         "FreeCam No-Clip OFF — Gravity & physics restored."
                     },
@@ -8241,7 +8244,10 @@ impl MenyooState {
                 self.detached_cam_mode = !self.detached_cam_mode;
                 if self.detached_cam_mode {
                     self.first_person_mode = false;
-                    self.freecam_enabled = false;
+                    if self.freecam_enabled {
+                        self.freecam_enabled = false;
+                        let _ = hook::enqueue(MainThreadCmd::SetEntityFrozen(false));
+                    }
                     hook::reset_detached_cam_seed();
                 }
                 self.sync_hook_loops();
