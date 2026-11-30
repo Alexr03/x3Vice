@@ -8,7 +8,7 @@
 [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/P5yrCNCDFT)
 [![MIT](https://img.shields.io/badge/License-MIT-7c4dff?style=flat-square)](LICENSE)
 
-[Gallery](#gallery) · [Install](#install) · [Controls](#controls) · [Known Issues](docs/KNOWN_ISSUES.md) · [Discord](https://discord.gg/P5yrCNCDFT)
+[Gallery](#gallery) · [Install](#install) · [Controls](#controls) · [Changelog](CHANGELOG.md) · [Known Issues](docs/KNOWN_ISSUES.md) · [Discord](https://discord.gg/P5yrCNCDFT)
 
 </div>
 
