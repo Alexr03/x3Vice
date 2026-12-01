@@ -629,11 +629,24 @@ pub struct RvaTable {
     pub wep_inf_ammo_byte: u64,
     pub item_info_hash: u64,
     pub item_info_wep_ptr: u64,
-    // Self-validating 5-byte `CALL rel32` main-thread tick & camera-FOV post-update hook RVAs
+    // Self-validating 5-byte `CALL rel32` main-thread tick, camera-FOV & skinning-matrix hook RVAs
     pub main_tick_callsite: u64,
     pub main_tick_orig_target: u64,
     pub cam_update_callsite: u64,
     pub cam_update_orig_target: u64,
+    pub skin_mtx_callsite: u64,
+    pub skin_mtx_orig_target: u64,
+    pub skin_mtx_lod_callsite_1: u64,
+    pub skin_mtx_lod_callsite_2: u64,
+    pub skin_mtx_lod_orig_target: u64,
+    pub skin_mtx_mp_callsite_1: u64,
+    pub skin_mtx_mp_callsite_2: u64,
+    pub skin_mtx_mp_callsite_3: u64,
+    pub skin_mtx_mp_callsite_4: u64,
+    pub skin_mtx_mp_callsite_5: u64,
+    pub skin_mtx_mp_orig_target: u64,
+    pub skin_mtx_ped_callsite: u64,
+    pub skin_mtx_ped_orig_target: u64,
     // Function RVAs executed safely on the main simulation thread
     pub fn_get_model_id_from_hash64: u64,
     pub fn_spawn_cheat_vehicle: u64,
@@ -848,6 +861,8 @@ pub struct RvaTable {
     pub fn_apply_ped_metaped_exprs: u64,
     pub fn_ped_set_scale_metab: u64,
     pub fn_get_ped_expr_slot: u64,
+    pub fn_get_ped_anim_owner: u64,
+    pub fn_skel_bone_id_to_idx: u64,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
     pub builtin_vehicles: Vec<CheatVehicleEntry>,
 }
@@ -1026,6 +1041,21 @@ impl RvaTable {
         t.main_tick_orig_target = parse_json_hex(&text, "main_tick_orig_target").unwrap_or(0);
         t.cam_update_callsite = parse_json_hex(&text, "cam_update_callsite").unwrap_or(0);
         t.cam_update_orig_target = parse_json_hex(&text, "cam_update_orig_target").unwrap_or(0);
+        t.skin_mtx_callsite = parse_json_hex(&text, "skin_mtx_callsite").unwrap_or(0);
+        t.skin_mtx_orig_target = parse_json_hex(&text, "skin_mtx_orig_target").unwrap_or(0);
+        t.skin_mtx_lod_callsite_1 = parse_json_hex(&text, "skin_mtx_lod_callsite_1").unwrap_or(0);
+        t.skin_mtx_lod_callsite_2 = parse_json_hex(&text, "skin_mtx_lod_callsite_2").unwrap_or(0);
+        t.skin_mtx_lod_orig_target =
+            parse_json_hex(&text, "skin_mtx_lod_orig_target").unwrap_or(0);
+        t.skin_mtx_mp_callsite_1 = parse_json_hex(&text, "skin_mtx_mp_callsite_1").unwrap_or(0);
+        t.skin_mtx_mp_callsite_2 = parse_json_hex(&text, "skin_mtx_mp_callsite_2").unwrap_or(0);
+        t.skin_mtx_mp_callsite_3 = parse_json_hex(&text, "skin_mtx_mp_callsite_3").unwrap_or(0);
+        t.skin_mtx_mp_callsite_4 = parse_json_hex(&text, "skin_mtx_mp_callsite_4").unwrap_or(0);
+        t.skin_mtx_mp_callsite_5 = parse_json_hex(&text, "skin_mtx_mp_callsite_5").unwrap_or(0);
+        t.skin_mtx_mp_orig_target = parse_json_hex(&text, "skin_mtx_mp_orig_target").unwrap_or(0);
+        t.skin_mtx_ped_callsite = parse_json_hex(&text, "skin_mtx_ped_callsite").unwrap_or(0);
+        t.skin_mtx_ped_orig_target =
+            parse_json_hex(&text, "skin_mtx_ped_orig_target").unwrap_or(0);
 
         t.fn_get_model_id_from_hash64 =
             parse_json_hex(&text, "get_model_id_from_hash64").unwrap_or(0);
@@ -1276,6 +1306,8 @@ impl RvaTable {
             parse_json_hex(&text, "apply_ped_metaped_exprs").unwrap_or(0);
         t.fn_ped_set_scale_metab = parse_json_hex(&text, "ped_set_scale_metab").unwrap_or(0);
         t.fn_get_ped_expr_slot = parse_json_hex(&text, "get_ped_expr_slot").unwrap_or(0);
+        t.fn_get_ped_anim_owner = parse_json_hex(&text, "get_ped_anim_owner").unwrap_or(0);
+        t.fn_skel_bone_id_to_idx = parse_json_hex(&text, "skel_bone_id_to_idx").unwrap_or(0);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
         t
@@ -1315,6 +1347,19 @@ impl RvaTable {
             self.main_tick_orig_target,
             self.cam_update_callsite,
             self.cam_update_orig_target,
+            self.skin_mtx_callsite,
+            self.skin_mtx_orig_target,
+            self.skin_mtx_lod_callsite_1,
+            self.skin_mtx_lod_callsite_2,
+            self.skin_mtx_lod_orig_target,
+            self.skin_mtx_mp_callsite_1,
+            self.skin_mtx_mp_callsite_2,
+            self.skin_mtx_mp_callsite_3,
+            self.skin_mtx_mp_callsite_4,
+            self.skin_mtx_mp_callsite_5,
+            self.skin_mtx_mp_orig_target,
+            self.skin_mtx_ped_callsite,
+            self.skin_mtx_ped_orig_target,
             self.fn_get_model_id_from_hash64,
             self.fn_spawn_cheat_vehicle,
             self.fn_replenish_and_repair,
@@ -1511,6 +1556,8 @@ impl RvaTable {
             self.fn_apply_ped_metaped_exprs,
             self.fn_ped_set_scale_metab,
             self.fn_get_ped_expr_slot,
+            self.fn_get_ped_anim_owner,
+            self.fn_skel_bone_id_to_idx,
         ]
         .into_iter()
         .filter(|&v| v != 0)

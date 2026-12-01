@@ -12,7 +12,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -542,6 +542,77 @@ struct TextResolveRequest {
 
 static HOOK_STATE: Mutex<Option<ActiveHook>> = Mutex::new(None);
 static CAM_HOOK_STATE: Mutex<Option<ActiveCamHook>> = Mutex::new(None);
+static SKIN_MTX_HOOK_STATE: Mutex<Vec<ActiveCamHook>> = Mutex::new(Vec::new());
+static SKIN_MTX_ORIG_TARGET: AtomicU64 = AtomicU64::new(0);
+static SKIN_MTX_LOD_ORIG_TARGET: AtomicU64 = AtomicU64::new(0);
+static SKIN_MTX_MP_ORIG_TARGET: AtomicU64 = AtomicU64::new(0);
+static SKIN_MTX_PED_ORIG_TARGET: AtomicU64 = AtomicU64::new(0);
+
+// Real-time GPU skinning-matrix physique sculptor state (zero heap allocs & minimal stack on worker threads).
+const MAX_BODY_BONES: usize = 1024;
+static BODY_SKEL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BODY_SKEL_SPIN: AtomicBool = AtomicBool::new(false);
+static BODY_SKEL_TARGET_PED: AtomicU64 = AtomicU64::new(0);
+static BODY_SKEL_TARGET_PTR: AtomicU64 = AtomicU64::new(0);
+static BODY_SKEL_COUNT: AtomicUsize = AtomicUsize::new(0);
+static BODY_SKEL_HIT_COUNT: AtomicU64 = AtomicU64::new(0);
+static BODY_SKEL_LOD_HIT_COUNT: AtomicU64 = AtomicU64::new(0);
+static BODY_SKEL_LAST_APPLIED: AtomicUsize = AtomicUsize::new(0);
+static BODY_SKEL_LAST_NBONES: AtomicU32 = AtomicU32::new(0);
+static BODY_SKEL_LAST_NSLOTS: AtomicU32 = AtomicU32::new(0);
+static BODY_SKEL_LAST_MODE: AtomicU32 = AtomicU32::new(0);
+static BODY_SKEL_CACHED_KEY: Mutex<(u64, u32, u32, u32)> = Mutex::new((0, 0, 0, 0));
+static BODY_SKEL_BONE_IDX: [AtomicU16; MAX_BODY_BONES] = [const { AtomicU16::new(0) }; MAX_BODY_BONES];
+static BODY_SKEL_PARENT_ENTRY: [AtomicI16; MAX_BODY_BONES] = [const { AtomicI16::new(-1) }; MAX_BODY_BONES];
+static BODY_SKEL_SX: [AtomicU32; MAX_BODY_BONES] = [const { AtomicU32::new(0x3f80_0000) }; MAX_BODY_BONES];
+static BODY_SKEL_SY: [AtomicU32; MAX_BODY_BONES] = [const { AtomicU32::new(0x3f80_0000) }; MAX_BODY_BONES];
+static BODY_SKEL_SZ: [AtomicU32; MAX_BODY_BONES] = [const { AtomicU32::new(0x3f80_0000) }; MAX_BODY_BONES];
+
+// Scratch buffers strictly guarded by `BODY_SKEL_SPIN` so worker-thread stack usage stays tiny (~128 B).
+struct BodySkelScratch {
+    valid: [bool; MAX_BODY_BONES],
+    orig_q: [[f32; 4]; MAX_BODY_BONES],
+    orig_pos: [[f32; 3]; MAX_BODY_BONES],
+    new_pos: [[f32; 3]; MAX_BODY_BONES],
+    mul: [[f32; 3]; MAX_BODY_BONES],
+    saved_ptr: [usize; MAX_BODY_BONES],
+    saved_pos: [[f32; 3]; MAX_BODY_BONES],
+    saved_scale: [[f32; 3]; MAX_BODY_BONES],
+}
+
+static mut BODY_SKEL_SCRATCH: BodySkelScratch = BodySkelScratch {
+    valid: [false; MAX_BODY_BONES],
+    orig_q: [[0.0, 0.0, 0.0, 1.0]; MAX_BODY_BONES],
+    orig_pos: [[0.0; 3]; MAX_BODY_BONES],
+    new_pos: [[0.0; 3]; MAX_BODY_BONES],
+    mul: [[1.0; 3]; MAX_BODY_BONES],
+    saved_ptr: [0; MAX_BODY_BONES],
+    saved_pos: [[0.0; 3]; MAX_BODY_BONES],
+    saved_scale: [[1.0; 3]; MAX_BODY_BONES],
+};
+
+thread_local! {
+    static IN_BODY_SKEL_WRAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Diagnostic counters for the live skeleton physique sculptor:
+/// `(installed, active, target_skel, bone_count, hits_main, hits_lod, last_applied, n_bones, n_slots, mode)`.
+pub fn body_skel_diag_stats() -> (bool, bool, u64, usize, u64, u64, usize, u32, u32, u32) {
+    let installed = SKIN_MTX_ORIG_TARGET.load(Ordering::Relaxed) != 0
+        || SKIN_MTX_LOD_ORIG_TARGET.load(Ordering::Relaxed) != 0
+        || SKIN_MTX_MP_ORIG_TARGET.load(Ordering::Relaxed) != 0
+        || SKIN_MTX_PED_ORIG_TARGET.load(Ordering::Relaxed) != 0;
+    let active = BODY_SKEL_ACTIVE.load(Ordering::Relaxed);
+    let skel = BODY_SKEL_TARGET_PTR.load(Ordering::Relaxed);
+    let cnt = BODY_SKEL_COUNT.load(Ordering::Relaxed);
+    let hits = BODY_SKEL_HIT_COUNT.load(Ordering::Relaxed);
+    let lod_hits = BODY_SKEL_LOD_HIT_COUNT.load(Ordering::Relaxed);
+    let applied = BODY_SKEL_LAST_APPLIED.load(Ordering::Relaxed);
+    let nb = BODY_SKEL_LAST_NBONES.load(Ordering::Relaxed);
+    let ns = BODY_SKEL_LAST_NSLOTS.load(Ordering::Relaxed);
+    let mode = BODY_SKEL_LAST_MODE.load(Ordering::Relaxed);
+    (installed, active, skel, cnt, hits, lod_hits, applied, nb, ns, mode)
+}
 static CAM_FOV_ADDR: AtomicU64 = AtomicU64::new(0);
 static CAM_MAT_ADDR: AtomicU64 = AtomicU64::new(0);
 static CAM_LOCAL_PED_ADDR: AtomicU64 = AtomicU64::new(0);
@@ -1381,7 +1452,7 @@ pub fn enqueue(cmd: MainThreadCmd) -> bool {
         return false;
     }
     let mut q = CMD_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if q.len() < 64 {
+    if q.len() < 512 {
         q.push_back(cmd);
     }
     true
@@ -1582,6 +1653,8 @@ pub fn install(base: u64, rvas: &RvaTable) -> Result<(), &'static str> {
     {
         install_cam_fov_hook(base, rvas);
     }
+    // Install optional live skeleton skinning-matrix physique sculptor hooks.
+    install_skin_mtx_hook(base, rvas);
     Ok(())
 }
 
@@ -1829,6 +1902,384 @@ fn install_cam_fov_hook(base: u64, rvas: &RvaTable) {
     });
 }
 
+#[inline(always)]
+fn quat_rot(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let tx = 2.0 * (q[1] * v[2] - q[2] * v[1]);
+    let ty = 2.0 * (q[2] * v[0] - q[0] * v[2]);
+    let tz = 2.0 * (q[0] * v[1] - q[1] * v[0]);
+    [
+        v[0] + q[3] * tx + (q[1] * tz - q[2] * ty),
+        v[1] + q[3] * ty + (q[2] * tx - q[0] * tz),
+        v[2] + q[3] * tz + (q[0] * ty - q[1] * tx),
+    ]
+}
+
+#[inline(always)]
+fn quat_rot_inv(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    quat_rot([-q[0], -q[1], -q[2], q[3]], v)
+}
+
+#[inline(always)]
+fn with_scaled_player_skeleton<F: FnOnce()>(skel: u64, is_lod: bool, f: F) {
+    if !BODY_SKEL_ACTIVE.load(Ordering::Acquire)
+        || skel == 0
+        || skel != BODY_SKEL_TARGET_PTR.load(Ordering::Acquire)
+        || IN_BODY_SKEL_WRAP.with(|c| c.get())
+    {
+        f();
+        return;
+    }
+    IN_BODY_SKEL_WRAP.with(|c| c.set(true));
+    // Serialize concurrent skin-matrix jobs on the single player skeleton only (~2-4 us).
+    while BODY_SKEL_SPIN
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        std::hint::spin_loop();
+    }
+    let mut applied = 0usize;
+    let count = BODY_SKEL_COUNT.load(Ordering::Relaxed).min(MAX_BODY_BONES);
+    if BODY_SKEL_ACTIVE.load(Ordering::Relaxed)
+        && BODY_SKEL_TARGET_PTR.load(Ordering::Relaxed) == skel
+        && count > 0
+    {
+        unsafe {
+            let scratch = &mut *std::ptr::addr_of_mut!(BODY_SKEL_SCRATCH);
+            let buf = *(skel as *const u64) as usize;
+            let n_bones = *((skel + 0x1d4) as *const i32);
+            let n_slots = *((skel + 0x1d8) as *const i32);
+            BODY_SKEL_LAST_NBONES.store(n_bones.max(0) as u32, Ordering::Relaxed);
+            BODY_SKEL_LAST_NSLOTS.store(n_slots.max(0) as u32, Ordering::Relaxed);
+            if buf > 0x10000
+                && n_bones > 0
+                && n_bones <= 4096
+                && n_slots > 0
+                && n_slots <= 4096
+            {
+                let obj_base = buf + ((n_slots as usize) + 1) * 0x30;
+                let map_base = buf + (n_slots as usize) * 0x60 + 0x30;
+                let mut slot_seen = [0u64; 64];
+                for i in 0..count {
+                    scratch.valid[i] = false;
+                    let b_idx = BODY_SKEL_BONE_IDX[i].load(Ordering::Relaxed) as usize;
+                    if b_idx >= n_bones as usize {
+                        continue;
+                    }
+                    let slot = *((map_base + b_idx * 2) as *const i16);
+                    if slot < 0 || (slot as i32) >= n_slots {
+                        continue;
+                    }
+                    let su = slot as usize;
+                    let tptr = obj_base + su * 0x30;
+                    let qptr = tptr as *const f32;
+                    let pptr = (tptr + 0x10) as *mut f32;
+                    let sptr = (tptr + 0x20) as *mut f32;
+
+                    let mut q = [*qptr, *qptr.add(1), *qptr.add(2), *qptr.add(3)];
+                    let qlen2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+                    if !qlen2.is_finite() || qlen2 < 1e-6 {
+                        q = [0.0, 0.0, 0.0, 1.0];
+                    } else if (qlen2 - 1.0).abs() > 0.02 {
+                        let inv = qlen2.sqrt().recip();
+                        q = [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv];
+                    }
+                    let pos0 = [*pptr, *pptr.add(1), *pptr.add(2)];
+                    let sc0 = [*sptr, *sptr.add(1), *sptr.add(2)];
+                    let mul = [
+                        f32::from_bits(BODY_SKEL_SX[i].load(Ordering::Relaxed)),
+                        f32::from_bits(BODY_SKEL_SY[i].load(Ordering::Relaxed)),
+                        f32::from_bits(BODY_SKEL_SZ[i].load(Ordering::Relaxed)),
+                    ];
+
+                    scratch.orig_q[i] = q;
+                    scratch.orig_pos[i] = pos0;
+                    scratch.mul[i] = mul;
+
+                    let mut pos_new = pos0;
+                    let pe = BODY_SKEL_PARENT_ENTRY[i].load(Ordering::Relaxed);
+                    if pe >= 0 && (pe as usize) < i && scratch.valid[pe as usize] {
+                        let pi = pe as usize;
+                        let v_ped = [
+                            pos0[0] - scratch.orig_pos[pi][0],
+                            pos0[1] - scratch.orig_pos[pi][1],
+                            pos0[2] - scratch.orig_pos[pi][2],
+                        ];
+                        let pm = scratch.mul[pi];
+                        let p_scaled = (pm[0] - 1.0).abs() > 0.002
+                            || (pm[1] - 1.0).abs() > 0.002
+                            || (pm[2] - 1.0).abs() > 0.002;
+                        let v_out = if p_scaled {
+                            let vl = quat_rot_inv(scratch.orig_q[pi], v_ped);
+                            quat_rot(scratch.orig_q[pi], [vl[0] * pm[0], vl[1] * pm[1], vl[2] * pm[2]])
+                        } else {
+                            v_ped
+                        };
+                        pos_new = [
+                            scratch.new_pos[pi][0] + v_out[0],
+                            scratch.new_pos[pi][1] + v_out[1],
+                            scratch.new_pos[pi][2] + v_out[2],
+                        ];
+                    }
+                    scratch.new_pos[i] = pos_new;
+                    scratch.valid[i] = true;
+
+                    let word = su >> 6;
+                    let bit = 1u64 << (su & 63);
+                    if word < slot_seen.len() && (slot_seen[word] & bit) == 0 {
+                        let sc_new = [sc0[0] * mul[0], sc0[1] * mul[1], sc0[2] * mul[2]];
+                        let changed = (pos_new[0] - pos0[0]).abs() > 1e-5
+                            || (pos_new[1] - pos0[1]).abs() > 1e-5
+                            || (pos_new[2] - pos0[2]).abs() > 1e-5
+                            || (sc_new[0] - sc0[0]).abs() > 1e-5
+                            || (sc_new[1] - sc0[1]).abs() > 1e-5
+                            || (sc_new[2] - sc0[2]).abs() > 1e-5;
+                        if changed && applied < MAX_BODY_BONES {
+                            slot_seen[word] |= bit;
+                            scratch.saved_ptr[applied] = tptr;
+                            scratch.saved_pos[applied] = pos0;
+                            scratch.saved_scale[applied] = sc0;
+                            applied += 1;
+                            *pptr = pos_new[0];
+                            *pptr.add(1) = pos_new[1];
+                            *pptr.add(2) = pos_new[2];
+                            *sptr = sc_new[0];
+                            *sptr.add(1) = sc_new[1];
+                            *sptr.add(2) = sc_new[2];
+                        }
+                    }
+                }
+            }
+        }
+        BODY_SKEL_LAST_APPLIED.store(applied, Ordering::Relaxed);
+        if is_lod {
+            BODY_SKEL_LOD_HIT_COUNT.fetch_add(1, Ordering::Relaxed);
+        } else {
+            BODY_SKEL_HIT_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    f();
+    unsafe {
+        let scratch = &*std::ptr::addr_of!(BODY_SKEL_SCRATCH);
+        for k in 0..applied {
+            let tptr = scratch.saved_ptr[k];
+            let pptr = (tptr + 0x10) as *mut f32;
+            let sptr = (tptr + 0x20) as *mut f32;
+            *pptr = scratch.saved_pos[k][0];
+            *pptr.add(1) = scratch.saved_pos[k][1];
+            *pptr.add(2) = scratch.saved_pos[k][2];
+            *sptr = scratch.saved_scale[k][0];
+            *sptr.add(1) = scratch.saved_scale[k][1];
+            *sptr.add(2) = scratch.saved_scale[k][2];
+        }
+    }
+    BODY_SKEL_SPIN.store(false, Ordering::Release);
+    IN_BODY_SKEL_WRAP.with(|c| c.set(false));
+}
+
+/// Thread-safe GPU skinning-matrix wrapper for base `grmMatrixSet::Update(SkinJob*)`.
+extern "system" fn menyoo_skin_mtx_wrapper(job: *mut u8) {
+    let orig_addr = SKIN_MTX_ORIG_TARGET.load(Ordering::Acquire) as usize;
+    if orig_addr == 0 {
+        return;
+    }
+    let orig: extern "system" fn(*mut u8) = unsafe { std::mem::transmute(orig_addr) };
+    if job.is_null() {
+        orig(job);
+        return;
+    }
+    let skel = unsafe { *(job as *const u64) };
+    let mode = unsafe { *((job as usize + 0x10) as *const u32) };
+    if skel == BODY_SKEL_TARGET_PTR.load(Ordering::Relaxed) && skel != 0 {
+        BODY_SKEL_LAST_MODE.store(mode, Ordering::Relaxed);
+    }
+    with_scaled_player_skeleton(skel, false, || orig(job));
+}
+
+/// Thread-safe GPU skinning-matrix wrapper for MetaPed remapped LOD matrix upload `(skel, out, count, remap)`.
+extern "system" fn menyoo_skin_mtx_lod_wrapper(skel: u64, out_buf: u64, count: u32, remap: u64) {
+    let orig_addr = SKIN_MTX_LOD_ORIG_TARGET.load(Ordering::Acquire) as usize;
+    if orig_addr == 0 {
+        return;
+    }
+    let orig: extern "system" fn(u64, u64, u32, u64) = unsafe { std::mem::transmute(orig_addr) };
+    with_scaled_player_skeleton(skel, true, || orig(skel, out_buf, count, remap));
+}
+
+/// Thread-safe GPU skinning-matrix wrapper for MetaPed drawable upload `(out_mset, skel, remap, count, is_dq)`.
+/// Covers BOTH standard 3x4 matrix meshes (`is_dq == 0`) AND Dual-Quaternion+Scale meshes (`is_dq == 1`).
+extern "system" fn menyoo_skin_mtx_mp_wrapper(
+    out_mset: u64,
+    skel: u64,
+    remap: u64,
+    count: u32,
+    is_dq: u8,
+) {
+    let orig_addr = SKIN_MTX_MP_ORIG_TARGET.load(Ordering::Acquire) as usize;
+    if orig_addr == 0 {
+        return;
+    }
+    let orig: extern "system" fn(u64, u64, u64, u32, u8) = unsafe { std::mem::transmute(orig_addr) };
+    with_scaled_player_skeleton(skel, true, || orig(out_mset, skel, remap, count, is_dq));
+}
+
+/// Thread-safe wrapper around the per-ped skinning upload routine `(draw_buf, ped, mode, frame, flag)`
+/// so BOTH the base skeleton (`part0`) AND all attached sub-skeleton clothing parts (`part1..N`)
+/// receive identical sculpted bone scales in one atomic pass.
+extern "system" fn menyoo_skin_mtx_ped_wrapper(
+    draw_buf: u64,
+    ped: u64,
+    mode: u32,
+    frame: u32,
+    flag: u8,
+) {
+    let orig_addr = SKIN_MTX_PED_ORIG_TARGET.load(Ordering::Acquire) as usize;
+    if orig_addr == 0 {
+        return;
+    }
+    let orig: extern "system" fn(u64, u64, u32, u32, u8) = unsafe { std::mem::transmute(orig_addr) };
+    if ped != 0 && ped == BODY_SKEL_TARGET_PED.load(Ordering::Acquire) {
+        let skel = BODY_SKEL_TARGET_PTR.load(Ordering::Acquire);
+        with_scaled_player_skeleton(skel, false, || orig(draw_buf, ped, mode, frame, flag));
+    } else {
+        orig(draw_buf, ped, mode, frame, flag);
+    }
+}
+
+fn patch_tail_jump_callsite(
+    callsite: usize,
+    expected_target: usize,
+    wrapper_addr: usize,
+) -> Option<ActiveCamHook> {
+    if trainer::safe_read::<u8>(callsite) != Some(0xE8) {
+        return None;
+    }
+    let orig_rel32 = trainer::safe_read::<i32>(callsite + 1)?;
+    let actual_target = ((callsite + 5) as isize + orig_rel32 as isize) as usize;
+    if actual_target != expected_target {
+        return None;
+    }
+    let stub_mem = alloc_near(callsite)?;
+    let mut code = [0x90u8; 16];
+    code[0] = 0x48;
+    code[1] = 0xB8;
+    code[2..10].copy_from_slice(&(wrapper_addr as u64).to_le_bytes());
+    code[10] = 0xFF;
+    code[11] = 0xE0;
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), stub_mem, code.len());
+        let _ = FlushInstructionCache(GetCurrentProcess(), stub_mem.cast(), code.len());
+    }
+    let new_rel = (stub_mem as isize) - ((callsite + 5) as isize);
+    let Ok(new_rel32) = i32::try_from(new_rel) else {
+        unsafe {
+            let _ = VirtualFree(stub_mem.cast(), 0, MEM_RELEASE);
+        }
+        return None;
+    };
+    let mut old_prot = 0u32;
+    let patched = unsafe {
+        if VirtualProtect(callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
+            false
+        } else {
+            std::ptr::write_unaligned((callsite + 1) as *mut i32, new_rel32);
+            let mut tmp = 0u32;
+            let _ = VirtualProtect(callsite as *const _, 5, old_prot, &mut tmp);
+            let _ = FlushInstructionCache(GetCurrentProcess(), callsite as *const _, 5);
+            true
+        }
+    };
+    if !patched {
+        unsafe {
+            let _ = VirtualFree(stub_mem.cast(), 0, MEM_RELEASE);
+        }
+        return None;
+    }
+    Some(ActiveCamHook {
+        callsite,
+        orig_rel32,
+        stub_mem,
+    })
+}
+
+fn install_skin_mtx_hook(base: u64, rvas: &RvaTable) {
+    let mut guard = SKIN_MTX_HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.is_empty() {
+        return;
+    }
+    if rvas.skin_mtx_callsite != 0 && rvas.skin_mtx_orig_target != 0 {
+        let tgt = (base + rvas.skin_mtx_orig_target) as usize;
+        SKIN_MTX_ORIG_TARGET.store(tgt as u64, Ordering::Release);
+        if let Some(h) = patch_tail_jump_callsite(
+            (base + rvas.skin_mtx_callsite) as usize,
+            tgt,
+            menyoo_skin_mtx_wrapper as *const () as usize,
+        ) {
+            guard.push(h);
+        } else {
+            SKIN_MTX_ORIG_TARGET.store(0, Ordering::Release);
+        }
+    }
+    if rvas.skin_mtx_lod_orig_target != 0 {
+        let tgt = (base + rvas.skin_mtx_lod_orig_target) as usize;
+        SKIN_MTX_LOD_ORIG_TARGET.store(tgt as u64, Ordering::Release);
+        let mut lod_ok = false;
+        for cs_rva in [rvas.skin_mtx_lod_callsite_1, rvas.skin_mtx_lod_callsite_2] {
+            if cs_rva != 0
+                && let Some(h) = patch_tail_jump_callsite(
+                    (base + cs_rva) as usize,
+                    tgt,
+                    menyoo_skin_mtx_lod_wrapper as *const () as usize,
+                )
+            {
+                guard.push(h);
+                lod_ok = true;
+            }
+        }
+        if !lod_ok {
+            SKIN_MTX_LOD_ORIG_TARGET.store(0, Ordering::Release);
+        }
+    }
+    if rvas.skin_mtx_mp_orig_target != 0 {
+        let tgt = (base + rvas.skin_mtx_mp_orig_target) as usize;
+        SKIN_MTX_MP_ORIG_TARGET.store(tgt as u64, Ordering::Release);
+        let mut mp_ok = false;
+        for cs_rva in [
+            rvas.skin_mtx_mp_callsite_1,
+            rvas.skin_mtx_mp_callsite_2,
+            rvas.skin_mtx_mp_callsite_3,
+            rvas.skin_mtx_mp_callsite_4,
+            rvas.skin_mtx_mp_callsite_5,
+        ] {
+            if cs_rva != 0
+                && let Some(h) = patch_tail_jump_callsite(
+                    (base + cs_rva) as usize,
+                    tgt,
+                    menyoo_skin_mtx_mp_wrapper as *const () as usize,
+                )
+            {
+                guard.push(h);
+                mp_ok = true;
+            }
+        }
+        if !mp_ok {
+            SKIN_MTX_MP_ORIG_TARGET.store(0, Ordering::Release);
+        }
+    }
+    if rvas.skin_mtx_ped_callsite != 0 && rvas.skin_mtx_ped_orig_target != 0 {
+        let tgt = (base + rvas.skin_mtx_ped_orig_target) as usize;
+        SKIN_MTX_PED_ORIG_TARGET.store(tgt as u64, Ordering::Release);
+        if let Some(h) = patch_tail_jump_callsite(
+            (base + rvas.skin_mtx_ped_callsite) as usize,
+            tgt,
+            menyoo_skin_mtx_ped_wrapper as *const () as usize,
+        ) {
+            guard.push(h);
+        } else {
+            SKIN_MTX_PED_ORIG_TARGET.store(0, Ordering::Release);
+        }
+    }
+}
+
 fn install_raw_callsite(
     callsite: usize,
     orig_rel32: i32,
@@ -1931,6 +2382,22 @@ pub fn uninstall() -> Result<(), &'static str> {
         *t = None;
     }
     let mut old_prot = 0u32;
+    // Restore optional skin-matrix physique hooks cleanly before restoring the main tick hook.
+    if let Ok(mut skin_guard) = SKIN_MTX_HOOK_STATE.lock() {
+        BODY_SKEL_ACTIVE.store(false, Ordering::Release);
+        BODY_SKEL_TARGET_PTR.store(0, Ordering::Release);
+        for sh in skin_guard.drain(..) {
+            unsafe {
+                if VirtualProtect(sh.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
+                    std::ptr::write_unaligned((sh.callsite + 1) as *mut i32, sh.orig_rel32);
+                    let mut tmp = 0u32;
+                    let _ = VirtualProtect(sh.callsite as *const _, 5, old_prot, &mut tmp);
+                    let _ = FlushInstructionCache(GetCurrentProcess(), sh.callsite as *const _, 5);
+                }
+                let _ = sh.stub_mem;
+            }
+        }
+    }
     // Restore optional camera-FOV callsite hook cleanly before restoring the main tick hook.
     if let Ok(mut cam_guard) = CAM_HOOK_STATE.lock()
         && let Some(ch) = cam_guard.take()
@@ -3143,6 +3610,12 @@ fn step_extra_powers_and_photo_freeze(
         if (scale - 1.0).abs() > 0.01 {
             apply_ped_physique_scale(base, rvas, scale);
         }
+    } else if tick % 12 == 0 {
+        let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
+        let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
+        if fat.abs() > 0.01 || muscle.abs() > 0.01 {
+            sync_player_body_skeleton(base, rvas, fat, muscle);
+        }
     }
     if (loops_ex & LOOP_EX_MAYHEM_TRAFFIC) != 0 && tick % 2 == 0 {
         if let Some(ped) = read_local_ped(base, rvas)
@@ -4287,6 +4760,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             BODY_FAT_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
             BODY_MUSCLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
             BODY_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+            clear_player_body_skeleton();
             reset_body_morphs(base, rvas);
             apply_ped_physique_scale(base, rvas, 1.0);
         }
@@ -4297,7 +4771,427 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
     }
 }
 
-fn resolve_ped_expr_map_ptr(base: u64, rvas: &RvaTable, ped: u64) -> u64 {
+const fn joaat_lower_const(s: &[u8]) -> u32 {
+    let mut h = 0u32;
+    let mut i = 0usize;
+    while i < s.len() {
+        let b = s[i];
+        let c = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+        h = h.wrapping_add(c as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+        i += 1;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h = h.wrapping_add(h << 15);
+    h
+}
+
+pub fn resolve_ped_skeleton_ptr(base: u64, rvas: &RvaTable, ped: u64) -> u64 {
+    if ped < 0x10000 || rvas.fn_get_ped_expr_slot == 0 || rvas.fn_get_ped_anim_owner == 0 {
+        return 0;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return 0;
+    };
+    let get_slot: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_expr_slot) as usize) };
+    let slot_tbl = get_slot(ent_id);
+    if slot_tbl < 0x10000 {
+        return 0;
+    }
+    let get_anim: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_anim_owner) as usize) };
+    let anim_owner = get_anim(slot_tbl);
+    if anim_owner < 0x10000 {
+        return 0;
+    }
+    let Some(skel_wrap) = trainer::safe_read::<u64>((anim_owner + 0x80) as usize) else {
+        return 0;
+    };
+    if skel_wrap < 0x10000 {
+        return 0;
+    }
+    trainer::safe_read::<u64>((skel_wrap + 0x40) as usize)
+        .filter(|&p| p > 0x10000)
+        .unwrap_or(0)
+}
+
+fn clear_player_body_skeleton() {
+    while BODY_SKEL_SPIN
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        std::hint::spin_loop();
+    }
+    BODY_SKEL_ACTIVE.store(false, Ordering::Release);
+    BODY_SKEL_COUNT.store(0, Ordering::Release);
+    BODY_SKEL_TARGET_PED.store(0, Ordering::Release);
+    BODY_SKEL_TARGET_PTR.store(0, Ordering::Release);
+    BODY_SKEL_SPIN.store(false, Ordering::Release);
+    if let Ok(mut ck) = BODY_SKEL_CACHED_KEY.lock() {
+        *ck = (0, 0, 0, 0);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BoneScaleRule {
+    Torso { w: f32, d: f32 },
+    Limb { radial: f32, l_ped: [f32; 3] },
+}
+
+fn read_inv_bind_cols(inv_bind_arr: u64, b_idx: usize) -> Option<([f32; 3], [f32; 3], [f32; 3], [f32; 3])> {
+    let addr = (inv_bind_arr as usize).checked_add(b_idx * 64)?;
+    let c0 = trainer::safe_read::<[f32; 3]>(addr)?;
+    let c1 = trainer::safe_read::<[f32; 3]>(addr + 0x10)?;
+    let c2 = trainer::safe_read::<[f32; 3]>(addr + 0x20)?;
+    let c3 = trainer::safe_read::<[f32; 3]>(addr + 0x30)?;
+    if c0.iter().chain(&c1).chain(&c2).chain(&c3).all(|v| v.is_finite()) {
+        Some((c0, c1, c2, c3))
+    } else {
+        None
+    }
+}
+
+fn bind_pos_from_inv(c0: [f32; 3], c1: [f32; 3], c2: [f32; 3], c3: [f32; 3]) -> [f32; 3] {
+    [
+        -(c0[0] * c3[0] + c0[1] * c3[1] + c0[2] * c3[2]),
+        -(c1[0] * c3[0] + c1[1] * c3[1] + c1[2] * c3[2]),
+        -(c2[0] * c3[0] + c2[1] * c3[1] + c2[2] * c3[2]),
+    ]
+}
+
+fn project_rule_to_bone_local(rule: BoneScaleRule, c0: [f32; 3], c1: [f32; 3], c2: [f32; 3]) -> [f32; 3] {
+    let mut out = [1.0f32; 3];
+    match rule {
+        BoneScaleRule::Torso { w, d } => {
+            for a in 0..3 {
+                let x2 = c0[a] * c0[a];
+                let y2 = c1[a] * c1[a];
+                let z2 = c2[a] * c2[a];
+                let sum = (x2 + y2 + z2).max(1e-4);
+                out[a] = ((x2 * w + y2 * d + z2 * 1.0) / sum).clamp(0.58, 2.15);
+            }
+        }
+        BoneScaleRule::Limb { radial, l_ped } => {
+            let lx = c0[0] * l_ped[0] + c1[0] * l_ped[1] + c2[0] * l_ped[2];
+            let ly = c0[1] * l_ped[0] + c1[1] * l_ped[1] + c2[1] * l_ped[2];
+            let lz = c0[2] * l_ped[0] + c1[2] * l_ped[1] + c2[2] * l_ped[2];
+            let norm2 = (lx * lx + ly * ly + lz * lz).max(1e-4);
+            let loc = [lx, ly, lz];
+            for a in 0..3 {
+                let proj2 = (loc[a] * loc[a] / norm2).clamp(0.0, 1.0);
+                out[a] = (radial + (1.0 - radial) * proj2).clamp(0.58, 2.15);
+            }
+        }
+    }
+    out
+}
+
+/// Recomputes per-bone local `(sx, sy, sz)` multipliers for the local player's live `crSkeleton`
+/// directly from its bind-pose matrices (`invBindPose`), automatically adapting to any humanoid
+/// character skin (protagonists, swapped models, and outfits) while leaving head, hands, and feet
+/// strictly at 1.0x natural scale.
+fn sync_player_body_skeleton(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) {
+    let fat_v = fat.clamp(-1.5, 2.0);
+    let mus_v = muscle.clamp(-1.0, 2.0);
+    if fat_v.abs() < 0.01 && mus_v.abs() < 0.01 {
+        clear_player_body_skeleton();
+        return;
+    }
+    if (SKIN_MTX_ORIG_TARGET.load(Ordering::Relaxed) == 0
+        && SKIN_MTX_LOD_ORIG_TARGET.load(Ordering::Relaxed) == 0
+        && SKIN_MTX_MP_ORIG_TARGET.load(Ordering::Relaxed) == 0
+        && SKIN_MTX_PED_ORIG_TARGET.load(Ordering::Relaxed) == 0)
+        || rvas.fn_skel_bone_id_to_idx == 0
+    {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let skel = resolve_ped_skeleton_ptr(base, rvas, ped);
+    if skel < 0x10000 {
+        return;
+    }
+    let total_bones_peek = trainer::safe_read::<i32>((skel + 0x1d4) as usize).unwrap_or(0);
+    let key = (skel, total_bones_peek.max(0) as u32, fat_v.to_bits(), mus_v.to_bits());
+    if let Ok(ck) = BODY_SKEL_CACHED_KEY.lock()
+        && *ck == key
+        && BODY_SKEL_ACTIVE.load(Ordering::Relaxed)
+    {
+        BODY_SKEL_TARGET_PED.store(ped, Ordering::Release);
+        return;
+    }
+
+    let Some(part0) = trainer::safe_read::<u64>((skel + 0x18) as usize).filter(|&p| p > 0x10000) else {
+        return;
+    };
+    let part0_bones = trainer::safe_read::<i32>((skel + 0x1d0) as usize).unwrap_or(0);
+    let total_bones = trainer::safe_read::<i32>((skel + 0x1d4) as usize).unwrap_or(part0_bones);
+    if !(16..=1024).contains(&part0_bones) || !(16..=1536).contains(&total_bones) {
+        return;
+    }
+    let p0_nb = part0_bones as usize;
+    let nb = (total_bones as usize).max(p0_nb);
+    let Some(inv_bind_p0) =
+        trainer::safe_read::<u64>((part0 + 0x30) as usize).filter(|&p| p > 0x10000)
+    else {
+        return;
+    };
+    let inv_bind_sub = trainer::safe_read::<u64>((skel + 0x1a0) as usize).unwrap_or(0);
+    let parents_p0 = trainer::safe_read::<u64>((part0 + 0x40) as usize).unwrap_or(0);
+    let parents_sub = trainer::safe_read::<u64>((skel + 0x198) as usize).unwrap_or(0);
+
+    let read_bone_inv_bind = |b_idx: usize| -> Option<([f32; 3], [f32; 3], [f32; 3], [f32; 3])> {
+        if b_idx < p0_nb {
+            read_inv_bind_cols(inv_bind_p0, b_idx)
+        } else if inv_bind_sub > 0x10000 {
+            read_inv_bind_cols(inv_bind_sub, b_idx - p0_nb)
+        } else {
+            None
+        }
+    };
+
+    let lookup_fn: extern "system" fn(u64, u32, *mut i32) -> bool =
+        unsafe { std::mem::transmute((base + rvas.fn_skel_bone_id_to_idx) as usize) };
+    let find_bone = |name: &[u8]| -> Option<usize> {
+        let mut out_idx = -1i32;
+        if lookup_fn(skel, joaat_lower_const(name), &mut out_idx)
+            && out_idx >= 0
+            && (out_idx as usize) < nb
+        {
+            Some(out_idx as usize)
+        } else {
+            None
+        }
+    };
+
+    // Distal bones & subtrees strictly excluded from body scaling (head, hands, feet, prop anchors).
+    let excluded_roots: [Option<usize>; 7] = [
+        find_bone(b"SKEL_Head"),
+        find_bone(b"SKEL_L_Hand"),
+        find_bone(b"SKEL_R_Hand"),
+        find_bone(b"SKEL_L_Foot"),
+        find_bone(b"SKEL_R_Foot"),
+        find_bone(b"PH_L_Hand"),
+        find_bone(b"PH_R_Hand"),
+    ];
+    let mut parents = vec![-1i16; nb];
+    if parents_p0 > 0x10000 {
+        for (i, slot) in parents.iter_mut().enumerate().take(p0_nb) {
+            *slot = trainer::safe_read::<i16>((parents_p0 as usize) + i * 2).unwrap_or(-1);
+        }
+    }
+    if parents_sub > 0x10000 && nb > p0_nb {
+        for i in p0_nb..nb {
+            parents[i] =
+                trainer::safe_read::<i16>((parents_sub as usize) + (i - p0_nb) * 2).unwrap_or(-1);
+        }
+    }
+    let mut is_excluded = vec![false; nb];
+    for r in excluded_roots.into_iter().flatten() {
+        is_excluded[r] = true;
+    }
+    for i in 0..nb {
+        let mut cur = i as i32;
+        for _ in 0..32 {
+            if cur < 0 || (cur as usize) >= nb {
+                break;
+            }
+            if is_excluded[cur as usize] {
+                is_excluded[i] = true;
+                break;
+            }
+            let p = parents[cur as usize] as i32;
+            if p == cur {
+                break;
+            }
+            cur = p;
+        }
+    }
+
+    let mut rules: Vec<Option<BoneScaleRule>> = vec![None; nb];
+    // Anatomical torso curves:
+    // - Fat expands belly/waist depth (`Spine0..2`) & hips (`Pelvis`) smoothly with a natural curve.
+    // - Muscle creates a clear athletic V-taper: tight waist (`Spine0..1`), broad barrel chest & lats (`Spine2..6`).
+    let torso_specs: [(&[u8], f32, f32, f32, f32, f32); 10] = [
+        (b"SKEL_Pelvis",     0.19, 0.04, 0.21, 0.04, 0.80),
+        (b"SKEL_Spine_Root", 0.24, 0.05, 0.26, 0.05, 0.74),
+        (b"SKEL_Spine0",     0.28, 0.06, 0.34, 0.07, 0.70),
+        (b"SKEL_Spine1",     0.30, 0.10, 0.37, 0.11, 0.68),
+        (b"SKEL_Spine2",     0.28, 0.18, 0.34, 0.18, 0.68),
+        (b"SKEL_Spine3",     0.24, 0.26, 0.26, 0.24, 0.70),
+        (b"SKEL_Spine4",     0.21, 0.24, 0.22, 0.22, 0.72),
+        (b"SKEL_Spine5",     0.18, 0.20, 0.19, 0.19, 0.75),
+        (b"SKEL_Spine6",     0.15, 0.16, 0.16, 0.16, 0.78),
+        (b"SKEL_Neck0",      0.11, 0.14, 0.12, 0.14, 0.82),
+    ];
+    let mut no_pos_shift_from_parent = vec![false; nb];
+    for (name, fw, mw, fd, md, min_s) in torso_specs {
+        if let Some(b) = find_bone(name)
+            && !is_excluded[b]
+        {
+            let w = (1.0 + fw * fat_v + mw * mus_v).clamp(min_s, 1.85);
+            let d = (1.0 + fd * fat_v + md * mus_v).clamp(min_s, 1.85);
+            rules[b] = Some(BoneScaleRule::Torso { w, d });
+            // Keep axial spine/neck vertebrae upright on their natural centerline so stacked spine
+            // offsets never compound into a forward hunch, while lateral children (clavicles, arms,
+            // torso muscles & shirt sub-bones) still propagate smoothly outward!
+            no_pos_shift_from_parent[b] = true;
+        }
+    }
+    if let Some(h) = find_bone(b"SKEL_Head") {
+        no_pos_shift_from_parent[h] = true;
+    }
+
+    // Limb radial thickness specs: length axis stays locked at 1.0x so limbs never detach or telescope.
+    // Thighs stay centered on their hip socket (`no_pos_shift_from_parent`) and gently capped at 1.10x
+    // so Verlet-simulated shorts hems never clip sideways or front-to-back even at max Fat / Hulk.
+    let limb_specs: [(&[u8], &[u8], f32, f32, f32, f32, bool, [f32; 3]); 10] = [
+        (b"SKEL_L_Clavicle", b"SKEL_L_UpperArm", 0.16, 0.22, 0.72, 1.75, false, [1.0, 0.0, 0.0]),
+        (b"SKEL_R_Clavicle", b"SKEL_R_UpperArm", 0.16, 0.22, 0.72, 1.75, false, [-1.0, 0.0, 0.0]),
+        (b"SKEL_L_UpperArm", b"SKEL_L_Forearm",  0.23, 0.32, 0.68, 1.78, false, [1.0, 0.0, 0.0]),
+        (b"SKEL_R_UpperArm", b"SKEL_R_Forearm",  0.23, 0.32, 0.68, 1.78, false, [-1.0, 0.0, 0.0]),
+        (b"SKEL_L_Forearm",  b"SKEL_L_Hand",     0.17, 0.23, 0.72, 1.58, false, [1.0, 0.0, 0.0]),
+        (b"SKEL_R_Forearm",  b"SKEL_R_Hand",     0.17, 0.23, 0.72, 1.58, false, [-1.0, 0.0, 0.0]),
+        (b"SKEL_L_Thigh",    b"SKEL_L_Calf",     0.05, 0.06, 0.78, 1.09, true,  [0.0, 0.0, -1.0]),
+        (b"SKEL_R_Thigh",    b"SKEL_R_Calf",     0.05, 0.06, 0.78, 1.09, true,  [0.0, 0.0, -1.0]),
+        (b"SKEL_L_Calf",     b"SKEL_L_Foot",     0.14, 0.16, 0.72, 1.32, false, [0.0, 0.0, -1.0]),
+        (b"SKEL_R_Calf",     b"SKEL_R_Foot",     0.14, 0.16, 0.72, 1.32, false, [0.0, 0.0, -1.0]),
+    ];
+    for (name, child_name, fr, mr, min_r, max_r, lock_socket, fallback_dir) in limb_specs {
+        if let Some(b) = find_bone(name)
+            && !is_excluded[b]
+        {
+            let mut l_ped = fallback_dir;
+            if let (Some((c0, c1, c2, c3)), Some(cb)) = (read_bone_inv_bind(b), find_bone(child_name))
+                && let Some((cc0, cc1, cc2, cc3)) = read_bone_inv_bind(cb)
+            {
+                let p0 = bind_pos_from_inv(c0, c1, c2, c3);
+                let p1 = bind_pos_from_inv(cc0, cc1, cc2, cc3);
+                let dx = p1[0] - p0[0];
+                let dy = p1[1] - p0[1];
+                let dz = p1[2] - p0[2];
+                let len = (dx * dx + dy * dy + dz * dz).sqrt();
+                if len > 0.02 {
+                    l_ped = [dx / len, dy / len, dz / len];
+                }
+            }
+            let radial = (1.0 + fr * fat_v + mr * mus_v).clamp(min_r, max_r);
+            rules[b] = Some(BoneScaleRule::Limb { radial, l_ped });
+            if lock_socket {
+                no_pos_shift_from_parent[b] = true;
+            }
+        }
+    }
+
+    // Propagate parent scale rule to ALL non-excluded helper/roll/twist AND sub-skeleton clothing bones
+    // (shirts, shorts, jackets, belts, pants in `part0_bones..total_bones`) up to 12 ancestor hops!
+    let base_rules = rules.clone();
+    for b in 0..nb {
+        if rules[b].is_some() || is_excluded[b] {
+            continue;
+        }
+        let mut cur = parents[b] as i32;
+        for _ in 0..12 {
+            if cur < 0 || (cur as usize) >= nb {
+                break;
+            }
+            let ci = cur as usize;
+            if is_excluded[ci] {
+                break;
+            }
+            if let Some(r) = base_rules[ci] {
+                rules[b] = Some(r);
+                break;
+            }
+            let next = parents[ci] as i32;
+            if next == cur {
+                break;
+            }
+            cur = next;
+        }
+    }
+
+    // Compute tree depth & topological order for ALL bones that either have a scale rule
+    // OR descend from a scaled ancestor (including excluded distal subtrees like Head/Hands/Feet
+    // at strict [1.0, 1.0, 1.0] scale so they translate rigidly with their widened parent!).
+    let mut depth = vec![0u16; nb];
+    let mut has_scaled_anc = vec![false; nb];
+    for b in 0..nb {
+        let mut cur = b as i32;
+        let mut d = 0u16;
+        let mut anc_scaled = rules[b].is_some();
+        for _ in 0..48 {
+            let p = parents[cur as usize] as i32;
+            if p < 0 || (p as usize) >= nb || p == cur {
+                break;
+            }
+            d += 1;
+            if rules[p as usize].is_some() {
+                anc_scaled = true;
+            }
+            cur = p;
+        }
+        depth[b] = d;
+        has_scaled_anc[b] = anc_scaled;
+    }
+
+    let mut bone_order: Vec<usize> = (0..nb).filter(|&b| has_scaled_anc[b]).collect();
+    bone_order.sort_by_key(|&b| (depth[b], b));
+
+    let mut bone_to_entry = vec![-1i16; nb];
+    let mut entries: Vec<(u16, i16, [f32; 3])> = Vec::with_capacity(bone_order.len().min(MAX_BODY_BONES));
+    for b in bone_order {
+        if entries.len() >= MAX_BODY_BONES {
+            break;
+        }
+        let sc = if let Some(rule) = rules[b] {
+            if let Some((c0, c1, c2, _)) = read_bone_inv_bind(b) {
+                project_rule_to_bone_local(rule, c0, c1, c2)
+            } else {
+                [1.0, 1.0, 1.0]
+            }
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        let p = parents[b] as i32;
+        let pe = if !no_pos_shift_from_parent[b] && p >= 0 && (p as usize) < nb {
+            bone_to_entry[p as usize]
+        } else {
+            -1
+        };
+        let idx = entries.len() as i16;
+        bone_to_entry[b] = idx;
+        entries.push((b as u16, pe, sc));
+    }
+
+    while BODY_SKEL_SPIN
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        std::hint::spin_loop();
+    }
+    for (i, &(b_idx, pe, sc)) in entries.iter().enumerate() {
+        BODY_SKEL_BONE_IDX[i].store(b_idx, Ordering::Relaxed);
+        BODY_SKEL_PARENT_ENTRY[i].store(pe, Ordering::Relaxed);
+        BODY_SKEL_SX[i].store(sc[0].to_bits(), Ordering::Relaxed);
+        BODY_SKEL_SY[i].store(sc[1].to_bits(), Ordering::Relaxed);
+        BODY_SKEL_SZ[i].store(sc[2].to_bits(), Ordering::Relaxed);
+    }
+    BODY_SKEL_COUNT.store(entries.len(), Ordering::Release);
+    BODY_SKEL_TARGET_PED.store(ped, Ordering::Release);
+    BODY_SKEL_TARGET_PTR.store(skel, Ordering::Release);
+    BODY_SKEL_ACTIVE.store(!entries.is_empty(), Ordering::Release);
+    BODY_SKEL_SPIN.store(false, Ordering::Release);
+    if let Ok(mut ck) = BODY_SKEL_CACHED_KEY.lock() {
+        *ck = key;
+    }
+}
+
+pub fn resolve_ped_expr_map_ptr(base: u64, rvas: &RvaTable, ped: u64) -> u64 {
     if ped < 0x10000 || rvas.fn_get_ped_expr_slot == 0 || rvas.expr_slot_idx_global == 0 {
         return 0;
     }
@@ -4327,6 +5221,14 @@ fn resolve_ped_expr_map_ptr(base: u64, rvas: &RvaTable, ped: u64) -> u64 {
     0
 }
 
+fn rebind_ped_metaped_exprs(base: u64, rvas: &RvaTable, ped: u64) {
+    if ped > 0x10000 && rvas.fn_apply_ped_metaped_exprs != 0 {
+        let apply_exprs: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_apply_ped_metaped_exprs) as usize) };
+        apply_exprs(ped);
+    }
+}
+
 fn apply_ped_body_morph(base: u64, rvas: &RvaTable, key64: u64, value: f32) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
@@ -4340,10 +5242,14 @@ fn apply_ped_body_morph(base: u64, rvas: &RvaTable, key64: u64, value: f32) {
     }
     let v = value.clamp(-2.0, 2.5);
     // SAFETY: verified 3-arg `SetPedMetaPedExpression(CPed*, u64 expr_key64, f32 value)` on main thread.
-    // Note: Do NOT call `apply_ped_metaped_exprs` afterwards, as it reloads model default expressions and
-    // would overwrite dynamic values just written into the ped's expression map (`slot + 0xa8`).
+    // Static body morph keys (meta 0x17fffc00) are only re-baked when `apply_ped_metaped_exprs`
+    // tears down & re-binds the ped's expression nodes. We write BEFORE + AFTER `rebind_ped_metaped_exprs`
+    // in the same main-thread tick so model-default copies inside the rebind never clobber our override,
+    // and the freshly rebound evaluator reads our exact value on the very next animation tick.
     let set_expr: extern "system" fn(u64, u64, f32) =
         unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
+    set_expr(ped, key64, v);
+    rebind_ped_metaped_exprs(base, rvas, ped);
     set_expr(ped, key64, v);
 }
 
@@ -4361,20 +5267,13 @@ fn ensure_body_axes(base: u64, rvas: &RvaTable) -> trainer::BodyMorphAxes {
     trainer::classify_body_morph_axes(base, rvas)
 }
 
-fn apply_body_fat_muscle(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) {
-    let fat_v = fat.clamp(-1.5, 2.0);
-    let mus_v = muscle.clamp(-1.0, 2.0);
-    BODY_FAT_BITS.store(fat_v.to_bits(), Ordering::Relaxed);
-    BODY_MUSCLE_BITS.store(mus_v.to_bits(), Ordering::Relaxed);
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    if rvas.fn_set_ped_metaped_expr == 0 {
-        return;
-    }
-    let axes = ensure_body_axes(base, rvas);
-    let set_expr: extern "system" fn(u64, u64, f32) =
-        unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
+fn write_body_fat_muscle_keys(
+    set_expr: extern "system" fn(u64, u64, f32),
+    ped: u64,
+    axes: &trainer::BodyMorphAxes,
+    fat_v: f32,
+    mus_v: f32,
+) {
     const BODY_EXPR_NS: u64 = 0x8332_88fb << 32;
     for &id in &axes.fat_ids {
         set_expr(ped, BODY_EXPR_NS | u64::from(id), fat_v);
@@ -4388,7 +5287,15 @@ fn apply_body_fat_muscle(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) {
     }
 }
 
-fn apply_body_preset_idx(base: u64, rvas: &RvaTable, idx: usize) {
+fn apply_body_fat_muscle(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) {
+    let fat_v = fat.clamp(-1.5, 2.0);
+    let mus_v = muscle.clamp(-1.0, 2.0);
+    BODY_FAT_BITS.store(fat_v.to_bits(), Ordering::Relaxed);
+    BODY_MUSCLE_BITS.store(mus_v.to_bits(), Ordering::Relaxed);
+    // 1. Live GPU skinning-matrix physique sculpt (works visibly in real time on every protagonist,
+    //    swapped skin, and outfit without distorting head, hands, feet, physics, or IK!).
+    sync_player_body_skeleton(base, rvas, fat_v, mus_v);
+    // 2. Also sync native MetaPed weight/muscle expression map keys for locomotion & gameplay weight parity.
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
@@ -4396,9 +5303,44 @@ fn apply_body_preset_idx(base: u64, rvas: &RvaTable, idx: usize) {
         return;
     }
     let axes = ensure_body_axes(base, rvas);
+    let set_expr: extern "system" fn(u64, u64, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
+    write_body_fat_muscle_keys(set_expr, ped, &axes, fat_v, mus_v);
+}
+
+fn apply_body_preset_idx(base: u64, rvas: &RvaTable, idx: usize) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let axes = ensure_body_axes(base, rvas);
     let Some(preset) = axes.presets.get(idx) else {
         return;
     };
+    // Derive effective (fat, muscle) from the preset's fat/muscle channel weights so native presets
+    // also drive the live skeleton physique sculptor immediately!
+    let (mut fat_sum, mut fat_cnt) = (0.0f32, 0u32);
+    let (mut mus_sum, mut mus_cnt) = (0.0f32, 0u32);
+    for (ch, id, vals) in &preset.morphs {
+        if *ch != 0 || *id == 0 {
+            continue;
+        }
+        let v = vals.last().copied().unwrap_or(0.0).clamp(-2.0, 2.5);
+        if axes.fat_ids.contains(id) || axes.belly_ids.contains(id) {
+            fat_sum += v;
+            fat_cnt += 1;
+        } else if axes.muscle_ids.contains(id) {
+            mus_sum += v;
+            mus_cnt += 1;
+        }
+    }
+    let eff_fat = if fat_cnt > 0 { (fat_sum / fat_cnt as f32).clamp(-1.5, 2.0) } else { 0.0 };
+    let eff_mus = if mus_cnt > 0 { (mus_sum / mus_cnt as f32).clamp(-1.0, 2.0) } else { 0.0 };
+    BODY_FAT_BITS.store(eff_fat.to_bits(), Ordering::Relaxed);
+    BODY_MUSCLE_BITS.store(eff_mus.to_bits(), Ordering::Relaxed);
+    sync_player_body_skeleton(base, rvas, eff_fat, eff_mus);
+    if rvas.fn_set_ped_metaped_expr == 0 {
+        return;
+    }
     let set_expr: extern "system" fn(u64, u64, f32) =
         unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
     const BODY_EXPR_NS: u64 = 0x8332_88fb << 32;
@@ -4425,6 +5367,8 @@ fn reset_body_morphs(base: u64, rvas: &RvaTable) {
     for &id in &axes.all_ids {
         set_expr(ped, BODY_EXPR_NS | u64::from(id), 0.0);
     }
+    // Rebind WITHOUT re-zeroing afterwards so the ped's own authentic model defaults are restored cleanly!
+    rebind_ped_metaped_exprs(base, rvas, ped);
 }
 
 fn apply_ped_physique_scale(base: u64, rvas: &RvaTable, scale: f32) {
