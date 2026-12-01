@@ -3438,7 +3438,7 @@ impl MenyooState {
                     items.push(MenuItem::tag("World Pools", format!("Peds {}/{}  Vehs {}/{}", self.world.peds_active, self.world.peds_max, self.world.vehs_active, self.world.vehs_max), "Active ped & vehicle pool occupancy", true));
                 }
                 items.push(MenuItem::tag("RVA Trainer Map", if has_trainer && self.rvas.loaded { format!("{} RVAs (Ctrl+F7)", self.rvas.populated_count()) } else { "None (Universal Mode)".into() }, "Drop a matching menyooStuff/rvas.json to unlock game trainer tabs", true));
-                items.push(MenuItem::tag("Menyoo Version", "v2.0 Universal DX12".into(), "Pure-Rust DirectX 12 Overlay, Vision Hax & Trainer", true));
+                items.push(MenuItem::tag("Menyoo Version", concat!("v", env!("CARGO_PKG_VERSION"), " Universal DX12").into(), "Pure-Rust DirectX 12 Overlay, Vision Hax & Trainer", true));
             }
 
             SubmenuId::PlayerOptions => {

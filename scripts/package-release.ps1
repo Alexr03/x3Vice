@@ -4,7 +4,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "v2.0.0",
+    [string]$Version = "v2.0.1",
     [string]$OutDir = "",
     [string]$RvasPath = "",
     [switch]$SkipBuild

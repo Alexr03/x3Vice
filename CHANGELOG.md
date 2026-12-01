@@ -2,7 +2,16 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
-## v2.0.0 — Latest Update
+## v2.0.1 — Real-Time 3D Body Fat / Muscle Sculptor Fix
+
+### Fixes & Improvements
+- **Real-Time 3D Body Fat, Muscle & Skinny Sculpting (`Player Options → Body, Fat & Muscle`):** Replaced expression-only morphing with a thread-safe **GPU skinning-matrix Physique Sculptor** hooked across all 4 live skinning upload paths (base `3x4`, remapped LOD, MetaPed `3x4` + Dual-Quaternion+Scale, and per-ped sub-skeleton uploads) so **Body Fat** (`-1.50` to `+2.00`), **Body Muscle** (`-1.00` to `+2.00`), and presets (**Skinny / Lean**, **Shredded / Ripped**, **Bodybuilder / Jacked**, **Heavy / Max Fat**, **Reset**) unmistakably sculpt torso, belly, chest, shoulders, biceps, forearms, thighs & calves in real time on both protagonists and swapped skins.
+- **Clean Clothing Fit & Zero Head/Hand Distortion:** Propagates topological parent-to-child bone offsets across attached clothing sub-skeletons while locking axial spine vertebrae & hip-socket anchors to their natural centerline — eliminating shirt & shorts clipping and immediately restoring `ObjectTransform` after each GPU upload so head, face, hands, feet, physics, and IK stay strictly at `1.0x`.
+- **RVA & Packaging Update:** Fixed `expr_slot_idx_global` RVA for gameplay weight/locomotion parity, added 15 new skinning/skeleton RVA keys (`304` active RVAs total bundled), and auto-synced the in-menu version tag (`v2.0.1 Universal DX12`).
+
+---
+
+## v2.0.0 — Community Requests & Universal DX12 Release
 
 ### New Features
 - **Player Skin / Model Changer (`Player Options → Skin / Model Changer`):** Become ANY playable ped skin/model from the live game catalog (Story/Player skins, NPCs/Civilians, Animals/Wildlife, or custom `0xHASH64`/name) with full post-swap camera rebinding, **Restore Original Character**, and automatic **Wardrobe** outfit refresh so you can customize clothing on whichever skin you're wearing.
