@@ -863,6 +863,7 @@ pub struct RvaTable {
     pub fn_get_ped_expr_slot: u64,
     pub fn_get_ped_anim_owner: u64,
     pub fn_skel_bone_id_to_idx: u64,
+    pub fn_get_world_height_at_xy: u64,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
     pub builtin_vehicles: Vec<CheatVehicleEntry>,
 }
@@ -1308,6 +1309,7 @@ impl RvaTable {
         t.fn_get_ped_expr_slot = parse_json_hex(&text, "get_ped_expr_slot").unwrap_or(0);
         t.fn_get_ped_anim_owner = parse_json_hex(&text, "get_ped_anim_owner").unwrap_or(0);
         t.fn_skel_bone_id_to_idx = parse_json_hex(&text, "skel_bone_id_to_idx").unwrap_or(0);
+        t.fn_get_world_height_at_xy = parse_json_hex(&text, "get_world_height_at_xy").unwrap_or(0);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
         t
@@ -1558,6 +1560,7 @@ impl RvaTable {
             self.fn_get_ped_expr_slot,
             self.fn_get_ped_anim_owner,
             self.fn_skel_bone_id_to_idx,
+            self.fn_get_world_height_at_xy,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -2993,16 +2996,19 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
     if base == 0 || !rvas.loaded {
         return None;
     }
+    let valid_xy = |v: [f32; 4]| -> bool {
+        v[0].is_finite()
+            && v[1].is_finite()
+            && v[2].is_finite()
+            && v[0].abs() < 60_000.0
+            && v[1].abs() < 60_000.0
+            && (v[0].abs() + v[1].abs()) > 1.0
+    };
     if rvas.waypoint_active != 0
         && rvas.waypoint_pos != 0
         && safe_read::<u8>((base + rvas.waypoint_active) as usize).unwrap_or(0) != 0
         && let Some(v) = safe_read::<[f32; 4]>((base + rvas.waypoint_pos) as usize)
-        && v[0].is_finite()
-        && v[1].is_finite()
-        && v[2].is_finite()
-        && v[0].abs() < 60_000.0
-        && v[1].abs() < 60_000.0
-        && (v[0].abs() + v[1].abs()) > 1.0
+        && valid_xy(v)
     {
         return Some(([v[0], v[1], v[2]], true));
     }
@@ -3010,16 +3016,75 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
         && rvas.gps_waypoint_pos != 0
         && safe_read::<u8>((base + rvas.gps_waypoint_active) as usize).unwrap_or(0) != 0
         && let Some(v) = safe_read::<[f32; 4]>((base + rvas.gps_waypoint_pos) as usize)
-        && v[0].is_finite()
-        && v[1].is_finite()
-        && v[2].is_finite()
-        && v[0].abs() < 60_000.0
-        && v[1].abs() < 60_000.0
-        && (v[0].abs() + v[1].abs()) > 1.0
+        && valid_xy(v)
     {
         return Some(([v[0], v[1], v[2]], false));
     }
+    // Secondary map-pin GPS slot immediately adjacent to `gps_waypoint_active` (`-0x28` / `-0x18`).
+    if rvas.gps_waypoint_active >= 0x28
+        && safe_read::<u8>((base + rvas.gps_waypoint_active - 0x28) as usize).unwrap_or(0) != 0
+        && let Some(v) = safe_read::<[f32; 4]>((base + rvas.gps_waypoint_active - 0x18) as usize)
+        && valid_xy(v)
+    {
+        return Some(([v[0], v[1], v[2]], true));
+    }
     None
+}
+
+/// Queries the title's lock-free World HeightMap (streamed high-res tile with always-resident
+/// low-res global fallback) for the exact terrain/surface height at any `(x, y)` on the map.
+pub fn query_world_height_at_xy(base: u64, rvas: &RvaTable, x: f32, y: f32) -> Option<f32> {
+    if base == 0 || !rvas.loaded || rvas.fn_get_world_height_at_xy == 0 {
+        return None;
+    }
+    if !x.is_finite() || !y.is_finite() || x.abs() >= 60_000.0 || y.abs() >= 60_000.0 {
+        return None;
+    }
+    // SAFETY: verified pure 2-float Win64 ABI `(x: f32, y: f32) -> f32` heightmap sampler.
+    let get_h: extern "system" fn(f32, f32) -> f32 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_world_height_at_xy) as usize) };
+    let h = get_h(x, y);
+    if h.is_finite() && (-30.0..=1500.0).contains(&h) {
+        Some(h)
+    } else {
+        None
+    }
+}
+
+/// Resolves a guaranteed-safe above-ground Z elevation for any 2D/3D waypoint `(x, y, z)`.
+/// Rejects negative/sentinel Z values (e.g. `0.0` or `-200.0` from 2D pause-map pins) and
+/// combines the always-resident World HeightMap with nearby streamed ground entities.
+pub fn resolve_safe_waypoint_z(base: u64, rvas: &RvaTable, wp: [f32; 3], fallback_z: f32) -> f32 {
+    let hm_z = query_world_height_at_xy(base, rvas, wp[0], wp[1]);
+    let probe_ref_z = hm_z.unwrap_or(fallback_z);
+    let local_z = probe_ground_z_near_xy_opt(base, rvas, wp[0], wp[1], probe_ref_z);
+
+    // If the waypoint carries an explicit positive 3D elevation (e.g. landmark or mission objective)
+    // that isn't buried under the world heightmap, honor it directly with small clearance.
+    if (2.0..=800.0).contains(&wp[2]) {
+        if let Some(hz) = hm_z {
+            if wp[2] >= hz - 2.0 {
+                return wp[2] + 1.2;
+            }
+            return hz.max(1.5) + 2.2;
+        }
+        return wp[2] + 1.2;
+    }
+
+    // 2D pause-map waypoint (Z == 0.0 or negative sentinel): prefer live ground entities if
+    // already streamed near (x, y), floored by the global World HeightMap so we NEVER clip underground!
+    match (local_z, hm_z) {
+        (Some(lz), Some(hz)) => {
+            if lz >= hz - 3.5 {
+                lz.max(1.5)
+            } else {
+                hz.max(1.5) + 2.2
+            }
+        }
+        (None, Some(hz)) => hz.max(1.5) + 2.2,
+        (Some(lz), None) => lz.max(1.5),
+        (None, None) => fallback_z.clamp(15.0, 90.0),
+    }
 }
 
 /// 100% safe, read-only, page-cached `VirtualQuery` walk of `g_ModelInfoHashTable` to discover
@@ -5862,17 +5927,16 @@ pub fn find_nearby_entities_in_pool(
     hits
 }
 
-/// Estimates safe ground Z near `(x, y)` by checking active world vehicles/peds/objects within 120m
-/// of `(x, y)` before falling back to `fallback_z`.
-pub fn probe_ground_z_near_xy(
+/// Probes nearby streamed vehicles/peds/objects within 120m of `(x, y)` for a valid ground Z.
+pub fn probe_ground_z_near_xy_opt(
     base: u64,
     rvas: &RvaTable,
     x: f32,
     y: f32,
-    fallback_z: f32,
-) -> f32 {
+    ref_z: f32,
+) -> Option<f32> {
     if base == 0 || !rvas.loaded {
-        return fallback_z;
+        return None;
     }
     let mut best_d2 = 120.0f32 * 120.0;
     let mut best_z = None;
@@ -5881,7 +5945,7 @@ pub fn probe_ground_z_near_xy(
             base,
             rvas,
             pool_rva,
-            [x, y, fallback_z],
+            [x, y, ref_z],
             250.0,
             &[],
             12,
@@ -5896,7 +5960,19 @@ pub fn probe_ground_z_near_xy(
             }
         }
     }
-    best_z.unwrap_or(fallback_z)
+    best_z
+}
+
+/// Estimates safe ground Z near `(x, y)` by checking active world vehicles/peds/objects within 120m
+/// of `(x, y)` before falling back to `fallback_z`.
+pub fn probe_ground_z_near_xy(
+    base: u64,
+    rvas: &RvaTable,
+    x: f32,
+    y: f32,
+    fallback_z: f32,
+) -> f32 {
+    probe_ground_z_near_xy_opt(base, rvas, x, y, fallback_z).unwrap_or(fallback_z)
 }
 
 fn sanitize_filename(name: &str) -> String {

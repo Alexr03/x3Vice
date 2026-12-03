@@ -615,7 +615,20 @@ fn poll_keyboard_now() {
         return;
     }
 
-    // 2. Quick Hotkeys when menu is closed (`Alt+H/B/V/T` + optional custom FreeCam Toggle key).
+    // 2. Quick Hotkeys when menu is closed (`F6` Waypoint TP, `Shift+F6` Waypoint Manager,
+    //    `Alt+H/B/V/T` + optional custom FreeCam Toggle key).
+    {
+        static PREV_F6: AtomicBool = AtomicBool::new(false);
+        let f6_down = key_down(0x75); // VK_F6
+        if f6_down && !PREV_F6.swap(true, Ordering::Relaxed) {
+            let shift_held = key_down(0x10);
+            if shift_held || !rt.state.is_open {
+                rt.state.trigger_waypoint_hotkey(shift_held);
+            }
+        } else if !f6_down {
+            PREV_F6.store(false, Ordering::Relaxed);
+        }
+    }
     if !rt.state.is_open {
         let fc_tog_vk = BRIDGE.fc_toggle_vk.load(Ordering::Relaxed) as i32;
         static PREV_FC_TOG: AtomicBool = AtomicBool::new(false);
@@ -1243,7 +1256,23 @@ mod tests {
         check_live(&mut state, menu::SubmenuId::PlayerOptions, "Seatbelt");
         check_live(&mut state, menu::SubmenuId::PlayerOptions, "Ignored By Everyone");
         check_live(&mut state, menu::SubmenuId::VehicleOptions, "Seatbelt");
-        check_live(&mut state, menu::SubmenuId::TeleportOptions, "Waypoint");
+        check_live(&mut state, menu::SubmenuId::MainMenu, "Teleport & Waypoints");
+        check_live(&mut state, menu::SubmenuId::TeleportOptions, "Teleport To Waypoint [F6]");
+        check_live(&mut state, menu::SubmenuId::TeleportOptions, "Auto-Teleport To Waypoint");
+        check_live(&mut state, menu::SubmenuId::TeleportOptions, "Waypoint Manager [Shift+F6]");
+        check_live(&mut state, menu::SubmenuId::WaypointManager, "Teleport To Waypoint [F6]");
+        check_live(&mut state, menu::SubmenuId::WaypointManager, "Drop Waypoint By X, Y...");
+        check_live(&mut state, menu::SubmenuId::WaypointManager, "Clear Active Waypoint");
+        // Verify Shift+F6 opens Waypoint Manager directly with clean Back-stack to Teleport & Waypoints
+        state.is_open = false;
+        state.trigger_waypoint_hotkey(true);
+        assert!(state.is_open);
+        assert_eq!(state.current_sub, menu::SubmenuId::WaypointManager);
+        state.auto_tp_waypoint = true;
+        state.sync_hook_loops();
+        assert_ne!(hook::active_loop_mask_ex() & hook::LOOP_EX_AUTO_TP_WAYPOINT, 0);
+        state.auto_tp_waypoint = false;
+        state.sync_hook_loops();
         check_live(&mut state, menu::SubmenuId::WeaponOptions, "Give Balanced Wheel Loadout");
         check_live(&mut state, menu::SubmenuId::WeaponOptions, "Infinite Ammo");
         check_live(&mut state, menu::SubmenuId::WeaponOptions, "No Reload");

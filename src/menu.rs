@@ -191,6 +191,9 @@ pub enum SubmenuId {
     VehicleDoors,
     SavedVehicles,
     TeleportOptions,
+    WaypointManager,
+    WaypointLandmarks,
+    WaypointFavourites,
     TeleportMetro,
     TeleportCustomCoords,
     TeleportFavourites,
@@ -303,6 +306,8 @@ pub enum TextPromptKind {
     ApplyOutfitById,
     SkinSearch,
     CustomSkinHash,
+    WaypointCoords,
+    WaypointFavName,
 }
 
 #[derive(Clone, Debug)]
@@ -705,8 +710,12 @@ pub enum Action {
     RemoveLiveAttachment(usize),
     // Schema v12.0 Live Waypoint Setter/Clearer & Real MetaPed Outfits
     SetWaypointAhead,
+    SetWaypointAhead500,
     SetWaypointPreset(usize),
+    SetWaypointFavourite(usize),
     ClearWaypoint,
+    ToggleAutoTpWaypoint,
+    ToggleWaypointHotkey,
     ScanLiveOutfits,
     ApplyLiveOutfit(usize),
     CycleLiveOutfit,
@@ -1474,6 +1483,10 @@ pub struct MenyooState {
     pub skin_search: String,
     pub active_skin_label: String,
     pub seen_skin_swap_seq: u64,
+    // Waypoint Manager & quick hotkeys
+    pub auto_tp_waypoint: bool,
+    pub waypoint_hotkey_f6: bool,
+    pub seen_auto_wp_count: u64,
 }
 
 impl MenyooState {
@@ -1761,6 +1774,9 @@ impl MenyooState {
             skin_search: String::new(),
             active_skin_label: "Original Story Character".into(),
             seen_skin_swap_seq: 0,
+            auto_tp_waypoint: false,
+            waypoint_hotkey_f6: true,
+            seen_auto_wp_count: 0,
         };
         state.sync_bridge();
         // Authentic Routine.cpp:94 compact Sandbox bottom-left load ticker (with a Sandbox Engine wink!)
@@ -2028,6 +2044,7 @@ impl MenyooState {
         if self.disable_all_npcs { mask_ex |= hook::LOOP_EX_DISABLE_NPCS; }
         if self.disable_all_traffic { mask_ex |= hook::LOOP_EX_DISABLE_TRAFFIC; }
         if self.lock_body_physique { mask_ex |= hook::LOOP_EX_LOCK_PHYSIQUE; }
+        if self.auto_tp_waypoint { mask_ex |= hook::LOOP_EX_AUTO_TP_WAYPOINT; }
         hook::set_loop_mask_ex(mask_ex);
         hook::set_first_person_params(
             self.fp_eye_z,
@@ -2497,6 +2514,19 @@ impl MenyooState {
                 "Enter 64-bit hex hash (0x...) or name from the live ped catalog",
                 String::new(),
             ),
+            TextPromptKind::WaypointCoords => (
+                "Drop Map Waypoint at X, Y",
+                "Enter X, Y (or X, Y, Z) e.g. 1420, -1840",
+                self.world
+                    .waypoint_xyz
+                    .or(self.world.player_xyz)
+                    .map_or_else(|| "0.0, 0.0".into(), |[x, y, _]| format!("{x:.1}, {y:.1}")),
+            ),
+            TextPromptKind::WaypointFavName => (
+                "Save Active Waypoint to Favourites.ini",
+                "Enter bookmark name for your current map waypoint",
+                format!("Waypoint #{}", self.favourite_coords.len() + 1),
+            ),
         };
         self.text_prompt = Some(TextPrompt {
             kind,
@@ -2846,6 +2876,65 @@ impl MenyooState {
                     );
                 }
             }
+            TextPromptKind::WaypointCoords => {
+                let nums: Vec<f32> = val
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|s| !s.is_empty())
+                    .filter_map(|s| s.parse::<f32>().ok())
+                    .collect();
+                let parsed = match nums[..] {
+                    [x, y] if x.is_finite() && y.is_finite() => Some([x, y, 0.0]),
+                    [x, y, z] if x.is_finite() && y.is_finite() && z.is_finite() => Some([x, y, z]),
+                    _ => None,
+                };
+                if let Some(pos) = parsed {
+                    if hook::enqueue(MainThreadCmd::SetNewWaypoint(pos)) {
+                        sound::play(MenuSound::Select);
+                        self.push_toast(
+                            "Waypoint Manager",
+                            "Waypoint Dropped",
+                            &format!("Plotted map pin at ({:.0}, {:.0}) — press F6 to teleport!", pos[0], pos[1]),
+                            Duration::from_secs(4),
+                            true,
+                        );
+                    } else {
+                        sound::play(MenuSound::Error);
+                    }
+                } else {
+                    sound::play(MenuSound::Error);
+                    self.push_toast(
+                        "Waypoint Manager",
+                        "Parse Error",
+                        "Enter 2 or 3 numbers: X, Y (e.g. 1420, -1840)",
+                        Duration::from_secs(3),
+                        false,
+                    );
+                }
+            }
+            TextPromptKind::WaypointFavName => {
+                if !val.is_empty() {
+                    let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
+                    if let Some((wp, _)) = trainer::read_active_waypoint(base, &self.rvas) {
+                        let z = trainer::resolve_safe_waypoint_z(base, &self.rvas, wp, 25.0);
+                        self.favourite_coords.push(SavedCoord {
+                            name: val.to_owned(),
+                            coords: [wp[0], wp[1], z],
+                        });
+                        let _ = trainer::save_favourites(&self.stuff_dir, &self.favourite_coords);
+                        sound::play(MenuSound::Select);
+                        self.push_toast("Favourites.ini", "Waypoint Saved", val, Duration::from_secs(3), true);
+                    } else {
+                        sound::play(MenuSound::Error);
+                        self.push_toast(
+                            "Waypoint Manager",
+                            "No Active Waypoint",
+                            "Drop a map waypoint first before saving it to Favourites.",
+                            Duration::from_secs(3),
+                            false,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -3104,6 +3193,18 @@ impl MenyooState {
                 if w.ped_ptr != 0 && hook_ready && !self.live_outfits_scanned {
                     self.rescan_live_outfits(true);
                 }
+                let auto_wp_n = hook::auto_wp_teleports_count();
+                if auto_wp_n != self.seen_auto_wp_count {
+                    self.seen_auto_wp_count = auto_wp_n;
+                    sound::play(MenuSound::Select);
+                    self.push_toast(
+                        "Auto-Teleport",
+                        "Warped To Waypoint",
+                        "Automatically warped safely to your new map waypoint!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
                 self.dirty = true;
             }
         }
@@ -3347,7 +3448,10 @@ impl MenyooState {
             SubmenuId::VehicleExtras => "Extras (1-13) & Neon".into(),
             SubmenuId::VehicleDoors => "Vehicle Doors".into(),
             SubmenuId::SavedVehicles => "Saved Vehicles".into(),
-            SubmenuId::TeleportOptions => "Locations".into(),
+            SubmenuId::TeleportOptions => "Teleport & Waypoints".into(),
+            SubmenuId::WaypointManager => "Waypoint Manager & GPS".into(),
+            SubmenuId::WaypointLandmarks => "Drop Waypoint: Landmarks".into(),
+            SubmenuId::WaypointFavourites => "Drop Waypoint: Favourites".into(),
             SubmenuId::TeleportMetro => "Metro Landmarks".into(),
             SubmenuId::TeleportCustomCoords => "Custom Coordinates".into(),
             SubmenuId::TeleportFavourites => "Favourites".into(),
@@ -3392,7 +3496,7 @@ impl MenyooState {
                     items.push(MenuItem::submenu("Players", SubmenuId::Players, "Active session & hardware status", true));
                     items.push(MenuItem::submenu("Player Options", SubmenuId::PlayerOptions, "God Mode, Invisibility, Seatbelt, Ignored, Wanted, No-Clip & Super Run", true));
                     items.push(MenuItem::submenu("Vehicle Options", SubmenuId::VehicleOptions, "All-Vehicles Spawner, Rainbow/RGB Customs, Seatbelt, Horn Boost & Fly", true));
-                    items.push(MenuItem::submenu("Teleport Options", SubmenuId::TeleportOptions, "Waypoint Teleport, landmarks, custom XYZ & favourites", true));
+                    items.push(MenuItem::submenu("Teleport & Waypoints", SubmenuId::TeleportOptions, "Waypoint Teleport [F6], Auto-TP, Waypoint Manager [Shift+F6], Landmarks & XYZ", true));
                     items.push(MenuItem::submenu("Weapon Options", SubmenuId::WeaponOptions, "Balanced Loadout, Weapon Browser, Infinite Ammo, No Reload & Explosive", true));
                     items.push(MenuItem::submenu("Weather Options", SubmenuId::WeatherLighting, if proxy { "Live world weather presets" } else { "Engine weather, real-time ambient GI & SSAO" }, true));
                     items.push(MenuItem::submenu("Time Options", SubmenuId::TimeOptions, if proxy { "Live world clock, sunrise/sunset presets & clock HUD" } else { "World clock, Game speed, bullet time & clock HUD" }, true));
@@ -3405,7 +3509,7 @@ impl MenyooState {
                     items.push(MenuItem::submenu("Live Memory Scanner", SubmenuId::MemoryScanner, "Scan & edit Float32/Int32 values live in any DX12 game's RAM", true));
                     items.push(MenuItem::submenu("DX12 Tools & Frame Cap", SubmenuId::EngineTools, "Universal FPS Cap, PNG Screenshot, Hot-Reload & Live GPU/RAM Stats", true));
                     items.push(MenuItem::submenu("Settings & Themes", SubmenuId::Settings, "16 Themes, custom colours, fonts, position, sounds & INI config", true));
-                    items.push(MenuItem::submenu("Session & Game Info", SubmenuId::Players, "Active DirectX 12 overlay status, input mode & optional rvas.json", true));
+                    items.push(MenuItem::submenu("Session & Game Info", SubmenuId::Players, "Universal Mode — drop menyooStuff/rvas.json next to your runner .exe to unlock Teleport, Waypoints & Trainer tabs", true));
                 }
             }
 
@@ -4317,15 +4421,22 @@ impl MenyooState {
             }
 
             SubmenuId::TeleportOptions => {
-                items.push(MenuItem::option("Forward", Action::TeleportForward, "Warp 5 metres ahead along your live 3D heading (+ vehicle!)", true));
-                let wp_desc = match self.world.waypoint_xyz {
-                    Some([x, y, _]) => format!("LIVE Teleport to active map waypoint ({x:.0}, {y:.0}) with Ground-Z probe!"),
-                    None => "LIVE Teleport to active Metro map waypoint (or GPS objective)".into(),
+                let wp_dist_str = match (self.world.waypoint_xyz, self.world.player_xyz) {
+                    (Some([wx, wy, _]), Some([px, py, _])) => {
+                        let d = (wx - px).hypot(wy - py);
+                        format!("ACTIVE ({wx:.0}, {wy:.0}) [{d:.0}m] — Safe HeightMap Ground-Z! Press Enter or F6 anytime!")
+                    }
+                    (Some([wx, wy, _]), None) => {
+                        format!("ACTIVE ({wx:.0}, {wy:.0}) — Safe HeightMap Ground-Z! Press Enter or F6 anytime!")
+                    }
+                    (None, _) => {
+                        "No pin active — Open Pause Map (Esc/Start) -> Place Pin, OR open Waypoint Manager below (Shift+F6)!".into()
+                    }
                 };
-                items.push(MenuItem::option("Waypoint", Action::TeleportWaypoint, &wp_desc, true));
-                items.push(MenuItem::option("Drop Waypoint Ahead (+120m)", Action::SetWaypointAhead, "Plots a live map & GPS waypoint 120m ahead of your heading via native set_new_waypoint!", true));
-                items.push(MenuItem::option("Drop Waypoint: Oceanfront Beach", Action::SetWaypointPreset(4), "Plots a live GPS route to Oceanfront Beach on the map & radar!", true));
-                items.push(MenuItem::option("Clear Active Waypoint", Action::ClearWaypoint, "Clears the active map & GPS waypoint via native set_waypoint_off!", true));
+                items.push(MenuItem::option("Teleport To Waypoint [F6]", Action::TeleportWaypoint, &wp_dist_str, true));
+                items.push(MenuItem::toggle("Auto-Teleport To Waypoint", self.auto_tp_waypoint, Action::ToggleAutoTpWaypoint, "Automatically warps you (and your car!) onto solid ground the instant you place a new map pin!", true));
+                items.push(MenuItem::submenu("Waypoint Manager [Shift+F6]", SubmenuId::WaypointManager, "Full Waypoint Menu: Drop pins by X/Y, Landmark, Favourite, Ahead, Auto-Pilot & F6 Hotkey!", true));
+                items.push(MenuItem::option("Forward (+5m)", Action::TeleportForward, "Warp 5 metres ahead along your live 3D heading (+ vehicle!)", true));
                 items.push(MenuItem::option("Into Nearest Vehicle", Action::TeleportNearestVehicle, "Finds closest live CVehicle* and warps you straight into the driver's seat!", true));
                 items.push(MenuItem::toggle("Display Coords (XYZH)", self.cfg.display_xyzh, Action::ToggleDisplayXyzh, "Show live X / Y / Z / Heading HUD in top-right", true));
                 items.push(MenuItem::sep("---Ready To Go---"));
@@ -4333,6 +4444,123 @@ impl MenyooState {
                 items.push(MenuItem::sep("---Custom---"));
                 items.push(MenuItem::submenu("Custom Coordinates", SubmenuId::TeleportCustomCoords, "Dial exact X / Y / Z world coordinates", true));
                 items.push(MenuItem::submenu("Favourites", SubmenuId::TeleportFavourites, "Save and recall custom locations", true));
+            }
+
+            SubmenuId::WaypointManager => {
+                let status_val = match (self.world.waypoint_xyz, self.world.player_xyz) {
+                    (Some([wx, wy, _]), Some([px, py, _])) => {
+                        format!("{wx:.0}, {wy:.0} ({:.0}m)", (wx - px).hypot(wy - py))
+                    }
+                    (Some([wx, wy, _]), None) => format!("{wx:.0}, {wy:.0}"),
+                    (None, _) => "None".into(),
+                };
+                items.push(MenuItem::tag(
+                    "Active Waypoint",
+                    status_val,
+                    "Place a pin on the Pause Map (Esc/Start -> Map), or drop one below!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Teleport To Waypoint [F6]",
+                    Action::TeleportWaypoint,
+                    "LIVE Safe HeightMap + Collision-Settle warp to your active map/GPS waypoint (+ vehicle)!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Auto-Teleport To Waypoint",
+                    self.auto_tp_waypoint,
+                    Action::ToggleAutoTpWaypoint,
+                    "Place a pin anywhere on the Pause Map and warp there automatically on solid ground!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "F6 / Shift+F6 Hotkeys",
+                    self.waypoint_hotkey_f6,
+                    Action::ToggleWaypointHotkey,
+                    "F6 = Instant Waypoint Teleport | Shift+F6 = Open Waypoint Manager directly (even when menu is closed)!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Auto-Pilot: Drive To Waypoint",
+                    Action::AutoPilotDriveToWaypoint,
+                    "AI drives your current vehicle straight to the active map/GPS waypoint!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Drop / Plot Waypoint---"));
+                items.push(MenuItem::option(
+                    "Drop Waypoint By X, Y...",
+                    Action::OpenTextPrompt(TextPromptKind::WaypointCoords),
+                    "Type exact X, Y coordinates to drop a live map & GPS waypoint pin!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Drop Waypoint Ahead (+120m)",
+                    Action::SetWaypointAhead,
+                    "Plots a live map & GPS waypoint 120m ahead of your heading!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Drop Waypoint Ahead (+500m)",
+                    Action::SetWaypointAhead500,
+                    "Plots a live map & GPS waypoint 500m ahead of your heading!",
+                    true,
+                ));
+                items.push(MenuItem::submenu(
+                    "Drop Waypoint At Landmark (31)",
+                    SubmenuId::WaypointLandmarks,
+                    "Pick any of the 31 Metro landmarks to plot a live purple GPS route & map pin!",
+                    true,
+                ));
+                items.push(MenuItem::submenu(
+                    "Drop Waypoint At Favourite",
+                    SubmenuId::WaypointFavourites,
+                    "Plot a live GPS route & map pin to any of your saved Favourites!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Manage Pin---"));
+                items.push(MenuItem::option(
+                    "Save Active Waypoint To Favourites...",
+                    Action::OpenTextPrompt(TextPromptKind::WaypointFavName),
+                    "Bookmark your current active map waypoint to menyooStuff/Favourites.ini!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Clear Active Waypoint",
+                    Action::ClearWaypoint,
+                    "Clears the active map & GPS waypoint via native set_waypoint_off!",
+                    true,
+                ));
+            }
+
+            SubmenuId::WaypointLandmarks => {
+                for (idx, (name, c)) in METRO_LOCATIONS.iter().enumerate() {
+                    items.push(MenuItem::option(
+                        name,
+                        Action::SetWaypointPreset(idx),
+                        &format!("Plot GPS Waypoint -> ({:.0}, {:.0}) [Press F6 to warp!]", c[0], c[1]),
+                        true,
+                    ));
+                }
+            }
+
+            SubmenuId::WaypointFavourites => {
+                if self.favourite_coords.is_empty() {
+                    items.push(MenuItem::tag(
+                        "No Saved Favourites",
+                        "Empty".into(),
+                        "Save a spot in Teleport & Waypoints -> Favourites first!",
+                        true,
+                    ));
+                } else {
+                    for (idx, fav) in self.favourite_coords.iter().enumerate() {
+                        items.push(MenuItem::option(
+                            &fav.name,
+                            Action::SetWaypointFavourite(idx),
+                            &format!("Plot GPS Waypoint -> ({:.0}, {:.0}) [Press F6 to warp!]", fav.coords[0], fav.coords[1]),
+                            true,
+                        ));
+                    }
+                }
             }
 
             SubmenuId::TeleportMetro => {
@@ -5299,6 +5527,30 @@ impl MenyooState {
         self.dirty = true;
     }
 
+    /// Global Waypoint quick hotkey (`F6` = instant warp to active waypoint; `Shift+F6` = open
+    /// Menyoo directly into `Waypoint Manager & GPS`). Works even while the menu is closed!
+    pub fn trigger_waypoint_hotkey(&mut self, open_manager: bool) {
+        if !self.waypoint_hotkey_f6 {
+            return;
+        }
+        if crate::is_proxy_mode() && !hook::is_installed() {
+            return;
+        }
+        if open_manager {
+            self.stack.clear();
+            self.stack.push((SubmenuId::MainMenu, 3));
+            self.stack.push((SubmenuId::TeleportOptions, 2));
+            self.current_sub = SubmenuId::WaypointManager;
+            self.current_op = 1;
+            self.is_open = true;
+            BRIDGE.overlay_active.store(true, Ordering::Release);
+            sound::play(MenuSound::Select);
+        } else {
+            self.execute(Action::TeleportWaypoint, 0);
+        }
+        self.dirty = true;
+    }
+
     fn colour_ref(&self, target: ColourTarget) -> Rgba {
         match target {
             ColourTarget::TitleBox => self.cfg.titlebox,
@@ -6135,21 +6387,18 @@ impl MenyooState {
                     let fallback_z = self
                         .world
                         .player_xyz
-                        .map_or(20.0, |p| (p[2] + 1.5).clamp(12.0, 45.0));
-                    let safe_z = if wp[2].abs() >= 0.5 {
-                        wp[2] + 1.0
-                    } else {
-                        trainer::probe_ground_z_near_xy(base, &self.rvas, wp[0], wp[1], fallback_z)
-                    };
+                        .map_or(25.0, |p| (p[2] + 2.0).clamp(15.0, 60.0));
+                    let safe_z = trainer::resolve_safe_waypoint_z(base, &self.rvas, wp, fallback_z);
                     let target = [wp[0], wp[1], safe_z];
                     self.custom_coords = target;
-                    let res = if hook::enqueue(MainThreadCmd::Teleport(target)) {
+                    let res = if hook::enqueue(MainThreadCmd::TeleportSafe(wp)) {
                         Ok(())
                     } else {
                         trainer::direct_teleport(base, &self.rvas, target)
                     };
                     match res {
                         Ok(()) => {
+                            sound::play(MenuSound::Select);
                             if self.geofence_alert_mode {
                                 sound::play(MenuSound::Error);
                                 self.push_toast("Metro DOC", "BEEP BEEP", "Geo-fence alert! (Warped to waypoint anyway.)", Duration::from_secs(4), false);
@@ -6158,7 +6407,7 @@ impl MenyooState {
                                 self.push_toast(
                                     "Menyoo Teleport",
                                     src,
-                                    &format!("Warped to {:.0}, {:.0}, {:.0}!", target[0], target[1], target[2]),
+                                    &format!("Warped safely to {:.0}, {:.0}, {:.0}!", target[0], target[1], target[2]),
                                     Duration::from_secs(4),
                                     true,
                                 );
@@ -6168,7 +6417,13 @@ impl MenyooState {
                     }
                 } else {
                     sound::play(MenuSound::Error);
-                    self.push_toast("Menyoo Teleport", "No Waypoint", "Set a purple waypoint on the Metro pause map first!", Duration::from_secs(4), false);
+                    self.push_toast(
+                        "Menyoo Waypoints",
+                        "No Active Waypoint",
+                        "Place a pin on Pause Map (Esc/Start), OR press Shift+F6 to open Waypoint Manager!",
+                        Duration::from_secs(5),
+                        false,
+                    );
                 }
             }
             Action::TeleportNearestVehicle => {
@@ -8181,7 +8436,8 @@ impl MenyooState {
                     self.push_toast("Armory", "3D Component Detached", &format!("Detached component 0x{target_hash:08X} from active weapon!"), Duration::from_secs(3), true);
                 }
             }
-            Action::SetWaypointAhead => {
+            Action::SetWaypointAhead | Action::SetWaypointAhead500 => {
+                let dist = if matches!(action, Action::SetWaypointAhead500) { 500.0 } else { 120.0 };
                 if let Some(pos) = self.world.player_xyz {
                     let [fx, fy] = self.world.forward_xy.unwrap_or([0.0, 0.0]);
                     let len = fx.hypot(fy);
@@ -8191,25 +8447,64 @@ impl MenyooState {
                         let rad = self.world.heading_deg.to_radians();
                         (-rad.sin(), rad.cos())
                     };
-                    let target = [pos[0] + dx * 120.0, pos[1] + dy * 120.0, pos[2]];
+                    let target = [pos[0] + dx * dist, pos[1] + dy * dist, 0.0];
                     if hook::enqueue(MainThreadCmd::SetNewWaypoint(target)) {
-                        self.push_toast("Metro GPS", "Waypoint Set", &format!("Plotted GPS marker at ({:.0}, {:.0})!", target[0], target[1]), Duration::from_secs(3), true);
+                        self.push_toast("Waypoint Manager", "Waypoint Set", &format!("Plotted GPS pin +{dist:.0}m ahead ({:.0}, {:.0}) — press F6 to warp!", target[0], target[1]), Duration::from_secs(3), true);
                     }
                 } else {
-                    self.push_toast("Metro GPS", "Preview", "Waiting for live player coordinates.", Duration::from_secs(3), false);
+                    self.push_toast("Waypoint Manager", "Preview", "Waiting for live player coordinates.", Duration::from_secs(3), false);
                 }
             }
             Action::SetWaypointPreset(idx) => {
                 if let Some((name, c)) = METRO_LOCATIONS.get(idx) {
                     if hook::enqueue(MainThreadCmd::SetNewWaypoint(*c)) {
-                        self.push_toast("Metro GPS", "Waypoint Set", &format!("Plotted GPS route to {name}!"), Duration::from_secs(3), true);
+                        self.push_toast("Waypoint Manager", "Waypoint Set", &format!("Plotted GPS route to {name} — press F6 to warp!"), Duration::from_secs(3), true);
+                    }
+                }
+            }
+            Action::SetWaypointFavourite(idx) => {
+                if let Some(fav) = self.favourite_coords.get(idx).cloned() {
+                    if hook::enqueue(MainThreadCmd::SetNewWaypoint(fav.coords)) {
+                        self.push_toast("Waypoint Manager", "Waypoint Set", &format!("Plotted GPS route to {} — press F6 to warp!", fav.name), Duration::from_secs(3), true);
                     }
                 }
             }
             Action::ClearWaypoint => {
                 if hook::enqueue(MainThreadCmd::ClearWaypoint) {
-                    self.push_toast("Metro GPS", "Waypoint Cleared", "Cleared active map/GPS waypoint.", Duration::from_secs(3), false);
+                    self.push_toast("Waypoint Manager", "Waypoint Cleared", "Cleared active map/GPS waypoint.", Duration::from_secs(3), false);
                 }
+            }
+            Action::ToggleAutoTpWaypoint => {
+                self.auto_tp_waypoint = !self.auto_tp_waypoint;
+                if self.auto_tp_waypoint {
+                    hook::clear_auto_wp_latch();
+                }
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Waypoint Manager",
+                    if self.auto_tp_waypoint { "Auto-Teleport ON" } else { "Auto-Teleport OFF" },
+                    if self.auto_tp_waypoint {
+                        "Place any pin on the Pause Map to warp there automatically!"
+                    } else {
+                        "Manual waypoint teleport only (F6 or Teleport & Waypoints)."
+                    },
+                    Duration::from_secs(4),
+                    self.auto_tp_waypoint,
+                );
+            }
+            Action::ToggleWaypointHotkey => {
+                self.waypoint_hotkey_f6 = !self.waypoint_hotkey_f6;
+                self.push_toast(
+                    "Waypoint Manager",
+                    if self.waypoint_hotkey_f6 { "F6 Hotkey ON" } else { "F6 Hotkey OFF" },
+                    if self.waypoint_hotkey_f6 {
+                        "F6 = Teleport To Waypoint | Shift+F6 = Open Waypoint Manager"
+                    } else {
+                        "Disabled F6 / Shift+F6 waypoint hotkeys."
+                    },
+                    Duration::from_secs(3),
+                    self.waypoint_hotkey_f6,
+                );
             }
             Action::ScanLiveOutfits => {
                 self.rescan_live_outfits(false);

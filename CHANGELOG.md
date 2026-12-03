@@ -2,6 +2,18 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v2.0.2 — Waypoint Manager, Auto-Teleport & F6 Quick Hotkeys
+
+### New Features & Fixes
+- **Dedicated Waypoint Manager & GPS (`Teleport & Waypoints → Waypoint Manager [Shift+F6]`):** Renamed `Teleport Options` to **`Teleport & Waypoints`** right on the Main Menu and added a complete **Waypoint Manager** submenu showing live active pin coordinates + distance, **Drop Waypoint By X, Y...**, **Drop Waypoint Ahead (+120m / +500m)**, **Drop Waypoint At Any of 31 Landmarks**, **Drop Waypoint At Saved Favourite**, **Save Active Waypoint To Favourites**, **Auto-Pilot: Drive To Waypoint**, and **Clear Active Waypoint**.
+- **1-Key Waypoint Hotkeys (`F6` & `Shift+F6` — works even with menu closed!):**
+  - Press **`F6`** anytime in-game to warp straight to your active map waypoint (on foot or in a vehicle).
+  - Press **`Shift+F6`** anytime to jump straight into **`Waypoint Manager & GPS`** without navigating submenus.
+- **Auto-Teleport To Waypoint Toggle:** Turn it ON once, open the Pause Map (`Esc` / `Start`), drop a pin anywhere on the map, and Menyoo automatically teleports you (and your vehicle) safely onto solid ground once per pin.
+- **Native World HeightMap Ground-Z & Anti-Fall-Through Streaming Settle:** Added native `get_world_height_at_xy` (`305` active RVAs bundled) + rejected negative/zero 2D map-pin sentinel Z values (`0.0`, `-200.0`) + added an 18-tick collision-streaming rescue net so cross-map teleports (`5+ km`) always land cleanly on solid ground instead of falling under unloaded terrain.
+
+---
+
 ## v2.0.1 — Real-Time 3D Body Fat / Muscle Sculptor Fix
 
 ### Fixes & Improvements

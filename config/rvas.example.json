@@ -357,7 +357,8 @@
     "ped_set_scale_metab": "0x0",
     "get_ped_expr_slot": "0x0",
     "get_ped_anim_owner": "0x0",
-    "skel_bone_id_to_idx": "0x0"
+    "skel_bone_id_to_idx": "0x0",
+    "get_world_height_at_xy": "0x0"
   },
   "builtin_cheat_vehicles": []
 }

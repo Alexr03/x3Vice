@@ -118,6 +118,7 @@ pub const LOOP_EX_FREEZE_WORLD: u64 = 1 << 27;
 pub const LOOP_EX_DISABLE_NPCS: u64 = 1 << 28;
 pub const LOOP_EX_DISABLE_TRAFFIC: u64 = 1 << 29;
 pub const LOOP_EX_LOCK_PHYSIQUE: u64 = 1 << 30;
+pub const LOOP_EX_AUTO_TP_WAYPOINT: u64 = 1 << 31;
 
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
@@ -374,6 +375,8 @@ pub enum MainThreadCmd {
     // Schema v12.0 Native Waypoint Set/Clear, Physical 3D Weapon Component Detach, MetaPed Outfits & Clip Helper
     SetNewWaypoint([f32; 3]),
     ClearWaypoint,
+    TeleportSafe([f32; 3]),
+    TeleportToWaypointSafe,
     RemoveWeaponAttachment { item_hash32: u32 },
     ApplyPedOutfitHandle(u32),
     SetActiveWeaponClip(i32),
@@ -801,6 +804,24 @@ static FUN_GUN_MODE: AtomicU32 = AtomicU32::new(0);
 static PED_DENSITY_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static VEH_DENSITY_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static LOD_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static PENDING_WP_SETTLE: Mutex<Option<([f32; 3], u32)>> = Mutex::new(None);
+static HAS_PENDING_WP_SETTLE: AtomicBool = AtomicBool::new(false);
+static LAST_AUTO_WP_XY: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+static AUTO_WP_TELEPORTS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of times `Auto-Teleport To Waypoint` automatically warped the player to a new map pin.
+pub fn auto_wp_teleports_count() -> u64 {
+    AUTO_WP_TELEPORTS.load(Ordering::Relaxed)
+}
+
+/// Resets the auto-waypoint dedup latch (called when toggling Auto-Teleport ON so any existing
+/// active pin isn't skipped, or when manually clearing a waypoint).
+pub fn clear_auto_wp_latch() {
+    if let Ok(mut g) = LAST_AUTO_WP_XY.lock() {
+        *g = None;
+    }
+}
+
 static ORIG_PLAYER_SKIN_HASH64: AtomicU64 = AtomicU64::new(0);
 static PLAYER_SKIN_SWAP_SEQ: AtomicU64 = AtomicU64::new(0);
 static DIAG_PED_EXPR_MAP: AtomicU64 = AtomicU64::new(0);
@@ -2632,7 +2653,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let loops_ex = LOOP_MASK_EX.load(Ordering::Acquire);
     let need_ex_teardown = FP_PED_HIDDEN.load(Ordering::Relaxed)
         || DETACHED_CAM_SEEDED.load(Ordering::Relaxed)
-        || WORLD_FROZEN_ACTIVE.load(Ordering::Relaxed);
+        || WORLD_FROZEN_ACTIVE.load(Ordering::Relaxed)
+        || HAS_PENDING_WP_SETTLE.load(Ordering::Relaxed);
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
 
@@ -3616,6 +3638,12 @@ fn step_extra_powers_and_photo_freeze(
         if fat.abs() > 0.01 || muscle.abs() > 0.01 {
             sync_player_body_skeleton(base, rvas, fat, muscle);
         }
+    }
+    if HAS_PENDING_WP_SETTLE.load(Ordering::Relaxed) {
+        step_waypoint_settle(base, rvas);
+    }
+    if (loops_ex & LOOP_EX_AUTO_TP_WAYPOINT) != 0 && tick % 4 == 0 {
+        step_auto_tp_waypoint(base, rvas);
     }
     if (loops_ex & LOOP_EX_MAYHEM_TRAFFIC) != 0 && tick % 2 == 0 {
         if let Some(ped) = read_local_ped(base, rvas)
@@ -4700,6 +4728,13 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::ClearWaypoint => {
             apply_clear_waypoint(base, rvas);
+            clear_auto_wp_latch();
+        }
+        MainThreadCmd::TeleportSafe(pos) => {
+            apply_teleport_safe(base, rvas, pos);
+        }
+        MainThreadCmd::TeleportToWaypointSafe => {
+            let _ = apply_teleport_to_waypoint_safe(base, rvas);
         }
         MainThreadCmd::RemoveWeaponAttachment { item_hash32 } => {
             apply_remove_weapon_attachment(base, rvas, item_hash32);
@@ -13224,6 +13259,111 @@ fn apply_clear_waypoint(base: u64, rvas: &RvaTable) {
     let clear_wp: extern "system" fn(u32) =
         unsafe { std::mem::transmute((base + rvas.fn_set_waypoint_off) as usize) };
     clear_wp(2);
+}
+
+/// Safe cross-map teleport: resolves exact World HeightMap ground Z and arms a short (~0.55s)
+/// streaming collision safety settle on far warps (`> 80m`) so players & vehicles never fall
+/// through unloaded terrain.
+fn apply_teleport_safe(base: u64, rvas: &RvaTable, pos: [f32; 3]) {
+    let cur_pos = read_current_vehicle(base, rvas)
+        .or_else(|| read_local_ped(base, rvas))
+        .and_then(|e| trainer::read_entity_basis_and_pos(e, rvas))
+        .map(|(_, _, _, p)| p);
+    let fallback_z = cur_pos.map_or(25.0, |p| (p[2] + 2.0).clamp(15.0, 60.0));
+    let safe_z = trainer::resolve_safe_waypoint_z(base, rvas, pos, fallback_z);
+    let target = [pos[0], pos[1], safe_z];
+    let far_warp = cur_pos.is_none_or(|p| {
+        let dx = target[0] - p[0];
+        let dy = target[1] - p[1];
+        dx * dx + dy * dy > 80.0 * 80.0
+    });
+    write_entity_pos(base, rvas, target, true);
+    if far_warp {
+        if let Ok(mut g) = PENDING_WP_SETTLE.lock() {
+            *g = Some((target, 18));
+            HAS_PENDING_WP_SETTLE.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Teleports safely to the currently active map/GPS waypoint on the main thread.
+fn apply_teleport_to_waypoint_safe(base: u64, rvas: &RvaTable) -> bool {
+    let Some((wp, _)) = trainer::read_active_waypoint(base, rvas) else {
+        return false;
+    };
+    apply_teleport_safe(base, rvas, wp);
+    true
+}
+
+/// Anti-fall-through settle helper during the ~0.55s collision-streaming window after a far waypoint warp.
+fn step_waypoint_settle(base: u64, rvas: &RvaTable) {
+    let cur = if let Ok(mut g) = PENDING_WP_SETTLE.lock() {
+        match *g {
+            Some((pos, rem)) if rem > 0 => {
+                *g = Some((pos, rem - 1));
+                Some(pos)
+            }
+            _ => {
+                *g = None;
+                HAS_PENDING_WP_SETTLE.store(false, Ordering::Release);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let Some(mut target) = cur else { return };
+    let ent = read_current_vehicle(base, rvas).or_else(|| read_local_ped(base, rvas));
+    let Some(ent) = ent else { return };
+    let Some((_, _, _, live_pos)) = trainer::read_entity_basis_and_pos(ent, rvas) else {
+        return;
+    };
+    // Refine target Z as high-res tiles & street entities finish streaming around the waypoint!
+    let refined_z = trainer::resolve_safe_waypoint_z(base, rvas, [target[0], target[1], 0.0], target[2]);
+    if refined_z.is_finite() && refined_z > target[2] + 0.5 && refined_z < 1200.0 {
+        target[2] = refined_z;
+        if let Ok(mut g) = PENDING_WP_SETTLE.lock()
+            && let Some((ref mut p, _)) = *g
+        {
+            p[2] = refined_z;
+        }
+    }
+    // If the player/vehicle started sinking below the surface while collision streamed in, rescue cleanly!
+    if live_pos[2] < target[2] - 3.5 {
+        let rescue = [target[0], target[1], target[2] + 1.5];
+        write_entity_pos(base, rvas, rescue, true);
+        set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
+    }
+}
+
+/// Auto-Teleport To Waypoint loop: whenever a brand-new map waypoint appears (`> 20m` away from player),
+/// automatically warps the player (and their vehicle) safely onto solid ground once per pin.
+fn step_auto_tp_waypoint(base: u64, rvas: &RvaTable) {
+    let Some((wp, _)) = trainer::read_active_waypoint(base, rvas) else {
+        clear_auto_wp_latch();
+        return;
+    };
+    let already_warped = LAST_AUTO_WP_XY
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|[lx, ly]| (wp[0] - lx).hypot(wp[1] - ly) < 3.0);
+    if already_warped {
+        return;
+    }
+    // Don't re-warp if the player is already standing right on top of the pin.
+    let near_player = read_current_vehicle(base, rvas)
+        .or_else(|| read_local_ped(base, rvas))
+        .and_then(|e| trainer::read_entity_basis_and_pos(e, rvas))
+        .is_some_and(|(_, _, _, p)| (wp[0] - p[0]).hypot(wp[1] - p[1]) < 20.0);
+    if let Ok(mut g) = LAST_AUTO_WP_XY.lock() {
+        *g = Some([wp[0], wp[1]]);
+    }
+    if near_player {
+        return;
+    }
+    apply_teleport_safe(base, rvas, wp);
+    AUTO_WP_TELEPORTS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Helper to directly set the primary firearm's clip count (checks held `cur` first, then slung
