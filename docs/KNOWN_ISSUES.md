@@ -1,8 +1,11 @@
 # Known Issues & Fixes
 
-- **Menu doesn't open in-game:**
-  - Make sure `dxgi.dll` is in the **exact same folder as the Windows `.exe`** that renders DirectX 12 (if using an emulator/runner, install into the **runner `.exe` folder**, NOT the game files folder!).
-  - Check `menyooStuff\menyoo_proxy.log` right after launching — if that file wasn't created, `dxgi.dll` is in the wrong folder.
+- **Menu doesn't open in-game / nothing appears:**
+  - Make sure `dxgi.dll` + `menyooStuff\` are in the **exact same folder as the Windows `.exe` that renders DirectX 12** — **NOT** next to a desktop GUI launcher/shortcut wrapper (which only spawns the real engine `.exe` in another folder such as `%LOCALAPPDATA%\<Launcher>\engine\` or `target\*\release\`), and **NOT** in a raw console data folder. Re-run **`Install-Menyoo.cmd` (`v2.0.3+`)** to auto-detect the real DirectX 12 engine folder!
+  - Check **`menyooStuff\menyoo_proxy.log`** right after launching:
+    - If `menyoo_proxy.log` does **not** exist -> `dxgi.dll` was never loaded by the game/engine `.exe` (wrong folder or blocked by antivirus).
+    - If it says `Skipped non-DX12 swapchain` -> `dxgi.dll` is next to a D3D11/WebView2 GUI launcher instead of the actual DX12 engine `.exe`.
+    - If it says `SwapChain Present active — overlay ready!` -> Menyoo is loaded; press **`F7`** (or **`Fn+F7`** on laptops with Fn-lock, or **`RB + D-Pad Left`** on controller).
   - To change the hotkey in `menyooStuff\menyooConfig.ini`, set `open_key = F10` (or `open_key = 121`).
   - Set `MENYOO_DX12=0` to disable temporarily without deleting `dxgi.dll`.
 - **Anti-cheat / online games:** Do **not** drop `dxgi.dll` into multiplayer/anti-cheat games — offline single-player only.

@@ -2,6 +2,15 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v2.0.3 — Smart GUI-Launcher Detection, RVA Auto-Upgrade & Early Proxy Diagnostics
+
+### Fixes & Improvements
+- **Smart DirectX 12 Engine Detection (`Install-Menyoo.cmd` / `scripts/install.ps1`):** Added a native PE import-table scanner (`d3d12.dll` / `dxgi.dll`) + generic companion engine auto-discovery so if you accidentally select a desktop GUI launcher/shortcut/wrapper folder instead of the actual DirectX 12 engine `.exe` folder (for example, a Tauri/WebView2 frontend that unpacks its engine under `%LOCALAPPDATA%\<launcher>\engine\` or `target\*\release\`), the installer warns you immediately and offers 1-key redirect straight to the real DirectX 12 engine directory.
+- **Automatic `rvas.json` Upgrade & Zero Self-Chaining on Upgrade (`scripts/install.ps1` + `proxy/src/lib.rs`):** Upgrading from older versions (`v2.0.0` / `v2.0.1` / `v2.0.2`) now compares active populated entry counts and automatically upgrades stale `rvas.json` files (backing up your previous file to `menyooStuff\rvas.json.bak`). Both the installer and `dxgi.dll` (`MenyooDX12ProxyMarker`) now detect existing Menyoo DLLs so upgrading a manual drag-and-drop install never creates or chains a duplicate `dxgi.dll.bak`.
+- **Always-On Early `menyoo_proxy.log` Diagnostics (`proxy/src/lib.rs`):** Fixed log path resolution so `menyoo_proxy.log` always writes inside `<dxgi.dll folder>\menyooStuff\` regardless of working directory, logs immediately on first DXGI load (`v2.0.3`, PID, executable path, chain backend), and explicitly logs when a non-DX12 (D3D11/WebView2) swapchain or D3D12 init step is skipped — making install troubleshooting instant.
+
+---
+
 ## v2.0.2 — Waypoint Manager, Auto-Teleport & F6 Quick Hotkeys
 
 ### New Features & Fixes

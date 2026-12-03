@@ -1,10 +1,10 @@
-<#
+﻿<#
 .SYNOPSIS
     Packages a standalone prebuilt Release .zip (zero Rust required for end users).
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "v2.0.2",
+    [string]$Version = "v2.0.3",
     [string]$OutDir = "",
     [string]$RvasPath = "",
     [switch]$SkipBuild
@@ -69,16 +69,19 @@ MENYOO DX12 ($Version) - All-In-One Quick Start (No Rust Needed!)
 EASIEST WAY (Automatic Installer):
 1. Unzip this entire folder anywhere on your PC.
 2. Double-click Install-Menyoo.cmd and press 1.
-3. Select the folder that contains your Windows DirectX 12 runner or game .exe
-   (if using a runner/emulator, pick the RUNNER .exe folder, NOT the game data folder!).
+3. Select the folder that contains your Windows DirectX 12 engine or game .exe
+   (NOT a game data folder, and NOT a desktop GUI launcher shortcut folder —
+   if you pick a GUI launcher folder, Install-Menyoo.cmd auto-detects the
+   real DirectX 12 engine folder and offers to install directly there!).
 
 OR MANUAL DRAG-AND-DROP:
-- Copy BOTH `dxgi.dll` AND the entire `menyooStuff` folder into the same folder as your runner/game .exe!
+- Copy BOTH `dxgi.dll` AND the entire `menyooStuff` folder into the same folder as your DirectX 12 engine/game .exe!
 
 IN-GAME:
 - Press F7 (or RB + D-Pad Left on controller) to open/close.
+- Press F6 to warp straight to your map waypoint (Shift+F6 opens Waypoint Manager).
 - Press Ctrl + F7 to hot-reload config & rvas.json live.
-- If only 6 Universal items show (no trainer tabs), check menyooStuff\menyoo_proxy.log to verify rvas.json & hook status!
+- Troubleshooting: check menyooStuff\menyoo_proxy.log right after launching!
 - Discord: https://discord.gg/P5yrCNCDFT
 "@ | Set-Content -LiteralPath "$stage\README.txt" -Encoding ASCII
 

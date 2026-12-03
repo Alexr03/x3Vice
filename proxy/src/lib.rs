@@ -39,7 +39,7 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain1, IDXGISwapChain3,
 };
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW,
 };
@@ -86,6 +86,13 @@ static mut PASSTHRU_SET_APPCOMPAT: usize = 0;
 static mut PASSTHRU_UPDATE_HMD: usize = 0;
 
 static CHAINED_BACKEND: OnceLock<String> = OnceLock::new();
+
+/// Exported sentinel so newer versions never accidentally chain-load an older backup copy
+/// of Menyoo's own `dxgi.dll` (`dxgi.dll.bak`).
+#[unsafe(no_mangle)]
+pub extern "system" fn MenyooDX12ProxyMarker() -> u32 {
+    0x4D4E_5930
+}
 
 extern "system" fn init_real_dxgi_exports() {
     INIT_EXPORTS_ONCE.call_once(|| {
@@ -134,13 +141,22 @@ extern "system" fn init_real_dxgi_exports() {
                         .chain(std::iter::once(0))
                         .collect();
                     let ch = unsafe { LoadLibraryW(wide.as_ptr()) };
-                    if !ch.is_null()
-                        && (ch as usize) != hmod
-                        && unsafe { GetProcAddress(ch, b"CreateDXGIFactory1\0".as_ptr()).is_some() }
-                    {
-                        primary_h = ch;
-                        let _ = CHAINED_BACKEND.set(cand_name.to_owned());
-                        break;
+                    if !ch.is_null() && (ch as usize) != hmod {
+                        // Never chain-load another copy of Menyoo's own proxy DLL!
+                        if unsafe { GetProcAddress(ch, b"MenyooDX12ProxyMarker\0".as_ptr()).is_some() } {
+                            unsafe {
+                                let _ = FreeLibrary(ch);
+                            }
+                            continue;
+                        }
+                        if unsafe { GetProcAddress(ch, b"CreateDXGIFactory1\0".as_ptr()).is_some() } {
+                            primary_h = ch;
+                            let _ = CHAINED_BACKEND.set(cand_name.to_owned());
+                            break;
+                        }
+                        unsafe {
+                            let _ = FreeLibrary(ch);
+                        }
                     }
                 }
             }
@@ -176,6 +192,19 @@ extern "system" fn init_real_dxgi_exports() {
             PASSTHRU_SET_APPCOMPAT = resolve(b"SetAppCompatStringPointer\0");
             PASSTHRU_UPDATE_HMD = resolve(b"UpdateHMDEmulationStatus\0");
         }
+
+        // Write an early diagnostic line immediately on first DXGI call (safe outside DllMain)
+        // so users can verify in 1 second whether `dxgi.dll` was loaded by the right `.exe`.
+        proxy_log(&format!(
+            "[Menyoo DX12] Loaded dxgi.dll proxy v{} pid={} exe={} dll_dir={} chain={}",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id(),
+            current_exe_name(),
+            DLL_DIR
+                .get()
+                .map_or_else(|| "<unknown>".into(), |d| d.display().to_string()),
+            CHAINED_BACKEND.get().map_or("System32\\dxgi.dll", String::as_str),
+        ));
     });
 }
 
@@ -769,9 +798,18 @@ fn query_process_ram_mb() -> u32 {
 
 static PROXY_LOG_INIT: Once = Once::new();
 static FIRST_PRESENT_LOGGED: AtomicBool = AtomicBool::new(false);
+static NON_DX12_LOGGED: AtomicBool = AtomicBool::new(false);
+static NON_DIRECT_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn proxy_stuff_dir() -> PathBuf {
+    DLL_DIR
+        .get()
+        .map(|d| d.join("menyooStuff"))
+        .unwrap_or_else(menyoo_dx12::config::resolve_stuff_dir)
+}
 
 fn proxy_log(line: &str) {
-    let stuff = menyoo_dx12::config::resolve_stuff_dir();
+    let stuff = proxy_stuff_dir();
     let path = stuff.join("menyoo_proxy.log");
     let _ = std::fs::create_dir_all(&stuff);
     let mut fresh = false;
@@ -1236,22 +1274,35 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
         return;
     };
     let Ok(queue) = dev_unk.cast::<ID3D12CommandQueue>() else {
+        if !NON_DX12_LOGGED.swap(true, Ordering::Relaxed) {
+            proxy_log("[Menyoo DX12] Skipped non-DX12 swapchain (device is not ID3D12CommandQueue — e.g. D3D11/WebView2 GUI launcher). If this is a launcher UI, install dxgi.dll next to the actual DirectX 12 engine/game .exe instead.");
+        }
         return;
     };
-    if unsafe { queue.GetDesc().Type } != D3D12_COMMAND_LIST_TYPE_DIRECT {
+    let q_type = unsafe { queue.GetDesc().Type };
+    if q_type != D3D12_COMMAND_LIST_TYPE_DIRECT {
+        if !NON_DIRECT_LOGGED.swap(true, Ordering::Relaxed) {
+            proxy_log(&format!(
+                "[Menyoo DX12] Skipped non-DIRECT D3D12 command queue swapchain (type={}).",
+                q_type.0
+            ));
+        }
         return;
     }
     let mut device_opt: Option<ID3D12Device> = None;
-    if unsafe { queue.GetDevice(&mut device_opt) }.is_err() {
+    if let Err(e) = unsafe { queue.GetDevice(&mut device_opt) } {
+        proxy_log(&format!("[Menyoo DX12] Failed queue.GetDevice(ID3D12Device): {e}"));
         return;
     }
     let Some(device) = device_opt else {
+        proxy_log("[Menyoo DX12] queue.GetDevice returned null ID3D12Device.");
         return;
     };
     let Some(sc_unk) = (unsafe { IUnknown::from_raw_borrowed(&sc_raw) }) else {
         return;
     };
     let Ok(swapchain3) = sc_unk.cast::<IDXGISwapChain3>() else {
+        proxy_log("[Menyoo DX12] SwapChain does not support IDXGISwapChain3; skipping overlay attach.");
         return;
     };
     let canon_key = sc_unk
@@ -1262,33 +1313,45 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
 
     // Create isolated command allocators, list & fence so we never interfere with host lists.
     let mut allocs_vec = Vec::with_capacity(NUM_ALLOCS);
-    for _ in 0..NUM_ALLOCS {
-        let Ok(a) = (unsafe {
+    for i in 0..NUM_ALLOCS {
+        match unsafe {
             device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT)
-        }) else {
-            return;
-        };
-        allocs_vec.push(a);
+        } {
+            Ok(a) => allocs_vec.push(a),
+            Err(e) => {
+                proxy_log(&format!("[Menyoo DX12] Failed CreateCommandAllocator[{i}]: {e}"));
+                return;
+            }
+        }
     }
     let Ok(allocs): Result<[ID3D12CommandAllocator; NUM_ALLOCS], _> = allocs_vec.try_into() else {
         return;
     };
-    let Ok(cmd_list) = (unsafe {
+    let cmd_list = match unsafe {
         device.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(
             0,
             D3D12_COMMAND_LIST_TYPE_DIRECT,
             &allocs[0],
             None,
         )
-    }) else {
-        return;
+    } {
+        Ok(cl) => cl,
+        Err(e) => {
+            proxy_log(&format!("[Menyoo DX12] Failed CreateCommandList: {e}"));
+            return;
+        }
     };
     let _ = unsafe { cmd_list.Close() };
-    let Ok(fence) = (unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }) else {
-        return;
+    let fence = match unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) } {
+        Ok(f) => f,
+        Err(e) => {
+            proxy_log(&format!("[Menyoo DX12] Failed CreateFence: {e}"));
+            return;
+        }
     };
     let ev_raw = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
     if ev_raw.is_null() {
+        proxy_log("[Menyoo DX12] Failed CreateEventW for overlay fence.");
         return;
     }
 
