@@ -51,17 +51,46 @@ pub struct PedNameEntry {
     pub category: PedCatalogCategory,
 }
 
+/// Verified animation clip entry loaded from external `names.json` (`"animations"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnimCatalogEntry {
+    pub category: String,
+    pub name: String,
+    pub dict_hash: u32,
+    pub clip_hash: u32,
+    pub looped: bool,
+    pub upper_body: bool,
+}
+
+/// Verified individual clothing/hair/accessory catalog entry loaded from external `names.json` (`"wardrobe_items"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WardrobeItemEntry {
+    pub slot: String,
+    pub name: String,
+    pub item_hash: u32,
+    pub cat_hash: u32,
+    pub gender: String,
+}
+
 #[derive(Clone, Debug, Default)]
 struct NameTable {
     peds: HashMap<u64, PedNameEntry>,
     vehicles: HashMap<u64, String>,
     weapons: HashMap<u32, String>,
     outfits: HashMap<u32, String>,
+    animations: Vec<AnimCatalogEntry>,
+    wardrobe_items: Vec<WardrobeItemEntry>,
+    wardrobe_by_hash: HashMap<u32, usize>,
 }
 
 impl NameTable {
     fn total(&self) -> usize {
-        self.peds.len() + self.vehicles.len() + self.weapons.len() + self.outfits.len()
+        self.peds.len()
+            + self.vehicles.len()
+            + self.weapons.len()
+            + self.outfits.len()
+            + self.animations.len()
+            + self.wardrobe_items.len()
     }
 
     fn parse_json(raw: &str) -> Self {
@@ -77,6 +106,12 @@ impl NameTable {
                 "vehicles" => parse_u64_name_section(value, &mut table.vehicles),
                 "weapons" => parse_u32_name_section(value, &mut table.weapons),
                 "outfits" => parse_u32_name_section(value, &mut table.outfits),
+                "animations" => parse_animations_section(value, &mut table.animations),
+                "wardrobe_items" => parse_wardrobe_items_section(
+                    value,
+                    &mut table.wardrobe_items,
+                    &mut table.wardrobe_by_hash,
+                ),
                 _ => {}
             }
         }
@@ -172,6 +207,34 @@ pub fn stats() -> (usize, usize, usize, usize) {
         guard.weapons.len(),
         guard.outfits.len(),
     )
+}
+
+/// Returns all loaded animation clips from external `names.json` (`"animations"`).
+pub fn animations() -> Vec<AnimCatalogEntry> {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.animations.clone()
+}
+
+/// Returns all loaded individual wardrobe items from external `names.json` (`"wardrobe_items"`).
+pub fn wardrobe_items() -> Vec<WardrobeItemEntry> {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.wardrobe_items.clone()
+}
+
+/// Looks up a wardrobe item's metadata (slot, display name, category hash, gender) by `item_hash`.
+pub fn lookup_wardrobe_item(item_hash: u32) -> Option<WardrobeItemEntry> {
+    if item_hash == 0 {
+        return None;
+    }
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    let &idx = guard.wardrobe_by_hash.get(&item_hash)?;
+    guard.wardrobe_items.get(idx).cloned()
+}
+
+/// Returns loaded extended catalog counts as `(animations, wardrobe_items)`.
+pub fn extended_stats() -> (usize, usize) {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    (guard.animations.len(), guard.wardrobe_items.len())
 }
 
 /// Returns `true` when `name` is an unhelpful generic placeholder (such as `"Player"`,
@@ -874,6 +937,153 @@ fn extract_display_string(val: JsonValue) -> Option<String> {
     }
 }
 
+fn parse_animations_section(val: JsonValue, out: &mut Vec<AnimCatalogEntry>) {
+    let JsonValue::Array(items) = val else {
+        return;
+    };
+    out.reserve(items.len());
+    for item in items {
+        let JsonValue::Object(fields) = item else {
+            continue;
+        };
+        let mut category = String::new();
+        let mut name = String::new();
+        let mut dict_hash = 0u32;
+        let mut clip_hash = 0u32;
+        let mut looped = false;
+        let mut upper_body = false;
+
+        for (k, v) in fields {
+            match k.as_str() {
+                "category" => {
+                    if let JsonValue::String(s) = v {
+                        category = s.trim().to_owned();
+                    }
+                }
+                "name" | "display_name" => {
+                    if let JsonValue::String(s) = v {
+                        name = s.trim().to_owned();
+                    }
+                }
+                "dict_hash" | "dict_hash32" => {
+                    if let JsonValue::String(s) = v
+                        && let Some(h) = parse_hex_u32(&s)
+                    {
+                        dict_hash = h;
+                    }
+                }
+                "clip_hash" | "clip_hash32" => {
+                    if let JsonValue::String(s) = v
+                        && let Some(h) = parse_hex_u32(&s)
+                    {
+                        clip_hash = h;
+                    }
+                }
+                "looped" | "loop" => {
+                    if let JsonValue::Bool(b) = v {
+                        looped = b;
+                    }
+                }
+                "upper_body" => {
+                    if let JsonValue::Bool(b) = v {
+                        upper_body = b;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if dict_hash == 0 || clip_hash == 0 || name.is_empty() {
+            continue;
+        }
+        if category.is_empty() {
+            category = "General".to_owned();
+        }
+        out.push(AnimCatalogEntry {
+            category,
+            name,
+            dict_hash,
+            clip_hash,
+            looped,
+            upper_body,
+        });
+    }
+}
+
+fn parse_wardrobe_items_section(
+    val: JsonValue,
+    out: &mut Vec<WardrobeItemEntry>,
+    by_hash: &mut HashMap<u32, usize>,
+) {
+    let JsonValue::Array(items) = val else {
+        return;
+    };
+    out.reserve(items.len());
+    by_hash.reserve(items.len());
+    for item in items {
+        let JsonValue::Object(fields) = item else {
+            continue;
+        };
+        let mut slot = String::new();
+        let mut name = String::new();
+        let mut item_hash = 0u32;
+        let mut cat_hash = 0u32;
+        let mut gender = String::new();
+
+        for (k, v) in fields {
+            match k.as_str() {
+                "slot" | "category" => {
+                    if let JsonValue::String(s) = v {
+                        slot = s.trim().to_owned();
+                    }
+                }
+                "name" | "display_name" => {
+                    if let JsonValue::String(s) = v {
+                        name = s.trim().to_owned();
+                    }
+                }
+                "item_hash" | "hash32" | "hash" => {
+                    if let JsonValue::String(s) = v
+                        && let Some(h) = parse_hex_u32(&s)
+                    {
+                        item_hash = h;
+                    }
+                }
+                "cat_hash" | "category_hash" => {
+                    if let JsonValue::String(s) = v
+                        && let Some(h) = parse_hex_u32(&s)
+                    {
+                        cat_hash = h;
+                    }
+                }
+                "gender" => {
+                    if let JsonValue::String(s) = v {
+                        gender = s.trim().to_owned();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if item_hash == 0 || name.is_empty() {
+            continue;
+        }
+        if slot.is_empty() {
+            slot = "misc".to_owned();
+        }
+        if gender.is_empty() {
+            gender = "any".to_owned();
+        }
+        let idx = out.len();
+        out.push(WardrobeItemEntry {
+            slot,
+            name,
+            item_hash,
+            cat_hash,
+            gender,
+        });
+        by_hash.entry(item_hash).or_insert(idx);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Minimal std-only recursive-descent JSON parser (UTF-8 + \uXXXX safe)
 // ---------------------------------------------------------------------------
@@ -881,7 +1091,7 @@ fn extract_display_string(val: JsonValue) -> Option<String> {
 #[derive(Debug)]
 enum JsonValue {
     Null,
-    Bool,
+    Bool(bool),
     Number,
     String(String),
     Array(Vec<JsonValue>),
@@ -934,8 +1144,8 @@ impl<'a> JsonParser<'a> {
             b'{' => self.parse_object(),
             b'[' => self.parse_array(),
             b'"' => self.parse_string().map(JsonValue::String),
-            b't' => self.consume_lit(b"true").then_some(JsonValue::Bool),
-            b'f' => self.consume_lit(b"false").then_some(JsonValue::Bool),
+            b't' => self.consume_lit(b"true").then_some(JsonValue::Bool(true)),
+            b'f' => self.consume_lit(b"false").then_some(JsonValue::Bool(false)),
             b'n' => self.consume_lit(b"null").then_some(JsonValue::Null),
             b'-' | b'0'..=b'9' => self.skip_number().then_some(JsonValue::Number),
             _ => None,
@@ -1317,5 +1527,64 @@ mod tests {
         assert_eq!(tbl.total(), 0);
         let deep = "[".repeat(64) + &"]".repeat(64);
         assert_eq!(NameTable::parse_json(&deep).total(), 0);
+    }
+
+    #[test]
+    fn animations_and_wardrobe_items_roundtrip_and_zero_filter() {
+        let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_names_ext_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let payload = r#"{
+            "schema_version": 2,
+            "animations": [
+                { "category": "Dances", "name": "Ignored Zero", "dict_hash": "0x0", "clip_hash": "0x1", "looped": true, "upper_body": false },
+                { "category": "Dances", "name": "Club Groove", "dict_hash": "0x11223344", "clip_hash": "0x55667788", "looped": true, "upper_body": false },
+                { "category": "Gestures", "name": "Friendly Wave", "dict_hash32": "0x99aabbcc", "clip_hash32": "0xddeeff01", "loop": false, "upper_body": true }
+            ],
+            "wardrobe_items": [
+                { "slot": "hair", "name": "Ignored Zero", "item_hash": "0x0", "cat_hash": "0x0", "gender": "any" },
+                { "slot": "hair", "name": "Short Fade #01", "item_hash": "0x1234abcd", "cat_hash": "0x11112222", "gender": "male" },
+                { "slot": "shirts", "name": "Floral Resort Shirt #01", "item_hash": "0x5678ef01", "cat_hash": "0x33334444", "gender": "any" }
+            ]
+        }"#;
+        std::fs::write(dir.join("names.json"), payload).expect("write names.json");
+
+        let count = reload(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(count, 4);
+        assert_eq!(extended_stats(), (2, 2));
+
+        let anims = animations();
+        assert_eq!(anims.len(), 2);
+        assert_eq!(anims[0].name, "Club Groove");
+        assert_eq!(anims[0].dict_hash, 0x1122_3344);
+        assert_eq!(anims[0].clip_hash, 0x5566_7788);
+        assert!(anims[0].looped);
+        assert!(!anims[0].upper_body);
+        assert_eq!(anims[1].name, "Friendly Wave");
+        assert!(!anims[1].looped);
+        assert!(anims[1].upper_body);
+
+        let items = wardrobe_items();
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            lookup_wardrobe_item(0x1234_ABCD),
+            Some(WardrobeItemEntry {
+                slot: "hair".into(),
+                name: "Short Fade #01".into(),
+                item_hash: 0x1234_ABCD,
+                cat_hash: 0x1111_2222,
+                gender: "male".into(),
+            })
+        );
+        assert_eq!(lookup_wardrobe_item(0), None);
+        assert_eq!(lookup_wardrobe_item(0xDEAD_BEEF), None);
     }
 }

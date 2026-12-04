@@ -123,6 +123,8 @@ pub const LOOP_EX_STRIP_WORLD_NPCS: u64 = 1 << 32;
 pub const LOOP_EX_GRAVITY_GUN: u64 = 1 << 33;
 pub const LOOP_EX_CAR_LAUNCH_GUN: u64 = 1 << 34;
 pub const LOOP_EX_ZOMBIE_MODE: u64 = 1 << 35;
+pub const LOOP_EX_BIRD_FLIGHT_BOOST: u64 = 1 << 36;
+pub const LOOP_EX_PERMANENT_SKIN: u64 = 1 << 37;
 
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
@@ -419,6 +421,60 @@ pub enum MainThreadCmd {
     ClearLaunchedVehicles,
     SpawnZombieHorde(u8),
     ClearZombieHorde,
+    // Wave 3 (Schema v16): Play As Animals, Permanent Skin Override, Cross-Ped Wardrobe Parts, Animation Player
+    BecomeAnimalSkin {
+        hash64: u64,
+        aquatic: bool,
+    },
+    RandomizePedVariation,
+    SetPermanentSkin {
+        enabled: bool,
+        hash64: u64,
+        cutscene_hook: bool,
+    },
+    ClearPermanentSkinAndRestore,
+    InspectEquippedMetaPedParts {
+        nearest_npc: bool,
+    },
+    EquipMetaPedItem {
+        item_hash: u32,
+        var_hash: u32,
+        nearest_npc: bool,
+    },
+    RemoveMetaPedCategory {
+        cat_hash: u32,
+        nearest_npc: bool,
+    },
+    PlayScriptedAnim {
+        dict_hash: u32,
+        clip_hash: u32,
+        looped: bool,
+        upper_body: bool,
+        hold_last: bool,
+        nearest_npc: bool,
+    },
+    StopScriptedAnim {
+        nearest_npc: bool,
+        immediate: bool,
+    },
+}
+
+/// Live telemetry snapshot for Wave 3 features (Animals, Permanent Skin, Wardrobe Parts, Anim Player).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wave3Status {
+    pub is_animal_player: bool,
+    pub current_skin_hash64: u64,
+    pub permanent_skin_active: bool,
+    pub permanent_skin_hash64: u64,
+    pub ped_factory_hook_installed: bool,
+    pub metaped_queue_len: usize,
+    pub metaped_applied_count: u64,
+    pub metaped_rejected_count: u64,
+    pub inspected_parts_count: usize,
+    pub inspected_mp_type: u8,
+    pub anim_playing_dict: u32,
+    pub anim_playing_clip: u32,
+    pub anim_play_count: u64,
 }
 
 /// Live telemetry snapshot for Wave 2 features (Water/Sea Level, Gravity Gun, Launch Car Gun, Zombies).
@@ -816,6 +872,49 @@ pub fn wave2_status() -> Wave2Status {
         zombie_converted_count: ZOMBIE_CONVERTED_COUNT.load(Ordering::Relaxed),
     }
 }
+
+/// Returns a lock-free telemetry snapshot for Wave 3 UI readbacks and automated verification.
+pub fn wave3_status() -> Wave3Status {
+    Wave3Status {
+        is_animal_player: IS_ANIMAL_PLAYER.load(Ordering::Relaxed),
+        current_skin_hash64: CURRENT_PLAYER_SKIN_HASH64.load(Ordering::Relaxed),
+        permanent_skin_active: PERM_SKIN_ACTIVE.load(Ordering::Relaxed),
+        permanent_skin_hash64: PERM_SKIN_OVERRIDE_HASH64.load(Ordering::Relaxed),
+        ped_factory_hook_installed: PERM_SKIN_CUTSCENE_HOOK_ACTIVE.load(Ordering::Relaxed),
+        metaped_queue_len: METAPED_QUEUE_LEN.load(Ordering::Relaxed),
+        metaped_applied_count: METAPED_APPLIED_COUNT.load(Ordering::Relaxed),
+        metaped_rejected_count: METAPED_REJECTED_COUNT.load(Ordering::Relaxed),
+        inspected_parts_count: INSPECTED_PARTS_COUNT.load(Ordering::Relaxed),
+        inspected_mp_type: INSPECTED_MP_TYPE.load(Ordering::Relaxed) as u8,
+        anim_playing_dict: LAST_PLAYED_ANIM_DICT.load(Ordering::Relaxed),
+        anim_playing_clip: LAST_PLAYED_ANIM_CLIP.load(Ordering::Relaxed),
+        anim_play_count: ANIM_PLAY_COUNT.load(Ordering::Relaxed),
+    }
+}
+
+/// Returns the most recently inspected equipped MetaPed parts `(mp_type, parts)`.
+pub fn inspected_metaped_parts() -> (u8, Vec<trainer::SavedMetaPedPart>) {
+    let mp = INSPECTED_MP_TYPE.load(Ordering::Relaxed) as u8;
+    let parts = INSPECTED_PARTS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    (mp, parts)
+}
+
+/// Enqueues a full batch of MetaPed clothing items (e.g. copied or saved preset parts) for
+/// sequential non-blocking streaming & direct equip onto Player or Nearest NPC!
+pub fn enqueue_metaped_item_batch(parts: &[trainer::SavedMetaPedPart], nearest_npc: bool) {
+    for p in parts {
+        if p.item_hash != 0 {
+            let _ = enqueue(MainThreadCmd::EquipMetaPedItem {
+                item_hash: p.item_hash,
+                var_hash: p.var_hash,
+                nearest_npc,
+            });
+        }
+    }
+}
 static CMD_QUEUE: Mutex<VecDeque<MainThreadCmd>> = Mutex::new(VecDeque::new());
 static PENDING_SPAWN: Mutex<Option<PendingSpawn>> = Mutex::new(None);
 static PENDING_VEH_DROP: Mutex<Option<PendingVehDrop>> = Mutex::new(None);
@@ -874,6 +973,41 @@ static ZOMBIE_CONVERTED_COUNT: AtomicUsize = AtomicUsize::new(0);
 static ZOMBIE_MODE_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ZOMBIE_ORIG_MAX_WANTED: AtomicI32 = AtomicI32::new(-1);
 static WAVE2_RNG_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+// Wave 3 state: Play As Animals, Permanent Skin Override, Cross-Ped Wardrobe Parts, Animation Player
+static IS_ANIMAL_PLAYER: AtomicBool = AtomicBool::new(false);
+static CURRENT_PLAYER_SKIN_HASH64: AtomicU64 = AtomicU64::new(0);
+static CURRENT_SKIN_PIN_TOKEN: AtomicU32 = AtomicU32::new(0);
+static POST_SWAP_SETTLE_TICKS: AtomicU32 = AtomicU32::new(0);
+static PERM_SKIN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PERM_SKIN_OVERRIDE_HASH64: AtomicU64 = AtomicU64::new(0);
+static PERM_SKIN_OVERRIDE_MODEL_ID: AtomicU32 = AtomicU32::new(0x3F_FFFF);
+static PERM_SKIN_TARGET_PROTAG: AtomicU64 = AtomicU64::new(0);
+static PERM_SKIN_PIN_TOKEN: AtomicU32 = AtomicU32::new(0);
+static PERM_SKIN_CUTSCENE_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PERM_SKIN_IN_MENYOO_RESTORE: AtomicBool = AtomicBool::new(false);
+static PED_FACTORY_HOOK: Mutex<Option<ActiveInlineHook14>> = Mutex::new(None);
+static PED_FACTORY_TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
+static PED_FACTORY_BASE: AtomicU64 = AtomicU64::new(0);
+static PED_FACTORY_GET_MI_RVA: AtomicU64 = AtomicU64::new(0);
+static PED_FACTORY_IS_LOADED_RVA: AtomicU64 = AtomicU64::new(0);
+static PED_FACTORY_PICK_OUTFIT_RVA: AtomicU64 = AtomicU64::new(0);
+static PED_FACTORY_PROTAG0: AtomicU64 = AtomicU64::new(0);
+static PED_FACTORY_PROTAG1: AtomicU64 = AtomicU64::new(0);
+static INSPECTED_PARTS: Mutex<Vec<trainer::SavedMetaPedPart>> = Mutex::new(Vec::new());
+static INSPECTED_PARTS_COUNT: AtomicUsize = AtomicUsize::new(0);
+static INSPECTED_MP_TYPE: AtomicU32 = AtomicU32::new(0);
+static METAPED_ITEM_QUEUE: Mutex<VecDeque<QueuedMetaPedItem>> = Mutex::new(VecDeque::new());
+static ACTIVE_METAPED_STREAM: Mutex<Option<ActiveMetaPedStream>> = Mutex::new(None);
+static HAS_METAPED_WORK: AtomicBool = AtomicBool::new(false);
+static METAPED_QUEUE_LEN: AtomicUsize = AtomicUsize::new(0);
+static METAPED_APPLIED_COUNT: AtomicU64 = AtomicU64::new(0);
+static METAPED_REJECTED_COUNT: AtomicU64 = AtomicU64::new(0);
+static PINNED_ANIM_DICTS: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+static PENDING_ANIM: Mutex<Option<PendingAnimJob>> = Mutex::new(None);
+static HAS_PENDING_ANIM: AtomicBool = AtomicBool::new(false);
+static LAST_PLAYED_ANIM_DICT: AtomicU32 = AtomicU32::new(0);
+static LAST_PLAYED_ANIM_CLIP: AtomicU32 = AtomicU32::new(0);
+static ANIM_PLAY_COUNT: AtomicU64 = AtomicU64::new(0);
 static DEFAULT_PED_WEAPON_HASH: AtomicU32 = AtomicU32::new(0);
 static DEFAULT_PED_MODEL_HASH: AtomicU64 = AtomicU64::new(0);
 static SPOONER_ATTACH_X_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
@@ -2544,6 +2678,30 @@ pub fn uninstall() -> Result<(), &'static str> {
     HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
     HAS_PENDING_VEH_WARP.store(false, Ordering::Relaxed);
     HAS_PENDING_HANDS_UP.store(false, Ordering::Relaxed);
+    HAS_PENDING_ANIM.store(false, Ordering::Relaxed);
+    HAS_METAPED_WORK.store(false, Ordering::Relaxed);
+    PERM_SKIN_ACTIVE.store(false, Ordering::Relaxed);
+    uninstall_ped_factory_hook();
+    release_all_pinned_anim_dicts(h.base, &h.rvas);
+    let mut pin_tok = PERM_SKIN_PIN_TOKEN.swap(0, Ordering::AcqRel);
+    if pin_tok != 0 {
+        release_str_request(h.base, &h.rvas, &mut pin_tok);
+    }
+    let mut skin_tok = CURRENT_SKIN_PIN_TOKEN.swap(0, Ordering::AcqRel);
+    if skin_tok != 0 {
+        release_str_request(h.base, &h.rvas, &mut skin_tok);
+    }
+    POST_SWAP_SETTLE_TICKS.store(0, Ordering::Relaxed);
+    if let Ok(mut q) = METAPED_ITEM_QUEUE.lock() {
+        q.clear();
+    }
+    if let Ok(mut a) = ACTIVE_METAPED_STREAM.lock() {
+        *a = None;
+    }
+    if let Ok(mut a) = PENDING_ANIM.lock() {
+        *a = None;
+    }
+    METAPED_QUEUE_LEN.store(0, Ordering::Relaxed);
     HAS_PENDING_WEP_EQUIP.store(false, Ordering::Relaxed);
     HAS_PENDING_PROP.store(false, Ordering::Relaxed);
     HAS_PENDING_PROP_LOCATE.store(false, Ordering::Relaxed);
@@ -2765,6 +2923,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let pending_veh_drop = HAS_PENDING_VEH_DROP.load(Ordering::Relaxed);
     let pending_veh_warp = HAS_PENDING_VEH_WARP.load(Ordering::Relaxed);
     let pending_hands_up = HAS_PENDING_HANDS_UP.load(Ordering::Relaxed);
+    let pending_anim = HAS_PENDING_ANIM.load(Ordering::Relaxed);
+    let pending_metaped = HAS_METAPED_WORK.load(Ordering::Relaxed);
     let pending_wep_equip = HAS_PENDING_WEP_EQUIP.load(Ordering::Relaxed);
     let pending_prop = HAS_PENDING_PROP.load(Ordering::Relaxed);
     let pending_locate = HAS_PENDING_PROP_LOCATE.load(Ordering::Relaxed);
@@ -2848,7 +3008,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || HAS_PENDING_WP_SETTLE.load(Ordering::Relaxed)
         || GRAV_GUN_HELD_PTR.load(Ordering::Relaxed) != 0
         || HAS_CAR_LAUNCH_IMPULSE.load(Ordering::Relaxed)
-        || ZOMBIE_MODE_WAS_ACTIVE.load(Ordering::Relaxed);
+        || ZOMBIE_MODE_WAS_ACTIVE.load(Ordering::Relaxed)
+        || POST_SWAP_SETTLE_TICKS.load(Ordering::Relaxed) > 0;
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
 
@@ -2861,6 +3022,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let need_veh_drop = pending_veh_drop;
     let need_veh_warp = pending_veh_warp;
     let need_hands_up = pending_hands_up;
+    let need_anim = pending_anim;
+    let need_metaped = pending_metaped;
     let need_wep_equip = pending_wep_equip && (tick % 2 == 0);
     let need_prop_retry = pending_prop && (tick % 5 == 0);
     let need_prop_locate = pending_locate && (tick % 4 == 0);
@@ -2879,6 +3042,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
         && !need_veh_drop
         && !need_veh_warp
         && !need_hands_up
+        && !need_anim
+        && !need_metaped
         && !need_wep_equip
         && !need_prop_retry
         && !need_prop_locate
@@ -2964,6 +3129,12 @@ extern "system" fn menyoo_main_tick_trampoline() {
     }
     if need_hands_up {
         step_pending_hands_up(base, &rvas);
+    }
+    if need_anim {
+        step_pending_anim(base, &rvas);
+    }
+    if need_metaped {
+        step_metaped_item_queue(base, &rvas);
     }
     if need_prop_retry {
         step_pending_prop_spawn(base, &rvas);
@@ -3852,6 +4023,27 @@ fn step_extra_powers_and_photo_freeze(
         step_car_launch_impulse(base, rvas);
     }
     step_zombie_apocalypse(base, rvas, (loops_ex & LOOP_EX_ZOMBIE_MODE) != 0, tick);
+    if (loops_ex & LOOP_EX_PERMANENT_SKIN) != 0 && tick % 15 == 0 {
+        step_permanent_skin_watchdog(base, rvas);
+    }
+    let settle_left = POST_SWAP_SETTLE_TICKS.load(Ordering::Relaxed);
+    if settle_left > 0 {
+        POST_SWAP_SETTLE_TICKS.store(settle_left - 1, Ordering::Relaxed);
+        if (settle_left == 10 || settle_left == 3)
+            && let Some(ped) = read_local_ped(base, rvas)
+        {
+            if rvas.fn_reset_entity_alpha != 0 {
+                let reset_alpha: extern "system" fn(u64) =
+                    unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
+                reset_alpha(ped);
+            }
+            if rvas.fn_replenish_ped_health != 0 {
+                let heal: extern "system" fn(u64) =
+                    unsafe { std::mem::transmute((base + rvas.fn_replenish_ped_health) as usize) };
+                heal(ped);
+            }
+        }
+    }
     if (loops_ex & LOOP_EX_MAYHEM_TRAFFIC) != 0 && tick % 2 == 0 {
         if let Some(ped) = read_local_ped(base, rvas)
             && let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
@@ -3889,6 +4081,9 @@ fn step_extra_powers_and_photo_freeze(
     step_gravity_gun(base, rvas, (loops_ex & LOOP_EX_GRAVITY_GUN) != 0);
     if (loops_ex & LOOP_EX_CAR_LAUNCH_GUN) != 0 {
         step_car_launch_gun(base, rvas);
+    }
+    if (loops_ex & LOOP_EX_BIRD_FLIGHT_BOOST) != 0 {
+        step_bird_flight_boost(base, rvas);
     }
 
     // 3. Hulk Ground Slam Hotkey Loop (`E` on foot with Space/airborne, or `LB + X` on controller)!
@@ -4534,9 +4729,19 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             ammo_award_hash32,
             equip,
         } => {
+            if IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+                || read_local_ped(base, rvas).is_some_and(|ped| !ped_has_metaped(base, rvas, ped))
+            {
+                return;
+            }
             give_single_weapon(base, rvas, hash32, award_hash32, ammo_award_hash32, equip);
         }
         MainThreadCmd::GiveLoadout(loadout_hash32) => {
+            if IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+                || read_local_ped(base, rvas).is_some_and(|ped| !ped_has_metaped(base, rvas, ped))
+            {
+                return;
+            }
             give_weapon_loadout(base, rvas, loadout_hash32);
         }
         MainThreadCmd::SetWeaponInfAmmo(on) => apply_weapon_inf_ammo(base, rvas, on),
@@ -5123,6 +5328,73 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::ClearZombieHorde => {
             apply_clear_zombie_horde(base, rvas);
+        }
+        MainThreadCmd::BecomeAnimalSkin { hash64, aquatic } => {
+            if hash64 != 0 {
+                capture_original_player_skin_once(base, rvas);
+                start_ped_spawn_full(base, rvas, hash64, 7, 0, aquatic, false, None, None);
+            }
+        }
+        MainThreadCmd::RandomizePedVariation => {
+            if let Some(ped) = read_local_ped(base, rvas)
+                && rvas.fn_set_ped_random_variation != 0
+            {
+                let rand_var: extern "system" fn(u64, u32, u32) = unsafe {
+                    std::mem::transmute((base + rvas.fn_set_ped_random_variation) as usize)
+                };
+                rand_var(ped, 0, 0);
+            }
+        }
+        MainThreadCmd::SetPermanentSkin {
+            enabled,
+            hash64,
+            cutscene_hook,
+        } => {
+            apply_set_permanent_skin(base, rvas, enabled, hash64, cutscene_hook);
+        }
+        MainThreadCmd::ClearPermanentSkinAndRestore => {
+            apply_clear_permanent_skin_and_restore(base, rvas);
+        }
+        MainThreadCmd::InspectEquippedMetaPedParts { nearest_npc } => {
+            apply_inspect_equipped_metaped_parts(base, rvas, nearest_npc);
+        }
+        MainThreadCmd::EquipMetaPedItem {
+            item_hash,
+            var_hash,
+            nearest_npc,
+        } => {
+            enqueue_metaped_item_on_main(item_hash, var_hash, nearest_npc);
+        }
+        MainThreadCmd::RemoveMetaPedCategory {
+            cat_hash,
+            nearest_npc,
+        } => {
+            apply_remove_metaped_category(base, rvas, cat_hash, nearest_npc);
+        }
+        MainThreadCmd::PlayScriptedAnim {
+            dict_hash,
+            clip_hash,
+            looped,
+            upper_body,
+            hold_last,
+            nearest_npc,
+        } => {
+            queue_scripted_anim(
+                base,
+                rvas,
+                dict_hash,
+                clip_hash,
+                looped,
+                upper_body,
+                hold_last,
+                nearest_npc,
+            );
+        }
+        MainThreadCmd::StopScriptedAnim {
+            nearest_npc,
+            immediate,
+        } => {
+            apply_stop_scripted_anim(base, rvas, nearest_npc, immediate);
         }
     }
 }
@@ -9761,7 +10033,7 @@ fn start_ped_spawn_full(
                 offset_override,
                 escort_seat,
             );
-            release_str_request(base, rvas, &mut token);
+            pin_or_release_ped_token(base, rvas, role, &mut token);
         } else if let Ok(mut p) = PENDING_PED_SPAWN.try_lock() {
             *p = Some(PendingPedSpawn {
                 hash64,
@@ -9852,7 +10124,7 @@ fn step_pending_ped_spawn(base: u64, rvas: &RvaTable) {
             job.offset_override,
             job.escort_seat,
         );
-        release_str_request(base, rvas, &mut job.token);
+        pin_or_release_ped_token(base, rvas, job.role, &mut job.token);
         HAS_PENDING_PED.store(false, Ordering::Relaxed);
     } else {
         job.retries_left -= 1;
@@ -9908,8 +10180,8 @@ fn finish_ped_spawn_now(
     };
     let spawn_pos = if let Some([ox, oy, oz]) = offset_override {
         [pos[0] + ox, pos[1] + oy, pos[2] + oz]
-    } else if role == 5 {
-        // Player Skin Changer: materialize cleanly at player's exact spot!
+    } else if role == 5 || role == 7 {
+        // Player Skin / Animal Changer: materialize cleanly at player's exact spot!
         [pos[0], pos[1], pos[2] + 0.04]
     } else if role == 2 {
         // Spawn hostile Attackers 11m ahead in view for instant dramatic gunfight!
@@ -9937,9 +10209,16 @@ fn finish_ped_spawn_now(
     params.raw[0x64] = 1;
     params.raw[0x69] = 1;
 
+    let restore_guard = role == 5 && hash64 == ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed);
+    if restore_guard {
+        PERM_SKIN_IN_MENYOO_RESTORE.store(true, Ordering::Release);
+    }
     let create: extern "system" fn(*mut trainer::PedCreationParams) -> u64 =
         unsafe { std::mem::transmute((base + rvas.fn_create_ped_direct) as usize) };
     let new_ped = create(&mut params);
+    if restore_guard {
+        PERM_SKIN_IN_MENYOO_RESTORE.store(false, Ordering::Release);
+    }
     if new_ped < 0x10000 {
         return;
     }
@@ -9965,7 +10244,11 @@ fn finish_ped_spawn_now(
     } else {
         0
     };
-    let (mp_comp, applied_oh) = apply_metaped_outfit_for_ped(base, rvas, new_ped, preferred_oh);
+    let (mp_comp, applied_oh) = if ped_has_metaped(base, rvas, new_ped) {
+        apply_metaped_outfit_for_ped(base, rvas, new_ped, preferred_oh)
+    } else {
+        (0, 0)
+    };
     if rvas.fn_reset_entity_alpha != 0 {
         let reset_alpha: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
@@ -9988,11 +10271,11 @@ fn finish_ped_spawn_now(
     DIAG_LAST_SPAWNED_PED.store(new_ped, Ordering::Relaxed);
     PED_SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
 
-    if role == 5 {
-        // Live Player Skin / Model Swap (`ChangePlayerPed(old_ped, new_ped, 0, 0)`)!
+    if role == 5 || role == 7 {
+        // Live Player Skin / Animal Model Swap (`change_player_ped_mgr` / `ChangePlayerPed`)!
         // Save the active protagonist interaction profile ID BEFORE swap so Greetings & Taunts
         // can be restored cleanly even when swapping into non-protagonist skins!
-        let saved_protag_id = if rvas.fn_get_protag_mgr != 0 {
+        let saved_protag_id = if role == 5 && rvas.fn_get_protag_mgr != 0 {
             let get_pm: extern "system" fn() -> u64 =
                 unsafe { std::mem::transmute((base + rvas.fn_get_protag_mgr) as usize) };
             let pm = get_pm();
@@ -10014,47 +10297,90 @@ fn finish_ped_spawn_now(
                 unsafe { std::mem::transmute((base + rvas.fn_ped_set_mission_owner) as usize) };
             set_own(new_ped, 6);
         }
-        if rvas.fn_change_player_ped != 0 {
+        let mut ok = 0u8;
+        if role == 7
+            && rvas.fn_get_player_swap_mgr != 0
+            && rvas.fn_change_player_ped_mgr != 0
+        {
+            let get_mgr: extern "system" fn() -> u64 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_player_swap_mgr) as usize) };
+            let swap_mgr = get_mgr();
+            if swap_mgr > 0x10000 {
+                // `arg4 = 1` (`bReplenishHealthAndArmor = true`) so swapped animals get full health!
+                let change_mgr: extern "system" fn(u64, u64, u8, u8, u8) -> u8 = unsafe {
+                    std::mem::transmute((base + rvas.fn_change_player_ped_mgr) as usize)
+                };
+                ok = change_mgr(swap_mgr, new_ped, 0, 1, 0);
+            }
+        }
+        if ok == 0 && rvas.fn_change_player_ped != 0 {
+            // `arg4 = 1` (`bReplenishHealthAndArmor = true`) so swapped skins get full HUD health!
             let change_fn: extern "system" fn(u64, u64, u8, u8) -> u8 =
                 unsafe { std::mem::transmute((base + rvas.fn_change_player_ped) as usize) };
-            let ok = change_fn(ped, new_ped, 0, 0);
-            if rvas.fn_post_swap_flag != 0 {
-                let flag_fn: extern "system" fn() =
-                    unsafe { std::mem::transmute((base + rvas.fn_post_swap_flag) as usize) };
-                flag_fn();
+            ok = change_fn(ped, new_ped, 0, 1);
+        }
+        if rvas.fn_post_swap_flag != 0 {
+            let flag_fn: extern "system" fn() =
+                unsafe { std::mem::transmute((base + rvas.fn_post_swap_flag) as usize) };
+            flag_fn();
+        }
+        if rvas.fn_get_post_swap_mgr != 0 && rvas.fn_post_swap_mgr_commit != 0 {
+            let get_mgr: extern "system" fn() -> u64 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_post_swap_mgr) as usize) };
+            let mgr = get_mgr();
+            if mgr > 0x10000 {
+                let commit_mgr: extern "system" fn(u64) = unsafe {
+                    std::mem::transmute((base + rvas.fn_post_swap_mgr_commit) as usize)
+                };
+                commit_mgr(mgr);
             }
-            if rvas.fn_get_post_swap_mgr != 0 && rvas.fn_post_swap_mgr_commit != 0 {
-                let get_mgr: extern "system" fn() -> u64 =
-                    unsafe { std::mem::transmute((base + rvas.fn_get_post_swap_mgr) as usize) };
-                let mgr = get_mgr();
-                if mgr > 0x10000 {
-                    let commit_mgr: extern "system" fn(u64) = unsafe {
-                        std::mem::transmute((base + rvas.fn_post_swap_mgr_commit) as usize)
-                    };
-                    commit_mgr(mgr);
-                }
+        }
+        if ok != 0 {
+            if rvas.fn_ped_refresh_post_swap != 0
+                && let Some(new_eid) =
+                    trainer::safe_read::<u32>((new_ped + rvas.ped_entity_id) as usize)
+            {
+                let ref_fn: extern "system" fn(u32) = unsafe {
+                    std::mem::transmute((base + rvas.fn_ped_refresh_post_swap) as usize)
+                };
+                ref_fn(new_eid);
             }
-            if ok != 0 {
-                if rvas.fn_ped_refresh_post_swap != 0
-                    && let Some(new_eid) =
-                        trainer::safe_read::<u32>((new_ped + rvas.ped_entity_id) as usize)
-                {
-                    let ref_fn: extern "system" fn(u32) = unsafe {
-                        std::mem::transmute((base + rvas.fn_ped_refresh_post_swap) as usize)
-                    };
-                    ref_fn(new_eid);
-                }
+            if rvas.fn_replenish_ped_health != 0 {
+                let heal: extern "system" fn(u64) =
+                    unsafe { std::mem::transmute((base + rvas.fn_replenish_ped_health) as usize) };
+                heal(new_ped);
+            }
+            if rvas.fn_ped_replenish_special_cores != 0 {
+                let cores: extern "system" fn(u64) = unsafe {
+                    std::mem::transmute((base + rvas.fn_ped_replenish_special_cores) as usize)
+                };
+                cores(new_ped);
+            }
+            if rvas.fn_reset_entity_alpha != 0 {
+                let reset_alpha: extern "system" fn(u64) =
+                    unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
+                reset_alpha(new_ped);
+            }
+            POST_SWAP_SETTLE_TICKS.store(15, Ordering::Relaxed);
+            if role == 5 {
                 restore_player_greetings_and_taunts(base, rvas, saved_protag_id);
-                if rvas.fn_destroy_entity != 0
-                    && ped != new_ped
-                    && read_local_ped(base, rvas) == Some(new_ped)
-                {
-                    let destroy: extern "system" fn(u64, u8) =
-                        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-                    destroy(ped, 0);
-                }
-                PLAYER_SKIN_SWAP_SEQ.fetch_add(1, Ordering::Release);
             }
+            if role == 7 && invincible {
+                // Aquatic animal safeguard: prevent instant dry-land suffocation/death!
+                call_damage_proof(base, rvas, new_ped, true);
+            }
+            let is_animal = role == 7 || !ped_has_metaped(base, rvas, new_ped);
+            IS_ANIMAL_PLAYER.store(is_animal, Ordering::Relaxed);
+            CURRENT_PLAYER_SKIN_HASH64.store(hash64, Ordering::Relaxed);
+            if rvas.fn_destroy_entity != 0
+                && ped != new_ped
+                && read_local_ped(base, rvas) == Some(new_ped)
+            {
+                let destroy: extern "system" fn(u64, u8) =
+                    unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+                destroy(ped, 0);
+            }
+            PLAYER_SKIN_SWAP_SEQ.fetch_add(1, Ordering::Release);
         }
         return;
     }
@@ -10513,15 +10839,32 @@ fn apply_clear_player_tasks(base: u64, rvas: &RvaTable) {
         *pending = None;
         HAS_PENDING_HANDS_UP.store(false, Ordering::Relaxed);
     }
-    if rvas.fn_clear_ped_tasks == 0 {
-        return;
+    if let Ok(mut anim) = PENDING_ANIM.try_lock() {
+        *anim = None;
+        HAS_PENDING_ANIM.store(false, Ordering::Relaxed);
     }
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
-    let clr: extern "system" fn(u64) =
-        unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
-    clr(ped);
+    if rvas.fn_clear_ped_tasks_both != 0 {
+        // Clears ALL 6 Primary task slots AND Secondary task slots cleanly (stops looping anims!).
+        let clr_both: extern "system" fn(u64, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks_both) as usize) };
+        clr_both(ped, 1, 1);
+        return;
+    }
+    if rvas.fn_clear_ped_secondary_task != 0
+        && let Some(ped_h) = get_entity_script_handle(base, rvas, ped)
+    {
+        let clr_sec: extern "system" fn(*const trainer::ScriptHandle) =
+            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_secondary_task) as usize) };
+        clr_sec(&ped_h);
+    }
+    if rvas.fn_clear_ped_tasks != 0 {
+        let clr: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+        clr(ped);
+    }
 }
 
 fn spooner_rotate_3d(
@@ -13467,6 +13810,9 @@ fn apply_ped_outfit_handle_cmd(base: u64, rvas: &RvaTable, outfit_hash: u32) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
+    if IS_ANIMAL_PLAYER.load(Ordering::Relaxed) || !ped_has_metaped(base, rvas, ped) {
+        return;
+    }
     let (mp_comp, active_oh) = apply_metaped_outfit_for_ped(base, rvas, ped, outfit_hash);
     if mp_comp > 0x10000 {
         DIAG_PED_METAPED_ENTRY.store(mp_comp, Ordering::Relaxed);
@@ -13509,6 +13855,8 @@ fn apply_ped_stance_native(base: u64, rvas: &RvaTable, ped: u64, stance: u32, im
 /// `fn_is_base_body_cat`, then invokes batch `fn_metaped_remove_categories` (auto-rebuilds mesh!).
 fn strip_ped_clothes_dynamic(base: u64, rvas: &RvaTable, ped: u64) -> usize {
     if ped < 0x10000
+        || (read_local_ped(base, rvas) == Some(ped) && IS_ANIMAL_PLAYER.load(Ordering::Relaxed))
+        || !ped_has_metaped(base, rvas, ped)
         || rvas.fn_get_ped_metaped_data == 0
         || rvas.fn_is_base_body_cat == 0
         || rvas.fn_metaped_remove_categories == 0
@@ -13635,8 +13983,21 @@ fn apply_player_emote_action(base: u64, rvas: &RvaTable, kind: u8) {
     match kind {
         0 => apply_use_nearest_scenario(base, rvas),
         1 => {
-            // Fixed Hands Up: pins & streams clip dict via main-thread request + NULL facing handle!
-            let _ = issue_task_hands_up(base, rvas, ped, 0, -1);
+            // Fixed Hands Up: uses verified `TASK_PLAY_ANIM` with exact male/female handsup clip
+            // dict so the player visibly raises both hands (bypassing AI-cop target check in
+            // `CTaskHandsUp`!).
+            let mp_type = read_ped_metaped_type(base, rvas, ped);
+            let dict = if mp_type == 1 && rvas.hands_up_anim_dict_female != 0 {
+                rvas.hands_up_anim_dict_female
+            } else {
+                rvas.hands_up_anim_dict_male
+            };
+            let clip = rvas.hands_up_anim_clip;
+            if rvas.fn_task_play_anim != 0 && dict != 0 && clip != 0 {
+                queue_scripted_anim(base, rvas, dict, clip, true, false, false, false);
+            } else {
+                let _ = issue_task_hands_up(base, rvas, ped, 0, -1);
+            }
         }
         2 => {
             // Alert / Combat Guard stance (persists cleanly under live player control!)
@@ -16289,6 +16650,1005 @@ fn apply_reset_water_and_sea_level(base: u64, rvas: &RvaTable) {
     apply_set_water_sea_state(base, rvas, -1);
 }
 
+// -----------------------------------------------------------------------------
+// Wave 3 (Schema v16): Play As Animals, Permanent Protagonist Skin Override,
+// Cross-Ped Wardrobe Part Saver & Individual MetaPed Equip, Full Animation Player
+// -----------------------------------------------------------------------------
+
+/// Exact verified 14-byte RIP-free prologue of `ped_factory_create_ped`:
+/// `push r15; push r14; push r12; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x60`.
+const PED_FACTORY_EXPECTED_PROLOGUE: [u8; 14] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x60,
+];
+
+struct ActiveInlineHook14 {
+    target: usize,
+    orig_bytes: [u8; 14],
+    trampoline: *mut u8,
+}
+
+// SAFETY: executable trampoline memory managed strictly under `PED_FACTORY_HOOK`.
+unsafe impl Send for ActiveInlineHook14 {}
+
+#[derive(Clone, Copy, Debug)]
+struct QueuedMetaPedItem {
+    item_hash: u32,
+    var_hash: u32,
+    nearest_npc: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveMetaPedStream {
+    ped: u64,
+    handle12b: [u8; 12],
+    ticks_left: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingAnimJob {
+    ped: u64,
+    params: PlayAnimParams,
+    ticks_left: u16,
+}
+
+/// Exact verified `0x90`-byte `PlayAnimParams` layout for `task_play_anim`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct PlayAnimParams {
+    _pad00: u64,          // +0x00
+    clip_dict_hash: u32,  // +0x08: JOAAT32 clip dict hash
+    clip_hash: u32,       // +0x0C: JOAAT32 clip name hash
+    start_phase: f32,     // +0x10: 0.0
+    playback_rate: f32,   // +0x14: 1.0
+    weight: f32,          // +0x18: 1.0
+    filter_hash: u32,     // +0x1C: 0
+    blend_in_delta: f32,  // +0x20: +8.0 (POSITIVE!)
+    blend_out_delta: f32, // +0x24: +8.0 (POSITIVE!)
+    duration_ms: i32,     // +0x28: -1 (full clip / loop)
+    _pad2c: [u32; 2],     // +0x2C..+0x34 (4-byte aligned so misc_flags sits at +0x34!)
+    misc_flags: u32,      // +0x34: 0
+    anim_flags: u64,      // +0x38: 0x1=LOOPING, 0x2=HOLD_LAST_FRAME
+    ik_or_slot_flags: u64,// +0x40: 0=Full-Body, 1=Secondary/Upper-Body (walk while animating!)
+    ai_phys_flags: u64,   // +0x48: 0
+    blend_out_alt: f32,   // +0x50: +8.0 (POSITIVE!)
+    _pad54: u32,          // +0x54: 0
+    _pad58: [u64; 7],     // +0x58..+0x8F: 0
+}
+
+const _: () = assert!(std::mem::size_of::<PlayAnimParams>() == 0x90);
+
+impl PlayAnimParams {
+    fn new(
+        dict_hash: u32,
+        clip_hash: u32,
+        looped: bool,
+        upper_body: bool,
+        hold_last: bool,
+    ) -> Self {
+        let mut anim_flags = 0u64;
+        if looped {
+            anim_flags |= 0x1;
+        }
+        if hold_last {
+            anim_flags |= 0x2;
+        }
+        Self {
+            _pad00: 0,
+            clip_dict_hash: dict_hash,
+            clip_hash,
+            start_phase: 0.0,
+            playback_rate: 1.0,
+            weight: 1.0,
+            filter_hash: 0,
+            blend_in_delta: 8.0,
+            blend_out_delta: 8.0,
+            duration_ms: -1,
+            _pad2c: [0, 0],
+            misc_flags: 0,
+            anim_flags,
+            ik_or_slot_flags: if upper_body { 1 } else { 0 },
+            ai_phys_flags: 0,
+            blend_out_alt: 8.0,
+            _pad54: 0,
+            _pad58: [0u64; 7],
+        }
+    }
+}
+
+/// Returns true if `ped` (`CPed` entity type `0x60000`) has a live `CMetaPedData` component
+/// (true for human MetaPeds, false for animals/non-MetaPed peds).
+fn ped_has_metaped(base: u64, rvas: &RvaTable, ped: u64) -> bool {
+    if ped <= 0x10000 {
+        return false;
+    }
+    let check_rva = if rvas.fn_get_ped_metaped_data != 0 {
+        rvas.fn_get_ped_metaped_data
+    } else if rvas.fn_get_ped_metaped_comp != 0 {
+        rvas.fn_get_ped_metaped_comp
+    } else {
+        rvas.fn_check_ped_has_metaped
+    };
+    if check_rva == 0 {
+        return true;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return false;
+    };
+    let check_mp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + check_rva) as usize) };
+    check_mp(ent_id) > 0x10000
+}
+
+/// Reads a live ped's 64-bit model hash from `*(u64*)(*(u64*)(ped + 0x20) + 0x60)`.
+fn read_ped_model_hash64(ped: u64) -> Option<u64> {
+    let mi = trainer::safe_read::<u64>((ped + 0x20) as usize)?;
+    if mi <= 0x10000 {
+        return None;
+    }
+    let h64 = trainer::safe_read::<u64>((mi + 0x60) as usize)?;
+    (h64 != 0).then_some(h64)
+}
+
+/// Resolves `0 = Male`, `1 = Female` MetaPed catalog type for a live ped via `get_metaped_type`.
+fn read_ped_metaped_type(base: u64, rvas: &RvaTable, ped: u64) -> u8 {
+    if rvas.fn_get_metaped_type == 0 {
+        return 0;
+    }
+    let Some(h64) = read_ped_model_hash64(ped) else {
+        return 0;
+    };
+    let get_type: extern "system" fn(u64) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_metaped_type) as usize) };
+    get_type(h64)
+}
+
+/// Keeps the swapped player skin/animal `strRequest` token pinned across frames so async MetaPed
+/// outfit & drawable streaming (`CreateDrawHandler`) never get evicted mid-swap!
+fn pin_or_release_ped_token(base: u64, rvas: &RvaTable, role: u8, token: &mut u32) {
+    if role == 5 || role == 7 {
+        let mut old = CURRENT_SKIN_PIN_TOKEN.swap(*token, Ordering::AcqRel);
+        *token = 0;
+        if old != 0 {
+            release_str_request(base, rvas, &mut old);
+        }
+    } else {
+        release_str_request(base, rvas, token);
+    }
+}
+
+fn capture_original_player_skin_once(base: u64, rvas: &RvaTable) {
+    if ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed) == 0
+        && let Some(cur_ped) = read_local_ped(base, rvas)
+        && let Some(orig_h) = read_ped_model_hash64(cur_ped)
+    {
+        ORIG_PLAYER_SKIN_HASH64.store(orig_h, Ordering::Relaxed);
+    }
+}
+
+/// W3A: Gentle Spacebar / Jump upward + forward velocity boost for flying/gliding when playing as a bird!
+fn step_bird_flight_boost(base: u64, rvas: &RvaTable) {
+    if !input_jump_held() || read_current_vehicle(base, rvas).is_some() {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_pr, pfwd, _pu, _ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let fwd = trainer::read_camera_mat34(base, rvas)
+        .map(|(_, cf, _, _)| cf)
+        .unwrap_or(pfwd);
+    let len = fwd[0].hypot(fwd[1]).max(0.001);
+    if rvas.fn_wake_physics != 0 {
+        let wake: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_wake_physics) as usize) };
+        wake(ped);
+    }
+    set_entity_velocity_native(
+        base,
+        rvas,
+        ped,
+        [(fwd[0] / len) * 11.5, (fwd[1] / len) * 11.5, 5.5],
+    );
+}
+
+/// Installs a self-validating 14-byte absolute jump inline hook on a clean RIP-free prologue.
+fn install_inline_hook_14(
+    target: usize,
+    expected_prologue: &[u8; 14],
+    detour: usize,
+    slot: &mut Option<ActiveInlineHook14>,
+    trampoline_out: &AtomicUsize,
+) -> Result<(), &'static str> {
+    if slot.is_some() {
+        return Ok(());
+    }
+    if target < 0x10000 || !trainer::is_writable_range(target, 14) {
+        // Code pages are RX (not writable yet), so check readability first via safe_read.
+        let Some(cur) = trainer::safe_read::<[u8; 14]>(target) else {
+            return Err("Target prologue unreadable");
+        };
+        if &cur != expected_prologue {
+            return Err("Target prologue bytes mismatch");
+        }
+    } else {
+        let Some(cur) = trainer::safe_read::<[u8; 14]>(target) else {
+            return Err("Target prologue unreadable");
+        };
+        if &cur != expected_prologue {
+            return Err("Target prologue bytes mismatch");
+        }
+    }
+
+    // Allocate 64B RWX trampoline: [orig 14B] + [FF 25 00 00 00 00 <target+14 u64>]
+    let tramp = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            64,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_EXECUTE_READWRITE,
+        ) as *mut u8
+    };
+    if tramp.is_null() {
+        return Err("VirtualAlloc for 14B trampoline failed");
+    }
+    let ret_addr = (target + 14) as u64;
+    let mut tbuf = [0x90u8; 28];
+    tbuf[0..14].copy_from_slice(expected_prologue);
+    tbuf[14..20].copy_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
+    tbuf[20..28].copy_from_slice(&ret_addr.to_le_bytes());
+    unsafe {
+        std::ptr::copy_nonoverlapping(tbuf.as_ptr(), tramp, tbuf.len());
+        let _ = FlushInstructionCache(GetCurrentProcess(), tramp.cast(), tbuf.len());
+    }
+    trampoline_out.store(tramp as usize, Ordering::Release);
+
+    let mut patch = [0u8; 14];
+    patch[0..6].copy_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
+    patch[6..14].copy_from_slice(&(detour as u64).to_le_bytes());
+
+    let mut old_prot = 0u32;
+    let ok = unsafe {
+        VirtualProtect(
+            target as *const _,
+            14,
+            PAGE_EXECUTE_READWRITE,
+            &mut old_prot,
+        ) != 0
+    };
+    if !ok {
+        trampoline_out.store(0, Ordering::Release);
+        unsafe {
+            let _ = VirtualFree(tramp.cast(), 0, MEM_RELEASE);
+        }
+        return Err("VirtualProtect on 14B hook target failed");
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(patch.as_ptr(), target as *mut u8, 14);
+        let mut tmp = 0u32;
+        let _ = VirtualProtect(target as *const _, 14, old_prot, &mut tmp);
+        let _ = FlushInstructionCache(GetCurrentProcess(), target as *const _, 14);
+    }
+
+    *slot = Some(ActiveInlineHook14 {
+        target,
+        orig_bytes: *expected_prologue,
+        trampoline: tramp,
+    });
+    Ok(())
+}
+
+fn uninstall_inline_hook_14(
+    slot: &mut Option<ActiveInlineHook14>,
+    trampoline_out: &AtomicUsize,
+) {
+    let Some(h) = slot.take() else {
+        return;
+    };
+    let mut old_prot = 0u32;
+    let ok = unsafe {
+        VirtualProtect(
+            h.target as *const _,
+            14,
+            PAGE_EXECUTE_READWRITE,
+            &mut old_prot,
+        ) != 0
+    };
+    if ok {
+        unsafe {
+            std::ptr::copy_nonoverlapping(h.orig_bytes.as_ptr(), h.target as *mut u8, 14);
+            let mut tmp = 0u32;
+            let _ = VirtualProtect(h.target as *const _, 14, old_prot, &mut tmp);
+            let _ = FlushInstructionCache(GetCurrentProcess(), h.target as *const _, 14);
+        }
+    }
+    trampoline_out.store(0, Ordering::Release);
+    unsafe {
+        let _ = VirtualFree(h.trampoline.cast(), 0, MEM_RELEASE);
+    }
+}
+
+/// Layer 2 Permanent Skin Redirect Detour for `ped_factory_create_ped`:
+/// redirects freshly created protagonist peds (cutscene spawns / respawns) to the pinned override
+/// model AND builds a matching `pick_random_metaped_outfit` handle so protagonist outfits never
+/// crash a non-protagonist model!
+extern "system" fn ped_factory_create_ped_detour(
+    model_id: u32,
+    outfit_12b: *const [u8; 12],
+    player_info: u64,
+    create_params: u64,
+    flag: u8,
+) -> u64 {
+    let tramp = PED_FACTORY_TRAMPOLINE.load(Ordering::Acquire);
+    if tramp == 0 {
+        return 0;
+    }
+    let orig: extern "system" fn(u32, *const [u8; 12], u64, u64, u8) -> u64 =
+        unsafe { std::mem::transmute(tramp) };
+
+    if !PERM_SKIN_CUTSCENE_HOOK_ACTIVE.load(Ordering::Acquire)
+        || PERM_SKIN_IN_MENYOO_RESTORE.load(Ordering::Acquire)
+    {
+        return orig(model_id, outfit_12b, player_info, create_params, flag);
+    }
+
+    let override_mid = PERM_SKIN_OVERRIDE_MODEL_ID.load(Ordering::Acquire);
+    if override_mid == 0 || (override_mid & 0x3F_FFFF) == 0x3F_FFFF || model_id == override_mid {
+        return orig(model_id, outfit_12b, player_info, create_params, flag);
+    }
+
+    let base = PED_FACTORY_BASE.load(Ordering::Relaxed);
+    let get_mi_rva = PED_FACTORY_GET_MI_RVA.load(Ordering::Relaxed);
+    let is_loaded_rva = PED_FACTORY_IS_LOADED_RVA.load(Ordering::Relaxed);
+    let pick_outfit_rva = PED_FACTORY_PICK_OUTFIT_RVA.load(Ordering::Relaxed);
+    if base == 0 || get_mi_rva == 0 || is_loaded_rva == 0 || pick_outfit_rva == 0 {
+        return orig(model_id, outfit_12b, player_info, create_params, flag);
+    }
+
+    let is_loaded: extern "system" fn(u32) -> u8 =
+        unsafe { std::mem::transmute((base + is_loaded_rva) as usize) };
+    if is_loaded(override_mid) == 0 {
+        return orig(model_id, outfit_12b, player_info, create_params, flag);
+    }
+
+    let get_mi: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + get_mi_rva) as usize) };
+    let mi = get_mi(model_id);
+    if mi <= 0x10000 {
+        return orig(model_id, outfit_12b, player_info, create_params, flag);
+    }
+    let Some(h64) = trainer::safe_read::<u64>((mi + 0x60) as usize) else {
+        return orig(model_id, outfit_12b, player_info, create_params, flag);
+    };
+    let target_protag = PERM_SKIN_TARGET_PROTAG.load(Ordering::Relaxed);
+    let p0 = PED_FACTORY_PROTAG0.load(Ordering::Relaxed);
+    let p1 = PED_FACTORY_PROTAG1.load(Ordering::Relaxed);
+    let matches_target = if target_protag != 0 {
+        h64 == target_protag
+    } else {
+        (p0 != 0 && h64 == p0) || (p1 != 0 && h64 == p1)
+    };
+    if !matches_target {
+        return orig(model_id, outfit_12b, player_info, create_params, flag);
+    }
+
+    // Build matching outfit handle for `override_mid` (NEVER pass protagonist outfit_12b!).
+    let mut tmp_outfit = [0u8; 12];
+    let pick: extern "system" fn(*mut [u8; 12], u32, u32) =
+        unsafe { std::mem::transmute((base + pick_outfit_rva) as usize) };
+    pick(&mut tmp_outfit, override_mid, 0);
+    orig(override_mid, &tmp_outfit, player_info, create_params, flag)
+}
+
+fn uninstall_ped_factory_hook() {
+    PERM_SKIN_CUTSCENE_HOOK_ACTIVE.store(false, Ordering::Release);
+    if let Ok(mut slot) = PED_FACTORY_HOOK.lock() {
+        uninstall_inline_hook_14(&mut slot, &PED_FACTORY_TRAMPOLINE);
+    }
+}
+
+fn apply_set_permanent_skin(
+    base: u64,
+    rvas: &RvaTable,
+    enabled: bool,
+    requested_hash64: u64,
+    cutscene_hook: bool,
+) {
+    if !enabled {
+        PERM_SKIN_ACTIVE.store(false, Ordering::Release);
+        uninstall_ped_factory_hook();
+        let mut old_tok = PERM_SKIN_PIN_TOKEN.swap(0, Ordering::AcqRel);
+        if old_tok != 0 {
+            release_str_request(base, rvas, &mut old_tok);
+        }
+        return;
+    }
+
+    capture_original_player_skin_once(base, rvas);
+    let hash64 = if requested_hash64 != 0 {
+        requested_hash64
+    } else if let Some(ped) = read_local_ped(base, rvas) {
+        read_ped_model_hash64(ped).unwrap_or(0)
+    } else {
+        0
+    };
+    if hash64 == 0 {
+        return;
+    }
+
+    // Record target protagonist hash so Layer 2 only redirects the replaced protagonist.
+    let orig_h = ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed);
+    if orig_h != 0 && orig_h != hash64 {
+        PERM_SKIN_TARGET_PROTAG.store(orig_h, Ordering::Relaxed);
+    } else {
+        PERM_SKIN_TARGET_PROTAG.store(0, Ordering::Relaxed);
+    }
+    PERM_SKIN_OVERRIDE_HASH64.store(hash64, Ordering::Release);
+
+    // Pin the override model resident via persistent `strRequest` token.
+    let mid = resolve_model_id_any(base, rvas, hash64);
+    PERM_SKIN_OVERRIDE_MODEL_ID.store(mid, Ordering::Release);
+    let mut old_tok = PERM_SKIN_PIN_TOKEN.swap(0, Ordering::AcqRel);
+    if old_tok != 0 {
+        release_str_request(base, rvas, &mut old_tok);
+    }
+    if (mid & 0x3F_FFFF) != 0x3F_FFFF && rvas.fn_request_model_by_id != 0 {
+        let mut tok = 0u32;
+        let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
+            unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
+        req(&mut tok, mid);
+        PERM_SKIN_PIN_TOKEN.store(tok, Ordering::Release);
+    }
+
+    PERM_SKIN_ACTIVE.store(true, Ordering::Release);
+
+    // Layer 2: install self-validating 14B inline redirect hook on `ped_factory_create_ped`!
+    if cutscene_hook
+        && rvas.fn_ped_factory_create_ped != 0
+        && rvas.fn_get_model_info_by_id != 0
+        && rvas.fn_is_model_loaded_by_id != 0
+        && rvas.fn_pick_random_metaped_outfit != 0
+    {
+        PED_FACTORY_BASE.store(base, Ordering::Relaxed);
+        PED_FACTORY_GET_MI_RVA.store(rvas.fn_get_model_info_by_id, Ordering::Relaxed);
+        PED_FACTORY_IS_LOADED_RVA.store(rvas.fn_is_model_loaded_by_id, Ordering::Relaxed);
+        PED_FACTORY_PICK_OUTFIT_RVA.store(rvas.fn_pick_random_metaped_outfit, Ordering::Relaxed);
+        PED_FACTORY_PROTAG0.store(rvas.protag_model_hash_0, Ordering::Relaxed);
+        PED_FACTORY_PROTAG1.store(rvas.protag_model_hash_1, Ordering::Relaxed);
+        if let Ok(mut slot) = PED_FACTORY_HOOK.lock() {
+            let target = (base + rvas.fn_ped_factory_create_ped) as usize;
+            if install_inline_hook_14(
+                target,
+                &PED_FACTORY_EXPECTED_PROLOGUE,
+                ped_factory_create_ped_detour as *const () as usize,
+                &mut slot,
+                &PED_FACTORY_TRAMPOLINE,
+            )
+            .is_ok()
+            {
+                PERM_SKIN_CUTSCENE_HOOK_ACTIVE.store(true, Ordering::Release);
+            }
+        }
+    } else {
+        uninstall_ped_factory_hook();
+    }
+
+    // If current player ped isn't already the override model, swap immediately!
+    if let Some(cur_ped) = read_local_ped(base, rvas)
+        && read_ped_model_hash64(cur_ped) != Some(hash64)
+    {
+        start_ped_spawn_full(base, rvas, hash64, 5, 0, false, false, None, None);
+    }
+}
+
+fn apply_clear_permanent_skin_and_restore(base: u64, rvas: &RvaTable) {
+    apply_set_permanent_skin(base, rvas, false, 0, false);
+    PERM_SKIN_OVERRIDE_HASH64.store(0, Ordering::Release);
+    PERM_SKIN_OVERRIDE_MODEL_ID.store(0x3F_FFFF, Ordering::Release);
+    let orig_h = ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed);
+    if orig_h != 0 {
+        start_ped_spawn_full(base, rvas, orig_h, 5, 0, false, false, None, None);
+    }
+}
+
+/// Layer 1 Permanent Skin Watchdog (throttled every 15 ticks): auto-re-applies `override_hash64`
+/// whenever `local_player_ped` reverts on death/respawn, character switch, or cutscene end!
+fn step_permanent_skin_watchdog(base: u64, rvas: &RvaTable) {
+    if !PERM_SKIN_ACTIVE.load(Ordering::Acquire) || HAS_PENDING_PED.load(Ordering::Relaxed) {
+        return;
+    }
+    let override_h = PERM_SKIN_OVERRIDE_HASH64.load(Ordering::Acquire);
+    if override_h == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some(cur_h) = read_ped_model_hash64(ped) else {
+        return;
+    };
+    CURRENT_PLAYER_SKIN_HASH64.store(cur_h, Ordering::Relaxed);
+    if cur_h == override_h {
+        return;
+    }
+    // Re-swap cleanly if the player reverted to either protagonist or a different default model.
+    start_ped_spawn_full(base, rvas, override_h, 5, 0, false, false, None, None);
+}
+
+/// Finds either the local player ped or the closest live world NPC within 25m.
+fn resolve_player_or_nearest_npc(base: u64, rvas: &RvaTable, nearest_npc: bool) -> Option<u64> {
+    let player = read_local_ped(base, rvas)?;
+    if !nearest_npc {
+        return Some(player);
+    }
+    let (_, _, _, ppos) = trainer::read_entity_basis_and_pos(player, rvas)?;
+    let nearby =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 25.0, &[player], 1);
+    nearby.first().map(|&(_, p)| p)
+}
+
+/// W3C: Reads all live equipped removable MetaPed `(category_hash, item_hash, var_hash)` entries
+/// from `mp_data` (`get_ped_metaped_data`) for Player or Nearest NPC!
+fn apply_inspect_equipped_metaped_parts(base: u64, rvas: &RvaTable, nearest_npc: bool) {
+    let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
+        return;
+    };
+    if !ped_has_metaped(base, rvas, ped) || rvas.fn_get_ped_metaped_data == 0 {
+        if let Ok(mut g) = INSPECTED_PARTS.lock() {
+            g.clear();
+        }
+        INSPECTED_PARTS_COUNT.store(0, Ordering::Relaxed);
+        return;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let get_mp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_metaped_data) as usize) };
+    let mp_data = get_mp(ent_id);
+    if mp_data <= 0x10000 {
+        return;
+    }
+    let count = trainer::safe_read::<u32>((mp_data + 0x160) as usize)
+        .unwrap_or(0)
+        .min(128);
+    let default_var = rvas.metaped_default_var_hash;
+    let mp_type = read_ped_metaped_type(base, rvas, ped);
+    let mut parts = Vec::<trainer::SavedMetaPedPart>::with_capacity(count as usize);
+    for i in 0..count {
+        let chunk_addr = (mp_data + 0x168 + u64::from(i / 3) * 8) as usize;
+        let Some(chunk) = trainer::safe_read::<u64>(chunk_addr) else {
+            break;
+        };
+        if chunk <= 0x10000 {
+            continue;
+        }
+        let slot_ptr = chunk + u64::from(i % 3) * 0x28;
+        let Some(item_ptr) = trainer::safe_read::<u64>(slot_ptr as usize) else {
+            continue;
+        };
+        if item_ptr <= 0x10000 {
+            continue;
+        }
+        let Some(item_hash) = trainer::safe_read::<u32>((item_ptr + 0x50) as usize) else {
+            continue;
+        };
+        let Some(cat_hash) = trainer::safe_read::<u32>((item_ptr + 0x54) as usize) else {
+            continue;
+        };
+        if item_hash == 0 {
+            continue;
+        }
+        if rvas.fn_is_base_body_cat != 0 {
+            let is_base: extern "system" fn(u32) -> u8 =
+                unsafe { std::mem::transmute((base + rvas.fn_is_base_body_cat) as usize) };
+            if is_base(cat_hash) != 0 {
+                continue;
+            }
+        }
+        if !parts.iter().any(|p| p.item_hash == item_hash) {
+            parts.push(trainer::SavedMetaPedPart {
+                category_hash: cat_hash,
+                item_hash,
+                var_hash: default_var,
+            });
+        }
+    }
+    INSPECTED_MP_TYPE.store(u32::from(mp_type), Ordering::Relaxed);
+    INSPECTED_PARTS_COUNT.store(parts.len(), Ordering::Relaxed);
+    if let Ok(mut g) = INSPECTED_PARTS.lock() {
+        *g = parts;
+    }
+}
+
+fn apply_remove_metaped_category(base: u64, rvas: &RvaTable, cat_hash: u32, nearest_npc: bool) {
+    if cat_hash == 0 || rvas.fn_remove_shop_item_by_cat == 0 {
+        return;
+    }
+    let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
+        return;
+    };
+    if !ped_has_metaped(base, rvas, ped) {
+        return;
+    }
+    let Some(ped_h) = get_entity_script_handle(base, rvas, ped) else {
+        return;
+    };
+    // SAFETY: verified 2-arg `remove_shop_item_by_cat(&ped_h, cat_or_item_hash)` (main-thread safe).
+    let rem: extern "system" fn(*const trainer::ScriptHandle, u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_remove_shop_item_by_cat) as usize) };
+    rem(&ped_h, cat_hash);
+}
+
+fn enqueue_metaped_item_on_main(item_hash: u32, var_hash: u32, nearest_npc: bool) {
+    if item_hash == 0 {
+        return;
+    }
+    if let Ok(mut q) = METAPED_ITEM_QUEUE.try_lock() {
+        if q.len() < 128 {
+            q.push_back(QueuedMetaPedItem {
+                item_hash,
+                var_hash,
+                nearest_npc,
+            });
+            METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
+            HAS_METAPED_WORK.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Applies a built & streamed 12-byte MetaPed item handle onto a live `CPed*` via verified 6-arg
+/// `apply_metaped_outfit_direct(ped, &handle12b, force=1, extra=NULL, &ZERO_32, &ZERO_32) -> u8`
+/// (enqueues directly into `g_MetaPedQueueA`; NEVER passes NULL for delegate pointers!).
+fn invoke_apply_metaped_item_ped(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    handle12b: &[u8; 12],
+) -> bool {
+    let apply_rva = if rvas.fn_apply_metaped_item_direct != 0 {
+        rvas.fn_apply_metaped_item_direct
+    } else {
+        rvas.fn_apply_metaped_outfit_direct
+    };
+    if apply_rva == 0 || ped <= 0x10000 {
+        return false;
+    }
+    #[repr(C, align(32))]
+    struct Zero32([u8; 32]);
+    let zero32 = Zero32([0u8; 32]);
+    // SAFETY: verified 6-arg `CPed` MetaPed direct apply `(ped, &h12, 1u8, null, &zero32, &zero32) -> u8`.
+    let apply_direct: extern "system" fn(
+        u64,
+        *const [u8; 12],
+        u8,
+        *const u8,
+        *const [u8; 32],
+        *const [u8; 32],
+    ) -> u8 = unsafe { std::mem::transmute((base + apply_rva) as usize) };
+    apply_direct(
+        ped,
+        handle12b,
+        1u8,
+        std::ptr::null(),
+        &zero32.0,
+        &zero32.0,
+    ) != 0
+}
+
+/// W3C: Exact 5-step skeleton-safe, non-blocking MetaPed item streaming & direct equip state machine:
+/// `ped_has_metaped -> get_metaped_type -> metaped_lookup_item + metaped_validate_item_var
+///  -> build_metaped_item_handle_12b + metaped_set_handle_lod_mask
+///  -> request_metaped_handle_stream -> poll is_metaped_handle_loaded -> invoke_apply_metaped_item_ped`.
+fn step_metaped_item_queue(base: u64, rvas: &RvaTable) {
+    let apply_rva = if rvas.fn_apply_metaped_item_direct != 0 {
+        rvas.fn_apply_metaped_item_direct
+    } else {
+        rvas.fn_apply_metaped_outfit_direct
+    };
+    if rvas.fn_build_metaped_item_handle_12b == 0
+        || rvas.fn_request_metaped_handle_stream == 0
+        || rvas.fn_is_metaped_handle_loaded == 0
+        || apply_rva == 0
+    {
+        HAS_METAPED_WORK.store(false, Ordering::Relaxed);
+        return;
+    }
+
+    // 1. Poll active streaming item if one is in flight.
+    let active_opt = ACTIVE_METAPED_STREAM
+        .try_lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    if let Some(mut act) = active_opt {
+        let ped_alive = trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, act.ped);
+        let is_loaded: extern "system" fn(*const [u8; 12]) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_is_metaped_handle_loaded) as usize) };
+        if ped_alive && is_loaded(&act.handle12b) != 0 {
+            if invoke_apply_metaped_item_ped(base, rvas, act.ped, &act.handle12b) {
+                METAPED_APPLIED_COUNT.fetch_add(1, Ordering::Relaxed);
+            } else {
+                METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if ped_alive && act.ticks_left > 1 {
+            act.ticks_left -= 1;
+            if let Ok(mut g) = ACTIVE_METAPED_STREAM.try_lock() {
+                *g = Some(act);
+            }
+            return;
+        } else {
+            METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // 2. Pop next queued MetaPed item and kick off streaming (or apply immediately if already loaded!).
+    let next_item = METAPED_ITEM_QUEUE.try_lock().ok().and_then(|mut q| {
+        let item = q.pop_front();
+        METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
+        item
+    });
+    let Some(item) = next_item else {
+        HAS_METAPED_WORK.store(false, Ordering::Relaxed);
+        return;
+    };
+
+    let Some(ped) = resolve_player_or_nearest_npc(base, rvas, item.nearest_npc) else {
+        METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if (read_local_ped(base, rvas) == Some(ped) && IS_ANIMAL_PLAYER.load(Ordering::Relaxed))
+        || !ped_has_metaped(base, rvas, ped)
+    {
+        METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let mp_type = read_ped_metaped_type(base, rvas, ped);
+    let var_hash = if item.var_hash != 0 {
+        item.var_hash
+    } else {
+        rvas.metaped_default_var_hash
+    };
+    // Skeleton & gender catalog safety validation (Male<->Male / Female<->Female)!
+    if rvas.fn_metaped_lookup_item != 0 {
+        let lookup: extern "system" fn(u8, u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_metaped_lookup_item) as usize) };
+        if lookup(mp_type, item.item_hash) <= 0x10000 {
+            METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    if rvas.fn_metaped_validate_item_var != 0 && var_hash != 0 {
+        let validate: extern "system" fn(u8, u32, u32) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_metaped_validate_item_var) as usize) };
+        if validate(mp_type, item.item_hash, var_hash) == 0 {
+            METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+
+    let mut handle12b = [0u8; 12];
+    let build_h: extern "system" fn(*mut [u8; 12], u32, u8, u32) -> *mut [u8; 12] =
+        unsafe { std::mem::transmute((base + rvas.fn_build_metaped_item_handle_12b) as usize) };
+    let _ = build_h(&mut handle12b, item.item_hash, mp_type, var_hash);
+    if u32::from_le_bytes([handle12b[0], handle12b[1], handle12b[2], handle12b[3]]) == 0 {
+        METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
+    // Populate LOD mask byte `handle12b[0x0a]` from ped's MetaPed component (`+0x154`, `+0x300`).
+    let mut lod_set = false;
+    if rvas.fn_get_ped_metaped_comp != 0
+        && rvas.fn_metaped_set_handle_lod_mask != 0
+        && let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+    {
+        let get_comp: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_metaped_comp) as usize) };
+        let comp = get_comp(ent_id);
+        if comp > 0x10000
+            && let (Some(lod_cnt), Some(lod_arr)) = (
+                trainer::safe_read::<u32>((comp + 0x154) as usize),
+                trainer::safe_read::<u64>((comp + 0x300) as usize),
+            )
+            && lod_arr > 0x10000
+        {
+            let set_lod: extern "system" fn(u32, u64, *mut [u8; 12]) = unsafe {
+                std::mem::transmute((base + rvas.fn_metaped_set_handle_lod_mask) as usize)
+            };
+            set_lod(lod_cnt, lod_arr, &mut handle12b);
+            lod_set = true;
+        }
+    }
+    if !lod_set {
+        handle12b[0x0a] = 0x0f;
+    }
+
+    let is_loaded: extern "system" fn(*const [u8; 12]) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_is_metaped_handle_loaded) as usize) };
+    if is_loaded(&handle12b) != 0 {
+        if invoke_apply_metaped_item_ped(base, rvas, ped, &handle12b) {
+            METAPED_APPLIED_COUNT.fetch_add(1, Ordering::Relaxed);
+        } else {
+            METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+
+    let mut req_out = [0u8; 32];
+    let zero16 = [0u8; 16];
+    let zero32 = [0u8; 32];
+    let req_stream: extern "system" fn(
+        *mut [u8; 32],
+        *const [u8; 12],
+        u8,
+        *const [u8; 16],
+        *const [u8; 32],
+        *const [u8; 32],
+    ) = unsafe { std::mem::transmute((base + rvas.fn_request_metaped_handle_stream) as usize) };
+    req_stream(&mut req_out, &handle12b, 0x1d, &zero16, &zero32, &zero32);
+    if let Ok(mut g) = ACTIVE_METAPED_STREAM.try_lock() {
+        *g = Some(ActiveMetaPedStream {
+            ped,
+            handle12b,
+            ticks_left: 180,
+        });
+    }
+}
+
+/// Pins a clip dictionary hash once via `request_clip_dict_by_hash(hash, -1)` and returns residency.
+fn ensure_clip_dict_ready(base: u64, rvas: &RvaTable, dict_hash: u32) -> bool {
+    if dict_hash == 0
+        || rvas.fn_request_clip_dict_by_hash == 0
+        || rvas.fn_is_clip_dict_loaded == 0
+    {
+        return true;
+    }
+    let need_req = if let Ok(mut guard) = PINNED_ANIM_DICTS.try_lock() {
+        let set = guard.get_or_insert_with(HashSet::new);
+        set.insert(dict_hash)
+    } else {
+        false
+    };
+    if need_req {
+        let req: extern "system" fn(u32, i16) = unsafe {
+            std::mem::transmute((base + rvas.fn_request_clip_dict_by_hash) as usize)
+        };
+        req(dict_hash, -1i16);
+    }
+    let loaded: extern "system" fn(u32) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_is_clip_dict_loaded) as usize) };
+    loaded(dict_hash) != 0
+}
+
+fn release_all_pinned_anim_dicts(base: u64, rvas: &RvaTable) {
+    let dicts: Vec<u32> = PINNED_ANIM_DICTS
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .map(|s| s.into_iter().collect())
+        .unwrap_or_default();
+    if base == 0 || rvas.fn_release_clip_dict_by_hash == 0 {
+        return;
+    }
+    let rel: extern "system" fn(u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_release_clip_dict_by_hash) as usize) };
+    for d in dicts {
+        rel(d);
+    }
+}
+
+fn dispatch_scripted_anim_now(base: u64, rvas: &RvaTable, ped: u64, params: &PlayAnimParams) -> bool {
+    if rvas.fn_task_play_anim == 0
+        || ped <= 0x10000
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+    {
+        return false;
+    }
+    let Some(ped_h) = get_entity_script_handle(base, rvas, ped) else {
+        return false;
+    };
+    // SAFETY: verified 2-arg `TASK_PLAY_ANIM(&ped_h, &PlayAnimParams)` (`0x90`-byte struct).
+    let play: extern "system" fn(*const trainer::ScriptHandle, *const PlayAnimParams) =
+        unsafe { std::mem::transmute((base + rvas.fn_task_play_anim) as usize) };
+    play(&ped_h, params);
+    LAST_PLAYED_ANIM_DICT.store(params.clip_dict_hash, Ordering::Relaxed);
+    LAST_PLAYED_ANIM_CLIP.store(params.clip_hash, Ordering::Relaxed);
+    ANIM_PLAY_COUNT.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_scripted_anim(
+    base: u64,
+    rvas: &RvaTable,
+    dict_hash: u32,
+    clip_hash: u32,
+    looped: bool,
+    upper_body: bool,
+    hold_last: bool,
+    nearest_npc: bool,
+) {
+    if dict_hash == 0 || clip_hash == 0 || rvas.fn_task_play_anim == 0 {
+        return;
+    }
+    let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
+        return;
+    };
+    let params = PlayAnimParams::new(dict_hash, clip_hash, looped, upper_body, hold_last);
+    if ensure_clip_dict_ready(base, rvas, dict_hash) {
+        let _ = dispatch_scripted_anim_now(base, rvas, ped, &params);
+    } else if let Ok(mut slot) = PENDING_ANIM.try_lock() {
+        *slot = Some(PendingAnimJob {
+            ped,
+            params,
+            ticks_left: 180,
+        });
+        HAS_PENDING_ANIM.store(true, Ordering::Release);
+    }
+}
+
+fn step_pending_anim(base: u64, rvas: &RvaTable) {
+    let job = match PENDING_ANIM.try_lock() {
+        Ok(mut slot) => match slot.take() {
+            Some(j) => j,
+            None => {
+                HAS_PENDING_ANIM.store(false, Ordering::Relaxed);
+                return;
+            }
+        },
+        Err(_) => return,
+    };
+    if ensure_clip_dict_ready(base, rvas, job.params.clip_dict_hash) {
+        HAS_PENDING_ANIM.store(false, Ordering::Relaxed);
+        let _ = dispatch_scripted_anim_now(base, rvas, job.ped, &job.params);
+    } else if job.ticks_left > 1 {
+        if let Ok(mut slot) = PENDING_ANIM.try_lock() {
+            *slot = Some(PendingAnimJob {
+                ticks_left: job.ticks_left - 1,
+                ..job
+            });
+        } else {
+            HAS_PENDING_ANIM.store(false, Ordering::Relaxed);
+        }
+    } else {
+        HAS_PENDING_ANIM.store(false, Ordering::Relaxed);
+    }
+}
+
+fn apply_stop_scripted_anim(base: u64, rvas: &RvaTable, nearest_npc: bool, _immediate: bool) {
+    if !nearest_npc {
+        if let Ok(mut slot) = PENDING_ANIM.try_lock() {
+            *slot = None;
+            HAS_PENDING_ANIM.store(false, Ordering::Relaxed);
+        }
+    }
+    let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
+        return;
+    };
+    // Verified `clear_ped_tasks_both(ped, 1, 1)` clears ALL 6 Primary task slots AND Secondary
+    // slots (whereas `clear_ped_tasks_immediately` only passes `(ped, 0, 1)` skipping Primary!).
+    if rvas.fn_clear_ped_tasks_both != 0 {
+        let clr_both: extern "system" fn(u64, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks_both) as usize) };
+        clr_both(ped, 1, 1);
+    } else {
+        if rvas.fn_clear_ped_secondary_task != 0
+            && let Some(ped_h) = get_entity_script_handle(base, rvas, ped)
+        {
+            let clr_sec: extern "system" fn(*const trainer::ScriptHandle) =
+                unsafe { std::mem::transmute((base + rvas.fn_clear_ped_secondary_task) as usize) };
+            clr_sec(&ped_h);
+        }
+        if rvas.fn_clear_ped_tasks != 0 {
+            let clr: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+            clr(ped);
+        }
+    }
+    LAST_PLAYED_ANIM_DICT.store(0, Ordering::Relaxed);
+    LAST_PLAYED_ANIM_CLIP.store(0, Ordering::Relaxed);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16424,5 +17784,80 @@ mod tests {
         assert_eq!(ring.len(), 10);
         assert_eq!(ring.front().copied(), Some(2 * 0x10000));
         assert_eq!(ring.back().copied(), Some(11 * 0x10000));
+    }
+
+    #[test]
+    fn play_anim_params_abi_layout_is_exact_0x90() {
+        let p = PlayAnimParams::new(0x1122_3344, 0x5566_7788, true, true, true);
+        assert_eq!(std::mem::size_of::<PlayAnimParams>(), 0x90);
+        let bytes = unsafe {
+            std::slice::from_raw_parts((&p as *const PlayAnimParams).cast::<u8>(), 0x90)
+        };
+        assert_eq!(u32::from_le_bytes(bytes[0x08..0x0C].try_into().unwrap()), 0x1122_3344);
+        assert_eq!(u32::from_le_bytes(bytes[0x0C..0x10].try_into().unwrap()), 0x5566_7788);
+        assert_eq!(f32::from_le_bytes(bytes[0x14..0x18].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(bytes[0x18..0x1C].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(bytes[0x20..0x24].try_into().unwrap()), 8.0);
+        assert_eq!(f32::from_le_bytes(bytes[0x24..0x28].try_into().unwrap()), 8.0);
+        assert_eq!(i32::from_le_bytes(bytes[0x28..0x2C].try_into().unwrap()), -1);
+        assert_eq!(u64::from_le_bytes(bytes[0x38..0x40].try_into().unwrap()), 0x3);
+        assert_eq!(u64::from_le_bytes(bytes[0x40..0x48].try_into().unwrap()), 0x1);
+        assert_eq!(f32::from_le_bytes(bytes[0x50..0x54].try_into().unwrap()), 8.0);
+    }
+
+    #[test]
+    fn inline_14b_redirect_hook_executes_and_restores_cleanly() {
+        static TEST_TRAMP: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn detour(x: u32) -> u32 {
+            let f: extern "system" fn(u32) -> u32 =
+                unsafe { std::mem::transmute(TEST_TRAMP.load(Ordering::Acquire)) };
+            f(x + 100)
+        }
+
+        // Build an executable synthetic function with the exact 14-byte RIP-free prologue
+        // (`push r15..rbx; sub rsp, 0x60`), then `mov eax, ecx; add eax, 7; add rsp, 0x60; pop rbx..r15; ret`.
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                0x1000,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            ) as *mut u8
+        };
+        assert!(!page.is_null());
+        let mut code = Vec::new();
+        code.extend_from_slice(&PED_FACTORY_EXPECTED_PROLOGUE);
+        code.extend_from_slice(&[
+            0x89, 0xC8, // mov eax, ecx
+            0x83, 0xC0, 0x07, // add eax, 7
+            0x48, 0x83, 0xC4, 0x60, // add rsp, 0x60
+            0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5E, 0x41, 0x5F, // pop rbx..r15
+            0xC3, // ret
+        ]);
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            let _ = FlushInstructionCache(GetCurrentProcess(), page.cast(), code.len());
+        }
+
+        let target_fn: extern "system" fn(u32) -> u32 = unsafe { std::mem::transmute(page) };
+        assert_eq!(target_fn(5), 12);
+
+        let mut slot = None;
+        install_inline_hook_14(
+            page as usize,
+            &PED_FACTORY_EXPECTED_PROLOGUE,
+            detour as *const () as usize,
+            &mut slot,
+            &TEST_TRAMP,
+        )
+        .expect("install 14b hook");
+        assert_eq!(target_fn(5), 112);
+
+        uninstall_inline_hook_14(&mut slot, &TEST_TRAMP);
+        assert_eq!(target_fn(5), 12);
+
+        unsafe {
+            let _ = VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
     }
 }

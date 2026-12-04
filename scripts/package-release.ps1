@@ -4,7 +4,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "v2.2.0",
+    [string]$Version = "v2.3.0",
     [string]$OutDir = "",
     [string]$RvasPath = "",
     [string]$NamesPath = "",
@@ -33,6 +33,17 @@ Remove-Item $stage, $zipPath -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Path "$stage\scripts", "$stage\config", "$stage\menyooStuff\Previews", "$stage\menyooStuff\Outfits", "$stage\menyooStuff\Vehicles", "$stage\menyooStuff\Spooner", "$stage\menyooStuff\Sounds", "$stage\menyooStuff\Fonts", "$stage\menyooStuff\Screenshots" -Force | Out-Null
 
 Copy-Item "$RepoRoot\Install-Menyoo.cmd"               "$stage\Install-Menyoo.cmd" -Force
+@"
+@echo off
+title Menyoo DX12 - Universal Uninstaller
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\install.ps1" -Uninstall
+if errorlevel 1 (
+    echo.
+    echo Uninstaller stopped with an error. Check the message above.
+)
+echo.
+pause
+"@ | Set-Content -LiteralPath "$stage\Uninstall-Menyoo.cmd" -Encoding ASCII
 Copy-Item "$RepoRoot\scripts\install.ps1"              "$stage\scripts\install.ps1" -Force
 Copy-Item "$RepoRoot\target\release\dxgi.dll"          "$stage\dxgi.dll" -Force
 Copy-Item "$RepoRoot\target\release\menyoo-preview.exe" "$stage\menyoo-preview.exe" -Force
@@ -72,11 +83,19 @@ if ($NamesPath) {
     $namesCount = 0
     try {
         $namesJson = $namesRaw | ConvertFrom-Json
-        foreach ($sec in @("peds", "vehicles", "weapons", "outfits")) {
+        foreach ($sec in @("peds", "vehicles", "weapons", "outfits", "animations", "wardrobe_items")) {
             $obj = $namesJson.$sec
             if ($obj) {
                 if ($obj -is [System.Array]) {
-                    $namesCount += $obj.Count
+                    foreach ($entry in $obj) {
+                        $h = $entry.item_hash
+                        if (-not $h) { $h = $entry.dict_hash }
+                        if (-not $h) { $h = $entry.hash64 }
+                        if (-not $h) { $h = $entry.hash32 }
+                        if (-not $h) { $h = $entry.hash }
+                        $hs = "$h".Trim()
+                        if ($hs -and ($hs -notmatch '^(0x)?0+$')) { $namesCount++ }
+                    }
                 } else {
                     foreach ($p in $obj.PSObject.Properties) {
                         $k = "$($p.Name)".Trim()
@@ -87,7 +106,7 @@ if ($NamesPath) {
         }
     } catch {
         # Fallback for very large names.json files (>2 MB on Windows PowerShell 5.1).
-        foreach ($hit in [regex]::Matches($namesRaw, '"0[xX][0-9a-fA-F]{1,16}"\s*:')) {
+        foreach ($hit in [regex]::Matches($namesRaw, '"0[xX][0-9a-fA-F]{1,16}"')) {
             if ($hit.Value -notmatch '"0[xX]0+"') { $namesCount++ }
         }
     }
@@ -115,6 +134,9 @@ EASIEST WAY (Automatic Installer):
 
 OR MANUAL DRAG-AND-DROP:
 - Copy BOTH `dxgi.dll` AND the entire `menyooStuff` folder into the same folder as your DirectX 12 engine/game .exe!
+
+TO UNINSTALL:
+- Double-click Uninstall-Menyoo.cmd right here in this folder (auto-detects installed engine folders and cleanly removes dxgi.dll, menyooStuff & Uninstall-Menyoo.cmd without touching game files or saves!).
 
 IN-GAME:
 - Press F7 (or RB + D-Pad Left on controller) to open/close.

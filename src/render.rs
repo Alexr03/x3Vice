@@ -1518,13 +1518,17 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
     }
     match item.action {
         Action::OpenSub(target) => Some(match target {
-            SubmenuId::Players | SubmenuId::PedSpawner => MenuIcon::Players,
+            SubmenuId::Players | SubmenuId::PedSpawner | SubmenuId::PlayAsAnimals => {
+                MenuIcon::Players
+            }
             SubmenuId::PlayerOptions
             | SubmenuId::PlayerModelChanger
             | SubmenuId::PlayerBodyPhysique
             | SubmenuId::PlayerProofs => MenuIcon::Player,
-            SubmenuId::WardrobeOutfits => MenuIcon::Wardrobe,
-            SubmenuId::PlayerAnimations => MenuIcon::Anims,
+            SubmenuId::WardrobeOutfits
+            | SubmenuId::WardrobePartTransfer
+            | SubmenuId::WardrobeItemsBrowser => MenuIcon::Wardrobe,
+            SubmenuId::PlayerAnimations | SubmenuId::AnimationPlayer => MenuIcon::Anims,
             SubmenuId::SurvivalCores
             | SubmenuId::CashEditor
             | SubmenuId::HudOptions

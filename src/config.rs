@@ -518,6 +518,10 @@ pub struct MenyooConfig {
     pub gravity_gun_include_props: bool,
     pub car_launch_speed: f32,
     pub car_launch_random: bool,
+
+    // Persisted Permanent Protagonist Skin Override (Gameplay & Cutscenes).
+    pub permanent_skin_enabled: bool,
+    pub permanent_skin_hash64: u64,
 }
 
 /// Ordered list of common Win32 VK codes for Left/Right cycling FreeCam keybinds.
@@ -751,6 +755,8 @@ impl Default for MenyooConfig {
             gravity_gun_include_props: true,
             car_launch_speed: 85.0,
             car_launch_random: true,
+            permanent_skin_enabled: false,
+            permanent_skin_hash64: 0,
         }
     }
 }
@@ -1064,6 +1070,23 @@ impl MenyooConfig {
                 ("weapons", "car_launch_random") | ("settings", "car_launch_random") => {
                     cfg.car_launch_random = b();
                 }
+                ("player", "permanent_skin_enabled")
+                | ("settings", "permanent_skin_enabled") => {
+                    cfg.permanent_skin_enabled = b();
+                }
+                ("player", "permanent_skin_hash64") | ("settings", "permanent_skin_hash64") => {
+                    let s = v.trim();
+                    let parsed = if let Some(hex) =
+                        s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
+                    {
+                        u64::from_str_radix(hex, 16).ok()
+                    } else {
+                        s.parse::<u64>().ok()
+                    };
+                    if let Some(h) = parsed {
+                        cfg.permanent_skin_hash64 = h;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1173,7 +1196,10 @@ impl MenyooConfig {
              gravity_gun_force = {:.1}\n\
              gravity_gun_include_props = {}\n\
              car_launch_speed = {:.1}\n\
-             car_launch_random = {}\n",
+             car_launch_random = {}\n\n\
+             [player]\n\
+             permanent_skin_enabled = {}\n\
+             permanent_skin_hash64 = 0x{:016X}\n",
             b(self.sync_with_config),
             self.open_key_vk,
             self.menu_pos_x,
@@ -1266,6 +1292,8 @@ impl MenyooConfig {
             b(self.gravity_gun_include_props),
             self.car_launch_speed.clamp(40.0, 150.0),
             b(self.car_launch_random),
+            b(self.permanent_skin_enabled),
+            self.permanent_skin_hash64,
         )
     }
 
@@ -1372,5 +1400,18 @@ mod tests {
         assert!((clamped.gravity_gun_dist - 25.0).abs() < 1e-6);
         assert!((clamped.gravity_gun_force - 25.0).abs() < 1e-6);
         assert!((clamped.car_launch_speed - 40.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn permanent_skin_round_trip() {
+        let mut cfg = MenyooConfig::default();
+        assert!(!cfg.permanent_skin_enabled);
+        assert_eq!(cfg.permanent_skin_hash64, 0);
+
+        cfg.permanent_skin_enabled = true;
+        cfg.permanent_skin_hash64 = 0x1234_5678_9ABC_DEF0;
+        let parsed = MenyooConfig::parse_ini(&cfg.format_ini());
+        assert!(parsed.permanent_skin_enabled);
+        assert_eq!(parsed.permanent_skin_hash64, 0x1234_5678_9ABC_DEF0);
     }
 }

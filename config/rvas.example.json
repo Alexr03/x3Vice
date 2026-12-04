@@ -1,6 +1,6 @@
 {
-  "schema_version": 15,
-  "notes": "Cleanroom external RVA schema template (Schema v15.0). All entries are intentionally 0x0 \u2014 populate with your own target executable offsets in <MENYOO_DIR>/rvas.json and press Ctrl+F7 to hot-reload live without restarting.",
+  "schema_version": 16,
+  "notes": "Cleanroom external RVA schema template (Schema v16.0). All entries are intentionally 0x0 \u2014 populate with your own target executable offsets in <MENYOO_DIR>/rvas.json and press Ctrl+F7 to hot-reload live without restarting.",
   "globals": {
     "local_player_ped": "0x0",
     "current_vehicle": "0x0",
@@ -96,7 +96,13 @@
     "rel_group_zombie": "0x0",
     "zombie_ped_hash_1": "0x0",
     "zombie_ped_hash_2": "0x0",
-    "zombie_ped_hash_3": "0x0"
+    "zombie_ped_hash_3": "0x0",
+    "protag_model_hash_0": "0x0",
+    "protag_model_hash_1": "0x0",
+    "metaped_default_var_hash": "0x0",
+    "hands_up_anim_dict_male": "0x0",
+    "hands_up_anim_dict_female": "0x0",
+    "hands_up_anim_clip": "0x0"
   },
   "offsets": {
     "entity_draw_handler": "0x0",
@@ -410,7 +416,28 @@
     "vfx_ped_lookup_1": "0x0",
     "vfx_ped_lookup_2": "0x0",
     "vfx_ped_damage_events": "0x0",
-    "set_ped_ai_flee_flags": "0x0"
+    "set_ped_ai_flee_flags": "0x0",
+    "get_player_swap_mgr": "0x0",
+    "change_player_ped_mgr": "0x0",
+    "ped_factory_create_ped": "0x0",
+    "get_model_info_by_id": "0x0",
+    "is_model_loaded_by_id": "0x0",
+    "get_metaped_type": "0x0",
+    "check_ped_has_metaped": "0x0",
+    "metaped_lookup_item": "0x0",
+    "metaped_validate_item_var": "0x0",
+    "build_metaped_item_handle_12b": "0x0",
+    "metaped_set_handle_lod_mask": "0x0",
+    "request_metaped_handle_stream": "0x0",
+    "is_metaped_handle_loaded": "0x0",
+    "apply_metaped_item_direct": "0x0",
+    "remove_shop_item_by_cat": "0x0",
+    "task_play_anim": "0x0",
+    "clear_ped_secondary_task": "0x0",
+    "clear_ped_tasks_immediately": "0x0",
+    "clear_ped_tasks_both": "0x0",
+    "replenish_ped_health": "0x0",
+    "wake_physics": "0x0"
   },
   "builtin_cheat_vehicles": []
 }

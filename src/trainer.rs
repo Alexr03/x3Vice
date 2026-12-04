@@ -931,6 +931,34 @@ pub struct RvaTable {
     pub fn_vfx_ped_lookup_2: u64,
     pub fn_vfx_ped_damage_events: u64,
     pub fn_set_ped_ai_flee_flags: u64,
+    // Schema v16 (Wave 3: Play As Animals, Permanent Skin Override, Cross-Ped Wardrobe Parts, Animation Player)
+    pub protag_model_hash_0: u64,
+    pub protag_model_hash_1: u64,
+    pub metaped_default_var_hash: u32,
+    pub hands_up_anim_dict_male: u32,
+    pub hands_up_anim_dict_female: u32,
+    pub hands_up_anim_clip: u32,
+    pub fn_get_player_swap_mgr: u64,
+    pub fn_change_player_ped_mgr: u64,
+    pub fn_ped_factory_create_ped: u64,
+    pub fn_get_model_info_by_id: u64,
+    pub fn_is_model_loaded_by_id: u64,
+    pub fn_get_metaped_type: u64,
+    pub fn_check_ped_has_metaped: u64,
+    pub fn_metaped_lookup_item: u64,
+    pub fn_metaped_validate_item_var: u64,
+    pub fn_build_metaped_item_handle_12b: u64,
+    pub fn_metaped_set_handle_lod_mask: u64,
+    pub fn_request_metaped_handle_stream: u64,
+    pub fn_is_metaped_handle_loaded: u64,
+    pub fn_apply_metaped_item_direct: u64,
+    pub fn_remove_shop_item_by_cat: u64,
+    pub fn_task_play_anim: u64,
+    pub fn_clear_ped_secondary_task: u64,
+    pub fn_clear_ped_tasks_immediately: u64,
+    pub fn_clear_ped_tasks_both: u64,
+    pub fn_replenish_ped_health: u64,
+    pub fn_wake_physics: u64,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
     pub builtin_vehicles: Vec<CheatVehicleEntry>,
 }
@@ -1448,6 +1476,45 @@ impl RvaTable {
         t.fn_vfx_ped_lookup_2 = parse_json_hex(&text, "vfx_ped_lookup_2").unwrap_or(0);
         t.fn_vfx_ped_damage_events = parse_json_hex(&text, "vfx_ped_damage_events").unwrap_or(0);
         t.fn_set_ped_ai_flee_flags = parse_json_hex(&text, "set_ped_ai_flee_flags").unwrap_or(0);
+        t.protag_model_hash_0 = parse_json_hex(&text, "protag_model_hash_0").unwrap_or(0);
+        t.protag_model_hash_1 = parse_json_hex(&text, "protag_model_hash_1").unwrap_or(0);
+        t.metaped_default_var_hash =
+            parse_json_hex(&text, "metaped_default_var_hash").unwrap_or(0) as u32;
+        t.hands_up_anim_dict_male =
+            parse_json_hex(&text, "hands_up_anim_dict_male").unwrap_or(0) as u32;
+        t.hands_up_anim_dict_female =
+            parse_json_hex(&text, "hands_up_anim_dict_female").unwrap_or(0) as u32;
+        t.hands_up_anim_clip = parse_json_hex(&text, "hands_up_anim_clip").unwrap_or(0) as u32;
+        t.fn_get_player_swap_mgr = parse_json_hex(&text, "get_player_swap_mgr").unwrap_or(0);
+        t.fn_change_player_ped_mgr = parse_json_hex(&text, "change_player_ped_mgr").unwrap_or(0);
+        t.fn_ped_factory_create_ped = parse_json_hex(&text, "ped_factory_create_ped").unwrap_or(0);
+        t.fn_get_model_info_by_id = parse_json_hex(&text, "get_model_info_by_id").unwrap_or(0);
+        t.fn_is_model_loaded_by_id = parse_json_hex(&text, "is_model_loaded_by_id").unwrap_or(0);
+        t.fn_get_metaped_type = parse_json_hex(&text, "get_metaped_type").unwrap_or(0);
+        t.fn_check_ped_has_metaped = parse_json_hex(&text, "check_ped_has_metaped").unwrap_or(0);
+        t.fn_metaped_lookup_item = parse_json_hex(&text, "metaped_lookup_item").unwrap_or(0);
+        t.fn_metaped_validate_item_var =
+            parse_json_hex(&text, "metaped_validate_item_var").unwrap_or(0);
+        t.fn_build_metaped_item_handle_12b =
+            parse_json_hex(&text, "build_metaped_item_handle_12b").unwrap_or(0);
+        t.fn_metaped_set_handle_lod_mask =
+            parse_json_hex(&text, "metaped_set_handle_lod_mask").unwrap_or(0);
+        t.fn_request_metaped_handle_stream =
+            parse_json_hex(&text, "request_metaped_handle_stream").unwrap_or(0);
+        t.fn_is_metaped_handle_loaded =
+            parse_json_hex(&text, "is_metaped_handle_loaded").unwrap_or(0);
+        t.fn_apply_metaped_item_direct =
+            parse_json_hex(&text, "apply_metaped_item_direct").unwrap_or(0);
+        t.fn_remove_shop_item_by_cat =
+            parse_json_hex(&text, "remove_shop_item_by_cat").unwrap_or(0);
+        t.fn_task_play_anim = parse_json_hex(&text, "task_play_anim").unwrap_or(0);
+        t.fn_clear_ped_secondary_task =
+            parse_json_hex(&text, "clear_ped_secondary_task").unwrap_or(0);
+        t.fn_clear_ped_tasks_immediately =
+            parse_json_hex(&text, "clear_ped_tasks_immediately").unwrap_or(0);
+        t.fn_clear_ped_tasks_both = parse_json_hex(&text, "clear_ped_tasks_both").unwrap_or(0);
+        t.fn_replenish_ped_health = parse_json_hex(&text, "replenish_ped_health").unwrap_or(0);
+        t.fn_wake_physics = parse_json_hex(&text, "wake_physics").unwrap_or(0);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
         t
@@ -1751,6 +1818,33 @@ impl RvaTable {
             self.fn_vfx_ped_lookup_2,
             self.fn_vfx_ped_damage_events,
             self.fn_set_ped_ai_flee_flags,
+            self.protag_model_hash_0,
+            self.protag_model_hash_1,
+            u64::from(self.metaped_default_var_hash),
+            u64::from(self.hands_up_anim_dict_male),
+            u64::from(self.hands_up_anim_dict_female),
+            u64::from(self.hands_up_anim_clip),
+            self.fn_get_player_swap_mgr,
+            self.fn_change_player_ped_mgr,
+            self.fn_ped_factory_create_ped,
+            self.fn_get_model_info_by_id,
+            self.fn_is_model_loaded_by_id,
+            self.fn_get_metaped_type,
+            self.fn_check_ped_has_metaped,
+            self.fn_metaped_lookup_item,
+            self.fn_metaped_validate_item_var,
+            self.fn_build_metaped_item_handle_12b,
+            self.fn_metaped_set_handle_lod_mask,
+            self.fn_request_metaped_handle_stream,
+            self.fn_is_metaped_handle_loaded,
+            self.fn_apply_metaped_item_direct,
+            self.fn_remove_shop_item_by_cat,
+            self.fn_task_play_anim,
+            self.fn_clear_ped_secondary_task,
+            self.fn_clear_ped_tasks_immediately,
+            self.fn_clear_ped_tasks_both,
+            self.fn_replenish_ped_health,
+            self.fn_wake_physics,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -6731,6 +6825,161 @@ pub fn load_outfit(stuff_dir: &Path, name: &str) -> Option<SavedOutfit> {
     })
 }
 
+/// One live equipped MetaPed clothing/hair/accessory part read from `mp_data` (`+0x50`/`+0x54`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedMetaPedPart {
+    pub category_hash: u32,
+    pub item_hash: u32,
+    pub var_hash: u32,
+}
+
+/// Named collection of MetaPed clothing parts persisted in `<stuff_dir>/saved_outfits.json` for
+/// cross-ped wardrobe part transfer (Player <-> Custom Skin <-> World NPCs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedWardrobePartPreset {
+    pub name: String,
+    pub mp_type: u8, // 0=Male, 1=Female
+    pub parts: Vec<SavedMetaPedPart>,
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_saved_part_presets_json(presets: &[SavedWardrobePartPreset]) -> String {
+    let mut out = String::from("{\n  \"presets\": [\n");
+    for (pi, p) in presets.iter().enumerate() {
+        out.push_str(&format!(
+            "    {{\n      \"name\": \"{}\",\n      \"mp_type\": {},\n      \"parts\": [\n",
+            escape_json_str(&p.name),
+            p.mp_type
+        ));
+        for (i, part) in p.parts.iter().enumerate() {
+            let comma = if i + 1 < p.parts.len() { "," } else { "" };
+            out.push_str(&format!(
+                "        {{\"cat\": \"0x{:08X}\", \"item\": \"0x{:08X}\", \"var\": \"0x{:08X}\"}}{comma}\n",
+                part.category_hash, part.item_hash, part.var_hash
+            ));
+        }
+        let pcomma = if pi + 1 < presets.len() { "," } else { "" };
+        out.push_str(&format!("      ]\n    }}{pcomma}\n"));
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
+fn parse_saved_part_presets_json(text: &str) -> Vec<SavedWardrobePartPreset> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(name_key) = rest.find("\"name\"") {
+        let after_key = &rest[name_key + 6..];
+        let Some(colon) = after_key.find(':') else {
+            break;
+        };
+        let after_colon = after_key[colon + 1..].trim_start();
+        let Some(stripped) = after_colon.strip_prefix('"') else {
+            rest = after_colon;
+            continue;
+        };
+        let mut name = String::new();
+        let mut chars = stripped.char_indices();
+        let mut end_idx = stripped.len();
+        let mut esc = false;
+        while let Some((idx, ch)) = chars.next() {
+            if esc {
+                name.push(ch);
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                end_idx = idx + 1;
+                break;
+            } else {
+                name.push(ch);
+            }
+        }
+        let body = &stripped[end_idx..];
+        let Some(parts_pos) = body.find("\"parts\"") else {
+            break;
+        };
+        let header = &body[..parts_pos];
+        let mp_type = parse_json_hex(header, "mp_type").unwrap_or(0) as u8;
+        let after_parts = &body[parts_pos + 7..];
+        let Some(arr_open) = after_parts.find('[') else {
+            break;
+        };
+        let arr_tail = &after_parts[arr_open + 1..];
+        let Some(arr_close) = arr_tail.find(']') else {
+            break;
+        };
+        let arr_body = &arr_tail[..arr_close];
+        let mut parts = Vec::new();
+        for chunk in arr_body.split('{').skip(1) {
+            let entry = chunk.split('}').next().unwrap_or(chunk);
+            let cat = parse_json_hex(entry, "cat").unwrap_or(0) as u32;
+            let item = parse_json_hex(entry, "item").unwrap_or(0) as u32;
+            let var = parse_json_hex(entry, "var").unwrap_or(0) as u32;
+            if item != 0 {
+                parts.push(SavedMetaPedPart {
+                    category_hash: cat,
+                    item_hash: item,
+                    var_hash: var,
+                });
+            }
+        }
+        if !name.is_empty() && !parts.is_empty() {
+            out.push(SavedWardrobePartPreset {
+                name,
+                mp_type,
+                parts,
+            });
+        }
+        rest = &arr_tail[arr_close + 1..];
+    }
+    out
+}
+
+/// Loads cross-ped wardrobe part presets from `<stuff_dir>/saved_outfits.json`.
+pub fn load_saved_part_presets(stuff_dir: &Path) -> Vec<SavedWardrobePartPreset> {
+    let path = stuff_dir.join("saved_outfits.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    parse_saved_part_presets_json(&text)
+}
+
+/// Saves or updates a named wardrobe part preset inside `<stuff_dir>/saved_outfits.json`.
+pub fn save_part_preset(
+    stuff_dir: &Path,
+    preset: SavedWardrobePartPreset,
+) -> std::io::Result<Vec<SavedWardrobePartPreset>> {
+    std::fs::create_dir_all(stuff_dir)?;
+    let mut presets = load_saved_part_presets(stuff_dir);
+    if let Some(existing) = presets
+        .iter_mut()
+        .find(|p| p.name.eq_ignore_ascii_case(&preset.name))
+    {
+        *existing = preset;
+    } else {
+        presets.push(preset);
+    }
+    let path = stuff_dir.join("saved_outfits.json");
+    std::fs::write(&path, format_saved_part_presets_json(&presets))?;
+    Ok(presets)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6909,5 +7158,32 @@ mod tests {
         assert_eq!(resolve_outfit_id_input("0xDEADBEEF", &outfits), Some((None, 0xDEAD_BEEF)));
         assert_eq!(resolve_outfit_id_input("beach_casual", &outfits), Some((None, joaat32_lower("beach_casual"))));
         assert_eq!(resolve_outfit_id_input("   ", &outfits), None);
+    }
+
+    #[test]
+    fn saved_wardrobe_part_presets_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("menyoo_parts_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p1 = SavedWardrobePartPreset {
+            name: "Beach Floral Set".into(),
+            mp_type: 0,
+            parts: vec![
+                SavedMetaPedPart {
+                    category_hash: 0x1111_0001,
+                    item_hash: 0x2222_0002,
+                    var_hash: 0x3333_0003,
+                },
+                SavedMetaPedPart {
+                    category_hash: 0x4444_0004,
+                    item_hash: 0x5555_0005,
+                    var_hash: 0x6666_0006,
+                },
+            ],
+        };
+        let saved = save_part_preset(&dir, p1.clone()).expect("save part preset");
+        assert_eq!(saved.len(), 1);
+        let loaded = load_saved_part_presets(&dir);
+        assert_eq!(loaded, vec![p1]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

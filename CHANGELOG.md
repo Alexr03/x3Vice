@@ -2,6 +2,29 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v2.3.0 — Play As Animals, Permanent Skins, Cross-Ped Clothing Transfer, 113-Clip Anim Player & Hands Up Fix
+
+### New Features
+- **Play As Animals (`Player Options → Play As Animals`):**
+  - Dedicated wildlife/animal switcher covering all **`261` playable animals** (dogs, alligators, sharks/fish, birds, mammals & wildlife) with live Search, **`Random Fur / Scale Variation`**, **`Teleport to Deep Ocean Water`** (with dry-land damage-proof safeguard for aquatic animals), and **`Bird Flight Boost (Spacebar)`** upward/forward propulsion.
+  - Strict `ped_has_metaped` guards across all MetaPed wardrobe/strip calls and weapon-equip suppression on non-human models so playing as any animal is 100% crash-free, with 1-click **Restore Original Character**.
+- **Permanent Skin Override — Gameplay & Cutscenes (`Skin / Model Changer → Permanent Skin Override`):**
+  - Persists `permanent_skin_enabled` and `permanent_skin_hash64` in `menyooConfig.ini` with **`Lock Current Skin Permanently`** and **`Clear Permanent Skin & Restore Protagonist`**.
+  - **Two-layer architecture:** Layer 1 main-thread watchdog pins your chosen skin model resident and auto-re-swaps whenever the player ped reverts on respawn/switch/cutscene end; Layer 2 self-validating 14-byte inline redirect hook on ped creation redirects target protagonist spawns to your chosen skin with a matching skeleton-safe outfit (cleanly unhooked on toggle OFF and unload).
+- **Cross-Ped Wardrobe Part Saver / Transfer & 8,247-Item Hairstyles, Beards & Shirts Browser (`Player Options → Wardrobe & Saved Outfits`):**
+  - **`Clothing Part Saver & Cross-Ped Transfer`:** Reads live equipped clothing parts directly from the current ped (or nearest world NPC), resolves human-readable item names via `names::lookup_wardrobe_item`, supports **Copy All Parts**, **Copy Single Part**, **Remove Single Category**, saving named part presets to `menyooStuff/saved_outfits.json`, and **Apply Copied/Saved Parts → Current Ped OR Nearest NPC** via a skeleton-safe, gender-validated async 5-step direct-equip streaming queue (allowing cross-ped clothing transfer across compatible skeletons and dressing world NPCs in protagonist gear!).
+  - **`Hairstyles, Beards & Shirts`:** Browse and directly equip **`8,247` verified individual MetaPed items** across **18 slots** (`Hair`, `Beard`, `Mustache`, `Stubble`, `Shirts`, `T-Shirts`, `Tanktops`, `Jackets`, `Pants`, `Shorts`, `Skirts`, `Shoes`, `Hats`, `Masks`, `Gloves`, `Watches`, `Bags`, `Underwear`) with slot filter, live Search, `Target: Player | Nearest NPC`, and `Remove Active Slot`.
+- **Full In-Game Animation Player (`113` Verified Clips) + REAL `Hands Up` Fix (`Player Options → Animations & Stances → Animation Player`):**
+  - Browse and play **`113` verified animations** across all 10 categories with live Search, **`Loop`**, **`Upper-Body Only (Walk While Animating)`**, **`Hold Last Frame`**, **`Target: Player | Nearest NPC`**, and **`Stop Animation` (Graceful / Instant)** using byte-exact `0x90`-byte `PlayAnimParams` and async clip-dictionary streaming (automatically released on unload).
+  - **Fixed `Hands Up / Surrender`:** Replaced the AI-cop-gated native task with direct clip-dictionary streaming and `task_play_anim` so both male and female player peds reliably raise both hands high in surrender and return cleanly to idle on Stop.
+- **Zero-Syscall LRU Preview Cache + `Snap Vehicle Thumbnail` (`src/previews.rs`, `Vehicle Spawner`):**
+  - Added negative-miss path caching (`0` per-frame `stat()` syscalls while browsing without per-item PNGs), true LRU eviction (`MAX_ENTRIES = 64`), `0x<hash_hex>.png` filename lookup alongside `<exact_slug>.png` and `<hash_hex>.png`, and a 1-click **`Snap Vehicle Thumbnail (PNG)`** button right inside **`Vehicle Spawner`** capturing real 320×180 live DX12 thumbnails into `menyooStuff/Previews/vehicles/`.
+- **Root `Uninstall-Menyoo.cmd` & Smart Auto-Detecting `-Uninstall` (`scripts/install.ps1`, `scripts/package-release.ps1`):**
+  - Bundled root **`Uninstall-Menyoo.cmd`** directly next to `Install-Menyoo.cmd` inside the Release ZIP; running it (or option `[3]` in `Install-Menyoo.cmd`) auto-detects installed companion DX12 engine folders and cleanly removes `dxgi.dll`, `menyooStuff`, and `Uninstall-Menyoo.cmd` while restoring any chained third-party `dxgi.dll.bak` and leaving game files & saves untouched.
+- **Schema v16 (`430` RVAs) & Schema v2 `names.json` (`10,208` Entries):** Updated `config/rvas.example.json` (`101` globals, `46` offsets, `17` hooks, `266` functions; `429` active bundled) and `config/names.example.json` (Schema v2 backwards-compatible with v1, `10,208` verified entries bundled).
+
+---
+
 ## v2.2.0 — Modern UI Revamp, Sea Level Flood, Gravity & Vehicle Launch Guns, Zombie Mode
 
 ### New Features

@@ -123,11 +123,21 @@ function Get-PopulatedNamesCount([string]$Path) {
         try {
             $j = $raw | ConvertFrom-Json
             $n = 0
-            foreach ($sec in @("peds", "vehicles", "weapons", "outfits")) {
+            foreach ($sec in @("peds", "vehicles", "weapons", "outfits", "animations", "wardrobe_items")) {
                 $obj = $j.$sec
                 if ($obj) {
                     if ($obj -is [System.Array]) {
-                        $n += $obj.Count
+                        foreach ($entry in $obj) {
+                            $h = $entry.item_hash
+                            if (-not $h) { $h = $entry.dict_hash }
+                            if (-not $h) { $h = $entry.hash64 }
+                            if (-not $h) { $h = $entry.hash32 }
+                            if (-not $h) { $h = $entry.hash }
+                            $hs = "$h".Trim()
+                            if ($hs -and ($hs -notmatch '^(0x)?0+$')) {
+                                $n++
+                            }
+                        }
                     } else {
                         foreach ($p in $obj.PSObject.Properties) {
                             $k = "$($p.Name)".Trim()
@@ -141,9 +151,9 @@ function Get-PopulatedNamesCount([string]$Path) {
             return $n
         } catch {
             # Fallback for very large names.json files (>2 MB on Windows PowerShell 5.1).
-            $m = [regex]::Matches($raw, '"0[xX][0-9a-fA-F]{1,16}"\s*:')
+            $m = [regex]::Matches($raw, '"(?:0[xX][0-9a-fA-F]{1,16}|item_hash|dict_hash)"\s*:\s*(?:"0[xX][0-9a-fA-F]{1,16}"|[{"] )?')
             $n = 0
-            foreach ($hit in $m) {
+            foreach ($hit in [regex]::Matches($raw, '"0[xX][0-9a-fA-F]{1,16}"')) {
                 if ($hit.Value -notmatch '"0[xX]0+"') { $n++ }
             }
             return $n
@@ -577,20 +587,23 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
     $stuff = Join-Path $Dir "menyooStuff"
     Stage-StuffDir $stuff
     Set-Content -LiteralPath $marker -Value "menyoo-dx12-proxy" -Encoding ASCII
+    Register-InstalledMenyooDir $Dir
 
     # Drop a 1-click uninstaller right into the target folder.
     $uninst = Join-Path $Dir "Uninstall-Menyoo.cmd"
     @"
 @echo off
-echo Removing Menyoo DX12 proxy (dxgi.dll)...
+title Menyoo DX12 - Uninstaller
+echo Removing Menyoo DX12 (dxgi.dll, menyooStuff, Uninstall-Menyoo.cmd)...
 if exist "%~dp0dxgi.dll" del /f /q "%~dp0dxgi.dll"
-if exist "%~dp0menyooStuff\.menyoo_dxgi_installed" del /f /q "%~dp0menyooStuff\.menyoo_dxgi_installed"
 if exist "%~dp0dxgi.dll.bak" (
     ren "%~dp0dxgi.dll.bak" "dxgi.dll"
     echo Restored previous dxgi.dll from backup.
 )
-echo Done! (Your menyooStuff\ config and saves were kept.)
+if exist "%~dp0menyooStuff" rmdir /s /q "%~dp0menyooStuff"
+echo Done! Menyoo DX12 removed cleanly (your game files and saves were not touched).
 pause
+del /f /q "%~f0" >nul 2>&1
 "@ | Set-Content -LiteralPath $uninst -Encoding ASCII
 
     Write-Host ""
@@ -613,29 +626,241 @@ pause
     Write-Host ""
 }
 
+function Get-InstallRegistryPath {
+    if (-not $env:LOCALAPPDATA) { return "" }
+    return Join-Path $env:LOCALAPPDATA "MenyooDX12\installed_dirs.txt"
+}
+
+function Register-InstalledMenyooDir([string]$Dir) {
+    $reg = Get-InstallRegistryPath
+    if (-not $reg -or -not $Dir) { return }
+    try {
+        $norm = (Resolve-Path -LiteralPath $Dir).Path
+        $parent = Split-Path -Parent $reg
+        if (-not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        }
+        $existing = @()
+        if (Test-Path -LiteralPath $reg -PathType Leaf) {
+            $existing = @(Get-Content -LiteralPath $reg -ErrorAction SilentlyContinue | Where-Object { $_ -and $_.Trim() })
+        }
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $list = New-Object System.Collections.Generic.List[string]
+        foreach ($p in $existing) {
+            $t = $p.Trim()
+            if ($t -and $seen.Add($t)) { $list.Add($t) }
+        }
+        if ($seen.Add($norm)) { $list.Add($norm) }
+        Set-Content -LiteralPath $reg -Value $list -Encoding UTF8
+    } catch {}
+}
+
+function Unregister-InstalledMenyooDir([string]$Dir) {
+    $reg = Get-InstallRegistryPath
+    if (-not $reg -or (-not (Test-Path -LiteralPath $reg -PathType Leaf))) { return }
+    try {
+        $norm = $Dir.Trim().Trim('"')
+        try { $norm = (Resolve-Path -LiteralPath $norm).Path } catch {}
+        $kept = @(Get-Content -LiteralPath $reg -ErrorAction SilentlyContinue | Where-Object {
+            $t = "$($_)".Trim()
+            $t -and (-not $t.Equals($norm, [System.StringComparison]::OrdinalIgnoreCase))
+        })
+        if ($kept.Count -gt 0) {
+            Set-Content -LiteralPath $reg -Value $kept -Encoding UTF8
+        } else {
+            Remove-Item -LiteralPath $reg -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
+}
+
+function Test-HasMenyooInstall([string]$Dir) {
+    if (-not $Dir -or (-not (Test-Path -LiteralPath $Dir -PathType Container))) { return $false }
+    try {
+        $norm = (Resolve-Path -LiteralPath $Dir).Path
+        # Never treat the Release ZIP extraction folder itself as an installed game folder!
+        if ($norm.Equals($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    } catch { return $false }
+    $marker = Join-Path $Dir "menyooStuff\.menyoo_dxgi_installed"
+    if (Test-Path -LiteralPath $marker -PathType Leaf) { return $true }
+    $dll = Join-Path $Dir "dxgi.dll"
+    if ((Test-Path -LiteralPath $dll -PathType Leaf) -and (Test-IsMenyooProxyDll $dll)) { return $true }
+    return $false
+}
+
+function Find-InstalledMenyooDirs {
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $found = New-Object System.Collections.ArrayList
+
+    $tryAdd = {
+        param([string]$CandDir)
+        if (-not $CandDir -or (-not (Test-Path -LiteralPath $CandDir -PathType Container))) { return }
+        try { $norm = (Resolve-Path -LiteralPath $CandDir).Path } catch { return }
+        if ($seen.Contains($norm)) { return }
+        if (Test-HasMenyooInstall $norm) {
+            [void]$seen.Add($norm)
+            [void]$found.Add($norm)
+        }
+    }
+
+    $scanRoot = {
+        param([string]$Root)
+        if (-not $Root -or (-not (Test-Path -LiteralPath $Root -PathType Container))) { return }
+        foreach ($sub in @("", "engine", "bin", "bin\x64", "Binaries\Win64", "app", "runtime", "target\release", "target\diagfast", "target\diag")) {
+            $d = if ($sub) { Join-Path $Root $sub } else { $Root }
+            & $tryAdd $d
+        }
+        $targetDir = Join-Path $Root "target"
+        if (Test-Path -LiteralPath $targetDir -PathType Container) {
+            foreach ($proj in @(Get-ChildItem -LiteralPath $targetDir -Directory -ErrorAction SilentlyContinue)) {
+                & $tryAdd $proj.FullName
+                foreach ($prof in @("release", "diagfast", "diag", "debug")) {
+                    & $tryAdd (Join-Path $proj.FullName $prof)
+                }
+            }
+        }
+    }
+
+    # 1. Previously recorded installs from Install-Menyoo.cmd.
+    $reg = Get-InstallRegistryPath
+    if ($reg -and (Test-Path -LiteralPath $reg -PathType Leaf)) {
+        foreach ($line in @(Get-Content -LiteralPath $reg -ErrorAction SilentlyContinue)) {
+            $t = "$line".Trim()
+            if ($t) { & $tryAdd $t }
+        }
+    }
+
+    # 2. Auto-detect installed engine/launcher folders under %LOCALAPPDATA% (e.g. desktop GUI launchers / companion engines).
+    if ($env:LOCALAPPDATA -and (Test-Path -LiteralPath $env:LOCALAPPDATA -PathType Container)) {
+        foreach ($appDir in @(Get-ChildItem -LiteralPath $env:LOCALAPPDATA -Directory -ErrorAction SilentlyContinue)) {
+            if ($appDir.Name -match '^(Microsoft|Packages|Temp|Programs|Google|Mozilla|NVIDIA|AMD|Intel|Steam|EpicGamesLauncher|CrashDumps|D3DSCache|NuGet|pip|uv|cache|npm|Yarn)$') { continue }
+            & $scanRoot $appDir.FullName
+        }
+    }
+
+    # 3. Inspect %APPDATA%\*\config.json & settings.json for companion engine install directories.
+    if ($env:APPDATA -and (Test-Path -LiteralPath $env:APPDATA -PathType Container)) {
+        foreach ($appDir in @(Get-ChildItem -LiteralPath $env:APPDATA -Directory -ErrorAction SilentlyContinue)) {
+            foreach ($cfgName in @("config.json", "settings.json")) {
+                $cfgFile = Join-Path $appDir.FullName $cfgName
+                if (Test-Path -LiteralPath $cfgFile -PathType Leaf) {
+                    try {
+                        $cj = Get-Content -LiteralPath $cfgFile -Raw -ErrorAction Stop | ConvertFrom-Json
+                        foreach ($prop in @("installDir", "install_dir", "workspace", "engineDir", "engine_dir")) {
+                            $pv = $cj.$prop
+                            if ($pv -is [string] -and $pv.Trim() -and (Test-Path -LiteralPath $pv.Trim() -PathType Container)) {
+                                & $scanRoot $pv.Trim()
+                            }
+                        }
+                    } catch {}
+                }
+            }
+        }
+    }
+
+    return @($found)
+}
+
 function Uninstall-FromGameFolder([string]$Dir) {
     $Dir = $Dir.Trim().Trim('"')
     if (-not $Dir -or -not (Test-Path -LiteralPath $Dir -PathType Container)) {
         throw "Folder not found: '$Dir'"
     }
-    $dstDll = Join-Path $Dir "dxgi.dll"
-    $bak = "$dstDll.bak"
-    $marker = Join-Path $Dir "menyooStuff\.menyoo_dxgi_installed"
-    if (Test-Path -LiteralPath $dstDll) { Remove-Item -LiteralPath $dstDll -Force }
-    if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker -Force }
-    if (Test-Path -LiteralPath $bak) {
-        Move-Item -LiteralPath $bak -Destination $dstDll -Force
-        Write-Host "[Uninstall] Restored previous dxgi.dll from backup." -ForegroundColor Yellow
+    $Dir = (Resolve-Path -LiteralPath $Dir).Path
+    if ($Dir.Equals($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to uninstall from the Release ZIP staging folder '$Dir'. Pick your game or engine .exe folder instead."
     }
-    Write-Host "[Uninstall] Removed Menyoo DX12 proxy from $Dir (saved configs kept)." -ForegroundColor Green
+
+    # If user picked a GUI launcher folder, check whether Menyoo is actually installed in its companion engine folder.
+    if (-not (Test-HasMenyooInstall $Dir)) {
+        $companions = @(Find-CompanionDx12EngineDirs $Dir | Where-Object { Test-HasMenyooInstall $_.Dir })
+        if ($companions.Count -gt 0) {
+            Write-Host "[Uninstall] Detected Menyoo installation in companion DX12 engine folder: $($companions[0].Dir)" -ForegroundColor Yellow
+            $Dir = $companions[0].Dir
+        }
+    }
+
+    $dstDll  = Join-Path $Dir "dxgi.dll"
+    $bak     = "$dstDll.bak"
+    $stuff   = Join-Path $Dir "menyooStuff"
+    $marker  = Join-Path $stuff ".menyoo_dxgi_installed"
+    $uninst  = Join-Path $Dir "Uninstall-Menyoo.cmd"
+
+    $removedAny = $false
+    if (Test-Path -LiteralPath $dstDll -PathType Leaf) {
+        if ((Test-Path -LiteralPath $marker -PathType Leaf) -or (Test-IsMenyooProxyDll $dstDll)) {
+            Remove-Item -LiteralPath $dstDll -Force
+            Write-Host "[Uninstall] Removed $dstDll" -ForegroundColor Green
+            $removedAny = $true
+        } else {
+            Write-Host "[Uninstall] Skipped $dstDll (does not look like Menyoo DX12 proxy — left untouched)" -ForegroundColor Yellow
+        }
+    }
+    if (Test-Path -LiteralPath $bak -PathType Leaf) {
+        if (-not (Test-Path -LiteralPath $dstDll -PathType Leaf)) {
+            Move-Item -LiteralPath $bak -Destination $dstDll -Force
+            Write-Host "[Uninstall] Restored previous third-party dxgi.dll from backup." -ForegroundColor Yellow
+        }
+    }
+    if (Test-Path -LiteralPath $stuff -PathType Container) {
+        Remove-Item -LiteralPath $stuff -Recurse -Force
+        Write-Host "[Uninstall] Removed $stuff" -ForegroundColor Green
+        $removedAny = $true
+    }
+    if (Test-Path -LiteralPath $uninst -PathType Leaf) {
+        Remove-Item -LiteralPath $uninst -Force
+        Write-Host "[Uninstall] Removed $uninst" -ForegroundColor Green
+        $removedAny = $true
+    }
+    Unregister-InstalledMenyooDir $Dir
+    if ($removedAny) {
+        Write-Host "[Uninstall] Cleanly removed Menyoo DX12 from $Dir (game files and saves untouched)." -ForegroundColor Cyan
+    } else {
+        Write-Host "[Uninstall] No Menyoo DX12 files found in $Dir." -ForegroundColor Yellow
+    }
+}
+
+function Invoke-InteractiveUninstall {
+    Write-Host "  Scanning for installed Menyoo DX12 folders..." -ForegroundColor Cyan
+    $detected = @(Find-InstalledMenyooDirs)
+    if ($detected.Count -gt 0) {
+        Write-Host ""
+        Write-Host "  Found Menyoo DX12 installed in:" -ForegroundColor Green
+        for ($i = 0; $i -lt $detected.Count; $i++) {
+            Write-Host ("   [{0}] {1}" -f ($i + 1), $detected[$i]) -ForegroundColor White
+        }
+        Write-Host "   [A] Uninstall from ALL detected folders above" -ForegroundColor Yellow
+        Write-Host "   [B] Browse / pick a different folder" -ForegroundColor Cyan
+        Write-Host ""
+        $pick = (Read-Host "  Press Enter for [1], enter a number, [A]ll, or [B]rowse").Trim()
+        if (-not $pick) {
+            Uninstall-FromGameFolder $detected[0]
+            return
+        } elseif ($pick -ieq "A") {
+            foreach ($d in $detected) { Uninstall-FromGameFolder $d }
+            return
+        } elseif ($pick -match '^\d+$') {
+            $idx = [int]$pick - 1
+            if ($idx -ge 0 -and $idx -lt $detected.Count) {
+                Uninstall-FromGameFolder $detected[$idx]
+                return
+            }
+        }
+    } else {
+        Write-Host "  No auto-detected installations found; please pick your game/engine folder." -ForegroundColor Yellow
+    }
+    $picked = Pick-FolderDialog "Pick the folder to uninstall Menyoo DX12 from"
+    if (-not $picked) { $picked = Read-Host "Paste the game/runner folder path" }
+    Uninstall-FromGameFolder $picked
 }
 
 Show-Banner
 
 if ($Uninstall) {
-    if (-not $GameDir) { $GameDir = Pick-FolderDialog "Pick the folder to uninstall Menyoo DX12 from" }
-    if (-not $GameDir) { $GameDir = Read-Host "Paste the game/runner folder path" }
-    Uninstall-FromGameFolder $GameDir
+    if ($GameDir) {
+        Uninstall-FromGameFolder $GameDir
+        exit 0
+    }
+    Invoke-InteractiveUninstall
     exit 0
 }
 
@@ -643,7 +868,7 @@ if ($Interactive -and (-not $GameDir) -and (-not $InstallDir) -and (-not $Launch
     Write-Host "  Choose an option:" -ForegroundColor White
     Write-Host "   [1] Install into ANY DirectX 12 game or runner (drop-in dxgi.dll)" -ForegroundColor Green
     Write-Host "   [2] Launch Standalone Desktop Preview (test UI without a game)" -ForegroundColor Cyan
-    Write-Host "   [3] Uninstall dxgi.dll from a game folder" -ForegroundColor Yellow
+    Write-Host "   [3] Uninstall Menyoo DX12 (auto-detect or pick folder)" -ForegroundColor Yellow
     Write-Host ""
     $choice = Read-Host "  Enter 1, 2, or 3"
     switch ($choice.Trim()) {
@@ -660,11 +885,7 @@ if ($Interactive -and (-not $GameDir) -and (-not $InstallDir) -and (-not $Launch
             $LaunchPreview = $true
         }
         "3" {
-            $picked = Pick-FolderDialog "Select the folder to remove Menyoo dxgi.dll from"
-            if (-not $picked) {
-                $picked = Read-Host "  Paste the folder path to uninstall from"
-            }
-            Uninstall-FromGameFolder $picked
+            Invoke-InteractiveUninstall
             exit 0
         }
         default {

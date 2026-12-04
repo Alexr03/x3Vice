@@ -45,6 +45,19 @@ fn truncate_menu_label(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Detects aquatic animal models (sharks, dolphins, whales, fish, rays, turtles) so
+/// `Play As Animals` can enable dry-land survival safeguards automatically.
+fn is_aquatic_animal_name(name: &str, model_name: &str) -> bool {
+    let lo = format!("{} {}", name.to_ascii_lowercase(), model_name.to_ascii_lowercase());
+    [
+        "shark", "dolphin", "whale", "fish", "orca", "stingray", "manta", "turtle", "octopus",
+        "squid", "jellyfish", "manatee", "crab", "lobster", "barracuda", "marlin", "tarpon",
+        "tuna", "eel", "seal", "otter",
+    ]
+    .iter()
+    .any(|kw| lo.contains(kw))
+}
+
 /// Global live controls read on hot paths by `ambient.rs`, `host.rs`, `perfmon.rs`,
 /// `gameinput.rs`, and `pc_kbm.rs` with zero lock contention.
 pub struct LiveBridge {
@@ -197,9 +210,13 @@ pub enum SubmenuId {
     SurvivalCores,
     CashEditor,
     WardrobeOutfits,
+    WardrobePartTransfer,
+    WardrobeItemsBrowser,
     PlayerModelChanger,
+    PlayAsAnimals,
     PlayerBodyPhysique,
     PlayerAnimations,
+    AnimationPlayer,
     PlayerProofs,
     PedSpawner,
     PlayerControls,
@@ -333,6 +350,10 @@ pub enum TextPromptKind {
     CustomSkinHash,
     WaypointCoords,
     WaypointFavName,
+    AnimalSearch,
+    WardrobeItemSearch,
+    AnimSearch,
+    SavePartPreset,
 }
 
 #[derive(Clone, Debug)]
@@ -768,6 +789,35 @@ pub enum Action {
     ToggleZombieApocalypse,
     SpawnZombieHorde,
     ClearZombieHorde,
+    // Wave 3 (Schema v16): Play As Animals, Permanent Skin Override, Cross-Ped Wardrobe Parts, Animation Player
+    ClearAnimalSearch,
+    BecomeAnimalSkin(usize),
+    RandomizePedVariation,
+    TeleportToOcean,
+    ToggleBirdFlightBoost,
+    TogglePermanentSkin,
+    LockCurrentSkinPermanently,
+    ClearPermanentSkin,
+    InspectPedParts(bool),
+    CopyAllInspectedParts,
+    TogglePartClickMode,
+    InteractInspectedPart(usize),
+    ApplyClipboardParts(bool),
+    ApplySavedPartPreset(usize),
+    CycleWardrobeItemSlot,
+    ClearWardrobeItemSearch,
+    ToggleWardrobeTargetNpc,
+    RemoveActiveWardrobeSlot,
+    EquipWardrobeCatalogItem(usize),
+    CycleAnimCategory,
+    ClearAnimSearch,
+    ToggleAnimLooped,
+    ToggleAnimUpperBody,
+    ToggleAnimHoldLast,
+    ToggleAnimTargetNpc,
+    PlayCatalogAnim(usize),
+    StopCatalogAnim(bool),
+    SnapVehicleThumbnail,
     // Schema v13: Skin Changer, Body Fat/Muscle, LOD Scale, Disable NPCs/Traffic
     BecomePlayerSkin(usize),
     RestoreOriginalSkin,
@@ -1563,6 +1613,30 @@ pub struct MenyooState {
     pub car_launch_speed: f32,
     pub car_launch_random: bool,
     pub zombie_apocalypse_mode: bool,
+    // Wave 3: Play As Animals, Permanent Skin Override, Cross-Ped Wardrobe Parts, Animation Player
+    pub animal_search: String,
+    pub filtered_animal_indices: Vec<usize>,
+    pub bird_flight_boost: bool,
+    pub permanent_skin_enabled: bool,
+    pub permanent_skin_hash64: u64,
+    pub part_clipboard: Vec<trainer::SavedMetaPedPart>,
+    pub part_clipboard_mp_type: u8,
+    pub part_click_remove_mode: bool,
+    pub saved_part_presets: Vec<trainer::SavedWardrobePartPreset>,
+    pub wardrobe_items_catalog: Vec<crate::names::WardrobeItemEntry>,
+    pub wardrobe_item_slot_idx: usize,
+    pub wardrobe_item_search: String,
+    pub wardrobe_target_npc: bool,
+    pub filtered_wardrobe_item_indices: Vec<usize>,
+    pub anim_catalog: Vec<crate::names::AnimCatalogEntry>,
+    pub anim_categories: Vec<String>,
+    pub anim_category_idx: usize,
+    pub anim_search: String,
+    pub anim_looped: bool,
+    pub anim_upper_body: bool,
+    pub anim_hold_last: bool,
+    pub anim_target_npc: bool,
+    pub filtered_anim_indices: Vec<usize>,
     // Cached search & category filter indices (rebuilt only on catalog scan or search/filter change!)
     pub outfit_search: String,
     pub ped_filter_idx: usize,
@@ -1631,6 +1705,17 @@ impl MenyooState {
         let gravity_gun_include_props = cfg.gravity_gun_include_props;
         let car_launch_speed = cfg.car_launch_speed.clamp(40.0, 150.0);
         let car_launch_random = cfg.car_launch_random;
+        let permanent_skin_enabled = cfg.permanent_skin_enabled;
+        let permanent_skin_hash64 = cfg.permanent_skin_hash64;
+        let saved_part_presets = trainer::load_saved_part_presets(&stuff_dir);
+        let wardrobe_items_catalog = crate::names::wardrobe_items();
+        let anim_catalog = crate::names::animations();
+        let mut anim_categories = vec!["All".to_string()];
+        for a in &anim_catalog {
+            if !a.category.is_empty() && !anim_categories.iter().any(|c| c == &a.category) {
+                anim_categories.push(a.category.clone());
+            }
+        }
 
         let mut state = Self {
             stuff_dir,
@@ -1892,6 +1977,29 @@ impl MenyooState {
             car_launch_speed,
             car_launch_random,
             zombie_apocalypse_mode: false,
+            animal_search: String::new(),
+            filtered_animal_indices: Vec::new(),
+            bird_flight_boost: false,
+            permanent_skin_enabled,
+            permanent_skin_hash64,
+            part_clipboard: Vec::new(),
+            part_clipboard_mp_type: 0,
+            part_click_remove_mode: false,
+            saved_part_presets,
+            wardrobe_items_catalog,
+            wardrobe_item_slot_idx: 0,
+            wardrobe_item_search: String::new(),
+            wardrobe_target_npc: false,
+            filtered_wardrobe_item_indices: Vec::new(),
+            anim_catalog,
+            anim_categories,
+            anim_category_idx: 0,
+            anim_search: String::new(),
+            anim_looped: true,
+            anim_upper_body: false,
+            anim_hold_last: false,
+            anim_target_npc: false,
+            filtered_anim_indices: Vec::new(),
             outfit_search: String::new(),
             ped_filter_idx: 0,
             filtered_skin_indices: Vec::new(),
@@ -1907,6 +2015,15 @@ impl MenyooState {
             state.gravity_gun_include_props,
         );
         hook::set_car_launch_params(state.car_launch_speed, state.car_launch_random, 0);
+        state.rebuild_wardrobe_item_filter();
+        state.rebuild_anim_filter();
+        if state.permanent_skin_enabled && state.permanent_skin_hash64 != 0 {
+            let _ = hook::enqueue(MainThreadCmd::SetPermanentSkin {
+                enabled: true,
+                hash64: state.permanent_skin_hash64,
+                cutscene_hook: true,
+            });
+        }
         state.sync_bridge();
         state.sync_hook_loops();
         // Authentic Routine.cpp:94 compact Sandbox bottom-left load ticker (with a Sandbox Engine wink!)
@@ -2073,6 +2190,17 @@ impl MenyooState {
             self.gravity_gun_include_props,
         );
         hook::set_car_launch_params(self.car_launch_speed, self.car_launch_random, 0);
+        self.permanent_skin_enabled = self.cfg.permanent_skin_enabled;
+        self.permanent_skin_hash64 = self.cfg.permanent_skin_hash64;
+        self.saved_part_presets = trainer::load_saved_part_presets(&self.stuff_dir);
+        self.refresh_wave3_catalogs();
+        if self.permanent_skin_enabled && self.permanent_skin_hash64 != 0 {
+            let _ = hook::enqueue(MainThreadCmd::SetPermanentSkin {
+                enabled: true,
+                hash64: self.permanent_skin_hash64,
+                cutscene_hook: true,
+            });
+        }
         hook::refresh_rvas(&self.rvas);
         if !hook::is_installed()
             && self.rvas.loaded
@@ -2210,6 +2338,10 @@ impl MenyooState {
         if self.gravity_gun_mode { mask_ex |= hook::LOOP_EX_GRAVITY_GUN; }
         if self.car_launch_gun_mode { mask_ex |= hook::LOOP_EX_CAR_LAUNCH_GUN; }
         if self.zombie_apocalypse_mode { mask_ex |= hook::LOOP_EX_ZOMBIE_MODE; }
+        if self.bird_flight_boost { mask_ex |= hook::LOOP_EX_BIRD_FLIGHT_BOOST; }
+        if self.permanent_skin_enabled && self.permanent_skin_hash64 != 0 {
+            mask_ex |= hook::LOOP_EX_PERMANENT_SKIN;
+        }
         hook::set_loop_mask_ex(mask_ex);
         hook::set_first_person_params(
             self.fp_eye_z,
@@ -2361,6 +2493,101 @@ impl MenyooState {
     pub fn rebuild_skin_filter(&mut self) {
         self.filtered_skin_indices =
             filter_ped_indices(&self.live_peds, self.skin_filter_idx, &self.skin_search);
+        self.rebuild_animal_filter();
+    }
+
+    pub fn rebuild_animal_filter(&mut self) {
+        // Filter index 4 = `Animals` in `PED_CATEGORY_FILTERS`.
+        self.filtered_animal_indices =
+            filter_ped_indices(&self.live_peds, 4, &self.animal_search);
+    }
+
+    pub fn refresh_wave3_catalogs(&mut self) {
+        self.wardrobe_items_catalog = crate::names::wardrobe_items();
+        self.anim_catalog = crate::names::animations();
+        let mut cats = vec!["All".to_string()];
+        for a in &self.anim_catalog {
+            if !a.category.is_empty() && !cats.iter().any(|c| c == &a.category) {
+                cats.push(a.category.clone());
+            }
+        }
+        self.anim_categories = cats;
+        if self.anim_category_idx >= self.anim_categories.len() {
+            self.anim_category_idx = 0;
+        }
+        self.rebuild_wardrobe_item_filter();
+        self.rebuild_anim_filter();
+    }
+
+    pub fn rebuild_wardrobe_item_filter(&mut self) {
+        const SLOT_KEYS: [&str; 19] = [
+            "all",
+            "hair",
+            "beard",
+            "mustache",
+            "stubble",
+            "shirts",
+            "tshirts",
+            "tanktops",
+            "jackets",
+            "pants",
+            "shorts",
+            "skirts",
+            "shoes",
+            "hats",
+            "masks",
+            "gloves",
+            "watches",
+            "bags",
+            "underwear",
+        ];
+        let slot_key = SLOT_KEYS[self.wardrobe_item_slot_idx % SLOT_KEYS.len()];
+        let needle = self.wardrobe_item_search.trim().to_ascii_lowercase();
+        let hex_needle = needle.strip_prefix("0x").unwrap_or(&needle);
+        let mut out = Vec::with_capacity(self.wardrobe_items_catalog.len().min(600));
+        for (idx, it) in self.wardrobe_items_catalog.iter().enumerate() {
+            if slot_key != "all" && !it.slot.eq_ignore_ascii_case(slot_key) {
+                continue;
+            }
+            if !needle.is_empty()
+                && !it.name.to_ascii_lowercase().contains(&needle)
+                && !it.slot.to_ascii_lowercase().contains(&needle)
+                && !it.gender.to_ascii_lowercase().contains(&needle)
+                && (hex_needle.is_empty()
+                    || !format!("{:08x}", it.item_hash).contains(hex_needle))
+            {
+                continue;
+            }
+            out.push(idx);
+        }
+        self.filtered_wardrobe_item_indices = out;
+    }
+
+    pub fn rebuild_anim_filter(&mut self) {
+        let cat = self
+            .anim_categories
+            .get(self.anim_category_idx)
+            .map(String::as_str)
+            .unwrap_or("All");
+        let needle = self.anim_search.trim().to_ascii_lowercase();
+        let hex_needle = needle.strip_prefix("0x").unwrap_or(&needle);
+        let mut out = Vec::with_capacity(self.anim_catalog.len());
+        for (idx, a) in self.anim_catalog.iter().enumerate() {
+            if cat != "All" && a.category != cat {
+                continue;
+            }
+            if !needle.is_empty()
+                && !a.name.to_ascii_lowercase().contains(&needle)
+                && !a.category.to_ascii_lowercase().contains(&needle)
+                && (hex_needle.is_empty()
+                    || (!format!("{:08x}", a.dict_hash).contains(hex_needle)
+                        && !format!("{:08x}", a.clip_hash).contains(hex_needle)))
+            {
+                continue;
+            }
+            out.push(idx);
+        }
+        self.filtered_anim_indices = out;
     }
 
     pub fn rebuild_ped_filter(&mut self) {
@@ -2828,6 +3055,26 @@ impl MenyooState {
                 "Enter bookmark name for your current map waypoint",
                 format!("Waypoint #{}", self.favourite_coords.len() + 1),
             ),
+            TextPromptKind::AnimalSearch => (
+                "Search Playable Animals",
+                "Filter animals by name, species, or hex hash (e.g. dog, gator, shark, eagle)",
+                self.animal_search.clone(),
+            ),
+            TextPromptKind::WardrobeItemSearch => (
+                "Search Hair, Beards & Clothing",
+                "Filter by item name, slot, gender, or hex hash (e.g. hawaiian, mohawk, shirt)",
+                self.wardrobe_item_search.clone(),
+            ),
+            TextPromptKind::AnimSearch => (
+                "Search Animation Clips",
+                "Filter animations by name, category, or hex hash (e.g. dance, pole, sit, hands)",
+                self.anim_search.clone(),
+            ),
+            TextPromptKind::SavePartPreset => (
+                "Save Wardrobe Parts Preset (.json)",
+                "Saves copied/inspected clothing parts to menyooStuff/saved_outfits.json",
+                format!("Part Set #{}", self.saved_part_presets.len() + 1),
+            ),
         };
         self.text_prompt = Some(TextPrompt {
             kind,
@@ -3259,6 +3506,63 @@ impl MenyooState {
                             Duration::from_secs(3),
                             false,
                         );
+                    }
+                }
+            }
+            TextPromptKind::AnimalSearch => {
+                self.animal_search = val.to_owned();
+                self.rebuild_animal_filter();
+                self.current_op = 0;
+                self.clamp_selection(true);
+                sound::play(MenuSound::Select);
+            }
+            TextPromptKind::WardrobeItemSearch => {
+                self.wardrobe_item_search = val.to_owned();
+                self.rebuild_wardrobe_item_filter();
+                self.current_op = 0;
+                self.clamp_selection(true);
+                sound::play(MenuSound::Select);
+            }
+            TextPromptKind::AnimSearch => {
+                self.anim_search = val.to_owned();
+                self.rebuild_anim_filter();
+                self.current_op = 0;
+                self.clamp_selection(true);
+                sound::play(MenuSound::Select);
+            }
+            TextPromptKind::SavePartPreset => {
+                if !val.is_empty() {
+                    let (mp_type, parts) = if !self.part_clipboard.is_empty() {
+                        (self.part_clipboard_mp_type, self.part_clipboard.clone())
+                    } else {
+                        hook::inspected_metaped_parts()
+                    };
+                    if parts.is_empty() {
+                        sound::play(MenuSound::Error);
+                        self.push_toast(
+                            "Part Saver",
+                            "No Parts Copied",
+                            "Inspect or Copy a ped's clothes first before saving a preset.",
+                            Duration::from_secs(3),
+                            false,
+                        );
+                    } else {
+                        let preset = trainer::SavedWardrobePartPreset {
+                            name: val.to_owned(),
+                            mp_type,
+                            parts,
+                        };
+                        if let Ok(updated) = trainer::save_part_preset(&self.stuff_dir, preset) {
+                            self.saved_part_presets = updated;
+                            sound::play(MenuSound::Select);
+                            self.push_toast(
+                                "Part Saver",
+                                "Preset Saved",
+                                &format!("Saved '{val}' to menyooStuff/saved_outfits.json!"),
+                                Duration::from_secs(3),
+                                true,
+                            );
+                        }
                     }
                 }
             }
@@ -3762,9 +4066,13 @@ impl MenyooState {
             SubmenuId::SurvivalCores => "Survival & Cores".into(),
             SubmenuId::CashEditor => "Cash & Bank".into(),
             SubmenuId::WardrobeOutfits => "Wardrobe & Outfits".into(),
+            SubmenuId::WardrobePartTransfer => "Wardrobe Part Transfer".into(),
+            SubmenuId::WardrobeItemsBrowser => "Hair, Beards & Shirts".into(),
             SubmenuId::PlayerModelChanger => "Skin / Model Changer".into(),
+            SubmenuId::PlayAsAnimals => "Play As Animals".into(),
             SubmenuId::PlayerBodyPhysique => "Body, Fat & Muscle".into(),
             SubmenuId::PlayerAnimations => "Animations & Stances".into(),
+            SubmenuId::AnimationPlayer => "Animation Player".into(),
             SubmenuId::PlayerProofs => "Damage Proofs".into(),
             SubmenuId::PedSpawner => "Peds, Squad & AI".into(),
             SubmenuId::PlayerControls => "First-Person & Camera".into(),
@@ -3877,7 +4185,8 @@ impl MenyooState {
             }
 
             SubmenuId::PlayerOptions => {
-                items.push(MenuItem::submenu("Skin / Model Changer", SubmenuId::PlayerModelChanger, "Play as ANY live ped skin/model from the game catalog + change their outfits!", true));
+                items.push(MenuItem::submenu("Skin / Model Changer", SubmenuId::PlayerModelChanger, "Play as ANY live ped skin/model + Permanent Gameplay & Cutscene Skin Override!", true));
+                items.push(MenuItem::submenu("Play As Animals", SubmenuId::PlayAsAnimals, "Play as 261 live dogs, gators, sharks, birds & wildlife + Fur Variation & Flight Boost!", true));
                 items.push(MenuItem::submenu("Body, Fat & Muscle", SubmenuId::PlayerBodyPhysique, "Live Body Fat, Muscle / Brawniness, Body Scale/Height & Physique Presets!", true));
                 items.push(MenuItem::submenu("Wardrobe & Saved Outfits", SubmenuId::WardrobeOutfits, "Apply outfits by Numeric ID / Hash, browse all live MetaPed outfits & save presets!", true));
                 items.push(MenuItem::submenu("Survival & Cores", SubmenuId::SurvivalCores, "Survival Cores, Metabolism, Special Ability, Heat Shield, Witnesses & Flags!", true));
@@ -4009,6 +4318,19 @@ impl MenyooState {
                     hash_hex: String::new(),
                     category_slug: "metro_npc".into(),
                 };
+                items.push(MenuItem::sep("---Cross-Ped Parts, Hair & Shirts (LIVE)---"));
+                items.push(MenuItem::submenu(
+                    "Clothing Part Saver & Transfer",
+                    SubmenuId::WardrobePartTransfer,
+                    "Inspect, copy, save & transfer individual clothing parts across Player, Custom Skins & NPCs!",
+                    true,
+                ));
+                items.push(MenuItem::submenu(
+                    &format!("Hairstyles, Beards & Shirts ({})", self.wardrobe_items_catalog.len()),
+                    SubmenuId::WardrobeItemsBrowser,
+                    "Browse & equip individual hairstyles, beards, mustaches, Hawaiian/floral shirts & jackets!",
+                    true,
+                ));
                 items.push(MenuItem::sep("---Quick Strip & Base Presets (LIVE)---"));
                 items.push(MenuItem::option(
                     "Strip All Clothes (Player)",
@@ -4164,9 +4486,31 @@ impl MenyooState {
             }
 
             SubmenuId::PlayerModelChanger => {
+                let w3 = hook::wave3_status();
                 let filter_lbl = PED_CATEGORY_FILTERS[self.skin_filter_idx % PED_CATEGORY_FILTERS.len()];
                 items.push(MenuItem::sep("---Active Player Skin---"));
                 items.push(MenuItem::tag("Active Skin", self.active_skin_label.clone(), "Currently active playable ped model", true));
+                items.push(MenuItem::toggle(
+                    "Permanent Skin Override (Cutscenes)",
+                    self.permanent_skin_enabled,
+                    Action::TogglePermanentSkin,
+                    "Pins your chosen skin across gameplay, respawns & cutscenes (Layer 1 watchdog + Layer 2 factory hook)!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Lock Current Skin Permanently",
+                    Action::LockCurrentSkinPermanently,
+                    "Locks whichever skin you are wearing right now as your persistent skin in menyooConfig.ini!",
+                    true,
+                ));
+                if self.permanent_skin_enabled || self.permanent_skin_hash64 != 0 || w3.ped_factory_hook_installed {
+                    items.push(MenuItem::option(
+                        "Clear Permanent Skin & Restore",
+                        Action::ClearPermanentSkin,
+                        "Unhooks factory redirect, clears permanent override & swaps cleanly back to original protagonist!",
+                        true,
+                    ));
+                }
                 if hook::orig_player_skin_hash64() != 0 {
                     items.push(MenuItem::option(
                         "Restore Original Character",
@@ -4300,6 +4644,13 @@ impl MenyooState {
 
             SubmenuId::PlayerAnimations => {
                 let carry_on = (hook::active_loop_mask_ex() & hook::LOOP_EX_CARRY_PED) != 0;
+                items.push(MenuItem::sep("---Full In-Game Animation Player---"));
+                items.push(MenuItem::submenu(
+                    &format!("Animation Player ({} Clips)", self.anim_catalog.len()),
+                    SubmenuId::AnimationPlayer,
+                    "Browse & play dances, emotes, gestures, smoke/drink, fitness, sit/lean & surrender on Player or NPCs!",
+                    true,
+                ));
                 items.push(MenuItem::sep("---World Scenarios & Emotes (LIVE)---"));
                 items.push(MenuItem::option("Use Nearest World Scenario", Action::PlayerEmoteAction(0), "Native TASK_USE_NEAREST_SCENARIO_TO_POS with enter anim (sit, lean, ATM, prop)!", true));
                 items.push(MenuItem::option("Hands Up / Surrender", Action::PlayerEmoteAction(1), "Native TASK_HANDS_UP (clean NULL facing + surrender pose)!", true));
@@ -4313,6 +4664,428 @@ impl MenyooState {
                 items.push(MenuItem::sep("---Tactical Ped Actions (LIVE)---"));
                 items.push(MenuItem::option("Restrain / Handcuff Nearest Ped", Action::RestrainNearestPed, "Hands up + native handcuffs + bound ankles on nearest NPC within 14m!", true));
                 items.push(MenuItem::toggle("Body Carry Nearest Ped", carry_on, Action::ToggleCarryNearestPed, "Picks up / drops nearest NPC onto your shoulder!", true));
+            }
+
+            SubmenuId::PlayAsAnimals => {
+                let w3 = hook::wave3_status();
+                items.push(MenuItem::sep("---Animal Controls & Safeguards---"));
+                items.push(MenuItem::tag(
+                    "Active Animal / Skin",
+                    truncate_menu_label(&self.active_skin_label, 22),
+                    "Currently active player model (aquatic animals auto-enable dry-land damage proof!)",
+                    true,
+                ));
+                if hook::orig_player_skin_hash64() != 0 {
+                    items.push(MenuItem::option(
+                        "Restore Original Character",
+                        Action::RestoreOriginalSkin,
+                        "Swaps cleanly back to your Story Mode protagonist!",
+                        true,
+                    ));
+                }
+                items.push(MenuItem::option(
+                    "Random Fur / Scale Variation",
+                    Action::RandomizePedVariation,
+                    "Calls native SET_PED_RANDOM_VARIATION to cycle animal fur, scales, or feathers!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Teleport to Deep Ocean Water",
+                    Action::TeleportToOcean,
+                    "Warps straight into open offshore ocean water (ideal for sharks, dolphins & fish!)",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Bird Flight Boost (Spacebar)",
+                    self.bird_flight_boost,
+                    Action::ToggleBirdFlightBoost,
+                    "Hold Spacebar / Jump on foot for gentle upward + forward flight lift when playing as birds!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Browse Playable Animals---"));
+                let search_lbl = if self.animal_search.is_empty() {
+                    "Search Animals...".into()
+                } else {
+                    format!("Search: \"{}\"", self.animal_search)
+                };
+                items.push(MenuItem::option(
+                    &search_lbl,
+                    Action::OpenTextPrompt(TextPromptKind::AnimalSearch),
+                    "Filter animals by species, name, or hex hash (dogs, gators, sharks, birds, wildlife)",
+                    true,
+                ));
+                if !self.animal_search.is_empty() {
+                    items.push(MenuItem::option(
+                        "Clear Animal Search",
+                        Action::ClearAnimalSearch,
+                        "Show all discovered playable animals",
+                        true,
+                    ));
+                }
+                let scan_lbl = if self.live_peds.is_empty() {
+                    "Scan Live Animal Models".into()
+                } else {
+                    format!("Rescan Animals ({} Found)", self.filtered_animal_indices.len())
+                };
+                items.push(MenuItem::option(
+                    &scan_lbl,
+                    Action::ScanLivePeds,
+                    "Scans the live model table for all playable animal models!",
+                    true,
+                ));
+                if !self.filtered_animal_indices.is_empty() {
+                    items.push(MenuItem::sep(&format!(
+                        "---Animals ({} | AnimalMode={})---",
+                        self.filtered_animal_indices.len(),
+                        if w3.is_animal_player { "ON" } else { "OFF" }
+                    )));
+                    for &idx in &self.filtered_animal_indices {
+                        let p = &self.live_peds[idx];
+                        let aq = is_aquatic_animal_name(&p.display_name, &p.model_name);
+                        let row = truncate_menu_label(
+                            &if aq {
+                                format!("{} [Aquatic]", p.display_name)
+                            } else {
+                                p.display_name.clone()
+                            },
+                            36,
+                        );
+                        let desc = if p.model_name.is_empty() {
+                            format!("Play as {} (0x{:016X})", p.display_name, p.hash64)
+                        } else {
+                            format!(
+                                "Play as {} [{}] (0x{:016X}){}",
+                                p.display_name,
+                                p.model_name,
+                                p.hash64,
+                                if aq { " — Auto-Godmode Aquatic!" } else { "" }
+                            )
+                        };
+                        items.push(MenuItem::option(
+                            &row,
+                            Action::BecomeAnimalSkin(idx),
+                            &desc,
+                            true,
+                        ));
+                    }
+                } else if !self.live_peds.is_empty() {
+                    items.push(MenuItem::tag(
+                        "No Animals Match Search",
+                        "0 Found".into(),
+                        "Clear Animal Search above to browse all playable animals.",
+                        true,
+                    ));
+                }
+            }
+
+            SubmenuId::WardrobePartTransfer => {
+                let w3 = hook::wave3_status();
+                let (inspected_mp, inspected) = hook::inspected_metaped_parts();
+                let click_mode_lbl = if self.part_click_remove_mode {
+                    "Remove Part"
+                } else {
+                    "Copy Single Part"
+                };
+                items.push(MenuItem::sep("---Inspect & Copy Clothes (LIVE)---"));
+                items.push(MenuItem::option(
+                    "Inspect Current Ped Clothes",
+                    Action::InspectPedParts(false),
+                    "Reads every live equipped MetaPed clothing/hair part from your current character!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Copy Nearest NPC's Clothes",
+                    Action::InspectPedParts(true),
+                    "Reads & copies every live equipped MetaPed clothing part from the nearest NPC (25m)!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Copy All Inspected -> Clipboard",
+                    Action::CopyAllInspectedParts,
+                    "Copies all currently inspected clothing parts into the Cross-Ped Transfer clipboard!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Save Clipboard Preset... (.json)",
+                    Action::OpenTextPrompt(TextPromptKind::SavePartPreset),
+                    "Saves copied/inspected clothing parts to menyooStuff/saved_outfits.json!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Apply Cross-Ped Transfer---"));
+                items.push(MenuItem::option(
+                    &format!("Apply Clipboard -> Player ({})", self.part_clipboard.len()),
+                    Action::ApplyClipboardParts(false),
+                    "Streams & equips copied/saved clothing parts directly onto your current ped (skeleton-safe)!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    &format!("Apply Clipboard -> Nearest NPC ({})", self.part_clipboard.len()),
+                    Action::ApplyClipboardParts(true),
+                    "Dresses the nearest live world NPC in your copied/saved clothing parts!",
+                    true,
+                ));
+                items.push(MenuItem::tag(
+                    "MetaPed Queue / Applied",
+                    format!("Q:{} | OK:{} | Skip:{}", w3.metaped_queue_len, w3.metaped_applied_count, w3.metaped_rejected_count),
+                    "Live async direct-equip streaming progress (incompatible gender parts safely skipped)",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Part Row Click Action",
+                    click_mode_lbl.into(),
+                    Action::TogglePartClickMode,
+                    "Choose whether selecting an inspected part below Copies it or Removes its category!",
+                    true,
+                ));
+                if !inspected.is_empty() {
+                    let g_lbl = if inspected_mp == 1 { "Female" } else { "Male" };
+                    items.push(MenuItem::sep(&format!(
+                        "---Inspected Parts ({} | {g_lbl})---",
+                        inspected.len()
+                    )));
+                    for (idx, part) in inspected.iter().enumerate() {
+                        let nice = crate::names::lookup_wardrobe_item(part.item_hash)
+                            .map(|it| format!("[{}] {}", it.slot, it.name))
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "Item 0x{:08X} (Cat 0x{:08X})",
+                                    part.item_hash, part.category_hash
+                                )
+                            });
+                        let row = truncate_menu_label(&nice, 36);
+                        let desc = format!(
+                            "{} — Item 0x{:08X}, Cat 0x{:08X} (Mode: {click_mode_lbl})",
+                            nice, part.item_hash, part.category_hash
+                        );
+                        items.push(MenuItem::option(
+                            &row,
+                            Action::InteractInspectedPart(idx),
+                            &desc,
+                            true,
+                        ));
+                    }
+                }
+                if !self.saved_part_presets.is_empty() {
+                    items.push(MenuItem::sep(&format!(
+                        "---Saved Part Presets ({})---",
+                        self.saved_part_presets.len()
+                    )));
+                    for (idx, preset) in self.saved_part_presets.iter().enumerate() {
+                        let row = truncate_menu_label(
+                            &format!("{} ({} parts)", preset.name, preset.parts.len()),
+                            36,
+                        );
+                        items.push(MenuItem::option(
+                            &row,
+                            Action::ApplySavedPartPreset(idx),
+                            "Loads preset into clipboard & equips onto Target Ped (Player/NPC)!",
+                            true,
+                        ));
+                    }
+                }
+            }
+
+            SubmenuId::WardrobeItemsBrowser => {
+                const SLOT_LABELS: [&str; 19] = [
+                    "All Slots",
+                    "Hair",
+                    "Beard",
+                    "Mustache",
+                    "Stubble",
+                    "Shirts",
+                    "T-Shirts",
+                    "Tanktops",
+                    "Jackets",
+                    "Pants",
+                    "Shorts",
+                    "Skirts",
+                    "Shoes",
+                    "Hats",
+                    "Masks",
+                    "Gloves",
+                    "Watches",
+                    "Bags",
+                    "Underwear",
+                ];
+                let slot_lbl = SLOT_LABELS[self.wardrobe_item_slot_idx % SLOT_LABELS.len()];
+                let tgt_lbl = if self.wardrobe_target_npc { "Nearest NPC" } else { "Player" };
+                let search_lbl = if self.wardrobe_item_search.is_empty() {
+                    "Search Hair / Clothing...".into()
+                } else {
+                    format!("Search: \"{}\"", self.wardrobe_item_search)
+                };
+                items.push(MenuItem::sep("---Hair, Beards & Clothing Browser---"));
+                items.push(MenuItem::option(
+                    &search_lbl,
+                    Action::OpenTextPrompt(TextPromptKind::WardrobeItemSearch),
+                    "Search hairstyles, beards, Hawaiian/floral shirts, jackets, pants, shoes, hats & masks!",
+                    true,
+                ));
+                if !self.wardrobe_item_search.is_empty() {
+                    items.push(MenuItem::option(
+                        "Clear Clothing Search",
+                        Action::ClearWardrobeItemSearch,
+                        "Show all items in the selected slot",
+                        true,
+                    ));
+                }
+                items.push(MenuItem::slider(
+                    "Clothing Slot Filter",
+                    slot_lbl.into(),
+                    Action::CycleWardrobeItemSlot,
+                    "Filter across all 18 MetaPed slots: Hair, Beard, Shirts, T-Shirts, Jackets, Pants, Shoes, Hats & more!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Equip Target Ped",
+                    tgt_lbl.into(),
+                    Action::ToggleWardrobeTargetNpc,
+                    "Apply equipped hairstyle or clothing item onto Player or Nearest World NPC!",
+                    true,
+                ));
+                if self.wardrobe_item_slot_idx != 0 {
+                    items.push(MenuItem::option(
+                        &format!("Remove Active Slot ({slot_lbl})"),
+                        Action::RemoveActiveWardrobeSlot,
+                        "Removes the currently filtered MetaPed clothing/hair category from the Target Ped!",
+                        true,
+                    ));
+                }
+                const MAX_VISIBLE_WARDROBE_ROWS: usize = 600;
+                let matched = self.filtered_wardrobe_item_indices.len();
+                let header = if matched > MAX_VISIBLE_WARDROBE_ROWS {
+                    format!("---Items ({MAX_VISIBLE_WARDROBE_ROWS} of {matched} — Filter/Search)---")
+                } else {
+                    format!("---Items ({matched} / {})---", self.wardrobe_items_catalog.len())
+                };
+                items.push(MenuItem::sep(&header));
+                for &idx in self.filtered_wardrobe_item_indices.iter().take(MAX_VISIBLE_WARDROBE_ROWS) {
+                    let it = &self.wardrobe_items_catalog[idx];
+                    let row = truncate_menu_label(&it.name, 36);
+                    let desc = format!(
+                        "Equip [{} | {}] {} (0x{:08X}) -> {tgt_lbl}",
+                        it.slot, it.gender, it.name, it.item_hash
+                    );
+                    items.push(MenuItem::option(
+                        &row,
+                        Action::EquipWardrobeCatalogItem(idx),
+                        &desc,
+                        true,
+                    ));
+                }
+                if matched == 0 {
+                    items.push(MenuItem::tag(
+                        "No Items Loaded / Matched",
+                        "0 Found".into(),
+                        "Ensure menyooStuff/names.json is present (Ctrl+F7 to reload) or clear search.",
+                        true,
+                    ));
+                }
+            }
+
+            SubmenuId::AnimationPlayer => {
+                let w3 = hook::wave3_status();
+                let cat_lbl = self
+                    .anim_categories
+                    .get(self.anim_category_idx)
+                    .map(String::as_str)
+                    .unwrap_or("All");
+                let tgt_lbl = if self.anim_target_npc { "Nearest NPC" } else { "Player" };
+                let search_lbl = if self.anim_search.is_empty() {
+                    "Search Animations...".into()
+                } else {
+                    format!("Search: \"{}\"", self.anim_search)
+                };
+                items.push(MenuItem::sep("---Playback Controls (LIVE)---"));
+                items.push(MenuItem::option(
+                    &search_lbl,
+                    Action::OpenTextPrompt(TextPromptKind::AnimSearch),
+                    "Filter verified animations by name, category, or hex hash!",
+                    true,
+                ));
+                if !self.anim_search.is_empty() {
+                    items.push(MenuItem::option(
+                        "Clear Animation Search",
+                        Action::ClearAnimSearch,
+                        "Show all animations in the active category",
+                        true,
+                    ));
+                }
+                items.push(MenuItem::slider(
+                    "Animation Category",
+                    cat_lbl.into(),
+                    Action::CycleAnimCategory,
+                    "Filter across Dances, Strip & Pole, Emotes, Smoke & Drink, Fitness, Greetings, Sit & more!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Loop Animation",
+                    self.anim_looped,
+                    Action::ToggleAnimLooped,
+                    "Sets TAF_LOOPING (0x1) so the selected clip loops smoothly until stopped!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Upper-Body Only (Walk While Animating)",
+                    self.anim_upper_body,
+                    Action::ToggleAnimUpperBody,
+                    "Routes clip into Secondary Task Slot (ik_or_slot_flags = 1) so you can move freely while animating!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Hold Last Frame",
+                    self.anim_hold_last,
+                    Action::ToggleAnimHoldLast,
+                    "Sets TAF_HOLD_LAST_FRAME (0x2) to freeze on the clip's final pose!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Target Ped",
+                    tgt_lbl.into(),
+                    Action::ToggleAnimTargetNpc,
+                    "Play & stop selected animations on Player or Nearest World NPC!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Stop Animation (Graceful)",
+                    Action::StopCatalogAnim(false),
+                    "Clears both Secondary (Upper-Body) & Primary animation tasks cleanly!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Stop Animation (Instant Snap)",
+                    Action::StopCatalogAnim(true),
+                    "Cancels active animation immediately via clear_ped_tasks_immediately!",
+                    true,
+                ));
+                items.push(MenuItem::sep(&format!(
+                    "---Clips ({} / {} | Played: {})---",
+                    self.filtered_anim_indices.len(),
+                    self.anim_catalog.len(),
+                    w3.anim_play_count
+                )));
+                for &idx in &self.filtered_anim_indices {
+                    let a = &self.anim_catalog[idx];
+                    let row = truncate_menu_label(&a.name, 36);
+                    let desc = format!(
+                        "[{}] {} (dict 0x{:08X}, clip 0x{:08X}) -> {tgt_lbl}",
+                        a.category, a.name, a.dict_hash, a.clip_hash
+                    );
+                    items.push(MenuItem::option(
+                        &row,
+                        Action::PlayCatalogAnim(idx),
+                        &desc,
+                        true,
+                    ));
+                }
+                if self.filtered_anim_indices.is_empty() {
+                    items.push(MenuItem::tag(
+                        "No Animations Loaded / Matched",
+                        "0 Found".into(),
+                        "Ensure menyooStuff/names.json is present (Ctrl+F7 to reload) or clear search.",
+                        true,
+                    ));
+                }
             }
 
             SubmenuId::PlayerProofs => {
@@ -4603,6 +5376,7 @@ impl MenyooState {
                 items.push(MenuItem::option("Input Model Hash64...", Action::OpenTextPrompt(TextPromptKind::SpawnHash64), "Type any 64-bit Sandbox Engine model hash to auto-stream & spawn live", true));
                 items.push(MenuItem::toggle("Spawn Inside Vehicle", self.cfg.spawn_inside_vehicle, Action::ToggleSpawnInsideVehicle, "Automatically warps player into the driver's seat right after spawn!", true));
                 items.push(MenuItem::toggle("Keep Previous Spawned Cars", self.cfg.keep_spawned_vehicles, Action::ToggleKeepSpawnedVehicles, "Detaches previous cheat vehicle handle so spawning doesn't delete your last car", true));
+                items.push(MenuItem::option("Snap Vehicle Thumbnail (PNG)", Action::SnapVehicleThumbnail, "Captures a 320x180 PNG preview of your active vehicle into menyooStuff/Previews/vehicles/!", true));
 
                 let needle = self.vehicle_search.trim().to_ascii_lowercase();
                 let show_all = self.veh_category_idx == 0;
@@ -7950,7 +8724,7 @@ impl MenyooState {
                 self.push_toast(
                     "Metro City 1986",
                     "Flash FM",
-                    "Welcome back to 1986, Tommy. Pastel suit sold separately.",
+                    "Welcome back to 1986. Pastel suit sold separately.",
                     Duration::from_secs(6),
                     true,
                 );
@@ -9144,6 +9918,398 @@ impl MenyooState {
                     false,
                 );
             }
+            Action::ClearAnimalSearch => {
+                self.animal_search.clear();
+                self.rebuild_animal_filter();
+                self.current_op = 0;
+                self.clamp_selection(true);
+            }
+            Action::BecomeAnimalSkin(idx) => {
+                if let Some(p) = self.live_peds.get(idx).cloned() {
+                    let aq = is_aquatic_animal_name(&p.display_name, &p.model_name);
+                    if hook::enqueue(MainThreadCmd::BecomeAnimalSkin {
+                        hash64: p.hash64,
+                        aquatic: aq,
+                    }) {
+                        self.active_skin_label = p.display_name.clone();
+                        self.push_toast(
+                            "Play As Animals",
+                            &truncate_menu_label(&p.display_name, 26),
+                            if aq {
+                                "Swapping into aquatic animal (auto-godmode enabled; use Teleport to Deep Ocean!)."
+                            } else {
+                                "Streaming & swapping into playable animal model!"
+                            },
+                            Duration::from_secs(4),
+                            true,
+                        );
+                    }
+                }
+            }
+            Action::RandomizePedVariation => {
+                if hook::enqueue(MainThreadCmd::RandomizePedVariation) {
+                    self.push_toast(
+                        "Play As Animals",
+                        "Variation Randomized",
+                        "Applied native SET_PED_RANDOM_VARIATION for new fur/scale/feather look!",
+                        Duration::from_secs(2),
+                        false,
+                    );
+                }
+            }
+            Action::TeleportToOcean => {
+                let pos = [2650.0, -2200.0, 1.0];
+                if hook::enqueue(MainThreadCmd::Teleport(pos)) {
+                    self.push_toast(
+                        "Play As Animals",
+                        "Deep Ocean Offshore",
+                        "Warped straight into open ocean water (2650, -2200, 1.0)!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::ToggleBirdFlightBoost => {
+                self.bird_flight_boost = !self.bird_flight_boost;
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Play As Animals",
+                    if self.bird_flight_boost { "Bird Flight Boost ON" } else { "Bird Flight Boost OFF" },
+                    if self.bird_flight_boost {
+                        "Hold Spacebar / Jump on foot to take off & glide upward!"
+                    } else {
+                        "Bird flight velocity boost disabled."
+                    },
+                    Duration::from_secs(3),
+                    self.bird_flight_boost,
+                );
+            }
+            Action::TogglePermanentSkin => {
+                self.permanent_skin_enabled = !self.permanent_skin_enabled;
+                if self.permanent_skin_enabled && self.permanent_skin_hash64 == 0 {
+                    let w3 = hook::wave3_status();
+                    if w3.current_skin_hash64 != 0 {
+                        self.permanent_skin_hash64 = w3.current_skin_hash64;
+                    }
+                }
+                self.cfg.permanent_skin_enabled = self.permanent_skin_enabled;
+                self.cfg.permanent_skin_hash64 = self.permanent_skin_hash64;
+                let _ = hook::enqueue(MainThreadCmd::SetPermanentSkin {
+                    enabled: self.permanent_skin_enabled,
+                    hash64: self.permanent_skin_hash64,
+                    cutscene_hook: true,
+                });
+                self.sync_hook_loops();
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "Permanent Skin",
+                    if self.permanent_skin_enabled { "Override ON (Cutscenes)" } else { "Override OFF" },
+                    if self.permanent_skin_enabled {
+                        "Skin pinned across gameplay, respawns & cutscene factory spawns!"
+                    } else {
+                        "Permanent skin watchdog & cutscene hook disabled cleanly."
+                    },
+                    Duration::from_secs(3),
+                    self.permanent_skin_enabled,
+                );
+            }
+            Action::LockCurrentSkinPermanently => {
+                let cur_h = hook::wave3_status().current_skin_hash64;
+                self.permanent_skin_enabled = true;
+                if cur_h != 0 {
+                    self.permanent_skin_hash64 = cur_h;
+                }
+                self.cfg.permanent_skin_enabled = true;
+                self.cfg.permanent_skin_hash64 = self.permanent_skin_hash64;
+                let _ = hook::enqueue(MainThreadCmd::SetPermanentSkin {
+                    enabled: true,
+                    hash64: self.permanent_skin_hash64,
+                    cutscene_hook: true,
+                });
+                self.sync_hook_loops();
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "Permanent Skin",
+                    "Current Skin Locked!",
+                    "Locked active skin permanently (Layer 1 watchdog + Layer 2 cutscene redirect).",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::ClearPermanentSkin => {
+                self.permanent_skin_enabled = false;
+                self.permanent_skin_hash64 = 0;
+                self.cfg.permanent_skin_enabled = false;
+                self.cfg.permanent_skin_hash64 = 0;
+                self.active_skin_label = "Original Story Character".into();
+                let _ = hook::enqueue(MainThreadCmd::ClearPermanentSkinAndRestore);
+                self.sync_hook_loops();
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "Permanent Skin",
+                    "Cleared & Restored",
+                    "Unhooked cutscene redirect & restoring original Story Mode protagonist!",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::InspectPedParts(nearest_npc) => {
+                if hook::enqueue(MainThreadCmd::InspectEquippedMetaPedParts { nearest_npc }) {
+                    self.push_toast(
+                        "Wardrobe Part Saver",
+                        if nearest_npc { "Inspecting Nearest NPC" } else { "Inspecting Player" },
+                        "Reading live equipped MetaPed clothing & hair parts...",
+                        Duration::from_secs(2),
+                        false,
+                    );
+                }
+            }
+            Action::CopyAllInspectedParts => {
+                let (mp_type, parts) = hook::inspected_metaped_parts();
+                if parts.is_empty() {
+                    self.push_toast(
+                        "Wardrobe Part Saver",
+                        "Nothing Inspected",
+                        "Click 'Inspect Current Ped Clothes' or 'Copy Nearest NPC's Clothes' first!",
+                        Duration::from_secs(3),
+                        false,
+                    );
+                } else {
+                    let n = parts.len();
+                    self.part_clipboard_mp_type = mp_type;
+                    self.part_clipboard = parts;
+                    self.push_toast(
+                        "Wardrobe Part Saver",
+                        &format!("Copied {n} Parts"),
+                        "Switch skins or walk to an NPC and press Apply Clipboard!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::TogglePartClickMode => {
+                self.part_click_remove_mode = !self.part_click_remove_mode;
+            }
+            Action::InteractInspectedPart(idx) => {
+                let (mp_type, inspected) = hook::inspected_metaped_parts();
+                if let Some(&part) = inspected.get(idx) {
+                    if self.part_click_remove_mode {
+                        let _ = hook::enqueue(MainThreadCmd::RemoveMetaPedCategory {
+                            cat_hash: part.category_hash,
+                            nearest_npc: false,
+                        });
+                        self.push_toast(
+                            "Wardrobe Part Saver",
+                            "Removed Category",
+                            &format!("Removed MetaPed category 0x{:08X} from player!", part.category_hash),
+                            Duration::from_secs(2),
+                            false,
+                        );
+                    } else {
+                        self.part_clipboard_mp_type = mp_type;
+                        self.part_clipboard = vec![part];
+                        self.push_toast(
+                            "Wardrobe Part Saver",
+                            "Copied Single Part",
+                            &format!("Copied item 0x{:08X} to clipboard (ready to Apply!).", part.item_hash),
+                            Duration::from_secs(2),
+                            true,
+                        );
+                    }
+                }
+            }
+            Action::ApplyClipboardParts(nearest_npc) => {
+                if self.part_clipboard.is_empty() {
+                    // Convenience: fall back to currently inspected parts if clipboard is empty!
+                    let (mp_type, inspected) = hook::inspected_metaped_parts();
+                    if !inspected.is_empty() {
+                        self.part_clipboard_mp_type = mp_type;
+                        self.part_clipboard = inspected;
+                    }
+                }
+                if self.part_clipboard.is_empty() {
+                    self.push_toast(
+                        "Wardrobe Transfer",
+                        "Clipboard Empty",
+                        "Inspect & Copy clothes from a ped first!",
+                        Duration::from_secs(3),
+                        false,
+                    );
+                } else {
+                    let n = self.part_clipboard.len();
+                    hook::enqueue_metaped_item_batch(&self.part_clipboard, nearest_npc);
+                    self.push_toast(
+                        "Wardrobe Transfer",
+                        if nearest_npc { "Dressing Nearest NPC" } else { "Applying Parts" },
+                        &format!("Streaming & equipping {n} clothing parts (skeleton-safe)!"),
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::ApplySavedPartPreset(idx) => {
+                if let Some(preset) = self.saved_part_presets.get(idx).cloned() {
+                    let n = preset.parts.len();
+                    self.part_clipboard_mp_type = preset.mp_type;
+                    self.part_clipboard = preset.parts.clone();
+                    hook::enqueue_metaped_item_batch(&preset.parts, self.wardrobe_target_npc);
+                    self.push_toast(
+                        "Saved Part Preset",
+                        &truncate_menu_label(&preset.name, 24),
+                        &format!("Equipping {n} saved clothing parts cleanly!"),
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::CycleWardrobeItemSlot => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.wardrobe_item_slot_idx =
+                    ((self.wardrobe_item_slot_idx as i32 + d).rem_euclid(19)) as usize;
+                self.rebuild_wardrobe_item_filter();
+            }
+            Action::ClearWardrobeItemSearch => {
+                self.wardrobe_item_search.clear();
+                self.rebuild_wardrobe_item_filter();
+                self.current_op = 0;
+                self.clamp_selection(true);
+            }
+            Action::ToggleWardrobeTargetNpc => {
+                self.wardrobe_target_npc = !self.wardrobe_target_npc;
+            }
+            Action::RemoveActiveWardrobeSlot => {
+                // Find category hash from any catalog item in the currently selected slot.
+                if let Some(&first_idx) = self.filtered_wardrobe_item_indices.first()
+                    && let Some(it) = self.wardrobe_items_catalog.get(first_idx)
+                    && it.cat_hash != 0
+                {
+                    let _ = hook::enqueue(MainThreadCmd::RemoveMetaPedCategory {
+                        cat_hash: it.cat_hash,
+                        nearest_npc: self.wardrobe_target_npc,
+                    });
+                    self.push_toast(
+                        "Wardrobe",
+                        "Removed Slot",
+                        &format!("Removed [{}] category (0x{:08X})!", it.slot, it.cat_hash),
+                        Duration::from_secs(2),
+                        false,
+                    );
+                }
+            }
+            Action::EquipWardrobeCatalogItem(idx) => {
+                if let Some(it) = self.wardrobe_items_catalog.get(idx).cloned() {
+                    let _ = hook::enqueue(MainThreadCmd::EquipMetaPedItem {
+                        item_hash: it.item_hash,
+                        var_hash: 0,
+                        nearest_npc: self.wardrobe_target_npc,
+                    });
+                    self.push_toast(
+                        "Wardrobe Equip",
+                        &truncate_menu_label(&it.name, 26),
+                        &format!(
+                            "Streaming & equipping [{}] onto {}!",
+                            it.slot,
+                            if self.wardrobe_target_npc { "Nearest NPC" } else { "Player" }
+                        ),
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::CycleAnimCategory => {
+                let len = self.anim_categories.len().max(1) as i32;
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.anim_category_idx =
+                    ((self.anim_category_idx as i32 + d).rem_euclid(len)) as usize;
+                self.rebuild_anim_filter();
+            }
+            Action::ClearAnimSearch => {
+                self.anim_search.clear();
+                self.rebuild_anim_filter();
+                self.current_op = 0;
+                self.clamp_selection(true);
+            }
+            Action::ToggleAnimLooped => self.anim_looped = !self.anim_looped,
+            Action::ToggleAnimUpperBody => self.anim_upper_body = !self.anim_upper_body,
+            Action::ToggleAnimHoldLast => self.anim_hold_last = !self.anim_hold_last,
+            Action::ToggleAnimTargetNpc => self.anim_target_npc = !self.anim_target_npc,
+            Action::PlayCatalogAnim(idx) => {
+                if let Some(a) = self.anim_catalog.get(idx).cloned() {
+                    let _ = hook::enqueue(MainThreadCmd::PlayScriptedAnim {
+                        dict_hash: a.dict_hash,
+                        clip_hash: a.clip_hash,
+                        looped: self.anim_looped,
+                        upper_body: self.anim_upper_body,
+                        hold_last: self.anim_hold_last,
+                        nearest_npc: self.anim_target_npc,
+                    });
+                    self.push_toast(
+                        "Animation Player",
+                        &truncate_menu_label(&a.name, 26),
+                        &format!(
+                            "Streaming & playing [{}] on {}!",
+                            a.category,
+                            if self.anim_target_npc { "Nearest NPC" } else { "Player" }
+                        ),
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::StopCatalogAnim(immediate) => {
+                let _ = hook::enqueue(MainThreadCmd::StopScriptedAnim {
+                    nearest_npc: self.anim_target_npc,
+                    immediate,
+                });
+                self.push_toast(
+                    "Animation Player",
+                    "Animation Stopped",
+                    if immediate {
+                        "Cleared Primary & Secondary animation tasks immediately!"
+                    } else {
+                        "Cleared Primary & Secondary animation tasks smoothly!"
+                    },
+                    Duration::from_secs(2),
+                    false,
+                );
+            }
+            Action::SnapVehicleThumbnail => {
+                let cur_veh = self.world.current_veh_ptr;
+                let hash = if cur_veh > 0x10000
+                    && let Some(mi) = trainer::safe_read::<u64>((cur_veh + 0x20) as usize)
+                    && mi > 0x10000
+                {
+                    trainer::safe_read::<u64>((mi + 0x60) as usize).unwrap_or(0)
+                } else {
+                    0
+                };
+                let slug = self
+                    .live_vehicles
+                    .iter()
+                    .find(|v| hash != 0 && v.hash64 == hash)
+                    .map(|v| slugify(&v.name))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        if hash != 0 {
+                            format!("{hash:016x}")
+                        } else {
+                            "live_vehicle_snap".into()
+                        }
+                    });
+                let dst = self
+                    .stuff_dir
+                    .join("Previews")
+                    .join("vehicles")
+                    .join(format!("{slug}.png"));
+                super::gpu::request_preview_snap(dst);
+                self.push_toast(
+                    "Vehicle Thumbnail",
+                    "320x180 PNG Saved",
+                    &format!("Captured Previews/vehicles/{slug}.png (toggle Show Previews in Settings)!"),
+                    Duration::from_secs(4),
+                    true,
+                );
+            }
             Action::RestrainNearestPed => {
                 if hook::enqueue(MainThreadCmd::RestrainNearestPed) {
                     self.push_toast("Tactical Actions", "Restrained NPC", "Forced nearest NPC into surrender & locked in place!", Duration::from_secs(3), true);
@@ -9413,6 +10579,15 @@ impl MenyooState {
             }
             Action::BecomePlayerSkin(idx) => {
                 if let Some(p) = self.live_peds.get(idx).cloned() {
+                    if self.permanent_skin_enabled {
+                        self.permanent_skin_hash64 = p.hash64;
+                        self.cfg.permanent_skin_hash64 = p.hash64;
+                        let _ = hook::enqueue(MainThreadCmd::SetPermanentSkin {
+                            enabled: true,
+                            hash64: p.hash64,
+                            cutscene_hook: true,
+                        });
+                    }
                     if hook::enqueue(MainThreadCmd::SetPlayerSkinHash64(p.hash64)) {
                         self.active_skin_label = p.name.clone();
                         self.push_toast(
@@ -9426,7 +10601,17 @@ impl MenyooState {
                 }
             }
             Action::RestoreOriginalSkin => {
-                if hook::enqueue(MainThreadCmd::RestoreOriginalPlayerSkin) {
+                let cmd = if self.permanent_skin_enabled || self.permanent_skin_hash64 != 0 {
+                    self.permanent_skin_enabled = false;
+                    self.permanent_skin_hash64 = 0;
+                    self.cfg.permanent_skin_enabled = false;
+                    self.cfg.permanent_skin_hash64 = 0;
+                    self.sync_hook_loops();
+                    MainThreadCmd::ClearPermanentSkinAndRestore
+                } else {
+                    MainThreadCmd::RestoreOriginalPlayerSkin
+                };
+                if hook::enqueue(cmd) {
                     self.active_skin_label = "Original Story Character".into();
                     self.push_toast(
                         "Skin Changer",
@@ -10264,7 +11449,7 @@ mod tests {
             PedCatalogEntry {
                 name: "Shepherd [Animal]".into(),
                 display_name: "Shepherd".into(),
-                model_name: "a_c_shepherd".into(),
+                model_name: "animal_shepherd".into(),
                 category: PedCatalogCategory::Animal,
                 has_display_name: true,
                 is_loaded: false,
@@ -10288,7 +11473,7 @@ mod tests {
         assert_eq!(filter_ped_indices(&peds, 2, ""), vec![0]);
         assert_eq!(filter_ped_indices(&peds, 3, ""), vec![2]);
         assert_eq!(filter_ped_indices(&peds, 4, ""), vec![1]);
-        assert_eq!(filter_ped_indices(&peds, 0, "a_c_shep"), vec![1]);
+        assert_eq!(filter_ped_indices(&peds, 0, "animal_shep"), vec![1]);
         assert_eq!(filter_ped_indices(&peds, 0, "0xdead0001"), vec![2]);
         assert_eq!(filter_ped_indices(&peds, 0, "HERO"), vec![0]);
     }
