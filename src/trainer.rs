@@ -349,6 +349,199 @@ impl ScriptHandle {
     }
 }
 
+/// 12-byte engine stat identifier (`(base_hash, perm_hash, prefix_hash)`) passed to `STAT_ID_*`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CStatId {
+    pub base_hash: u32,
+    pub perm_hash: u32,
+    pub prefix_hash: u32,
+}
+
+/// 24-byte (`0x18`) SwissTable slot layout inside live `CStatMap` groups.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct CStatMapSlot {
+    pub id: CStatId,
+    pub _pad: u32,
+    pub stat_ptr: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<CStatId>() == 12);
+const _: () = assert!(std::mem::size_of::<CStatMapSlot>() == 0x18);
+const _: () = assert!(std::mem::align_of::<ScriptHandle>() == 16);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LiveStatCategory {
+    Fitness,
+    Relationship,
+    Criminal,
+    Other,
+}
+
+impl LiveStatCategory {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Fitness => "Fitness",
+            Self::Relationship => "Relation",
+            Self::Criminal => "Profile",
+            Self::Other => "Stat",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveStatEntry {
+    pub name: String,
+    pub id: CStatId,
+    pub stat_ptr: u64,
+    pub base_type: u8,
+    pub category: LiveStatCategory,
+    pub int_val: i32,
+    pub float_val: f32,
+    pub bool_val: bool,
+    pub is_set: bool,
+}
+
+/// Maps `CStat::GetBaseType()` (`vtable[+0xd8]`) to a concise type tag.
+pub fn stat_base_type_tag(base_type: u8) -> &'static str {
+    match base_type {
+        1 => "INT",
+        2 => "FLT",
+        4 => "BOOL",
+        5 => "U8",
+        6 => "U16",
+        7 => "U32",
+        8 => "U64",
+        9 => "PKD",
+        0x11 => "UID",
+        0x12 | 0x13 => "CMP",
+        _ => "RAW",
+    }
+}
+
+/// Generic cleanroom keyword classifier for live runtime-discovered engine stat names.
+pub fn classify_live_stat_name(name: &str) -> LiveStatCategory {
+    let up = name.to_ascii_uppercase();
+    if [
+        "STRENGTH",
+        "CARDIO",
+        "FOCUS",
+        "MUSCLE",
+        "BODY_FAT",
+        "BODYFAT",
+        "BODY_SHAPE",
+        "BODYSHAPE",
+        "CALORIE",
+        "NUTRITION",
+        "WORKOUT",
+        "FITNESS",
+        "STAMINA",
+        "METABOLISM",
+        "WEIGHT",
+        "FAT_LEVEL",
+    ]
+    .iter()
+    .any(|kw| up.contains(kw))
+    {
+        return LiveStatCategory::Fitness;
+    }
+    if [
+        "RELATIONSHIP",
+        "ROMANCE",
+        "ROMANTIC",
+        "PRAGMATIC",
+        "INTIMACY",
+        "TRUST",
+        "BOND",
+        "AFFINITY",
+        "PARTNER",
+        "TEMPERAMENT",
+    ]
+    .iter()
+    .any(|kw| up.contains(kw))
+    {
+        return LiveStatCategory::Relationship;
+    }
+    if [
+        "CRIMINAL",
+        "REPUTATION",
+        "HONOR",
+        "NOTORIETY",
+        "CHAOTIC",
+        "PROFILE",
+        "CRIME",
+        "HEAT",
+        "BOUNTY",
+        "WANTED",
+    ]
+    .iter()
+    .any(|kw| up.contains(kw))
+    {
+        return LiveStatCategory::Criminal;
+    }
+    LiveStatCategory::Other
+}
+
+/// Writes discovered live engine stats to `<stuff_dir>/live_stats_dump.tsv` for inspection.
+pub fn save_live_stats_dump(
+    stuff_dir: &Path,
+    stats: &[LiveStatEntry],
+) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(stuff_dir).map_err(|e| format!("create_dir_all: {e}"))?;
+    let path = stuff_dir.join("live_stats_dump.tsv");
+    let mut out = String::from(
+        "name\tcategory\tbase_type\tbase_hash\tperm_hash\tprefix_hash\tis_set\tint_val\tfloat_val\tbool_val\n",
+    );
+    for s in stats {
+        use std::fmt::Write;
+        let _ = writeln!(
+            out,
+            "{}\t{}\t{}\t0x{:08X}\t0x{:08X}\t0x{:08X}\t{}\t{}\t{:.4}\t{}",
+            s.name,
+            s.category.tag(),
+            stat_base_type_tag(s.base_type),
+            s.id.base_hash,
+            s.id.perm_hash,
+            s.id.prefix_hash,
+            u8::from(s.is_set),
+            s.int_val,
+            s.float_val,
+            u8::from(s.bool_val),
+        );
+    }
+    std::fs::write(&path, out).map_err(|e| format!("write: {e}"))?;
+    Ok(path)
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct BodyShapePresetSpec {
+    pub label: &'static str,
+    pub fat: f32,
+    pub belly: f32,
+    pub muscle: f32,
+}
+
+/// All 16 official body shape preset weights (cleanroom labels + normalized morph scalars).
+pub const OFFICIAL_BODY_SHAPE_PRESETS: [BodyShapePresetSpec; 16] = [
+    BodyShapePresetSpec { label: "00: Thin", fat: -1.0, belly: 0.0, muscle: 0.0 },
+    BodyShapePresetSpec { label: "01: Half Thin", fat: -0.5, belly: 0.0, muscle: 0.0 },
+    BodyShapePresetSpec { label: "02: Regular (Default)", fat: 0.0, belly: 0.0, muscle: 0.0 },
+    BodyShapePresetSpec { label: "03: Half Heavy", fat: 0.5, belly: 0.25, muscle: 0.0 },
+    BodyShapePresetSpec { label: "04: Heavy", fat: 1.0, belly: 0.25, muscle: 0.0 },
+    BodyShapePresetSpec { label: "05: Muscle Thin", fat: -1.0, belly: 0.0, muscle: 1.0 },
+    BodyShapePresetSpec { label: "06: Muscle", fat: 0.0, belly: 0.0, muscle: 1.0 },
+    BodyShapePresetSpec { label: "07: Muscle Heavy", fat: 0.5, belly: 0.0, muscle: 0.5 },
+    BodyShapePresetSpec { label: "08: Belly Thin", fat: -1.0, belly: 0.75, muscle: 0.0 },
+    BodyShapePresetSpec { label: "09: Belly", fat: 0.0, belly: 0.75, muscle: 0.0 },
+    BodyShapePresetSpec { label: "10: Belly Muscle", fat: 0.0, belly: 0.75, muscle: 1.0 },
+    BodyShapePresetSpec { label: "11: Heavy Belly", fat: 0.75, belly: 1.0, muscle: 0.0 },
+    BodyShapePresetSpec { label: "12: Athletic / Lean Tone", fat: -0.25, belly: 0.25, muscle: 0.25 },
+    BodyShapePresetSpec { label: "13: Linebacker / Power", fat: 0.75, belly: 0.75, muscle: 1.0 },
+    BodyShapePresetSpec { label: "14: Mid Muscle", fat: 0.0, belly: 0.0, muscle: 0.5 },
+    BodyShapePresetSpec { label: "15: Heavy Extreme", fat: 1.0, belly: 1.0, muscle: 0.0 },
+];
+
 /// 16-byte-aligned 64-byte `Mat34V` `[right, forward, up, sector_packed_pos]` for `CEntity::SetMatrix`.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default)]
@@ -959,6 +1152,47 @@ pub struct RvaTable {
     pub fn_clear_ped_tasks_both: u64,
     pub fn_replenish_ped_health: u64,
     pub fn_wake_physics: u64,
+    // Schema v17 (Wave 4: Live Engine Stats / Body & Nutrition / Profiles / Vehicle Tuning IDs / NPC Weapons)
+    pub g_stats_interface: u64,
+    pub stat_write_guard_flag: u64,
+    pub veh_class_byte: u64,
+    pub fn_stat_id_is_valid: u64,
+    pub fn_stat_id_is_set: u64,
+    pub fn_stat_id_get_int: u64,
+    pub fn_stat_id_get_float: u64,
+    pub fn_stat_id_get_bool: u64,
+    pub fn_stat_id_get_u64: u64,
+    pub fn_stat_id_set_int: u64,
+    pub fn_stat_id_set_float: u64,
+    pub fn_stat_id_set_bool: u64,
+    pub fn_stat_id_inc_int: u64,
+    pub fn_stat_id_inc_float: u64,
+    pub fn_stat_id_set_u32_ext: u64,
+    pub fn_stat_map_lookup: u64,
+    pub fn_set_ped_height_cm: u64,
+    pub fn_set_ped_height_ft_in: u64,
+    pub fn_ped_set_metab_3a4: u64,
+    pub fn_ped_get_metab_3a4: u64,
+    pub fn_ped_reset_metab_374: u64,
+    pub fn_get_ped_attribute_comp: u64,
+    pub fn_get_veh_variation_comp_fast: u64,
+    pub fn_veh_apply_variation_handle: u64,
+    pub fn_veh_set_extra_bit1: u64,
+    pub fn_is_ped_dead: u64,
+    // MetaVehicle real body paint shop pipeline (Schema v17)
+    pub g_veh_shop_item_store: u64,
+    pub veh_paint_cat_primary: u32,
+    pub veh_paint_cat_secondary: u32,
+    pub veh_paint_cat_tertiary: u32,
+    pub veh_paint_cat_trim: u32,
+    pub fn_veh_add_mod_item_native: u64,
+    pub fn_veh_remove_mod_item_native: u64,
+    pub fn_veh_get_paint_item_rgb_native: u64,
+    pub fn_veh_get_items_for_category: u64,
+    pub fn_veh_get_available_categories: u64,
+    pub fn_game_heap_free: u64,
+    pub fn_veh_set_color_combo: u64,
+    pub fn_veh_get_color_combo_count: u64,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
     pub builtin_vehicles: Vec<CheatVehicleEntry>,
 }
@@ -1515,6 +1749,56 @@ impl RvaTable {
         t.fn_clear_ped_tasks_both = parse_json_hex(&text, "clear_ped_tasks_both").unwrap_or(0);
         t.fn_replenish_ped_health = parse_json_hex(&text, "replenish_ped_health").unwrap_or(0);
         t.fn_wake_physics = parse_json_hex(&text, "wake_physics").unwrap_or(0);
+        t.g_stats_interface = parse_json_hex(&text, "g_stats_interface").unwrap_or(0);
+        t.stat_write_guard_flag = parse_json_hex(&text, "stat_write_guard_flag").unwrap_or(0);
+        t.veh_class_byte = parse_json_hex(&text, "veh_class_byte").unwrap_or(0);
+        t.fn_stat_id_is_valid = parse_json_hex(&text, "stat_id_is_valid").unwrap_or(0);
+        t.fn_stat_id_is_set = parse_json_hex(&text, "stat_id_is_set").unwrap_or(0);
+        t.fn_stat_id_get_int = parse_json_hex(&text, "stat_id_get_int").unwrap_or(0);
+        t.fn_stat_id_get_float = parse_json_hex(&text, "stat_id_get_float").unwrap_or(0);
+        t.fn_stat_id_get_bool = parse_json_hex(&text, "stat_id_get_bool").unwrap_or(0);
+        t.fn_stat_id_get_u64 = parse_json_hex(&text, "stat_id_get_u64").unwrap_or(0);
+        t.fn_stat_id_set_int = parse_json_hex(&text, "stat_id_set_int").unwrap_or(0);
+        t.fn_stat_id_set_float = parse_json_hex(&text, "stat_id_set_float").unwrap_or(0);
+        t.fn_stat_id_set_bool = parse_json_hex(&text, "stat_id_set_bool").unwrap_or(0);
+        t.fn_stat_id_inc_int = parse_json_hex(&text, "stat_id_inc_int").unwrap_or(0);
+        t.fn_stat_id_inc_float = parse_json_hex(&text, "stat_id_inc_float").unwrap_or(0);
+        t.fn_stat_id_set_u32_ext = parse_json_hex(&text, "stat_id_set_u32_ext").unwrap_or(0);
+        t.fn_stat_map_lookup = parse_json_hex(&text, "stat_map_lookup").unwrap_or(0);
+        t.fn_set_ped_height_cm = parse_json_hex(&text, "set_ped_height_cm").unwrap_or(0);
+        t.fn_set_ped_height_ft_in = parse_json_hex(&text, "set_ped_height_ft_in").unwrap_or(0);
+        t.fn_ped_set_metab_3a4 = parse_json_hex(&text, "ped_set_metab_3a4").unwrap_or(0);
+        t.fn_ped_get_metab_3a4 = parse_json_hex(&text, "ped_get_metab_3a4").unwrap_or(0);
+        t.fn_ped_reset_metab_374 = parse_json_hex(&text, "ped_reset_metab_374").unwrap_or(0);
+        t.fn_get_ped_attribute_comp = parse_json_hex(&text, "get_ped_attribute_comp").unwrap_or(0);
+        t.fn_get_veh_variation_comp_fast =
+            parse_json_hex(&text, "get_veh_variation_comp_fast").unwrap_or(0);
+        t.fn_veh_apply_variation_handle =
+            parse_json_hex(&text, "veh_apply_variation_handle").unwrap_or(0);
+        t.fn_veh_set_extra_bit1 = parse_json_hex(&text, "veh_set_extra_bit1").unwrap_or(0);
+        t.fn_is_ped_dead = parse_json_hex(&text, "is_ped_dead").unwrap_or(0);
+        t.g_veh_shop_item_store = parse_json_hex(&text, "g_veh_shop_item_store").unwrap_or(0);
+        t.veh_paint_cat_primary =
+            parse_json_hex(&text, "veh_paint_cat_primary").unwrap_or(0) as u32;
+        t.veh_paint_cat_secondary =
+            parse_json_hex(&text, "veh_paint_cat_secondary").unwrap_or(0) as u32;
+        t.veh_paint_cat_tertiary =
+            parse_json_hex(&text, "veh_paint_cat_tertiary").unwrap_or(0) as u32;
+        t.veh_paint_cat_trim = parse_json_hex(&text, "veh_paint_cat_trim").unwrap_or(0) as u32;
+        t.fn_veh_add_mod_item_native =
+            parse_json_hex(&text, "veh_add_mod_item_native").unwrap_or(0);
+        t.fn_veh_remove_mod_item_native =
+            parse_json_hex(&text, "veh_remove_mod_item_native").unwrap_or(0);
+        t.fn_veh_get_paint_item_rgb_native =
+            parse_json_hex(&text, "veh_get_paint_item_rgb_native").unwrap_or(0);
+        t.fn_veh_get_items_for_category =
+            parse_json_hex(&text, "veh_get_items_for_category").unwrap_or(0);
+        t.fn_veh_get_available_categories =
+            parse_json_hex(&text, "veh_get_available_categories").unwrap_or(0);
+        t.fn_game_heap_free = parse_json_hex(&text, "game_heap_free").unwrap_or(0);
+        t.fn_veh_set_color_combo = parse_json_hex(&text, "veh_set_color_combo").unwrap_or(0);
+        t.fn_veh_get_color_combo_count =
+            parse_json_hex(&text, "veh_get_color_combo_count").unwrap_or(0);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
         t
@@ -1845,6 +2129,45 @@ impl RvaTable {
             self.fn_clear_ped_tasks_both,
             self.fn_replenish_ped_health,
             self.fn_wake_physics,
+            self.g_stats_interface,
+            self.stat_write_guard_flag,
+            self.veh_class_byte,
+            self.fn_stat_id_is_valid,
+            self.fn_stat_id_is_set,
+            self.fn_stat_id_get_int,
+            self.fn_stat_id_get_float,
+            self.fn_stat_id_get_bool,
+            self.fn_stat_id_get_u64,
+            self.fn_stat_id_set_int,
+            self.fn_stat_id_set_float,
+            self.fn_stat_id_set_bool,
+            self.fn_stat_id_inc_int,
+            self.fn_stat_id_inc_float,
+            self.fn_stat_id_set_u32_ext,
+            self.fn_stat_map_lookup,
+            self.fn_set_ped_height_cm,
+            self.fn_set_ped_height_ft_in,
+            self.fn_ped_set_metab_3a4,
+            self.fn_ped_get_metab_3a4,
+            self.fn_ped_reset_metab_374,
+            self.fn_get_ped_attribute_comp,
+            self.fn_get_veh_variation_comp_fast,
+            self.fn_veh_apply_variation_handle,
+            self.fn_veh_set_extra_bit1,
+            self.fn_is_ped_dead,
+            self.g_veh_shop_item_store,
+            u64::from(self.veh_paint_cat_primary),
+            u64::from(self.veh_paint_cat_secondary),
+            u64::from(self.veh_paint_cat_tertiary),
+            u64::from(self.veh_paint_cat_trim),
+            self.fn_veh_add_mod_item_native,
+            self.fn_veh_remove_mod_item_native,
+            self.fn_veh_get_paint_item_rgb_native,
+            self.fn_veh_get_items_for_category,
+            self.fn_veh_get_available_categories,
+            self.fn_game_heap_free,
+            self.fn_veh_set_color_combo,
+            self.fn_veh_get_color_combo_count,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -7184,6 +7507,37 @@ mod tests {
         assert_eq!(saved.len(), 1);
         let loaded = load_saved_part_presets(&dir);
         assert_eq!(loaded, vec![p1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c_stat_id_and_live_stats_classifier_and_dump() {
+        assert_eq!(std::mem::size_of::<CStatId>(), 12);
+        assert_eq!(std::mem::size_of::<CStatMapSlot>(), 0x18);
+        assert_eq!(std::mem::align_of::<ScriptHandle>(), 16);
+        assert_eq!(classify_live_stat_name("SP_STRENGTH_LEVEL"), LiveStatCategory::Fitness);
+        assert_eq!(classify_live_stat_name("CALORIE_INTAKE"), LiveStatCategory::Fitness);
+        assert_eq!(classify_live_stat_name("RELATIONSHIP_ROMANTIC"), LiveStatCategory::Relationship);
+        assert_eq!(classify_live_stat_name("CRIMINAL_REPUTATION_TIER"), LiveStatCategory::Criminal);
+        assert_eq!(classify_live_stat_name("MISC_COUNTER_01"), LiveStatCategory::Other);
+        assert_eq!(OFFICIAL_BODY_SHAPE_PRESETS.len(), 16);
+
+        let dir = std::env::temp_dir().join(format!("menyoo_stats_dump_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sample = vec![LiveStatEntry {
+            name: "SP_STRENGTH_LEVEL".into(),
+            id: CStatId { base_hash: 0x1234_5678, perm_hash: 0, prefix_hash: 0x5555_6666 },
+            stat_ptr: 0x1000_2000,
+            base_type: 1,
+            category: LiveStatCategory::Fitness,
+            int_val: 4,
+            float_val: 100.0,
+            bool_val: true,
+            is_set: true,
+        }];
+        let p = save_live_stats_dump(&dir, &sample).expect("dump live stats");
+        let text = std::fs::read_to_string(&p).expect("read dump");
+        assert!(text.contains("SP_STRENGTH_LEVEL\tFitness\tINT\t0x12345678"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

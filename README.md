@@ -4,7 +4,7 @@
 
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-f74c00?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![DirectX 12](https://img.shields.io/badge/DirectX_12-Universal_Proxy-00d4ff?style=flat-square&logo=windows&logoColor=white)](docs/INSTALL.md)
-[![Schema v16](https://img.shields.io/badge/Schema-v16_(430_RVAs)-ff2e9f?style=flat-square)](config/rvas.example.json)
+[![Schema v17](https://img.shields.io/badge/Schema-v17_(469_RVAs)-ff2e9f?style=flat-square)](config/rvas.example.json)
 [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/P5yrCNCDFT)
 [![MIT](https://img.shields.io/badge/License-MIT-7c4dff?style=flat-square)](LICENSE)
 
@@ -14,7 +14,7 @@
 
 ---
 
-Universal DirectX 12 mod menu overlay & trainer framework in pure Rust. Drop-in **`dxgi.dll`** works on any DX12 game or runner (SDR, HDR10, scRGB FP16, and ReShade/OptiScaler `dxgi.dll.bak` chaining) with `0.00 ms` closed-menu GPU overhead, a **Modern Revamp Rounded Glass UI** *(with 18 built-in cleanroom SDF vector icons, optional `menyooStuff/icons/*.png` overrides, and 1-click **Classic** toggle across all 16 themes)*, **Arrow-Keys-Only / D-Pad-Only game input isolation** + **Search keyboard lock**, Schema v2 **Real Catalog Names (`names.json`, `10,208` entries)**, **Play As Animals (`261` Wildlife)**, **Permanent Skin Override (Gameplay & Cutscenes)**, **Cross-Ped Wardrobe Part Saver / Transfer & 8,247-Item Hair/Beard/Shirt Browser**, **113-Clip Animation Player** *(with fixed **Hands Up**)*, **Water & Sea Level (Flood World)**, **Gravity Gun** & **Vehicle Launch Gun**, **Zombie Apocalypse Mode**, **First-Person Mode**, **Detached Photo/Drone FreeCam**, native DX12 Vision Hax filters, **Snap Vehicle Thumbnail** + zero-syscall LRU studio preview cards, and external JSON offset schema (`Ctrl+F7` hot-reload).
+Universal DirectX 12 mod menu overlay & trainer framework in pure Rust. Drop-in **`dxgi.dll`** works on any DX12 game or runner (SDR, HDR10, scRGB FP16, and ReShade/OptiScaler `dxgi.dll.bak` chaining) with `0.00 ms` closed-menu GPU overhead, a **Modern Revamp Rounded Glass UI** *(with 18 built-in cleanroom SDF vector icons, optional `menyooStuff/icons/*.png` overrides, and 1-click **Classic** toggle across all 16 themes)*, **Arrow-Keys-Only / D-Pad-Only game input isolation** + **Search keyboard lock**, Schema v3 **Real Catalog Names (`names.json`, `10,567` entries)**, **Phone Body & Nutrition / Workout Stats + 16 Official Body Shape Presets + Height**, **Relationship & Criminal Profiles + 23,808-Entry Live Engine Stats Browser**, **Real MetaVehicle Paint Shop Items + Vehicle Tuning by Numeric ID** *(with watercraft safety guard)*, **Assign/Disarm Weapons on NPCs** *(with animal skip guard)*, **Play As Animals (`261` Wildlife)**, **Permanent Skin Override (Gameplay & Cutscenes)**, **Cross-Ped Wardrobe Part Saver / Transfer & 8,247-Item Hair/Beard/Shirt Browser**, **113-Clip Animation Player** *(with fixed **Hands Up**)*, **Water & Sea Level (Flood World)**, **Gravity Gun** & **Vehicle Launch Gun**, **Zombie Apocalypse Mode**, **First-Person Mode**, **Detached Photo/Drone FreeCam**, native DX12 Vision Hax filters, **Snap Vehicle Thumbnail** + zero-syscall LRU studio preview cards, and external JSON offset schema (`Ctrl+F7` hot-reload).
 
 ## Gallery
 
@@ -31,7 +31,7 @@ Universal DirectX 12 mod menu overlay & trainer framework in pure Rust. Drop-in 
 
 ## Install (3 Steps — All-In-One, No Rust Needed)
 
-1. Download **`Menyoo-DX12-v2.3.0-Windows-x64.zip`** from **[Releases](https://github.com/joeplenty/menyoo-dx12/releases)** and unzip it.
+1. Download **`Menyoo-DX12-v2.4.0-Windows-x64.zip`** from **[Releases](https://github.com/joeplenty/menyoo-dx12/releases)** and unzip it.
 2. Double-click **`Install-Menyoo.cmd`** and press **`1`**.
 3. Pick the folder containing your Windows DirectX 12 **engine / game `.exe`** *(if you use a desktop GUI launcher that unpacks or runs the engine `.exe` in another folder, `Install-Menyoo.cmd` automatically detects the real DirectX 12 engine folder and offers to redirect there!)*, then launch normally and press **`F7`** (or **`RB + D-Pad Left`**).
 

@@ -1530,6 +1530,8 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
             | SubmenuId::WardrobeItemsBrowser => MenuIcon::Wardrobe,
             SubmenuId::PlayerAnimations | SubmenuId::AnimationPlayer => MenuIcon::Anims,
             SubmenuId::SurvivalCores
+            | SubmenuId::BodyProfiles
+            | SubmenuId::LiveStatsBrowser
             | SubmenuId::CashEditor
             | SubmenuId::HudOptions
             | SubmenuId::MemoryScanner
@@ -1541,6 +1543,7 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
             | SubmenuId::VehicleTechSystems
             | SubmenuId::VehicleSpawner
             | SubmenuId::VehicleCustoms
+            | SubmenuId::VehicleTuningIds
             | SubmenuId::VehicleExtras
             | SubmenuId::VehicleDoors
             | SubmenuId::SavedVehicles => MenuIcon::Vehicle,
@@ -1553,6 +1556,7 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
             | SubmenuId::TeleportFavourites => MenuIcon::Teleport,
             SubmenuId::WeaponOptions
             | SubmenuId::WeaponAttachments
+            | SubmenuId::NpcWeaponAssign
             | SubmenuId::GravityGun
             | SubmenuId::VehicleLaunchGun => MenuIcon::Weapon,
             SubmenuId::WeatherLighting | SubmenuId::WeatherTint => MenuIcon::Weather,
@@ -1581,7 +1585,8 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
             | TextPromptKind::PropSearch
             | TextPromptKind::PedSearch
             | TextPromptKind::OutfitSearch
-            | TextPromptKind::SkinSearch,
+            | TextPromptKind::SkinSearch
+            | TextPromptKind::LiveStatSearch,
         ) => Some(MenuIcon::Search),
         _ => {
             let low = item.label.to_ascii_lowercase();
@@ -4225,6 +4230,7 @@ impl MenyooRenderer {
                     | TextPromptKind::PedSearch
                     | TextPromptKind::OutfitSearch
                     | TextPromptKind::SkinSearch
+                    | TextPromptKind::LiveStatSearch
             );
             let title_x = if is_search {
                 let mask = *self.icons.resolve(stuff_dir, MenuIcon::Search);

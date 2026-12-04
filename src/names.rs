@@ -72,6 +72,15 @@ pub struct WardrobeItemEntry {
     pub gender: String,
 }
 
+/// Verified mission script entry loaded from external `names.json` (`"missions"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissionCatalogEntry {
+    pub chapter: String,
+    pub name: String,
+    pub description: String,
+    pub script_hash: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 struct NameTable {
     peds: HashMap<u64, PedNameEntry>,
@@ -81,6 +90,8 @@ struct NameTable {
     animations: Vec<AnimCatalogEntry>,
     wardrobe_items: Vec<WardrobeItemEntry>,
     wardrobe_by_hash: HashMap<u32, usize>,
+    missions: Vec<MissionCatalogEntry>,
+    stats_map: HashMap<u32, (String, String)>,
 }
 
 impl NameTable {
@@ -91,6 +102,8 @@ impl NameTable {
             + self.outfits.len()
             + self.animations.len()
             + self.wardrobe_items.len()
+            + self.missions.len()
+            + self.stats_map.len()
     }
 
     fn parse_json(raw: &str) -> Self {
@@ -112,6 +125,8 @@ impl NameTable {
                     &mut table.wardrobe_items,
                     &mut table.wardrobe_by_hash,
                 ),
+                "missions" => parse_missions_section(value, &mut table.missions),
+                "stats" => parse_stats_section(value, &mut table.stats_map),
                 _ => {}
             }
         }
@@ -235,6 +250,35 @@ pub fn lookup_wardrobe_item(item_hash: u32) -> Option<WardrobeItemEntry> {
 pub fn extended_stats() -> (usize, usize) {
     let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
     (guard.animations.len(), guard.wardrobe_items.len())
+}
+
+/// Returns all loaded mission entries from external `names.json` (`"missions"`).
+pub fn missions() -> Vec<MissionCatalogEntry> {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.missions.clone()
+}
+
+/// Returns the number of loaded mission entries from external `names.json`.
+pub fn mission_count() -> usize {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.missions.len()
+}
+
+/// Looks up a stat's human-readable `(name, category)` by its 32-bit base/stat hash
+/// from external `names.json` (`"stats"` section). Category is one of
+/// `"fitness"`, `"relationship"`, `"criminal"`, or `"other"`.
+pub fn lookup_stat(hash32: u32) -> Option<(String, String)> {
+    if hash32 == 0 {
+        return None;
+    }
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.stats_map.get(&hash32).cloned()
+}
+
+/// Returns the number of loaded stat name entries from external `names.json`.
+pub fn stat_count() -> usize {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.stats_map.len()
 }
 
 /// Returns `true` when `name` is an unhelpful generic placeholder (such as `"Player"`,
@@ -1084,6 +1128,133 @@ fn parse_wardrobe_items_section(
     }
 }
 
+fn parse_missions_section(val: JsonValue, out: &mut Vec<MissionCatalogEntry>) {
+    let JsonValue::Array(items) = val else {
+        return;
+    };
+    out.reserve(items.len());
+    for item in items {
+        let JsonValue::Object(fields) = item else {
+            continue;
+        };
+        let mut chapter = String::new();
+        let mut name = String::new();
+        let mut description = String::new();
+        let mut script_hash = 0u32;
+
+        for (k, v) in fields {
+            match k.as_str() {
+                "chapter" | "category" => {
+                    if let JsonValue::String(s) = v {
+                        chapter = s.trim().to_owned();
+                    }
+                }
+                "name" | "title" | "display_name" => {
+                    if let JsonValue::String(s) = v {
+                        name = s.trim().to_owned();
+                    }
+                }
+                "description" | "desc" => {
+                    if let JsonValue::String(s) = v {
+                        description = s.trim().to_owned();
+                    }
+                }
+                "script_hash" | "script_hash32" | "hash32" | "hash" => {
+                    if let JsonValue::String(s) = v
+                        && let Some(h) = parse_hex_u32(&s)
+                    {
+                        script_hash = h;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if script_hash == 0 || name.is_empty() {
+            continue;
+        }
+        if chapter.is_empty() {
+            chapter = "Story".to_owned();
+        }
+        out.push(MissionCatalogEntry {
+            chapter,
+            name,
+            description,
+            script_hash,
+        });
+    }
+}
+
+fn parse_stats_section(val: JsonValue, out: &mut HashMap<u32, (String, String)>) {
+    let normalize_cat = |raw: &str| -> String {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fitness" | "body" | "nutrition" | "workout" => "fitness".to_owned(),
+            "relationship" | "bond" | "trust" | "romance" => "relationship".to_owned(),
+            "criminal" | "profile" | "reputation" | "crime" => "criminal".to_owned(),
+            _ => "other".to_owned(),
+        }
+    };
+    match val {
+        JsonValue::Object(entries) => {
+            for (key, entry_val) in entries {
+                let Some(hash) = parse_hex_u32(&key) else {
+                    continue;
+                };
+                match entry_val {
+                    JsonValue::String(s) => {
+                        let nm = s.trim().to_owned();
+                        if !nm.is_empty() {
+                            out.insert(hash, (nm, "other".to_owned()));
+                        }
+                    }
+                    JsonValue::Object(fields) => {
+                        let mut name = String::new();
+                        let mut category = "other".to_owned();
+                        for (k, v) in fields {
+                            if let JsonValue::String(s) = v {
+                                match k.as_str() {
+                                    "name" | "display_name" => name = s.trim().to_owned(),
+                                    "category" | "group" => category = normalize_cat(&s),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if !name.is_empty() {
+                            out.insert(hash, (name, category));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                let JsonValue::Object(fields) = item else {
+                    continue;
+                };
+                let mut hash = None;
+                let mut name = String::new();
+                let mut category = "other".to_owned();
+                for (k, v) in fields {
+                    if let JsonValue::String(s) = v {
+                        match k.as_str() {
+                            "hash32" | "hash" | "stat_hash" => hash = parse_hex_u32(&s),
+                            "name" | "display_name" => name = s.trim().to_owned(),
+                            "category" | "group" => category = normalize_cat(&s),
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(h) = hash
+                    && !name.is_empty()
+                {
+                    out.insert(h, (name, category));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Minimal std-only recursive-descent JSON parser (UTF-8 + \uXXXX safe)
 // ---------------------------------------------------------------------------
@@ -1586,5 +1757,101 @@ mod tests {
         );
         assert_eq!(lookup_wardrobe_item(0), None);
         assert_eq!(lookup_wardrobe_item(0xDEAD_BEEF), None);
+    }
+
+    #[test]
+    fn missions_section_roundtrip_and_zero_filter() {
+        let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_names_missions_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let payload = r#"{
+            "schema_version": 3,
+            "missions": [
+                { "chapter": "Chapter 1", "name": "Ignored Zero", "description": "Skip me", "script_hash": "0x0" },
+                { "chapter": "Chapter 1", "name": "Opening Run", "description": "Introductory objective.", "script_hash": "0x11223344" },
+                { "chapter": "Chapter 2", "title": "Harbor Heist", "desc": "Cross-dock extraction.", "script_hash32": "0x55667788" }
+            ]
+        }"#;
+        std::fs::write(dir.join("names.json"), payload).expect("write names.json");
+
+        let count = reload(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(count, 2);
+        assert_eq!(mission_count(), 2);
+
+        let list = missions();
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            list[0],
+            MissionCatalogEntry {
+                chapter: "Chapter 1".into(),
+                name: "Opening Run".into(),
+                description: "Introductory objective.".into(),
+                script_hash: 0x1122_3344,
+            }
+        );
+        assert_eq!(
+            list[1],
+            MissionCatalogEntry {
+                chapter: "Chapter 2".into(),
+                name: "Harbor Heist".into(),
+                description: "Cross-dock extraction.".into(),
+                script_hash: 0x5566_7788,
+            }
+        );
+    }
+
+    #[test]
+    fn stats_section_roundtrip_and_zero_filter() {
+        let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_names_stats_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let payload = r#"{
+            "schema_version": 3,
+            "stats": {
+                "0x0": { "name": "Ignored Zero", "category": "fitness" },
+                "0x11223344": { "name": "Cardio Level", "category": "fitness" },
+                "0x55667788": { "name": "Partner Trust", "category": "relationship" },
+                "0x99aabbcc": { "name": "Street Notoriety", "category": "criminal" },
+                "0xddeeff01": "Total Distance Driven"
+            }
+        }"#;
+        std::fs::write(dir.join("names.json"), payload).expect("write names.json");
+
+        let count = reload(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(count, 4);
+        assert_eq!(stat_count(), 4);
+        assert_eq!(
+            lookup_stat(0x1122_3344),
+            Some(("Cardio Level".into(), "fitness".into()))
+        );
+        assert_eq!(
+            lookup_stat(0x5566_7788),
+            Some(("Partner Trust".into(), "relationship".into()))
+        );
+        assert_eq!(
+            lookup_stat(0x99AA_BBCC),
+            Some(("Street Notoriety".into(), "criminal".into()))
+        );
+        assert_eq!(
+            lookup_stat(0xDDEE_FF01),
+            Some(("Total Distance Driven".into(), "other".into()))
+        );
+        assert_eq!(lookup_stat(0), None);
     }
 }

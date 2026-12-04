@@ -2,6 +2,23 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v2.4.0 — Body/Nutrition & Live Stats, Profiles, MetaVehicle Paint/Tuning IDs & NPC Weapons
+
+### New Features
+- **Native Phone "Body & Nutrition" + Workout Stats & Height (`Player Options → Body, Nutrition & Profiles`):**
+  - Syncs **both** live 3D ped morphing (Body Fat, Muscle, all 16 official `BodyShapePresets`, and `16`-byte-aligned `Height` `120..=240 cm` with live visual height scaling) **and** the live engine `CStatMap` stats (`Strength`, `Cardio`, `Focus`, `Body Weight`, `Calorie Balance`, `Health Max`, `Stamina Max`, `Special Ability Max`) so adjustments update both your character's body and in-game Phone UI stats!
+- **Relationship & Criminal Profiles Editor + `23,808`-Entry Live Engine Stats Browser (`Player Options → Body, Nutrition & Profiles → Browse All Live Engine Stats`):**
+  - High-speed direct-vtable `CStatMap` SwissTable scanner discovers all **`23,808`** live engine stats in `< 5 ms` with zero hardcoded stat hashes in source, combining base and sub-key (`perm_hash`) lookups from external `names.json` (`214` decoded stat names across `Fitness`, `Relationship`, `Criminal`, and `Other` — e.g. `Current Level: Muscle / Cardio / Focus / Body Weight`, `Points: Health Max / Stamina Max / Special Ability Max`, `Games With Partner`, `Honor Current`, `Robbed Vaults Unique`, `Hold Up Cash`).
+  - Includes category filters (`All / Fitness / Relationship / Criminal / Other`), live Search, direct live `INT / FLT / BOOL / U32 / U64` editing, Relationship & Criminal Profile tier presets with protagonist interaction refresh, and 1-click **`Dump All Live Stats to TSV`** (`menyooStuff/live_stats_dump.tsv`).
+- **Real MetaVehicle Body Paint + Vehicle Tuning by Numeric ID (`Vehicle Options → Tuning & Mod IDs`):**
+  - Replaced legacy neon-only paint paths with the real 3-tier **MetaVehicle Paint Shop Item** pipeline (`275` live vehicle paint shop items with live GPU material palette rebaking, RGB swatch matching, and direct paint ID selection — visibly repainting vehicles to vivid metallic colors like Hot Pink, Candy Red, Electric Blue, Gold, etc.).
+  - Added numeric ID steppers for **Livery ID (`0..=255`)**, paired **Bitfield 1 (`0..=31`)** & **Bitfield 2 (`0..=31`)** mod/extra toggles, **Wheel Type ID (`0..=12`)**, **Primary / Secondary / Pearl / Wheel Paint IDs**, **Window Tint ID (`0..=5`)** (calibrated `0.00..=0.45` so dark tint never blacks out body paint), **Tyre Smoke RGB**, **Neon Channels**, **Grip/Power/Downforce**, and **Driving Style / Handling Preset (`0..=32`)** — all strictly protected by the `[veh+0xfa] <= 6` road-class & null-component safety guard so boats/watercraft/aircraft never crash.
+- **Assign & Disarm Weapons on NPCs/Peds (`Peds → NPC Weapons & Combat` + quick action in `Weapon Options`):**
+  - **`Assign Selected Weapon → Nearest NPC`**, **`Arm Nearby NPCs`**, **`Disarm Nearest NPC`**, and **`Disarm Nearby NPCs`** with ambient-prop task clearing so civilian NPCs visibly draw assigned rifles/weapons in-hand, full `CWeaponInventory` stripping on Disarm so weapons vanish cleanly from NPC hands, and strict **Animal Skip Guard** (`PedCatalogCategory::Animal` + human MetaPed type `0/1` check) so dogs and wildlife are never armed or crashed.
+- **Schema v17 (`469` RVAs) & Schema v3 `names.json` (`10,567` Entries):** Updated `config/rvas.example.json` (`108` globals, `47` offsets, `17` hooks, `297` functions; `468` active bundled) and `config/names.example.json` (Schema v3 backwards-compatible with v1/v2, adding `stats` (`214`) and pre-loaded `missions` (`145`) for `10,567` total verified entries).
+
+---
+
 ## v2.3.0 — Play As Animals, Permanent Skins, Cross-Ped Clothing Transfer, 113-Clip Anim Player & Hands Up Fix
 
 ### New Features

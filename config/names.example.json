@@ -1,6 +1,6 @@
 {
-  "schema_version": 2,
-  "notes": "Cleanroom external catalog names template (Schema v2, backwards-compatible with v1). All hashes are intentionally 0x0 — populate with your own target catalog hashes in <MENYOO_DIR>/names.json and press Ctrl+F7 to hot-reload live without restarting.",
+  "schema_version": 3,
+  "notes": "Cleanroom external catalog names template (Schema v3, backwards-compatible with v1/v2). All hashes are intentionally 0x0 — populate with your own target catalog hashes in <MENYOO_DIR>/names.json and press Ctrl+F7 to hot-reload live without restarting.",
   "peds": {
     "0x0": {
       "model": "example_ped_model",
@@ -35,5 +35,19 @@
       "cat_hash": "0x0",
       "gender": "any"
     }
-  ]
+  ],
+  "missions": [
+    {
+      "chapter": "Chapter 1",
+      "name": "Example Mission",
+      "description": "Placeholder mission description.",
+      "script_hash": "0x0"
+    }
+  ],
+  "stats": {
+    "0x0": {
+      "name": "Example Stat",
+      "category": "fitness"
+    }
+  }
 }

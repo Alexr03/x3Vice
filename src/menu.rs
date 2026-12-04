@@ -215,15 +215,19 @@ pub enum SubmenuId {
     PlayerModelChanger,
     PlayAsAnimals,
     PlayerBodyPhysique,
+    BodyProfiles,
+    LiveStatsBrowser,
     PlayerAnimations,
     AnimationPlayer,
     PlayerProofs,
     PedSpawner,
+    NpcWeaponAssign,
     PlayerControls,
     VehicleOptions,
     VehicleTechSystems,
     VehicleSpawner,
     VehicleCustoms,
+    VehicleTuningIds,
     VehicleExtras,
     VehicleDoors,
     SavedVehicles,
@@ -354,6 +358,7 @@ pub enum TextPromptKind {
     WardrobeItemSearch,
     AnimSearch,
     SavePartPreset,
+    LiveStatSearch,
 }
 
 #[derive(Clone, Debug)]
@@ -818,6 +823,42 @@ pub enum Action {
     PlayCatalogAnim(usize),
     StopCatalogAnim(bool),
     SnapVehicleThumbnail,
+    // Wave 4 (`v2.4.0`): Body/Nutrition/Profiles, Live Engine Stats Browser, Vehicle Tuning IDs, NPC Weapons
+    ScanLiveStats,
+    DumpLiveStatsTsv,
+    CycleCalorieBalance,
+    AdjustStrengthLevel,
+    AdjustCardioLevel,
+    AdjustFocusLevel,
+    AdjustBodyHeightCm,
+    CycleOfficialBodyShape,
+    ApplyOfficialBodyShape,
+    SyncBodyNutritionNow,
+    AdjustRelationshipTier,
+    AdjustRelationshipScore,
+    ApplyRelationshipProfile,
+    AdjustCriminalTier,
+    AdjustCriminalScore,
+    ApplyCriminalProfile,
+    CycleLiveStatFilter,
+    ClearLiveStatSearch,
+    CycleLiveStatStep,
+    EditLiveStat(usize),
+    AdjustVehDrivingStyleId,
+    AdjustVehLiveryId,
+    AdjustVehBf1Slot,
+    ToggleVehBf1Selected,
+    AdjustVehBf2Slot,
+    ToggleVehBf2Selected,
+    AdjustVehWheelTypeId,
+    AdjustVehPaintId(u8),
+    AdjustVehTintId,
+    CycleVehSmokePreset,
+    CycleNpcWeaponRadius,
+    AssignSelectedWeaponNearestNpc,
+    AssignSelectedWeaponNearbyNpcs,
+    DisarmNearestNpc,
+    DisarmNearbyNpcs,
     // Schema v13: Skin Changer, Body Fat/Muscle, LOD Scale, Disable NPCs/Traffic
     BecomePlayerSkin(usize),
     RestoreOriginalSkin,
@@ -1637,6 +1678,29 @@ pub struct MenyooState {
     pub anim_hold_last: bool,
     pub anim_target_npc: bool,
     pub filtered_anim_indices: Vec<usize>,
+    // Wave 4: Body & Nutrition / Workout / Profiles / Live Engine Stats / Vehicle Tuning IDs / NPC Weapons
+    pub calorie_balance_mode: i32,
+    pub strength_level: i32,
+    pub cardio_level: i32,
+    pub focus_level: i32,
+    pub body_height_cm: u32,
+    pub official_body_shape_idx: usize,
+    pub relationship_tier: i32,
+    pub relationship_score: i32,
+    pub criminal_tier: i32,
+    pub criminal_score: i32,
+    pub live_stat_search: String,
+    pub live_stat_filter_idx: usize,
+    pub live_stat_step_idx: usize,
+    pub veh_bf1_slot: u32,
+    pub veh_bf1_mask: u32,
+    pub veh_bf2_slot: u32,
+    pub veh_bf2_mask: u32,
+    pub veh_wheel_type_id: u32,
+    pub veh_paint_ids: [u8; 4],
+    pub veh_tint_id: u8,
+    pub veh_smoke_preset_idx: usize,
+    pub npc_weapon_radius_idx: usize,
     // Cached search & category filter indices (rebuilt only on catalog scan or search/filter change!)
     pub outfit_search: String,
     pub ped_filter_idx: usize,
@@ -2000,6 +2064,28 @@ impl MenyooState {
             anim_hold_last: false,
             anim_target_npc: false,
             filtered_anim_indices: Vec::new(),
+            calorie_balance_mode: 0,
+            strength_level: 2,
+            cardio_level: 2,
+            focus_level: 2,
+            body_height_cm: 180,
+            official_body_shape_idx: 2,
+            relationship_tier: 2,
+            relationship_score: 50,
+            criminal_tier: 2,
+            criminal_score: 50,
+            live_stat_search: String::new(),
+            live_stat_filter_idx: 0,
+            live_stat_step_idx: 0,
+            veh_bf1_slot: 1,
+            veh_bf1_mask: 0,
+            veh_bf2_slot: 24,
+            veh_bf2_mask: 0,
+            veh_wheel_type_id: 0,
+            veh_paint_ids: [0, 0, 0, 0],
+            veh_tint_id: 0,
+            veh_smoke_preset_idx: 0,
+            npc_weapon_radius_idx: 2,
             outfit_search: String::new(),
             ped_filter_idx: 0,
             filtered_skin_indices: Vec::new(),
@@ -2855,6 +2941,24 @@ impl MenyooState {
             });
     }
 
+    fn filtered_live_stats(&self) -> Vec<(usize, trainer::LiveStatEntry)> {
+        let all = hook::cached_live_stats();
+        filter_live_stats_entries(&all, self.live_stat_filter_idx, &self.live_stat_search)
+    }
+
+    fn sync_body_and_nutrition(&self, sync_body: bool) {
+        let _ = hook::enqueue(MainThreadCmd::SyncBodyNutritionAndStats {
+            fat: self.body_fat,
+            muscle: self.body_muscle,
+            calorie_mode: self.calorie_balance_mode,
+            strength: self.strength_level,
+            cardio: self.cardio_level,
+            focus: self.focus_level,
+            height_cm: self.body_height_cm,
+            sync_body,
+        });
+    }
+
     /// Cross-names `rvas.builtin_vehicles` from resolved `live_vehicles` by `hash64`
     /// so Built-In Cheat Vehicles display their real localized Sandbox Engine Make + Model names!
     pub fn sync_builtin_vehicle_names(&mut self) {
@@ -3074,6 +3178,11 @@ impl MenyooState {
                 "Save Wardrobe Parts Preset (.json)",
                 "Saves copied/inspected clothing parts to menyooStuff/saved_outfits.json",
                 format!("Part Set #{}", self.saved_part_presets.len() + 1),
+            ),
+            TextPromptKind::LiveStatSearch => (
+                "Search Live Engine Stats",
+                "Filter CStatMap entries by name or hex hash (e.g. strength, cardio, relationship, criminal)",
+                self.live_stat_search.clone(),
             ),
         };
         self.text_prompt = Some(TextPrompt {
@@ -3566,6 +3675,12 @@ impl MenyooState {
                     }
                 }
             }
+            TextPromptKind::LiveStatSearch => {
+                self.live_stat_search = val.to_owned();
+                self.current_op = 0;
+                self.clamp_selection(true);
+                sound::play(MenuSound::Select);
+            }
         }
     }
 
@@ -4028,6 +4143,12 @@ impl MenyooState {
         self.current_op = 0;
         if next == SubmenuId::CashEditor {
             let _ = hook::enqueue(MainThreadCmd::RefreshCashBalances);
+        } else if (next == SubmenuId::BodyProfiles || next == SubmenuId::LiveStatsBrowser)
+            && hook::wave4_status().stats_scanned == 0
+        {
+            let _ = hook::enqueue(MainThreadCmd::ScanLiveStats);
+        } else if next == SubmenuId::NpcWeaponAssign && self.live_weapons.is_empty() {
+            self.rescan_live_weapons(true, false);
         }
         self.clamp_selection(true);
     }
@@ -4071,15 +4192,19 @@ impl MenyooState {
             SubmenuId::PlayerModelChanger => "Skin / Model Changer".into(),
             SubmenuId::PlayAsAnimals => "Play As Animals".into(),
             SubmenuId::PlayerBodyPhysique => "Body, Fat & Muscle".into(),
+            SubmenuId::BodyProfiles => "Body, Nutrition & Profiles".into(),
+            SubmenuId::LiveStatsBrowser => "Live Engine Stats".into(),
             SubmenuId::PlayerAnimations => "Animations & Stances".into(),
             SubmenuId::AnimationPlayer => "Animation Player".into(),
             SubmenuId::PlayerProofs => "Damage Proofs".into(),
             SubmenuId::PedSpawner => "Peds, Squad & AI".into(),
+            SubmenuId::NpcWeaponAssign => "NPC Weapons & Combat".into(),
             SubmenuId::PlayerControls => "First-Person & Camera".into(),
             SubmenuId::VehicleOptions => "Vehicle Options".into(),
             SubmenuId::VehicleTechSystems => "Vehicle Tech Systems".into(),
             SubmenuId::VehicleSpawner => "Vehicle Spawner".into(),
             SubmenuId::VehicleCustoms => "Menyoo Customs".into(),
+            SubmenuId::VehicleTuningIds => "Tuning & Mod IDs".into(),
             SubmenuId::VehicleExtras => "Extras (1-13) & Neon".into(),
             SubmenuId::VehicleDoors => "Vehicle Doors".into(),
             SubmenuId::SavedVehicles => "Saved Vehicles".into(),
@@ -4187,6 +4312,7 @@ impl MenyooState {
             SubmenuId::PlayerOptions => {
                 items.push(MenuItem::submenu("Skin / Model Changer", SubmenuId::PlayerModelChanger, "Play as ANY live ped skin/model + Permanent Gameplay & Cutscene Skin Override!", true));
                 items.push(MenuItem::submenu("Play As Animals", SubmenuId::PlayAsAnimals, "Play as 261 live dogs, gators, sharks, birds & wildlife + Fur Variation & Flight Boost!", true));
+                items.push(MenuItem::submenu("Body, Nutrition & Profiles", SubmenuId::BodyProfiles, "Phone Body & Nutrition (Fat, Muscle, Calories, Strength/Cardio/Focus, Height), Relationship & Criminal Profiles + Live Stats Browser!", true));
                 items.push(MenuItem::submenu("Body, Fat & Muscle", SubmenuId::PlayerBodyPhysique, "Live Body Fat, Muscle / Brawniness, Body Scale/Height & Physique Presets!", true));
                 items.push(MenuItem::submenu("Wardrobe & Saved Outfits", SubmenuId::WardrobeOutfits, "Apply outfits by Numeric ID / Hash, browse all live MetaPed outfits & save presets!", true));
                 items.push(MenuItem::submenu("Survival & Cores", SubmenuId::SurvivalCores, "Survival Cores, Metabolism, Special Ability, Heat Shield, Witnesses & Flags!", true));
@@ -4640,6 +4766,244 @@ impl MenyooState {
                     "Applies the chosen native body-morph preset directly to your character!",
                     true,
                 ));
+            }
+
+            SubmenuId::BodyProfiles => {
+                let w4 = hook::wave4_status();
+                let cal_lbl = match self.calorie_balance_mode {
+                    -1 => "Lose Weight (-)",
+                    1 => "Gain Mass (+)",
+                    _ => "Maintain (0)",
+                };
+                let shape_lbl = trainer::OFFICIAL_BODY_SHAPE_PRESETS
+                    [self.official_body_shape_idx % trainer::OFFICIAL_BODY_SHAPE_PRESETS.len()]
+                .label;
+                items.push(MenuItem::sep("---Live Engine Stats & Phone Sync---"));
+                items.push(MenuItem::option(
+                    &format!("Scan / Refresh Live Engine Stats ({} Found)", w4.stats_scanned),
+                    Action::ScanLiveStats,
+                    "Walks live CStatMap SwissTable dynamically (zero hardcoded stat hashes!)",
+                    true,
+                ));
+                items.push(MenuItem::submenu(
+                    &format!("Browse All Live Engine Stats ({})", w4.stats_scanned),
+                    SubmenuId::LiveStatsBrowser,
+                    "Search, inspect & live-edit EVERY discovered CStatMap stat in memory!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Dump All Live Stats to TSV",
+                    Action::DumpLiveStatsTsv,
+                    "Writes all discovered live stats to menyooStuff/live_stats_dump.tsv!",
+                    true,
+                ));
+                items.push(MenuItem::tag(
+                    "Discovered Stats",
+                    format!("Fit {} | Rel {} | Prof {}", w4.fitness_stats_found, w4.relationship_stats_found, w4.criminal_stats_found),
+                    "Live runtime stats matched across Fitness, Relationship & Criminal categories",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Phone Body & Nutrition (LIVE)---"));
+                items.push(MenuItem::slider(
+                    "Body Fat (Skinny..Heavy)",
+                    format!("{:+.2}", self.body_fat),
+                    Action::AdjustBodyFat,
+                    "Updates BOTH live character body mesh AND matching Body Fat/Weight engine stats!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Body Muscle (Lean..Jacked)",
+                    format!("{:+.2}", self.body_muscle),
+                    Action::AdjustBodyMuscle,
+                    "Updates BOTH live character muscle sculpt AND matching Muscle engine stats!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Calorie Balance",
+                    cal_lbl.into(),
+                    Action::CycleCalorieBalance,
+                    "Cycles Phone Nutrition Calorie Balance: Lose Weight -> Maintain -> Gain Mass!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Strength Workout Level",
+                    format!("{} / 4", self.strength_level),
+                    Action::AdjustStrengthLevel,
+                    "Sets Strength workout tier (1 - 4) across live Fitness CStatMap stats!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Cardio Workout Level",
+                    format!("{} / 4", self.cardio_level),
+                    Action::AdjustCardioLevel,
+                    "Sets Cardio / Stamina workout tier (1 - 4) across live Fitness CStatMap stats!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Focus Level",
+                    format!("{} / 4", self.focus_level),
+                    Action::AdjustFocusLevel,
+                    "Sets Focus workout tier (1 - 4) across live Fitness CStatMap stats!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Character Height (cm)",
+                    format!("{} cm", self.body_height_cm),
+                    Action::AdjustBodyHeightCm,
+                    "Native 16-byte aligned set_ped_height_cm (120 - 240 cm; 182 cm default male / 172 cm female)!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Official Body Shape Preset",
+                    shape_lbl.into(),
+                    Action::CycleOfficialBodyShape,
+                    "Select any of the 16 official BodyShapePresets (Thin, Muscle, Belly, Linebacker, etc.)!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Apply Selected Body Shape Preset",
+                    Action::ApplyOfficialBodyShape,
+                    "Applies the chosen official BodyShapePreset across mesh + MetaPed expressions + stats!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Sync All Body & Workout Stats Now",
+                    Action::SyncBodyNutritionNow,
+                    "Commits Fat, Muscle, Height, Calories, Strength, Cardio & Focus to live engine & Phone UI!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Relationship & Criminal Profiles (LIVE)---"));
+                items.push(MenuItem::slider(
+                    "Relationship Status Tier",
+                    format!("Tier {} / 4", self.relationship_tier),
+                    Action::AdjustRelationshipTier,
+                    "Edits discovered Relationship / Trust / Romance / Pragmatic tier stats (0 - 4)!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Relationship Affinity / Bond",
+                    format!("{}%", self.relationship_score),
+                    Action::AdjustRelationshipScore,
+                    "Edits discovered Relationship / Intimacy / Romance percentage stats (0% - 100%)!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Apply Relationship Profile & Refresh",
+                    Action::ApplyRelationshipProfile,
+                    "Writes Relationship / Romance / Pragmatic / Bond stats & refreshes protagonist interactions!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Criminal Profile / Reputation Tier",
+                    format!("Tier {} / 4", self.criminal_tier),
+                    Action::AdjustCriminalTier,
+                    "Edits discovered Criminal / Reputation / Honor / Temperament tier stats (0 - 4)!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Criminal Notoriety / Chaotic",
+                    format!("{}%", self.criminal_score),
+                    Action::AdjustCriminalScore,
+                    "Edits discovered Criminal / Chaotic / Heat / Profile percentage stats (0% - 100%)!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Apply Criminal Profile & Refresh",
+                    Action::ApplyCriminalProfile,
+                    "Writes Criminal / Reputation / Honor / Chaotic profile stats & refreshes bindings!",
+                    true,
+                ));
+                items.push(MenuItem::tag(
+                    "Live Stat Writes",
+                    format!("{} Applied", w4.stat_writes_ok),
+                    "Total verified CStatMap writes accepted by the engine this session",
+                    true,
+                ));
+            }
+
+            SubmenuId::LiveStatsBrowser => {
+                const STAT_FILTERS: [&str; 5] = ["All", "Fitness", "Relationship", "Criminal", "Other"];
+                const STAT_STEPS: [i32; 5] = [1, 5, 10, 25, 100];
+                let step = STAT_STEPS[self.live_stat_step_idx % STAT_STEPS.len()];
+                let flt_lbl = STAT_FILTERS[self.live_stat_filter_idx % STAT_FILTERS.len()];
+                let search_lbl = if self.live_stat_search.is_empty() {
+                    "Search Live Engine Stats...".into()
+                } else {
+                    format!("Search: \"{}\"", self.live_stat_search)
+                };
+                items.push(MenuItem::option(
+                    &search_lbl,
+                    Action::OpenTextPrompt(TextPromptKind::LiveStatSearch),
+                    "Filter discovered CStatMap stats by name or hex hash (Enter = Apply)",
+                    true,
+                ));
+                if !self.live_stat_search.is_empty() {
+                    items.push(MenuItem::option(
+                        "Clear Stat Search",
+                        Action::ClearLiveStatSearch,
+                        "Show all stats in active category",
+                        true,
+                    ));
+                }
+                items.push(MenuItem::slider(
+                    "Stat Category Filter",
+                    flt_lbl.into(),
+                    Action::CycleLiveStatFilter,
+                    "Filter: All -> Fitness -> Relationship -> Criminal -> Other",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Edit Increment Step",
+                    format!("+/- {step}"),
+                    Action::CycleLiveStatStep,
+                    "Step delta used when pressing Left/Right or Enter on any live stat row",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Refresh Live CStatMap",
+                    Action::ScanLiveStats,
+                    "Re-scans CStatMap & refreshes live int/float/bool values!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Dump Live Stats to TSV",
+                    Action::DumpLiveStatsTsv,
+                    "Writes all discovered live stats to menyooStuff/live_stats_dump.tsv!",
+                    true,
+                ));
+                let matched = self.filtered_live_stats();
+                let total_matched = matched.len();
+                let capped = total_matched.min(400);
+                items.push(MenuItem::sep(&format!(
+                    "---Live Stats ({capped} / {total_matched} Shown)---"
+                )));
+                if matched.is_empty() {
+                    items.push(MenuItem::tag(
+                        "No Stats Found",
+                        "Scan First".into(),
+                        "Click 'Refresh Live CStatMap' or clear search/filter above.",
+                        true,
+                    ));
+                } else {
+                    for (orig_idx, s) in matched.into_iter().take(400) {
+                        let val_str = match s.base_type {
+                            2 => format!("{:.2}", s.float_val),
+                            4 => if s.bool_val { "TRUE".into() } else { "FALSE".into() },
+                            _ => format!("{}", s.int_val),
+                        };
+                        items.push(MenuItem::slider(
+                            &format!("[{}] {}", s.category.tag(), s.name),
+                            val_str,
+                            Action::EditLiveStat(orig_idx),
+                            &format!(
+                                "Left/Right = +/-{step}, Enter = +{step}/Toggle | Type {} | ID 0x{:08X}:0x{:08X}:0x{:08X}",
+                                trainer::stat_base_type_tag(s.base_type),
+                                s.id.base_hash, s.id.perm_hash, s.id.prefix_hash
+                            ),
+                            true,
+                        ));
+                    }
+                }
             }
 
             SubmenuId::PlayerAnimations => {
@@ -5109,6 +5473,7 @@ impl MenyooState {
                 let (_, wep_name) = self.selected_ped_weapon();
                 let role_lbl = PED_SPAWN_ROLES[(self.ped_spawn_role as usize) % PED_SPAWN_ROLES.len()];
                 items.push(MenuItem::submenu("Play As Any Ped (Skin Changer)", SubmenuId::PlayerModelChanger, "Become any live ped skin/model from the game catalog instead of spawning an NPC!", true));
+                items.push(MenuItem::submenu("NPC Weapons & Combat", SubmenuId::NpcWeaponAssign, "Assign any live weapon directly to Nearest or Nearby World NPCs & disarm safely (skips animals/dead peds)!", true));
                 items.push(MenuItem::toggle("Disable All NPCs (Ghost Town)", self.disable_all_npcs, Action::ToggleDisableAllNpcs, "Zeroes all 6 ped density globals AND clears nearby roaming NPCs continuously!", true));
                 items.push(MenuItem::slider("Ped Density Multiplier", format!("{:.2}x", self.ped_density), Action::AdjustPedDensity, "LIVE pedestrian crowd density across all 6 globals (0.00x Ghost Town - 3.00x Packed)", true));
                 items.push(MenuItem::option("Strip Clothes (Nearby World NPCs)", Action::StripNearbyNpcsClothes, "Strips removable wearable clothing off nearby world NPCs within 80m!", true));
@@ -5200,6 +5565,65 @@ impl MenyooState {
                 }
             }
 
+            SubmenuId::NpcWeaponAssign => {
+                const NPC_RADII: [f32; 4] = [15.0, 30.0, 45.0, 80.0];
+                let (wep_hash, wep_name) = self.selected_ped_weapon();
+                let rad = NPC_RADII[self.npc_weapon_radius_idx % NPC_RADII.len()];
+                let w4 = hook::wave4_status();
+                items.push(MenuItem::sep("---World NPC Weapon Assignment (LIVE)---"));
+                items.push(MenuItem::slider(
+                    "Selected NPC Weapon",
+                    wep_name.clone(),
+                    Action::CyclePedWeapon,
+                    &format!("Active live weapon hash 0x{wep_hash:08X} — cycles all scanned firearms & melee!"),
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Target Search Radius",
+                    format!("{rad:.0} m"),
+                    Action::CycleNpcWeaponRadius,
+                    "Radius used when arming or disarming nearby world NPCs (15m / 30m / 45m / 80m)",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Assign Selected Weapon -> Nearest NPC",
+                    Action::AssignSelectedWeaponNearestNpc,
+                    "Equips the selected weapon directly in the nearest alive human NPC's hand (skips animals/dead)!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Arm Nearby NPCs (Selected Weapon)",
+                    Action::AssignSelectedWeaponNearbyNpcs,
+                    "Equips up to 16 alive human NPCs inside Target Radius with the selected weapon!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Disarm Nearest NPC",
+                    Action::DisarmNearestNpc,
+                    "Removes all weapons from the nearest alive human NPC via remove_all_ped_weapons!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Disarm Nearby NPCs",
+                    Action::DisarmNearbyNpcs,
+                    "Removes all weapons from up to 16 alive human NPCs inside Target Radius!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Safety & Telemetry---"));
+                items.push(MenuItem::tag(
+                    "NPCs Armed / Disarmed",
+                    format!("+{} / -{}", w4.npc_weapons_assigned, w4.npc_weapons_disarmed),
+                    "Verified human/MetaPed + live-inventory + !is_ped_dead guarded operations this session",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Rescan Live Weapons Catalog",
+                    Action::ScanLiveWeapons,
+                    "Refreshes all live weapons available in Selected NPC Weapon slider above",
+                    true,
+                ));
+            }
+
             SubmenuId::PlayerControls => {
                 let look = crate::host_bridge::mouse_look_indicator();
                 let fov_lbl = if self.cam_fov_deg <= 1.0 {
@@ -5245,7 +5669,8 @@ impl MenyooState {
             SubmenuId::VehicleOptions => {
                 items.push(MenuItem::submenu("Sandbox Engine Fuel, Lights & Mods", SubmenuId::VehicleTechSystems, "Real-Time Fuel, Headlights/High-Beams/Siren, 4-Layer Wash, Nitrous/Turbo/Xenon & Car Jump!", true));
                 items.push(MenuItem::submenu("Vehicle Spawner", SubmenuId::VehicleSpawner, "Auto-streaming All-Vehicles Sandbox Engine spawner + Spawn Inside & search", true));
-                items.push(MenuItem::submenu("Menyoo Customs", SubmenuId::VehicleCustoms, "LIVE Primary & Secondary RGB, Mod Kit, Tint, Alpha, Plate, Power & Saved Rides", true));
+                items.push(MenuItem::submenu("Tuning & Mod IDs", SubmenuId::VehicleTuningIds, "Numeric ID steppers: Livery, Bitfield 1 & 2 Mod/Extra Slots (0-31), Paint IDs, Tint, Smoke, Neon, Grip & Driving Style (0-32)!", true));
+                items.push(MenuItem::submenu("Menyoo Customs", SubmenuId::VehicleCustoms, "LIVE Primary & Secondary RGB, Driving Style, Tint, Alpha, Plate, Power & Saved Rides", true));
                 items.push(MenuItem::submenu("Extras (1-13) & Per-Channel Neon", SubmenuId::VehicleExtras, "Toggle Vehicle Extras #1-#13, Subwoofer (bit 25) & L/R/F/B Neon Tubes!", true));
                 items.push(MenuItem::submenu("Vehicle Doors", SubmenuId::VehicleDoors, "Open All, Shut All, Pop Doors, Latch & per-door controls (LIVE)", true));
                 items.push(MenuItem::submenu("Saved Vehicles", SubmenuId::SavedVehicles, "Save & load custom tuned rides from menyooStuff/Vehicles/*.json", true));
@@ -5472,15 +5897,16 @@ impl MenyooState {
                 let preview = Rgba::new(self.veh_custom_rgb[0], self.veh_custom_rgb[1], self.veh_custom_rgb[2], 255);
                 let preview2 = Rgba::new(self.veh_sec_rgb[0], self.veh_sec_rgb[1], self.veh_sec_rgb[2], 255);
                 let preview_neon = Rgba::new(self.veh_neon_rgb[0], self.veh_neon_rgb[1], self.veh_neon_rgb[2], 255);
-                items.push(MenuItem::option("Max Upgrade & Repair (All)", Action::MaxUpgradeVehicle, "Applies Mod Kit, Subwoofer, Neon, 0% wash, full repair & 2.0x engine boost!", true));
+                items.push(MenuItem::option("Max Upgrade & Repair (All)", Action::MaxUpgradeVehicle, "Applies Driving Style, Subwoofer, Neon, 0% wash, full repair & 2.0x engine boost!", true));
                 items.push(MenuItem::option("Fix & Wash Vehicle", Action::VehicleRepair, "Instantly repairs body, engine & washes dirt to 0%", true));
+                items.push(MenuItem::submenu("Tuning & Mod IDs (Numeric)", SubmenuId::VehicleTuningIds, "Full numeric ID tuning: Livery, Bitfield 1/2 Extras (0-31), Paint IDs, Smoke, Neon, Grip & Driving Style!", true));
                 items.push(MenuItem::submenu("Extras (1-13) & Per-Channel Neon", SubmenuId::VehicleExtras, "Toggle Vehicle Extras #1-#13, Subwoofer (bit 25) & L/R/F/B Neon Tubes!", true));
                 items.push(MenuItem::submenu("Saved Vehicles", SubmenuId::SavedVehicles, "Save & load custom vehicle builds to menyooStuff/Vehicles/", true));
                 items.push(MenuItem::option(&format!("Saved Build Plate Label: [{}]", self.veh_plate_text), Action::OpenTextPrompt(TextPromptKind::CustomPlate), "8-char label stored in Saved Vehicles JSON (cosmetic build tag; not live plate mesh text)!", true));
                 items.push(MenuItem::toggle("Vehicle Invincibility", self.veh_invincible, Action::ToggleVehInvincible, "Native damage-proof God Mode for current/last vehicle", true));
                 items.push(MenuItem::toggle("Rainbow Paint Mode", self.veh_rainbow, Action::ToggleVehRainbow, "Smooth 30 Hz HSV rainbow primary paint cycle!", true));
                 items.push(MenuItem::sep("---Mods, Handling & Wash (LIVE)---"));
-                items.push(MenuItem::slider("Mod Kit ID", format!("Kit #{}", self.veh_mod_kit), Action::AdjustVehModKit, "Applies CVehicleModComp::SetModKit + ApplyVariation (0 - 32) live!", true));
+                items.push(MenuItem::slider("Driving Style / Handling ID", format!("Style #{}", self.veh_mod_kit), Action::AdjustVehModKit, "Applies VehicleDrivingStyles handling preset (0 - 32) on road vehicles!", true));
                 items.push(MenuItem::slider("Livery / Trim Index", format!("Liv #{}", self.veh_livery), Action::AdjustVehLivery, "Native vehicle livery variation byte (0 - 31) live!", true));
                 items.push(MenuItem::slider("Paint Gloss / Sheen", format!("{}%", (self.veh_gloss * 100.0).round() as u32), Action::AdjustVehGloss, "Native shader gloss & wet clearcoat finish (0% Dry - 100% Showroom)!", true));
                 items.push(MenuItem::slider("Window / Clearcoat Tint", format!("{}%", (self.veh_tint_param * 100.0).round() as u32), Action::AdjustVehTintParam, "Native veh_set_shader_tint_param window & clearcoat tint (0% - 100%)!", true));
@@ -5541,6 +5967,152 @@ impl MenyooState {
                         true,
                     ).with_preview(Rgba::new(rgb[0], rgb[1], rgb[2], 255)));
                 }
+            }
+
+            SubmenuId::VehicleTuningIds => {
+                const TINT_NAMES: [&str; 6] = [
+                    "0: Stock / Clear",
+                    "1: Light Smoke",
+                    "2: Dark Smoke",
+                    "3: Limo",
+                    "4: Green Tint",
+                    "5: Pure Black",
+                ];
+                const WHEEL_TYPES: [&str; 13] = [
+                    "0: Sport",
+                    "1: Muscle",
+                    "2: Lowrider",
+                    "3: SUV",
+                    "4: Offroad",
+                    "5: Tuner",
+                    "6: Bike",
+                    "7: High End",
+                    "8: Classic",
+                    "9: Street",
+                    "10: Track",
+                    "11: Heavy",
+                    "12: Custom",
+                ];
+                const SMOKE_PRESETS: [&str; 8] = [
+                    "White",
+                    "Red",
+                    "Electric Blue",
+                    "Neon Green",
+                    "Hot Pink",
+                    "Sunset Orange",
+                    "Gold Yellow",
+                    "Stealth Black",
+                ];
+                let bf1_on = (self.veh_bf1_mask & (1u32 << (self.veh_bf1_slot & 31))) != 0;
+                let bf2_on = (self.veh_bf2_mask & (1u32 << (self.veh_bf2_slot & 31))) != 0;
+                let grav_lbl = VEH_GRAVITY_PRESETS[self.veh_gravity_idx % VEH_GRAVITY_PRESETS.len()].1;
+                let w4 = hook::wave4_status();
+                items.push(MenuItem::sep("---Numeric Mod / Extra & Handling IDs---"));
+                items.push(MenuItem::slider(
+                    "Livery ID (0-255)",
+                    format!("#{}", self.veh_livery),
+                    Action::AdjustVehLiveryId,
+                    "Direct native veh_set_livery_byte (0 - 255) + veh_apply_variation commit!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Driving Style / Handling ID (0-32)",
+                    format!("Style #{}", self.veh_mod_kit),
+                    Action::AdjustVehDrivingStyleId,
+                    "VehicleDrivingStyles handling preset (0 - 32), guarded to road vehicles!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Bitfield 1 Mod/Extra Slot (0-31)",
+                    format!("Slot #{} [{}]", self.veh_bf1_slot, if bf1_on { "ON" } else { "OFF" }),
+                    Action::AdjustVehBf1Slot,
+                    "Select Bitfield 1 slot (0 - 31) paired with veh_set_extra_bit1 <-> veh_clear_toggle_mod_bit!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    &format!("  Enable Bitfield 1 Slot #{}", self.veh_bf1_slot),
+                    bf1_on,
+                    Action::ToggleVehBf1Selected,
+                    "Toggles the selected Bitfield 1 extra/mod bit with road-class & variation guards!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Bitfield 2 Mod/Extra Slot (0-31)",
+                    format!("Slot #{} [{}]", self.veh_bf2_slot, if bf2_on { "ON" } else { "OFF" }),
+                    Action::AdjustVehBf2Slot,
+                    "Select Bitfield 2 slot (0 - 31; 23=Nitrous, 24=Turbo, 25=Sub, 26=Smoke, 27=Hydraulics, 28=Xenon)!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    &format!("  Enable Bitfield 2 Slot #{}", self.veh_bf2_slot),
+                    bf2_on,
+                    Action::ToggleVehBf2Selected,
+                    "Toggles the selected Bitfield 2 bit via paired veh_set_toggle_mod_bit <-> veh_clear_extra_bit2!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Wheel Type ID (0-12)",
+                    WHEEL_TYPES[(self.veh_wheel_type_id as usize) % WHEEL_TYPES.len()].into(),
+                    Action::AdjustVehWheelTypeId,
+                    "Numeric wheel style preset (0 - 12; syncs wheel extra bit & grip profile on road vehicles)!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Paint IDs, Tint, Smoke & Neon---"));
+                items.push(MenuItem::slider(
+                    "Primary Paint ID (0-159)",
+                    format!("Paint #{}", self.veh_paint_ids[0]),
+                    Action::AdjustVehPaintId(0),
+                    "Applies classic numeric Primary Paint ID (0 - 159) via native veh_set_primary_rgb_native!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Secondary Paint ID (0-159)",
+                    format!("Paint #{}", self.veh_paint_ids[1]),
+                    Action::AdjustVehPaintId(1),
+                    "Applies classic numeric Secondary Paint ID (0 - 159) to secondary shader slot!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Pearl / Sheen Accent ID (0-159)",
+                    format!("Pearl #{}", self.veh_paint_ids[2]),
+                    Action::AdjustVehPaintId(2),
+                    "Applies clearcoat gloss & pearl accent tone (0 - 159) live!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Wheel / Neon Accent ID (0-159)",
+                    format!("Accent #{}", self.veh_paint_ids[3]),
+                    Action::AdjustVehPaintId(3),
+                    "Applies matching wheel/underglow accent colour (0 - 159) live!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Window Tint ID (0-5)",
+                    TINT_NAMES[(self.veh_tint_id as usize) % TINT_NAMES.len()].into(),
+                    Action::AdjustVehTintId,
+                    "Native window & clearcoat tint level (0 Clear -> 5 Pure Black)!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Tyre Smoke RGB Preset",
+                    SMOKE_PRESETS[self.veh_smoke_preset_idx % SMOKE_PRESETS.len()].into(),
+                    Action::CycleVehSmokePreset,
+                    "Native veh_set_smoke_floats RGB + Bitfield 2 Smoke slot (road vehicles only)!",
+                    true,
+                ));
+                items.push(MenuItem::toggle("Neon Tube: Left", self.veh_neon_channels[0], Action::ToggleVehNeonChannel(0), "Native veh_set_neon_channels Left tube toggle!", true));
+                items.push(MenuItem::toggle("Neon Tube: Right", self.veh_neon_channels[1], Action::ToggleVehNeonChannel(1), "Native veh_set_neon_channels Right tube toggle!", true));
+                items.push(MenuItem::toggle("Neon Tube: Front", self.veh_neon_channels[2], Action::ToggleVehNeonChannel(2), "Native veh_set_neon_channels Front tube toggle!", true));
+                items.push(MenuItem::toggle("Neon Tube: Back", self.veh_neon_channels[3], Action::ToggleVehNeonChannel(3), "Native veh_set_neon_channels Rear tube toggle!", true));
+                items.push(MenuItem::sep("---Performance, Grip & Downforce---"));
+                items.push(MenuItem::toggle("Bulletproof Tires", self.veh_bulletproof_tires, Action::ToggleVehBulletproofTires, "Native veh_set_tyres_can_burst(false) (guarded to wheeled road vehicles)!", true));
+                items.push(MenuItem::toggle("Drift / Low-Grip Tires", self.veh_drift_mode, Action::ToggleVehDriftMode, "Native veh_set_reduce_grip(true) (guarded to wheeled road vehicles)!", true));
+                items.push(MenuItem::slider("Engine Power Multiplier", format!("{:.2}x", self.veh_power_mult), Action::AdjustVehPowerMult, "Live acceleration & top-speed thrust boost (0.5x - 10.0x)", true));
+                items.push(MenuItem::slider("Tire Grip Multiplier", format!("{:.2}x", self.veh_grip_mult), Action::AdjustVehGripMult, "Native wheel + engine grip scale (0.25x - 2.50x)", true));
+                items.push(MenuItem::slider("Vehicle Downforce / Gravity", grav_lbl.into(), Action::AdjustVehGravity, "Native vehicle gravity/downforce preset (0.0 Zero-G .. 29.4 Super-Glue)!", true));
+                items.push(MenuItem::slider("Paint Gloss / Wetness", format!("{}%", (self.veh_gloss * 100.0).round() as u32), Action::AdjustVehGloss, "Native veh_set_shader_wetness clearcoat gloss (0% - 100%)!", true));
+                items.push(MenuItem::slider("Dirt / Mud Level", format!("{}%", (self.veh_dirt_level * 100.0).round() as u32), Action::AdjustVehDirtLevel, "Native vehicle dirt level (0% Clean - 100% Swamp)!", true));
+                items.push(MenuItem::tag("Tuning Ops Applied", format!("{} Bitfield | Style #{}", w4.veh_bitfield_ops, w4.veh_driving_style_id), "Guarded road-vehicle ([veh+0xfa]<=6) & null-comp safe operations", true));
             }
 
             SubmenuId::VehicleExtras => {
@@ -5831,6 +6403,8 @@ impl MenyooState {
                 }));
                 items.push(MenuItem::option("Refill All Ammo", Action::RefillAllAmmo, "Tops up active clip & carried reserve ammo via secondary ammo inventory!", true));
                 items.push(MenuItem::option("Remove All Weapons", Action::RemoveAllWeapons, "LIVE SwissTable weapon removal clearing carried weapons from CPedInventory!", true));
+                items.push(MenuItem::submenu("NPC Weapons & Combat", SubmenuId::NpcWeaponAssign, "Assign any live weapon directly to Nearest or Nearby World NPCs & disarm safely!", true));
+                items.push(MenuItem::option("Assign Selected Weapon -> Nearest NPC", Action::AssignSelectedWeaponNearestNpc, "Quick-equips your selected Squad/NPC Weapon directly onto the nearest human NPC!", true));
                 items.push(MenuItem::sep("---Weapon Maintenance & Wear---"));
                 items.push(MenuItem::submenu(
                     &format!("Weapon Attachments & Optics ({})", self.live_attachments.len()),
@@ -10310,6 +10884,388 @@ impl MenyooState {
                     true,
                 );
             }
+            // ==================== WAVE 4 ACTIONS ====================
+            Action::ScanLiveStats => {
+                if hook::enqueue(MainThreadCmd::ScanLiveStats) {
+                    self.push_toast(
+                        "Engine Stats",
+                        "Scanning CStatMap...",
+                        "Walking live SwissTable for Fitness, Relationship, Criminal & Engine stats!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::DumpLiveStatsTsv => {
+                let stats = hook::cached_live_stats();
+                if stats.is_empty() {
+                    let _ = hook::enqueue(MainThreadCmd::ScanLiveStats);
+                    self.push_toast(
+                        "Engine Stats",
+                        "Scanning First",
+                        "Requested live CStatMap scan — click Dump again in 1 second!",
+                        Duration::from_secs(3),
+                        false,
+                    );
+                } else {
+                    match trainer::save_live_stats_dump(&self.stuff_dir, &stats) {
+                        Ok(_) => self.push_toast(
+                            "Engine Stats",
+                            "TSV Dump Saved",
+                            &format!("Wrote {} live stats to menyooStuff/live_stats_dump.tsv!", stats.len()),
+                            Duration::from_secs(4),
+                            true,
+                        ),
+                        Err(e) => self.push_toast(
+                            "Engine Stats",
+                            "Dump Error",
+                            &format!("Failed to write live_stats_dump.tsv: {e}"),
+                            Duration::from_secs(4),
+                            false,
+                        ),
+                    }
+                }
+            }
+            Action::CycleCalorieBalance => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                let idx = ((self.calorie_balance_mode + 1) + d).rem_euclid(3);
+                self.calorie_balance_mode = idx - 1;
+                self.sync_body_and_nutrition(true);
+            }
+            Action::AdjustStrengthLevel => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.strength_level = (self.strength_level + d).clamp(1, 4);
+                self.sync_body_and_nutrition(false);
+            }
+            Action::AdjustCardioLevel => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.cardio_level = (self.cardio_level + d).clamp(1, 4);
+                self.sync_body_and_nutrition(false);
+            }
+            Action::AdjustFocusLevel => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.focus_level = (self.focus_level + d).clamp(1, 4);
+                self.sync_body_and_nutrition(false);
+            }
+            Action::AdjustBodyHeightCm => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.body_height_cm = (self.body_height_cm as i32 + d * 2).clamp(120, 240) as u32;
+                let _ = hook::enqueue(MainThreadCmd::ApplyPedHeightCm(self.body_height_cm));
+            }
+            Action::CycleOfficialBodyShape => {
+                let n = trainer::OFFICIAL_BODY_SHAPE_PRESETS.len() as i32;
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.official_body_shape_idx =
+                    ((self.official_body_shape_idx as i32 + d).rem_euclid(n)) as usize;
+            }
+            Action::ApplyOfficialBodyShape => {
+                let idx = self.official_body_shape_idx % trainer::OFFICIAL_BODY_SHAPE_PRESETS.len();
+                let spec = trainer::OFFICIAL_BODY_SHAPE_PRESETS[idx];
+                self.body_fat = spec.fat;
+                self.body_muscle = spec.muscle;
+                let _ = hook::enqueue(MainThreadCmd::ApplyOfficialBodyShapePreset(idx));
+                self.sync_body_and_nutrition(false);
+                self.push_toast(
+                    "Body Shape",
+                    spec.label,
+                    "Applied official BodyShapePreset across mesh, MetaPed expressions & stats!",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::SyncBodyNutritionNow => {
+                self.sync_body_and_nutrition(true);
+                self.push_toast(
+                    "Body & Nutrition",
+                    "Synced Live",
+                    &format!(
+                        "Fat {:+.2}, Muscle {:+.2}, {}cm | STR {} CAR {} FOC {} synced!",
+                        self.body_fat,
+                        self.body_muscle,
+                        self.body_height_cm,
+                        self.strength_level,
+                        self.cardio_level,
+                        self.focus_level
+                    ),
+                    Duration::from_secs(4),
+                    true,
+                );
+            }
+            Action::AdjustRelationshipTier => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.relationship_tier = (self.relationship_tier + d).clamp(0, 4);
+                let _ = hook::enqueue(MainThreadCmd::SyncProfileStats {
+                    is_criminal: false,
+                    tier: self.relationship_tier,
+                    normalized: self.relationship_score as f32,
+                });
+            }
+            Action::AdjustRelationshipScore => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.relationship_score = (self.relationship_score + d * 5).clamp(0, 100);
+                let _ = hook::enqueue(MainThreadCmd::SyncProfileStats {
+                    is_criminal: false,
+                    tier: self.relationship_tier,
+                    normalized: self.relationship_score as f32,
+                });
+            }
+            Action::ApplyRelationshipProfile => {
+                let _ = hook::enqueue(MainThreadCmd::SyncProfileStats {
+                    is_criminal: false,
+                    tier: self.relationship_tier,
+                    normalized: self.relationship_score as f32,
+                });
+                self.push_toast(
+                    "Relationship Profile",
+                    "Updated Live",
+                    &format!(
+                        "Applied Tier {}/4 ({}%) & refreshed protagonist relationship bindings!",
+                        self.relationship_tier, self.relationship_score
+                    ),
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::AdjustCriminalTier => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.criminal_tier = (self.criminal_tier + d).clamp(0, 4);
+                let _ = hook::enqueue(MainThreadCmd::SyncProfileStats {
+                    is_criminal: true,
+                    tier: self.criminal_tier,
+                    normalized: self.criminal_score as f32,
+                });
+            }
+            Action::AdjustCriminalScore => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.criminal_score = (self.criminal_score + d * 5).clamp(0, 100);
+                let _ = hook::enqueue(MainThreadCmd::SyncProfileStats {
+                    is_criminal: true,
+                    tier: self.criminal_tier,
+                    normalized: self.criminal_score as f32,
+                });
+            }
+            Action::ApplyCriminalProfile => {
+                let _ = hook::enqueue(MainThreadCmd::SyncProfileStats {
+                    is_criminal: true,
+                    tier: self.criminal_tier,
+                    normalized: self.criminal_score as f32,
+                });
+                self.push_toast(
+                    "Criminal Profile",
+                    "Updated Live",
+                    &format!(
+                        "Applied Tier {}/4 ({}%) & refreshed protagonist profile bindings!",
+                        self.criminal_tier, self.criminal_score
+                    ),
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::CycleLiveStatFilter => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.live_stat_filter_idx =
+                    ((self.live_stat_filter_idx as i32 + d).rem_euclid(5)) as usize;
+                self.current_op = 0;
+                self.clamp_selection(true);
+            }
+            Action::ClearLiveStatSearch => {
+                self.live_stat_search.clear();
+                self.current_op = 0;
+                self.clamp_selection(true);
+            }
+            Action::CycleLiveStatStep => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.live_stat_step_idx =
+                    ((self.live_stat_step_idx as i32 + d).rem_euclid(5)) as usize;
+            }
+            Action::EditLiveStat(orig_idx) => {
+                const STAT_STEPS: [i32; 5] = [1, 5, 10, 25, 100];
+                let step = STAT_STEPS[self.live_stat_step_idx % STAT_STEPS.len()];
+                let all = hook::cached_live_stats();
+                if let Some(entry) = all.get(orig_idx) {
+                    let delta = if step_dir == 0 { step } else { step * step_dir };
+                    match entry.base_type {
+                        2 => {
+                            let _ = hook::enqueue(MainThreadCmd::StatSetFloat {
+                                id: entry.id,
+                                val: entry.float_val + delta as f32,
+                            });
+                        }
+                        4 => {
+                            let _ = hook::enqueue(MainThreadCmd::StatSetBool {
+                                id: entry.id,
+                                val: !entry.bool_val,
+                            });
+                        }
+                        _ => {
+                            let _ = hook::enqueue(MainThreadCmd::StatSetInt {
+                                id: entry.id,
+                                val: entry.int_val.saturating_add(delta),
+                            });
+                        }
+                    }
+                }
+            }
+            Action::AdjustVehDrivingStyleId => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.veh_mod_kit = ((self.veh_mod_kit as i32 + d).rem_euclid(33)) as u32;
+                let _ = hook::enqueue(MainThreadCmd::VehicleSetDrivingStyleId(self.veh_mod_kit));
+            }
+            Action::AdjustVehLiveryId => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.veh_livery = ((self.veh_livery as i32 + d).rem_euclid(256)) as u8;
+                let _ = hook::enqueue(MainThreadCmd::SetVehicleLivery(self.veh_livery));
+            }
+            Action::AdjustVehBf1Slot => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.veh_bf1_slot = ((self.veh_bf1_slot as i32 + d).rem_euclid(32)) as u32;
+            }
+            Action::ToggleVehBf1Selected => {
+                let bit = self.veh_bf1_slot & 31;
+                self.veh_bf1_mask ^= 1u32 << bit;
+                let enable = (self.veh_bf1_mask & (1u32 << bit)) != 0;
+                let _ = hook::enqueue(MainThreadCmd::VehicleSetExtraBitfield {
+                    field: 1,
+                    bit,
+                    enable,
+                });
+            }
+            Action::AdjustVehBf2Slot => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.veh_bf2_slot = ((self.veh_bf2_slot as i32 + d).rem_euclid(32)) as u32;
+            }
+            Action::ToggleVehBf2Selected => {
+                let bit = self.veh_bf2_slot & 31;
+                self.veh_bf2_mask ^= 1u32 << bit;
+                let enable = (self.veh_bf2_mask & (1u32 << bit)) != 0;
+                let _ = hook::enqueue(MainThreadCmd::VehicleSetExtraBitfield {
+                    field: 2,
+                    bit,
+                    enable,
+                });
+            }
+            Action::AdjustVehWheelTypeId => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.veh_wheel_type_id = ((self.veh_wheel_type_id as i32 + d).rem_euclid(13)) as u32;
+                // Sync matched wheel grip & Bitfield 1 extra indicator safely on road vehicles
+                let grip = match self.veh_wheel_type_id {
+                    0 | 7 | 9 => 1.15,  // Sport / High End / Street
+                    10 => 1.35,         // Track
+                    4 => 1.05,          // Offroad
+                    5 => 0.85,          // Tuner Drift
+                    _ => 1.0,
+                };
+                self.veh_grip_mult = grip;
+                let _ = hook::enqueue(MainThreadCmd::SetVehicleGripMult(grip));
+            }
+            Action::AdjustVehPaintId(slot) => {
+                let s = (slot as usize).min(3);
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.veh_paint_ids[s] = ((self.veh_paint_ids[s] as i32 + d).rem_euclid(160)) as u8;
+                let _ = hook::enqueue(MainThreadCmd::VehicleSetPaintPresetId {
+                    slot: s as u8,
+                    id: self.veh_paint_ids[s],
+                });
+            }
+            Action::AdjustVehTintId => {
+                const TINT_LEVELS: [f32; 6] = [0.0, 0.08, 0.16, 0.24, 0.34, 0.45];
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.veh_tint_id = ((self.veh_tint_id as i32 + d).rem_euclid(6)) as u8;
+                self.veh_tint_param = TINT_LEVELS[(self.veh_tint_id as usize).min(5)];
+                let _ = hook::enqueue(MainThreadCmd::SetVehicleTintParam(self.veh_tint_param));
+            }
+            Action::CycleVehSmokePreset => {
+                const SMOKE_RGBS: [[u8; 3]; 8] = [
+                    [255, 255, 255],
+                    [242, 20, 30],
+                    [12, 140, 255],
+                    [30, 245, 64],
+                    [255, 36, 166],
+                    [255, 122, 12],
+                    [255, 220, 20],
+                    [15, 15, 20],
+                ];
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.veh_smoke_preset_idx =
+                    ((self.veh_smoke_preset_idx as i32 + d).rem_euclid(SMOKE_RGBS.len() as i32))
+                        as usize;
+                let _ = hook::enqueue(MainThreadCmd::SetVehicleTireSmokeRgb(
+                    SMOKE_RGBS[self.veh_smoke_preset_idx],
+                ));
+            }
+            Action::CycleNpcWeaponRadius => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.npc_weapon_radius_idx =
+                    ((self.npc_weapon_radius_idx as i32 + d).rem_euclid(4)) as usize;
+            }
+            Action::AssignSelectedWeaponNearestNpc => {
+                const NPC_RADII: [f32; 4] = [15.0, 30.0, 45.0, 80.0];
+                let (hash32, name) = self.selected_ped_weapon();
+                let rad = NPC_RADII[self.npc_weapon_radius_idx % NPC_RADII.len()];
+                if hash32 != 0
+                    && hook::enqueue(MainThreadCmd::AssignWeaponNearestNpc {
+                        weapon_hash32: hash32,
+                        max_radius: rad,
+                    })
+                {
+                    self.push_toast(
+                        "NPC Weapons",
+                        "Armed Nearest NPC",
+                        &format!("Equipped {name} onto nearest alive human NPC within {rad:.0}m!"),
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::AssignSelectedWeaponNearbyNpcs => {
+                const NPC_RADII: [f32; 4] = [15.0, 30.0, 45.0, 80.0];
+                let (hash32, name) = self.selected_ped_weapon();
+                let rad = NPC_RADII[self.npc_weapon_radius_idx % NPC_RADII.len()];
+                if hash32 != 0
+                    && hook::enqueue(MainThreadCmd::AssignWeaponNearbyNpcs {
+                        weapon_hash32: hash32,
+                        max_radius: rad,
+                        max_count: 16,
+                    })
+                {
+                    self.push_toast(
+                        "NPC Weapons",
+                        "Armed Nearby NPCs",
+                        &format!("Equipped {name} onto up to 16 human NPCs within {rad:.0}m!"),
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::DisarmNearestNpc => {
+                const NPC_RADII: [f32; 4] = [15.0, 30.0, 45.0, 80.0];
+                let rad = NPC_RADII[self.npc_weapon_radius_idx % NPC_RADII.len()];
+                if hook::enqueue(MainThreadCmd::DisarmNearestNpc { max_radius: rad }) {
+                    self.push_toast(
+                        "NPC Weapons",
+                        "Disarmed Nearest NPC",
+                        &format!("Removed all weapons from nearest human NPC within {rad:.0}m!"),
+                        Duration::from_secs(3),
+                        false,
+                    );
+                }
+            }
+            Action::DisarmNearbyNpcs => {
+                const NPC_RADII: [f32; 4] = [15.0, 30.0, 45.0, 80.0];
+                let rad = NPC_RADII[self.npc_weapon_radius_idx % NPC_RADII.len()];
+                if hook::enqueue(MainThreadCmd::DisarmNearbyNpcs {
+                    max_radius: rad,
+                    max_count: 16,
+                }) {
+                    self.push_toast(
+                        "NPC Weapons",
+                        "Disarmed Nearby NPCs",
+                        &format!("Removed all weapons from up to 16 human NPCs within {rad:.0}m!"),
+                        Duration::from_secs(3),
+                        false,
+                    );
+                }
+            }
             Action::RestrainNearestPed => {
                 if hook::enqueue(MainThreadCmd::RestrainNearestPed) {
                     self.push_toast("Tactical Actions", "Restrained NPC", "Forced nearest NPC into surrender & locked in place!", Duration::from_secs(3), true);
@@ -10637,18 +11593,12 @@ impl MenyooState {
             Action::AdjustBodyFat => {
                 self.body_fat = ((self.body_fat + step_dir as f32 * 0.10) * 20.0).round() / 20.0;
                 self.body_fat = self.body_fat.clamp(-1.50, 2.00);
-                let _ = hook::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
-                    fat: self.body_fat,
-                    muscle: self.body_muscle,
-                });
+                self.sync_body_and_nutrition(true);
             }
             Action::AdjustBodyMuscle => {
                 self.body_muscle = ((self.body_muscle + step_dir as f32 * 0.10) * 20.0).round() / 20.0;
                 self.body_muscle = self.body_muscle.clamp(-0.50, 2.00);
-                let _ = hook::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
-                    fat: self.body_fat,
-                    muscle: self.body_muscle,
-                });
+                self.sync_body_and_nutrition(true);
             }
             Action::AdjustBodyPhysiqueScale => {
                 self.body_physique_scale =
@@ -11428,10 +12378,88 @@ fn filter_ped_indices(peds: &[PedCatalogEntry], filter_idx: usize, search: &str)
     out
 }
 
+fn filter_live_stats_entries(
+    stats: &[trainer::LiveStatEntry],
+    filter_idx: usize,
+    search: &str,
+) -> Vec<(usize, trainer::LiveStatEntry)> {
+    let needle = search.trim().to_ascii_lowercase();
+    let hex_needle = needle.strip_prefix("0x").unwrap_or(&needle);
+    let fidx = filter_idx % 5;
+    let mut out = Vec::new();
+    for (idx, s) in stats.iter().enumerate() {
+        let cat_ok = match fidx {
+            1 => s.category == trainer::LiveStatCategory::Fitness,
+            2 => s.category == trainer::LiveStatCategory::Relationship,
+            3 => s.category == trainer::LiveStatCategory::Criminal,
+            4 => s.category == trainer::LiveStatCategory::Other,
+            _ => true,
+        };
+        if !cat_ok {
+            continue;
+        }
+        if !needle.is_empty() {
+            let matches = s.name.to_ascii_lowercase().contains(&needle)
+                || (!hex_needle.is_empty()
+                    && format!("{:08x}", s.id.base_hash).contains(hex_needle));
+            if !matches {
+                continue;
+            }
+        }
+        out.push((idx, s.clone()));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::names::PedCatalogCategory;
+
+    #[test]
+    fn live_stats_filter_categories_and_search() {
+        let stats = vec![
+            trainer::LiveStatEntry {
+                name: "SP_STRENGTH_LEVEL".into(),
+                id: trainer::CStatId { base_hash: 0x1122_3344, perm_hash: 0, prefix_hash: 1 },
+                stat_ptr: 0x20000,
+                base_type: 1,
+                category: trainer::LiveStatCategory::Fitness,
+                int_val: 3,
+                float_val: 75.0,
+                bool_val: false,
+                is_set: true,
+            },
+            trainer::LiveStatEntry {
+                name: "RELATIONSHIP_STATUS_TIER".into(),
+                id: trainer::CStatId { base_hash: 0xAABB_CCDD, perm_hash: 0, prefix_hash: 1 },
+                stat_ptr: 0x20010,
+                base_type: 1,
+                category: trainer::LiveStatCategory::Relationship,
+                int_val: 4,
+                float_val: 0.0,
+                bool_val: false,
+                is_set: true,
+            },
+            trainer::LiveStatEntry {
+                name: "CRIMINAL_PROFILE_SCORE".into(),
+                id: trainer::CStatId { base_hash: 0xDEAD_BEEF, perm_hash: 0, prefix_hash: 1 },
+                stat_ptr: 0x20020,
+                base_type: 2,
+                category: trainer::LiveStatCategory::Criminal,
+                int_val: 80,
+                float_val: 80.0,
+                bool_val: false,
+                is_set: true,
+            },
+        ];
+        assert_eq!(filter_live_stats_entries(&stats, 0, "").len(), 3);
+        assert_eq!(filter_live_stats_entries(&stats, 1, "")[0].0, 0);
+        assert_eq!(filter_live_stats_entries(&stats, 2, "")[0].0, 1);
+        assert_eq!(filter_live_stats_entries(&stats, 3, "")[0].0, 2);
+        assert_eq!(filter_live_stats_entries(&stats, 0, "0xdeadbeef")[0].0, 2);
+        assert_eq!(filter_live_stats_entries(&stats, 0, "strength")[0].0, 0);
+    }
 
     #[test]
     fn ped_filter_categories_and_search() {

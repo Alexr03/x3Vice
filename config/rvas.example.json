@@ -1,6 +1,6 @@
 {
-  "schema_version": 16,
-  "notes": "Cleanroom external RVA schema template (Schema v16.0). All entries are intentionally 0x0 \u2014 populate with your own target executable offsets in <MENYOO_DIR>/rvas.json and press Ctrl+F7 to hot-reload live without restarting.",
+  "schema_version": 17,
+  "notes": "Cleanroom external RVA schema template (Schema v17.0). All entries are intentionally 0x0 \u2014 populate with your own target executable offsets in <MENYOO_DIR>/rvas.json and press Ctrl+F7 to hot-reload live without restarting.",
   "globals": {
     "local_player_ped": "0x0",
     "current_vehicle": "0x0",
@@ -102,7 +102,14 @@
     "metaped_default_var_hash": "0x0",
     "hands_up_anim_dict_male": "0x0",
     "hands_up_anim_dict_female": "0x0",
-    "hands_up_anim_clip": "0x0"
+    "hands_up_anim_clip": "0x0",
+    "g_stats_interface": "0x0",
+    "stat_write_guard_flag": "0x0",
+    "g_veh_shop_item_store": "0x0",
+    "veh_paint_cat_primary": "0x0",
+    "veh_paint_cat_secondary": "0x0",
+    "veh_paint_cat_tertiary": "0x0",
+    "veh_paint_cat_trim": "0x0"
   },
   "offsets": {
     "entity_draw_handler": "0x0",
@@ -150,7 +157,8 @@
     "wep_max_clip": "0x0",
     "wep_inf_ammo_byte": "0x0",
     "item_info_hash": "0x0",
-    "item_info_wep_ptr": "0x0"
+    "item_info_wep_ptr": "0x0",
+    "veh_class_byte": "0x0"
   },
   "hooks": {
     "main_tick_callsite": "0x0",
@@ -437,7 +445,38 @@
     "clear_ped_tasks_immediately": "0x0",
     "clear_ped_tasks_both": "0x0",
     "replenish_ped_health": "0x0",
-    "wake_physics": "0x0"
+    "wake_physics": "0x0",
+    "stat_id_is_valid": "0x0",
+    "stat_id_is_set": "0x0",
+    "stat_id_get_int": "0x0",
+    "stat_id_get_float": "0x0",
+    "stat_id_get_bool": "0x0",
+    "stat_id_get_u64": "0x0",
+    "stat_id_set_int": "0x0",
+    "stat_id_set_float": "0x0",
+    "stat_id_set_bool": "0x0",
+    "stat_id_inc_int": "0x0",
+    "stat_id_inc_float": "0x0",
+    "stat_id_set_u32_ext": "0x0",
+    "stat_map_lookup": "0x0",
+    "set_ped_height_cm": "0x0",
+    "set_ped_height_ft_in": "0x0",
+    "ped_set_metab_3a4": "0x0",
+    "ped_get_metab_3a4": "0x0",
+    "ped_reset_metab_374": "0x0",
+    "get_ped_attribute_comp": "0x0",
+    "get_veh_variation_comp_fast": "0x0",
+    "veh_apply_variation_handle": "0x0",
+    "veh_set_extra_bit1": "0x0",
+    "is_ped_dead": "0x0",
+    "veh_add_mod_item_native": "0x0",
+    "veh_remove_mod_item_native": "0x0",
+    "veh_get_paint_item_rgb_native": "0x0",
+    "veh_get_items_for_category": "0x0",
+    "veh_get_available_categories": "0x0",
+    "game_heap_free": "0x0",
+    "veh_set_color_combo": "0x0",
+    "veh_get_color_combo_count": "0x0"
   },
   "builtin_cheat_vehicles": []
 }
