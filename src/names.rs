@@ -81,6 +81,27 @@ pub struct MissionCatalogEntry {
     pub script_hash: u32,
 }
 
+/// Verified body morph expression entry loaded from external `names.json` (`"body_morphs"`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BodyMorphEntry {
+    pub region: String,
+    pub name: String,
+    pub expr_hash: u32,
+    pub min: f32,
+    pub max: f32,
+}
+
+/// Verified tattoo catalog entry loaded from external `names.json` (`"tattoos"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TattooEntry {
+    pub zone: String,
+    pub slot: String,
+    pub name: String,
+    pub item_hash: u32,
+    pub cat_hash: u32,
+    pub gender: String,
+}
+
 #[derive(Clone, Debug, Default)]
 struct NameTable {
     peds: HashMap<u64, PedNameEntry>,
@@ -92,6 +113,10 @@ struct NameTable {
     wardrobe_by_hash: HashMap<u32, usize>,
     missions: Vec<MissionCatalogEntry>,
     stats_map: HashMap<u32, (String, String)>,
+    body_morphs: Vec<BodyMorphEntry>,
+    tattoos: Vec<TattooEntry>,
+    tattoos_by_hash: HashMap<u32, usize>,
+    tattoo_cat_hashes: Vec<u32>,
 }
 
 impl NameTable {
@@ -104,6 +129,8 @@ impl NameTable {
             + self.wardrobe_items.len()
             + self.missions.len()
             + self.stats_map.len()
+            + self.body_morphs.len()
+            + self.tattoos.len()
     }
 
     fn parse_json(raw: &str) -> Self {
@@ -127,6 +154,13 @@ impl NameTable {
                 ),
                 "missions" => parse_missions_section(value, &mut table.missions),
                 "stats" => parse_stats_section(value, &mut table.stats_map),
+                "body_morphs" => parse_body_morphs_section(value, &mut table.body_morphs),
+                "tattoos" => parse_tattoos_section(
+                    value,
+                    &mut table.tattoos,
+                    &mut table.tattoos_by_hash,
+                    &mut table.tattoo_cat_hashes,
+                ),
                 _ => {}
             }
         }
@@ -279,6 +313,41 @@ pub fn lookup_stat(hash32: u32) -> Option<(String, String)> {
 pub fn stat_count() -> usize {
     let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
     guard.stats_map.len()
+}
+
+/// Returns all loaded body morph expression entries from external `names.json` (`"body_morphs"`).
+pub fn body_morphs() -> Vec<BodyMorphEntry> {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.body_morphs.clone()
+}
+
+/// Returns all loaded tattoo catalog entries from external `names.json` (`"tattoos"`).
+pub fn tattoos() -> Vec<TattooEntry> {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.tattoos.clone()
+}
+
+/// Returns a deduplicated, sorted list of all non-zero tattoo category hashes (`cat_hash`)
+/// loaded from external `names.json`, for one-click removal of all equipped tattoos.
+pub fn tattoo_category_hashes() -> Vec<u32> {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.tattoo_cat_hashes.clone()
+}
+
+/// Looks up a tattoo entry's metadata (zone, slot, display name, category hash, gender) by `item_hash`.
+pub fn lookup_tattoo(item_hash: u32) -> Option<TattooEntry> {
+    if item_hash == 0 {
+        return None;
+    }
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    let &idx = guard.tattoos_by_hash.get(&item_hash)?;
+    guard.tattoos.get(idx).cloned()
+}
+
+/// Returns loaded Schema v4 catalog counts as `(body_morphs, tattoos)`.
+pub fn wave6_stats() -> (usize, usize) {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    (guard.body_morphs.len(), guard.tattoos.len())
 }
 
 /// Returns `true` when `name` is an unhelpful generic placeholder (such as `"Player"`,
@@ -1255,6 +1324,184 @@ fn parse_stats_section(val: JsonValue, out: &mut HashMap<u32, (String, String)>)
     }
 }
 
+fn parse_f32_json(val: &JsonValue) -> Option<f32> {
+    match val {
+        JsonValue::Number(n) if n.is_finite() => {
+            let f = *n as f32;
+            f.is_finite().then_some(f)
+        }
+        JsonValue::String(s) => {
+            let f = s.trim().parse::<f32>().ok()?;
+            f.is_finite().then_some(f)
+        }
+        _ => None,
+    }
+}
+
+fn parse_body_morphs_section(val: JsonValue, out: &mut Vec<BodyMorphEntry>) {
+    let JsonValue::Array(items) = val else {
+        return;
+    };
+    out.reserve(items.len());
+    for item in items {
+        let JsonValue::Object(fields) = item else {
+            continue;
+        };
+        let mut region = String::new();
+        let mut name = String::new();
+        let mut expr_hash = 0u32;
+        let mut min = -1.0f32;
+        let mut max = 1.5f32;
+
+        for (k, v) in fields {
+            match k.as_str() {
+                "region" | "group" | "category" => {
+                    if let JsonValue::String(s) = v {
+                        region = s.trim().to_owned();
+                    }
+                }
+                "name" | "display_name" => {
+                    if let JsonValue::String(s) = v {
+                        name = s.trim().to_owned();
+                    }
+                }
+                "expr_hash" | "hash32" | "hash" => {
+                    if let JsonValue::String(s) = v
+                        && let Some(h) = parse_hex_u32(&s)
+                    {
+                        expr_hash = h;
+                    }
+                }
+                "min" | "min_val" | "recommended_slider_min" => {
+                    if let Some(f) = parse_f32_json(&v) {
+                        min = f;
+                    }
+                }
+                "max" | "max_val" | "recommended_slider_max" => {
+                    if let Some(f) = parse_f32_json(&v) {
+                        max = f;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if expr_hash == 0 || name.is_empty() {
+            continue;
+        }
+        if region.is_empty() {
+            region = "Body".to_owned();
+        }
+        if min > max {
+            std::mem::swap(&mut min, &mut max);
+        } else if (max - min).abs() < f32::EPSILON {
+            min = -1.0;
+            max = 1.5;
+        }
+        out.push(BodyMorphEntry {
+            region,
+            name,
+            expr_hash,
+            min,
+            max,
+        });
+    }
+}
+
+fn parse_tattoos_section(
+    val: JsonValue,
+    out: &mut Vec<TattooEntry>,
+    by_hash: &mut HashMap<u32, usize>,
+    cat_hashes: &mut Vec<u32>,
+) {
+    let JsonValue::Array(items) = val else {
+        return;
+    };
+    out.reserve(items.len());
+    by_hash.reserve(items.len());
+    for item in items {
+        let JsonValue::Object(fields) = item else {
+            continue;
+        };
+        let mut zone = String::new();
+        let mut slot = String::new();
+        let mut name = String::new();
+        let mut item_hash = 0u32;
+        let mut cat_hash = 0u32;
+        let mut gender = String::new();
+
+        for (k, v) in fields {
+            match k.as_str() {
+                "zone" | "region" | "body_zone" => {
+                    if let JsonValue::String(s) = v {
+                        zone = s.trim().to_owned();
+                    }
+                }
+                "slot" | "slot_raw" | "category" => {
+                    if let JsonValue::String(s) = v {
+                        slot = s.trim().to_owned();
+                    }
+                }
+                "name" | "display_name" => {
+                    if let JsonValue::String(s) = v {
+                        name = s.trim().to_owned();
+                    }
+                }
+                "item_hash" | "hash32" | "hash" => {
+                    if let JsonValue::String(s) = v
+                        && let Some(h) = parse_hex_u32(&s)
+                    {
+                        item_hash = h;
+                    }
+                }
+                "cat_hash" | "category_hash" | "slot_hash" => {
+                    if let JsonValue::String(s) = v
+                        && let Some(h) = parse_hex_u32(&s)
+                    {
+                        cat_hash = h;
+                    }
+                }
+                "gender" => {
+                    if let JsonValue::String(s) = v {
+                        gender = match s.trim().to_ascii_lowercase().as_str() {
+                            "male" | "m" => "male".to_owned(),
+                            "female" | "f" => "female".to_owned(),
+                            _ => "any".to_owned(),
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        if item_hash == 0 || name.is_empty() {
+            continue;
+        }
+        if zone.is_empty() {
+            zone = "Other".to_owned();
+        }
+        if slot.is_empty() {
+            slot = zone.to_ascii_lowercase();
+        }
+        if gender.is_empty() {
+            gender = "any".to_owned();
+        }
+        if cat_hash != 0 {
+            cat_hashes.push(cat_hash);
+        }
+        let idx = out.len();
+        out.push(TattooEntry {
+            zone,
+            slot,
+            name,
+            item_hash,
+            cat_hash,
+            gender,
+        });
+        by_hash.entry(item_hash).or_insert(idx);
+    }
+    cat_hashes.sort_unstable();
+    cat_hashes.dedup();
+}
+
 // ---------------------------------------------------------------------------
 // Minimal std-only recursive-descent JSON parser (UTF-8 + \uXXXX safe)
 // ---------------------------------------------------------------------------
@@ -1263,7 +1510,7 @@ fn parse_stats_section(val: JsonValue, out: &mut HashMap<u32, (String, String)>)
 enum JsonValue {
     Null,
     Bool(bool),
-    Number,
+    Number(f64),
     String(String),
     Array(Vec<JsonValue>),
     Object(Vec<(String, JsonValue)>),
@@ -1318,7 +1565,7 @@ impl<'a> JsonParser<'a> {
             b't' => self.consume_lit(b"true").then_some(JsonValue::Bool(true)),
             b'f' => self.consume_lit(b"false").then_some(JsonValue::Bool(false)),
             b'n' => self.consume_lit(b"null").then_some(JsonValue::Null),
-            b'-' | b'0'..=b'9' => self.skip_number().then_some(JsonValue::Number),
+            b'-' | b'0'..=b'9' => self.parse_number().map(JsonValue::Number),
             _ => None,
         }
     }
@@ -1332,7 +1579,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn skip_number(&mut self) -> bool {
+    fn parse_number(&mut self) -> Option<f64> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
@@ -1343,7 +1590,7 @@ impl<'a> JsonParser<'a> {
         }
         if self.pos == digits_start {
             self.pos = start;
-            return false;
+            return None;
         }
         if self.peek() == Some(b'.') {
             self.pos += 1;
@@ -1352,7 +1599,7 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
             if self.pos == frac_start {
-                return false;
+                return None;
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
@@ -1365,10 +1612,10 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
             if self.pos == exp_start {
-                return false;
+                return None;
             }
         }
-        true
+        self.src[start..self.pos].parse::<f64>().ok()
     }
 
     fn parse_object(&mut self) -> Option<JsonValue> {
@@ -1853,5 +2100,75 @@ mod tests {
             Some(("Total Distance Driven".into(), "other".into()))
         );
         assert_eq!(lookup_stat(0), None);
+    }
+
+    #[test]
+    fn body_morphs_and_tattoos_schema_v4_roundtrip_and_zero_filter() {
+        let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_names_v4_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let payload = r#"{
+            "schema_version": 4,
+            "body_morphs": [
+                { "region": "Weight", "name": "Ignored Zero", "expr_hash": "0x0", "min": -1.0, "max": 1.5 },
+                { "region": "Body Shape", "name": "Torso Build", "expr_hash": "0x11223344", "min": -1.0, "max": 1.5 },
+                { "region": "Muscle", "name": "Upper Arms Muscle", "expr_hash": "0x55667788", "min": -0.5, "max": 1.5 }
+            ],
+            "tattoos": [
+                { "zone": "Back", "slot": "back_full", "name": "Ignored Zero", "item_hash": "0x0", "cat_hash": "0x1", "gender": "any" },
+                { "zone": "Back", "slot": "back_full", "name": "Compass Rose #01", "item_hash": "0x10101010", "cat_hash": "0x0000bbbb", "gender": "any" },
+                { "zone": "Left Arm", "slot": "arm_upper_left", "name": "Anchor Motif #01", "item_hash": "0x20202020", "cat_hash": "0x0000aaaa", "gender": "male" },
+                { "zone": "Back", "slot": "back_full", "name": "Palm Silhouette #02", "item_hash": "0x30303030", "cat_hash": "0x0000bbbb", "gender": "female" }
+            ]
+        }"#;
+        std::fs::write(dir.join("names.json"), payload).expect("write names.json");
+
+        let count = reload(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(count, 5);
+        assert_eq!(wave6_stats(), (2, 3));
+
+        let morphs = body_morphs();
+        assert_eq!(morphs.len(), 2);
+        assert_eq!(
+            morphs[0],
+            BodyMorphEntry {
+                region: "Body Shape".into(),
+                name: "Torso Build".into(),
+                expr_hash: 0x1122_3344,
+                min: -1.0,
+                max: 1.5,
+            }
+        );
+        assert_eq!(morphs[1].region, "Muscle");
+        assert_eq!(morphs[1].expr_hash, 0x5566_7788);
+        assert!((morphs[1].min - (-0.5)).abs() < 1e-6);
+        assert!((morphs[1].max - 1.5).abs() < 1e-6);
+
+        let tat_list = tattoos();
+        assert_eq!(tat_list.len(), 3);
+        assert_eq!(
+            lookup_tattoo(0x2020_2020),
+            Some(TattooEntry {
+                zone: "Left Arm".into(),
+                slot: "arm_upper_left".into(),
+                name: "Anchor Motif #01".into(),
+                item_hash: 0x2020_2020,
+                cat_hash: 0x0000_AAAA,
+                gender: "male".into(),
+            })
+        );
+        assert_eq!(lookup_tattoo(0), None);
+        assert_eq!(lookup_tattoo(0xDEAD_BEEF), None);
+
+        // Deduplicated and sorted tattoo category hashes for 1-click removal.
+        assert_eq!(tattoo_category_hashes(), vec![0x0000_AAAA, 0x0000_BBBB]);
     }
 }

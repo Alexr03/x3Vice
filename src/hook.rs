@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -129,6 +129,9 @@ pub const LOOP_EX_CHAOS_STREET_VEHS: u64 = 1 << 38;
 pub const LOOP_EX_CHAOS_NPC_WEAPONS: u64 = 1 << 39;
 pub const LOOP_EX_CHAOS_POLICE_VEHS: u64 = 1 << 40;
 pub const LOOP_EX_CHAOS_AUTO_MISSION: u64 = 1 << 41;
+pub const LOOP_EX_DISABLE_CLONE_KEY: u64 = 1 << 42;
+pub const LOOP_EX_LOCK_RELATIONSHIP: u64 = 1 << 43;
+pub const LOOP_EX_LOCK_TEMPERAMENT: u64 = 1 << 44;
 
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
@@ -349,6 +352,7 @@ pub enum MainThreadCmd {
     SetPedWardrobeSlot { slot: u8, delta: i32 },
     PlayerEmoteAction(u8),
     RestrainNearestPed,
+    UnrestrainNearestPed,
     ToggleCarryNearestPed,
     SummonPetCompanion { ped_hash64: u64 },
     ToggleRideNearestPed,
@@ -475,6 +479,10 @@ pub enum MainThreadCmd {
         id: trainer::CStatId,
         val: bool,
     },
+    StatSetU32 {
+        id: trainer::CStatId,
+        val: u32,
+    },
     StatIncInt {
         id: trainer::CStatId,
         delta: i32,
@@ -494,11 +502,6 @@ pub enum MainThreadCmd {
         focus: i32,
         height_cm: u32,
         sync_body: bool,
-    },
-    SyncProfileStats {
-        is_criminal: bool,
-        tier: i32,
-        normalized: f32,
     },
     VehicleSetExtraBitfield {
         field: u8,
@@ -538,6 +541,91 @@ pub enum MainThreadCmd {
     TriggerChaosNpcWeaponsNow,
     TriggerChaosPoliceSwapNow,
     ClearChaosVehicles,
+    // Wave 6 (`v2.6.0`): Immobilizer/Keyless Bypass, Granular Body Morphs, Tattoo Studio,
+    // Pause-Menu Mission Controls, and Save-Persisted Relationship & Temperament Manager
+    SetDisableCloneKey(bool),
+    BypassCurrentOrNearestVehCloneKey,
+    GrantPedKeyCloner,
+    SetGranularBodyMorph {
+        expr_hash: u32,
+        value: f32,
+        nearest_npc: bool,
+    },
+    ResetAllGranularBodyMorphs {
+        nearest_npc: bool,
+    },
+    RemoveAllTattoos {
+        nearest_npc: bool,
+    },
+    RemoveTattooZone {
+        zone_idx: u16,
+        nearest_npc: bool,
+    },
+    DispatchPauseMenuMissionAction(u8),
+    ApplyRelationshipStatus {
+        mode: u8,
+        custom_score: i32,
+        locked: bool,
+    },
+    SetRelationshipLock(bool),
+    ApplyTemperamentProfile {
+        target: u8,
+        preset_hud: i8,
+        raw_score: f32,
+        locked: bool,
+    },
+    SetTemperamentLock {
+        target: u8,
+        locked: bool,
+    },
+    RefreshWave6Status,
+    /// Clears wanted stars ONLY when `read_live_wanted_level() > 0` (preserves world object prompts).
+    ClearWantedIfActive,
+    /// One-click world interaction / prompt recovery (zero new RVAs).
+    FixWorldPrompts,
+}
+
+/// Live telemetry snapshot for Wave 6 features (Immobilizer/Keyless Bypass, Granular Body Morphs,
+/// Tattoo Studio, Pause-Menu Mission Controls, and Save-Persisted Relationship & Temperament).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wave6Status {
+    // W6A: Clone Key / Immobilizer Bypass & Key Cloner
+    pub disable_clone_key_global: u8,
+    pub vehicles_bypassed: u32,
+    pub last_bypassed_flags_before: u32,
+    pub last_bypassed_flags_after: u32,
+    pub key_cloner_grants: u32,
+    // W6B: Granular Body Morphs & Tattoo Studio
+    pub body_morphs_applied: u32,
+    pub active_body_morph_overrides: u32,
+    pub tattoos_applied: u32,
+    pub tattoos_removed_ops: u32,
+    pub last_tattoo_cats_removed: u32,
+    // W6C: Official Pause-Menu Mission Controls & Subscription Telemetry
+    pub pause_channel_subscribed: bool,
+    pub progress_channel_subscribed: bool,
+    pub pause_mission_actions_ok: u32,
+    pub last_pause_mission_action: u8,
+    pub last_pause_mission_ret: u8,
+    // W6D: Save-Persisted Relationship & Criminal Profile Manager
+    pub rel_mgr_valid: bool,
+    pub rel_score: i32,
+    pub rel_tier: i32,
+    pub rel_frosty: bool,
+    pub rel_frozen: bool,
+    pub rel_ops_ok: u32,
+    pub temp_active_char_key: u32,
+    pub temp_active_score: f32,
+    pub temp_active_tier: i32,
+    pub temp_active_hud: i32,
+    pub temp_active_lock: i32,
+    pub temp_p0_score: f32,
+    pub temp_p0_hud: i32,
+    pub temp_p0_lock: i32,
+    pub temp_p1_score: f32,
+    pub temp_p1_hud: i32,
+    pub temp_p1_lock: i32,
+    pub temp_ops_ok: u32,
 }
 
 /// Live telemetry snapshot for Wave 5 features (Async Mission Launcher & RAM-Safe Chaos Randomizer).
@@ -685,7 +773,7 @@ struct ActiveHook {
     orig_rel32: i32,
     stub_mem: *mut u8,
     base: u64,
-    rvas: RvaTable,
+    rvas: Arc<RvaTable>,
 }
 
 // SAFETY: `stub_mem` is process-wide executable memory managed solely under `HOOK_STATE`.
@@ -819,7 +907,7 @@ static BODY_SKEL_LAST_APPLIED: AtomicUsize = AtomicUsize::new(0);
 static BODY_SKEL_LAST_NBONES: AtomicU32 = AtomicU32::new(0);
 static BODY_SKEL_LAST_NSLOTS: AtomicU32 = AtomicU32::new(0);
 static BODY_SKEL_LAST_MODE: AtomicU32 = AtomicU32::new(0);
-static BODY_SKEL_CACHED_KEY: Mutex<(u64, u32, u32, u32)> = Mutex::new((0, 0, 0, 0));
+static BODY_SKEL_CACHED_KEY: Mutex<(u64, u32, u32, u32, u64)> = Mutex::new((0, 0, 0, 0, 0));
 static BODY_SKEL_BONE_IDX: [AtomicU16; MAX_BODY_BONES] = [const { AtomicU16::new(0) }; MAX_BODY_BONES];
 static BODY_SKEL_PARENT_ENTRY: [AtomicI16; MAX_BODY_BONES] = [const { AtomicI16::new(-1) }; MAX_BODY_BONES];
 static BODY_SKEL_SX: [AtomicU32; MAX_BODY_BONES] = [const { AtomicU32::new(0x3f80_0000) }; MAX_BODY_BONES];
@@ -1145,6 +1233,7 @@ static DIAG_W5_PENDING_MISSION_HASH: AtomicU32 = AtomicU32::new(0);
 static DIAG_W5_PENDING_STREAM_IDX: AtomicU32 = AtomicU32::new(0);
 static DIAG_W5_RESOLVED_SCRIPT_HASH: AtomicU32 = AtomicU32::new(0);
 static DIAG_W5_LAST_LAUNCHED_HASH: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_LAST_LAUNCHED_MISSION_ID: AtomicU32 = AtomicU32::new(0);
 static DIAG_W5_LAST_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static DIAG_W5_MISSIONS_LAUNCHED_OK: AtomicU32 = AtomicU32::new(0);
 static DIAG_W5_MISSIONS_ABORTED: AtomicU32 = AtomicU32::new(0);
@@ -1197,6 +1286,122 @@ pub fn wave5_status() -> Wave5Status {
         chaos_npcs_armed: DIAG_W5_CHAOS_NPCS_ARMED.load(Ordering::Relaxed),
         chaos_police_detected: DIAG_W5_CHAOS_POLICE_DETECTED.load(Ordering::Relaxed),
         chaos_police_swapped: DIAG_W5_CHAOS_POLICE_SWAPPED.load(Ordering::Relaxed),
+    }
+}
+
+// Wave 6 (`v2.6.0`) lock-free state & telemetry atomics
+static DISABLE_CLONE_KEY_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DIAG_W6_DISABLE_CLONE_KEY_GLOBAL: AtomicU32 = AtomicU32::new(0);
+static DIAG_W6_VEHS_BYPASSED: AtomicU32 = AtomicU32::new(0);
+static DIAG_W6_LAST_BYPASS_BEFORE: AtomicU32 = AtomicU32::new(0);
+static DIAG_W6_LAST_BYPASS_AFTER: AtomicU32 = AtomicU32::new(0);
+static DIAG_W6_KEY_CLONER_GRANTS: AtomicU32 = AtomicU32::new(0);
+
+static CUSTOM_BODY_MORPHS: Mutex<Vec<(u32, f32)>> = Mutex::new(Vec::new());
+static HAS_CUSTOM_BODY_MORPHS: AtomicBool = AtomicBool::new(false);
+static HAS_QUEUED_CMDS: AtomicBool = AtomicBool::new(false);
+static PENDING_OUTFIT_APPLY_HASH: AtomicU32 = AtomicU32::new(0);
+static HAS_PENDING_OUTFIT_APPLY: AtomicBool = AtomicBool::new(false);
+static LAST_OUTFIT_APPLY_TICK: AtomicU64 = AtomicU64::new(0);
+static METAPED_APPLY_COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
+static NO_WITNESSES_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NO_OPEN_CARRY_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DIAG_NEVER_WANTED_CLEARS: AtomicU32 = AtomicU32::new(0);
+
+/// Returns how many times `Never Wanted` actually invoked a wanted-level clear (`live_stars > 0`).
+pub fn never_wanted_clears_count() -> u32 {
+    DIAG_NEVER_WANTED_CLEARS.load(Ordering::Relaxed)
+}
+
+thread_local! {
+    static IN_MAIN_TICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct MainTickReentrancyGuard;
+impl Drop for MainTickReentrancyGuard {
+    fn drop(&mut self) {
+        IN_MAIN_TICK.with(|c| c.set(false));
+    }
+}
+
+/// Returns `true` while a non-default player basis scale (`!= 1.0x`) is active.
+pub fn player_scale_is_active() -> bool {
+    (f32::from_bits(PLAYER_SCALE_BITS.load(Ordering::Relaxed)) - 1.0).abs() > 0.02
+}
+static DIAG_W6_BODY_MORPHS_APPLIED: AtomicU32 = AtomicU32::new(0);
+static DIAG_W6_ACTIVE_MORPH_OVERRIDES: AtomicU32 = AtomicU32::new(0);
+static DIAG_W6_TATTOOS_APPLIED: AtomicU32 = AtomicU32::new(0);
+static DIAG_W6_TATTOOS_REMOVED_OPS: AtomicU32 = AtomicU32::new(0);
+static DIAG_W6_LAST_TATTOO_CATS_REMOVED: AtomicU32 = AtomicU32::new(0);
+
+static DIAG_W6_PAUSE_CHANNEL_SUBSCRIBED: AtomicBool = AtomicBool::new(false);
+static DIAG_W6_PROGRESS_CHANNEL_SUBSCRIBED: AtomicBool = AtomicBool::new(false);
+static DIAG_W6_PAUSE_ACTIONS_OK: AtomicU32 = AtomicU32::new(0);
+static DIAG_W6_LAST_PAUSE_ACTION: AtomicU32 = AtomicU32::new(0xFF);
+static DIAG_W6_LAST_PAUSE_RET: AtomicU32 = AtomicU32::new(0);
+
+static REL_LOCK_TARGET_MODE: AtomicU32 = AtomicU32::new(0xFF); // 0=Frosty, 1..=4 = tiers 0..=3, 0xFF=unset
+static REL_LOCK_TARGET_SCORE: AtomicI32 = AtomicI32::new(-1);
+static TEMP_LOCK_P0_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TEMP_LOCK_P0_SCORE_BITS: AtomicU32 = AtomicU32::new(0);
+static TEMP_LOCK_P1_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TEMP_LOCK_P1_SCORE_BITS: AtomicU32 = AtomicU32::new(0);
+
+static DIAG_W6_REL_MGR_VALID: AtomicBool = AtomicBool::new(false);
+static DIAG_W6_REL_SCORE: AtomicI32 = AtomicI32::new(0);
+static DIAG_W6_REL_TIER: AtomicI32 = AtomicI32::new(0);
+static DIAG_W6_REL_FROSTY: AtomicBool = AtomicBool::new(false);
+static DIAG_W6_REL_FROZEN: AtomicBool = AtomicBool::new(false);
+static DIAG_W6_REL_OPS_OK: AtomicU32 = AtomicU32::new(0);
+static DIAG_W6_TEMP_ACTIVE_KEY: AtomicU32 = AtomicU32::new(0);
+static DIAG_W6_TEMP_ACTIVE_SCORE_BITS: AtomicU32 = AtomicU32::new(0);
+static DIAG_W6_TEMP_ACTIVE_TIER: AtomicI32 = AtomicI32::new(0);
+static DIAG_W6_TEMP_ACTIVE_HUD: AtomicI32 = AtomicI32::new(-1);
+static DIAG_W6_TEMP_ACTIVE_LOCK: AtomicI32 = AtomicI32::new(0);
+static DIAG_W6_TEMP_P0_SCORE_BITS: AtomicU32 = AtomicU32::new(0);
+static DIAG_W6_TEMP_P0_HUD: AtomicI32 = AtomicI32::new(-1);
+static DIAG_W6_TEMP_P0_LOCK: AtomicI32 = AtomicI32::new(0);
+static DIAG_W6_TEMP_P1_SCORE_BITS: AtomicU32 = AtomicU32::new(0);
+static DIAG_W6_TEMP_P1_HUD: AtomicI32 = AtomicI32::new(-1);
+static DIAG_W6_TEMP_P1_LOCK: AtomicI32 = AtomicI32::new(0);
+static DIAG_W6_TEMP_OPS_OK: AtomicU32 = AtomicU32::new(0);
+
+/// Returns a lock-free telemetry snapshot for all Wave 6 features (`W6A..W6D`).
+pub fn wave6_status() -> Wave6Status {
+    Wave6Status {
+        disable_clone_key_global: DIAG_W6_DISABLE_CLONE_KEY_GLOBAL.load(Ordering::Relaxed) as u8,
+        vehicles_bypassed: DIAG_W6_VEHS_BYPASSED.load(Ordering::Relaxed),
+        last_bypassed_flags_before: DIAG_W6_LAST_BYPASS_BEFORE.load(Ordering::Relaxed),
+        last_bypassed_flags_after: DIAG_W6_LAST_BYPASS_AFTER.load(Ordering::Relaxed),
+        key_cloner_grants: DIAG_W6_KEY_CLONER_GRANTS.load(Ordering::Relaxed),
+        body_morphs_applied: DIAG_W6_BODY_MORPHS_APPLIED.load(Ordering::Relaxed),
+        active_body_morph_overrides: DIAG_W6_ACTIVE_MORPH_OVERRIDES.load(Ordering::Relaxed),
+        tattoos_applied: DIAG_W6_TATTOOS_APPLIED.load(Ordering::Relaxed),
+        tattoos_removed_ops: DIAG_W6_TATTOOS_REMOVED_OPS.load(Ordering::Relaxed),
+        last_tattoo_cats_removed: DIAG_W6_LAST_TATTOO_CATS_REMOVED.load(Ordering::Relaxed),
+        pause_channel_subscribed: DIAG_W6_PAUSE_CHANNEL_SUBSCRIBED.load(Ordering::Relaxed),
+        progress_channel_subscribed: DIAG_W6_PROGRESS_CHANNEL_SUBSCRIBED.load(Ordering::Relaxed),
+        pause_mission_actions_ok: DIAG_W6_PAUSE_ACTIONS_OK.load(Ordering::Relaxed),
+        last_pause_mission_action: DIAG_W6_LAST_PAUSE_ACTION.load(Ordering::Relaxed) as u8,
+        last_pause_mission_ret: DIAG_W6_LAST_PAUSE_RET.load(Ordering::Relaxed) as u8,
+        rel_mgr_valid: DIAG_W6_REL_MGR_VALID.load(Ordering::Relaxed),
+        rel_score: DIAG_W6_REL_SCORE.load(Ordering::Relaxed),
+        rel_tier: DIAG_W6_REL_TIER.load(Ordering::Relaxed),
+        rel_frosty: DIAG_W6_REL_FROSTY.load(Ordering::Relaxed),
+        rel_frozen: DIAG_W6_REL_FROZEN.load(Ordering::Relaxed),
+        rel_ops_ok: DIAG_W6_REL_OPS_OK.load(Ordering::Relaxed),
+        temp_active_char_key: DIAG_W6_TEMP_ACTIVE_KEY.load(Ordering::Relaxed),
+        temp_active_score: f32::from_bits(DIAG_W6_TEMP_ACTIVE_SCORE_BITS.load(Ordering::Relaxed)),
+        temp_active_tier: DIAG_W6_TEMP_ACTIVE_TIER.load(Ordering::Relaxed),
+        temp_active_hud: DIAG_W6_TEMP_ACTIVE_HUD.load(Ordering::Relaxed),
+        temp_active_lock: DIAG_W6_TEMP_ACTIVE_LOCK.load(Ordering::Relaxed),
+        temp_p0_score: f32::from_bits(DIAG_W6_TEMP_P0_SCORE_BITS.load(Ordering::Relaxed)),
+        temp_p0_hud: DIAG_W6_TEMP_P0_HUD.load(Ordering::Relaxed),
+        temp_p0_lock: DIAG_W6_TEMP_P0_LOCK.load(Ordering::Relaxed),
+        temp_p1_score: f32::from_bits(DIAG_W6_TEMP_P1_SCORE_BITS.load(Ordering::Relaxed)),
+        temp_p1_hud: DIAG_W6_TEMP_P1_HUD.load(Ordering::Relaxed),
+        temp_p1_lock: DIAG_W6_TEMP_P1_LOCK.load(Ordering::Relaxed),
+        temp_ops_ok: DIAG_W6_TEMP_OPS_OK.load(Ordering::Relaxed),
     }
 }
 
@@ -1426,6 +1631,8 @@ pub fn clear_auto_wp_latch() {
 }
 
 static ORIG_PLAYER_SKIN_HASH64: AtomicU64 = AtomicU64::new(0);
+static ORIG_PROTAG_ID: AtomicU32 = AtomicU32::new(0);
+static LAST_RESTRAINED_PED_PTR: AtomicU64 = AtomicU64::new(0);
 static PLAYER_SKIN_SWAP_SEQ: AtomicU64 = AtomicU64::new(0);
 static DIAG_PED_EXPR_MAP: AtomicU64 = AtomicU64::new(0);
 static BODY_FAT_BITS: AtomicU32 = AtomicU32::new(0);
@@ -2065,7 +2272,7 @@ pub fn refresh_rvas(rvas: &RvaTable) {
     if let Ok(mut g) = HOOK_STATE.lock()
         && let Some(h) = g.as_mut()
     {
-        h.rvas = rvas.clone();
+        h.rvas = Arc::new(rvas.clone());
     }
 }
 
@@ -2078,19 +2285,20 @@ pub fn enqueue(cmd: MainThreadCmd) -> bool {
     let mut q = CMD_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if q.len() < 512 {
         q.push_back(cmd);
+        HAS_QUEUED_CMDS.store(true, Ordering::Release);
     }
     true
 }
 
 /// Safely resolves a batch of 32-bit localization text hashes on the title's main simulation
-/// thread via `theText::GetByHash(hash, 0)` (zero TLS risk; automatically chunks into 4096-hash
-/// main-thread ticks up to 32,768 unique hashes so large catalogs are never silently truncated!).
+/// thread via `theText::GetByHash(hash, 0)` in frame-budgeted 256-hash chunks (zero TLS risk;
+/// guarded against main-thread re-entrancy so self-deadlock is impossible).
 pub fn resolve_text_hashes_blocking(hashes: &[u32]) -> HashMap<u32, String> {
-    if !is_installed() || hashes.is_empty() {
+    if !is_installed() || hashes.is_empty() || IN_MAIN_TICK.with(|c| c.get()) {
         return HashMap::new();
     }
     const MAX_TOTAL_HASHES: usize = 32_768;
-    const CHUNK_SIZE: usize = 4096;
+    const CHUNK_SIZE: usize = 256;
     let cap = hashes.len().min(MAX_TOTAL_HASHES);
     let mut dedup: Vec<u32> = Vec::with_capacity(cap);
     let mut seen = std::collections::HashSet::<u32>::with_capacity(cap);
@@ -2146,10 +2354,11 @@ fn process_pending_text_resolve(base: u64, rvas: &RvaTable) {
         // returning NULL on miss, executed strictly on the main simulation thread.
         let get_text: extern "system" fn(u32, u8) -> u64 =
             unsafe { std::mem::transmute((base + rvas.fn_get_text_by_hash) as usize) };
+        let mut reader = trainer::FastSafeReader::new();
         for h in req.hashes {
             let ptr = get_text(h, 0);
             if ptr > 0x10000
-                && let Some(clean) = trainer::read_clean_cstr_name(ptr)
+                && let Some(clean) = trainer::read_clean_cstr_name_fast(&mut reader, ptr)
             {
                 out.insert(h, clean);
             }
@@ -2949,7 +3158,7 @@ fn install_raw_callsite(
         orig_rel32,
         stub_mem,
         base,
-        rvas,
+        rvas: Arc::new(rvas),
     });
     HOOK_INSTALLED.store(true, Ordering::Release);
     Ok(())
@@ -2983,6 +3192,28 @@ pub fn uninstall() -> Result<(), &'static str> {
     GRAV_GUN_SKIP_TICKS.store(0, Ordering::Relaxed);
     HAS_CAR_LAUNCH_IMPULSE.store(false, Ordering::Relaxed);
     ZOMBIE_MODE_WAS_ACTIVE.store(false, Ordering::Relaxed);
+    if DISABLE_CLONE_KEY_WAS_ACTIVE.swap(false, Ordering::Relaxed)
+        || DIAG_W6_DISABLE_CLONE_KEY_GLOBAL.load(Ordering::Relaxed) != 0
+    {
+        set_disable_veh_keyless_global(h.base, &h.rvas, false);
+    }
+    if let Ok(mut m) = CUSTOM_BODY_MORPHS.lock() {
+        m.clear();
+    }
+    HAS_CUSTOM_BODY_MORPHS.store(false, Ordering::Relaxed);
+    clear_player_body_skeleton();
+    HAS_PENDING_OUTFIT_APPLY.store(false, Ordering::Relaxed);
+    PENDING_OUTFIT_APPLY_HASH.store(0, Ordering::Relaxed);
+    LAST_OUTFIT_APPLY_TICK.store(0, Ordering::Relaxed);
+    METAPED_APPLY_COOLDOWN_UNTIL.store(0, Ordering::Relaxed);
+    NO_WITNESSES_WAS_ACTIVE.store(false, Ordering::Relaxed);
+    NO_OPEN_CARRY_WAS_ACTIVE.store(false, Ordering::Relaxed);
+    HAS_QUEUED_CMDS.store(false, Ordering::Relaxed);
+    DIAG_W6_ACTIVE_MORPH_OVERRIDES.store(0, Ordering::Relaxed);
+    REL_LOCK_TARGET_MODE.store(0xFF, Ordering::Relaxed);
+    REL_LOCK_TARGET_SCORE.store(-1, Ordering::Relaxed);
+    TEMP_LOCK_P0_ACTIVE.store(false, Ordering::Relaxed);
+    TEMP_LOCK_P1_ACTIVE.store(false, Ordering::Relaxed);
     if let Ok(mut imp) = PENDING_CAR_LAUNCH_IMPULSE.lock() {
         *imp = None;
     }
@@ -3250,6 +3481,8 @@ fn input_moving_on_foot() -> bool {
 
 /// Executes directly on the title's main simulation thread once per unpaused gameplay frame!
 extern "system" fn menyoo_main_tick_trampoline() {
+    IN_MAIN_TICK.with(|c| c.set(true));
+    let _reentrancy_guard = MainTickReentrancyGuard;
     let tick = MAIN_TICKS_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
 
     let loops = LOOP_MASK.load(Ordering::Relaxed);
@@ -3259,6 +3492,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let pending_hands_up = HAS_PENDING_HANDS_UP.load(Ordering::Relaxed);
     let pending_anim = HAS_PENDING_ANIM.load(Ordering::Relaxed);
     let pending_metaped = HAS_METAPED_WORK.load(Ordering::Relaxed);
+    let pending_outfit = HAS_PENDING_OUTFIT_APPLY.load(Ordering::Acquire);
     let pending_wep_equip = HAS_PENDING_WEP_EQUIP.load(Ordering::Relaxed);
     let pending_prop = HAS_PENDING_PROP.load(Ordering::Relaxed);
     let pending_locate = HAS_PENDING_PROP_LOCATE.load(Ordering::Relaxed);
@@ -3269,10 +3503,26 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let pending_text = HAS_TEXT_RESOLVE.load(Ordering::Relaxed);
 
     let mut batch: Vec<MainThreadCmd> = Vec::new();
-    if let Ok(mut q) = CMD_QUEUE.try_lock() {
+    if HAS_QUEUED_CMDS.load(Ordering::Acquire)
+        && let Ok(mut q) = CMD_QUEUE.try_lock()
+    {
         while let Some(c) = q.pop_front() {
+            // Coalesce rapid back-to-back outfit handle/seed changes so g_MetaPedQueueA never floods.
+            if matches!(
+                c,
+                MainThreadCmd::ApplyPedOutfitHandle(_) | MainThreadCmd::SetPedWardrobeSeed(_)
+            ) {
+                batch.retain(|prev| {
+                    !matches!(
+                        prev,
+                        MainThreadCmd::ApplyPedOutfitHandle(_)
+                            | MainThreadCmd::SetPedWardrobeSeed(_)
+                    )
+                });
+            }
             batch.push(c);
         }
+        HAS_QUEUED_CMDS.store(!q.is_empty(), Ordering::Release);
     }
 
     const PER_TICK_MASK: u64 = LOOP_EXPLOSIVE_AMMO
@@ -3345,7 +3595,11 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || ZOMBIE_MODE_WAS_ACTIVE.load(Ordering::Relaxed)
         || POST_SWAP_SETTLE_TICKS.load(Ordering::Relaxed) > 0
         || VEH_PAINT_REAPPLY_TICKS.load(Ordering::Relaxed) > 0
-        || HAS_PENDING_MISSION.load(Ordering::Relaxed);
+        || HAS_PENDING_MISSION.load(Ordering::Relaxed)
+        || DISABLE_CLONE_KEY_WAS_ACTIVE.load(Ordering::Relaxed)
+        || HAS_CUSTOM_BODY_MORPHS.load(Ordering::Relaxed)
+        || NO_WITNESSES_WAS_ACTIVE.load(Ordering::Relaxed)
+        || NO_OPEN_CARRY_WAS_ACTIVE.load(Ordering::Relaxed);
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
 
@@ -3380,6 +3634,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         && !need_hands_up
         && !need_anim
         && !need_metaped
+        && !pending_outfit
         && !need_wep_equip
         && !need_prop_retry
         && !need_prop_locate
@@ -3395,7 +3650,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
 
     let (base, rvas) = match HOOK_STATE.try_lock() {
         Ok(g) => match g.as_ref() {
-            Some(h) => (h.base, h.rvas.clone()),
+            Some(h) => (h.base, Arc::clone(&h.rvas)),
             None => {
                 MAIN_TICKS.store(tick, Ordering::Release);
                 return;
@@ -3470,7 +3725,10 @@ extern "system" fn menyoo_main_tick_trampoline() {
         step_pending_anim(base, &rvas);
     }
     if need_metaped {
-        step_metaped_item_queue(base, &rvas);
+        step_metaped_item_queue(base, &rvas, tick);
+    }
+    if pending_outfit {
+        step_pending_outfit_apply(base, &rvas, tick);
     }
     if need_prop_retry {
         step_pending_prop_spawn(base, &rvas);
@@ -3654,7 +3912,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
             apply_player_god_mode(base, &rvas, true);
         }
         if (loops & LOOP_NEVER_WANTED) != 0 {
-            run_cmd_on_main_thread(base, &rvas, MainThreadCmd::SetWantedLevel(0));
+            apply_never_wanted_step(base, &rvas);
         }
         if (loops & LOOP_VEH_GOD) != 0 {
             apply_vehicle_god_mode(base, &rvas, true);
@@ -3702,6 +3960,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
             apply_refill_vehicle_fuel(base, &rvas);
         }
         if (loops & LOOP_NO_WITNESSES) != 0 && tick % 30 == 0 {
+            NO_WITNESSES_WAS_ACTIVE.store(true, Ordering::Relaxed);
             step_no_witnesses(base, &rvas);
         }
         if (loops & LOOP_ONE_SHOT_NPCS) != 0 && tick % 30 == 0 {
@@ -4338,11 +4597,14 @@ fn step_extra_powers_and_photo_freeze(
         apply_body_fat_muscle(base, rvas, fat, muscle);
         if (scale - 1.0).abs() > 0.01 {
             apply_ped_physique_scale(base, rvas, scale);
+            apply_player_scale(base, rvas, scale);
         }
+        reapply_locked_granular_body_morphs(base, rvas);
     } else if tick % 12 == 0 {
         let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
         let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
-        if fat.abs() > 0.01 || muscle.abs() > 0.01 {
+        if fat.abs() > 0.01 || muscle.abs() > 0.01 || HAS_CUSTOM_BODY_MORPHS.load(Ordering::Relaxed)
+        {
             sync_player_body_skeleton(base, rvas, fat, muscle);
         }
     }
@@ -4359,6 +4621,16 @@ fn step_extra_powers_and_photo_freeze(
         step_car_launch_impulse(base, rvas);
     }
     step_zombie_apocalypse(base, rvas, (loops_ex & LOOP_EX_ZOMBIE_MODE) != 0, tick);
+    let loops_main = LOOP_MASK.load(Ordering::Relaxed);
+    if (loops_main & LOOP_NO_WITNESSES) == 0 && NO_WITNESSES_WAS_ACTIVE.swap(false, Ordering::Relaxed)
+    {
+        clear_no_witnesses_flags(base, rvas);
+    }
+    if (loops_ex & LOOP_EX_NO_OPEN_CARRY_PANIC) == 0
+        && NO_OPEN_CARRY_WAS_ACTIVE.swap(false, Ordering::Relaxed)
+    {
+        clear_no_open_carry_flags(base, rvas, (loops_main & LOOP_IGNORED_BY_ALL) != 0);
+    }
     if (loops_ex & LOOP_EX_PERMANENT_SKIN) != 0 && tick % 15 == 0 {
         step_permanent_skin_watchdog(base, rvas);
     }
@@ -4402,6 +4674,13 @@ fn step_extra_powers_and_photo_freeze(
     }
     if (loops_ex & LOOP_EX_CHAOS_AUTO_MISSION) != 0 && tick % 15 == 0 {
         step_chaos_auto_mission(base, rvas);
+    }
+    step_disable_clone_key(base, rvas, (loops_ex & LOOP_EX_DISABLE_CLONE_KEY) != 0, tick);
+    if (loops_ex & LOOP_EX_LOCK_RELATIONSHIP) != 0 && tick % 60 == 0 {
+        step_lock_relationship(base, rvas);
+    }
+    if (loops_ex & LOOP_EX_LOCK_TEMPERAMENT) != 0 && tick % 60 == 0 {
+        step_lock_temperament(base, rvas);
     }
     if (loops_ex & LOOP_EX_MAYHEM_TRAFFIC) != 0 && tick % 2 == 0 {
         if let Some(ped) = read_local_ped(base, rvas)
@@ -4701,6 +4980,9 @@ fn try_complete_veh_drop(
             unsafe { std::mem::transmute((base + rvas.fn_get_entity_from_handle) as usize) };
         let veh = get_ent(after_handle);
         if veh > 0x10000 {
+            if (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_DISABLE_CLONE_KEY) != 0 {
+                let _ = bypass_vehicle_immobilizer(base, rvas, veh, false);
+            }
             match post {
                 Some(VehPostSpawn::Launch(spec)) => {
                     DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Relaxed);
@@ -5481,6 +5763,9 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::RestrainNearestPed => {
             apply_restrain_nearest_ped(base, rvas);
         }
+        MainThreadCmd::UnrestrainNearestPed => {
+            apply_unrestrain_nearest_ped(base, rvas);
+        }
         MainThreadCmd::ToggleCarryNearestPed => {
             apply_toggle_carry_nearest_ped(base, rvas);
         }
@@ -5634,10 +5919,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             }
         }
         MainThreadCmd::RestoreOriginalPlayerSkin => {
-            let orig_h = ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed);
-            if orig_h != 0 {
-                start_ped_spawn_full(base, rvas, orig_h, 5, 0, false, false, None, None);
-            }
+            apply_clear_permanent_skin_and_restore(base, rvas);
         }
         MainThreadCmd::SetPedBodyMorph { key64, value } => {
             apply_ped_body_morph(base, rvas, key64, value);
@@ -5652,13 +5934,22 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             BODY_FAT_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
             BODY_MUSCLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
             BODY_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+            if let Ok(mut map) = CUSTOM_BODY_MORPHS.try_lock() {
+                map.clear();
+            }
+            HAS_CUSTOM_BODY_MORPHS.store(false, Ordering::Release);
+            DIAG_W6_ACTIVE_MORPH_OVERRIDES.store(0, Ordering::Relaxed);
             clear_player_body_skeleton();
             reset_body_morphs(base, rvas);
             apply_ped_physique_scale(base, rvas, 1.0);
+            apply_player_scale(base, rvas, 1.0);
+            LOOP_MASK_EX.fetch_and(!LOOP_EX_PLAYER_SCALE, Ordering::AcqRel);
         }
         MainThreadCmd::SetPedPhysiqueScale(scale) => {
-            BODY_SCALE_BITS.store(scale.clamp(0.45, 2.25).to_bits(), Ordering::Relaxed);
-            apply_ped_physique_scale(base, rvas, scale);
+            let sc = scale.clamp(0.45, 2.25);
+            BODY_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
+            apply_ped_physique_scale(base, rvas, sc);
+            apply_player_scale(base, rvas, sc);
         }
         MainThreadCmd::StripPlayerClothes => {
             apply_strip_player_clothes(base, rvas);
@@ -5731,7 +6022,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             var_hash,
             nearest_npc,
         } => {
-            enqueue_metaped_item_on_main(item_hash, var_hash, nearest_npc);
+            enqueue_metaped_item_on_main(base, rvas, item_hash, var_hash, nearest_npc);
         }
         MainThreadCmd::RemoveMetaPedCategory {
             cat_hash,
@@ -5776,6 +6067,9 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::StatSetBool { id, val } => {
             let _ = apply_stat_set_bool(base, rvas, id, val);
         }
+        MainThreadCmd::StatSetU32 { id, val } => {
+            let _ = apply_stat_set_u32(base, rvas, id, val);
+        }
         MainThreadCmd::StatIncInt { id, delta } => {
             apply_stat_inc_int(base, rvas, id, delta);
         }
@@ -5810,13 +6104,6 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
                 height_cm,
                 sync_body,
             );
-        }
-        MainThreadCmd::SyncProfileStats {
-            is_criminal,
-            tier,
-            normalized,
-        } => {
-            apply_sync_profile_stats(base, rvas, is_criminal, tier, normalized);
         }
         MainThreadCmd::VehicleSetExtraBitfield { field, bit, enable } => {
             apply_vehicle_extra_bitfield(base, rvas, field, bit, enable);
@@ -5875,6 +6162,82 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::ClearChaosVehicles => {
             apply_clear_chaos_vehicles(base, rvas);
+        }
+        MainThreadCmd::SetDisableCloneKey(enable) => {
+            DISABLE_CLONE_KEY_WAS_ACTIVE.store(enable, Ordering::Relaxed);
+            set_disable_veh_keyless_global(base, rvas, enable);
+            if enable {
+                apply_bypass_current_or_nearest_veh_clone_key(base, rvas, false);
+            }
+        }
+        MainThreadCmd::BypassCurrentOrNearestVehCloneKey => {
+            apply_bypass_current_or_nearest_veh_clone_key(base, rvas, true);
+        }
+        MainThreadCmd::GrantPedKeyCloner => {
+            apply_grant_ped_key_cloner(base, rvas);
+        }
+        MainThreadCmd::SetGranularBodyMorph {
+            expr_hash,
+            value,
+            nearest_npc,
+        } => {
+            apply_granular_body_morph(base, rvas, expr_hash, value, nearest_npc);
+        }
+        MainThreadCmd::ResetAllGranularBodyMorphs { nearest_npc } => {
+            apply_reset_all_granular_body_morphs(base, rvas, nearest_npc);
+        }
+        MainThreadCmd::RemoveAllTattoos { nearest_npc } => {
+            let cats = crate::names::tattoo_category_hashes();
+            apply_remove_tattoo_categories(base, rvas, nearest_npc, &cats);
+        }
+        MainThreadCmd::RemoveTattooZone {
+            zone_idx,
+            nearest_npc,
+        } => {
+            apply_remove_tattoo_zone(base, rvas, zone_idx, nearest_npc);
+        }
+        MainThreadCmd::DispatchPauseMenuMissionAction(action) => {
+            let _ = apply_dispatch_pause_menu_mission_action(base, rvas, action);
+        }
+        MainThreadCmd::ApplyRelationshipStatus {
+            mode,
+            custom_score,
+            locked,
+        } => {
+            let score_opt = if custom_score >= 0 {
+                Some(custom_score)
+            } else {
+                None
+            };
+            apply_relationship_status(base, rvas, mode, score_opt, locked);
+        }
+        MainThreadCmd::SetRelationshipLock(locked) => {
+            apply_set_relationship_lock(base, rvas, locked);
+        }
+        MainThreadCmd::ApplyTemperamentProfile {
+            target,
+            preset_hud,
+            raw_score,
+            locked,
+        } => {
+            let preset_opt = if preset_hud >= 0 {
+                Some(preset_hud as i32)
+            } else {
+                None
+            };
+            apply_temperament_profile(base, rvas, target, preset_opt, raw_score, locked);
+        }
+        MainThreadCmd::SetTemperamentLock { target, locked } => {
+            apply_set_temperament_lock(base, rvas, target, locked);
+        }
+        MainThreadCmd::RefreshWave6Status => {
+            poll_wave6_status_all(base, rvas);
+        }
+        MainThreadCmd::ClearWantedIfActive => {
+            apply_never_wanted_step(base, rvas);
+        }
+        MainThreadCmd::FixWorldPrompts => {
+            apply_fix_world_prompts(base, rvas);
         }
     }
 }
@@ -5939,8 +6302,147 @@ fn clear_player_body_skeleton() {
     BODY_SKEL_TARGET_PTR.store(0, Ordering::Release);
     BODY_SKEL_SPIN.store(false, Ordering::Release);
     if let Ok(mut ck) = BODY_SKEL_CACHED_KEY.lock() {
-        *ck = (0, 0, 0, 0);
+        *ck = (0, 0, 0, 0, 0);
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct GranularBodySculpt {
+    bust_w: f32,
+    bust_d: f32,
+    glutes_w: f32,
+    glutes_d: f32,
+    hips_w: f32,
+    hips_d: f32,
+    waist_w: f32,
+    waist_d: f32,
+    belly_w: f32,
+    belly_d: f32,
+    back_w: f32,
+    back_d: f32,
+    shoulders_w: f32,
+    shoulders_r: f32,
+    neck_r: f32,
+    upper_arm_r: f32,
+    forearm_r: f32,
+    thigh_r: f32,
+    calf_r: f32,
+}
+
+fn accumulate_granular_morph(s: &mut GranularBodySculpt, region: &str, name: &str, raw_val: f32) {
+    let val = raw_val.clamp(-2.0, 2.5);
+    if val.abs() < 0.005 {
+        return;
+    }
+    let reg = region.to_ascii_lowercase();
+    let nm = name.to_ascii_lowercase();
+
+    if nm.contains("breast") {
+        s.bust_d += val * 0.44;
+        s.bust_w += val * 0.16;
+    } else if nm.contains("cleavage") {
+        s.bust_d += val * 0.24;
+        s.bust_w += val * 0.18;
+    } else if nm.contains("chest") || nm.contains("pec") || reg.contains("bust") || reg.contains("chest") {
+        if nm.contains("muscle") || nm.contains("pec") {
+            s.bust_w += val * 0.32;
+            s.bust_d += val * 0.28;
+        } else {
+            s.bust_w += val * 0.28;
+            s.bust_d += val * 0.30;
+        }
+    } else if nm.contains("buttock") || nm.contains("glute") || reg.contains("glute") || reg.contains("buttock") {
+        if nm.contains("size") {
+            s.glutes_d += val * 0.44;
+            s.glutes_w += val * 0.22;
+        } else if nm.contains("muscle") {
+            s.glutes_d += val * 0.34;
+            s.glutes_w += val * 0.18;
+        } else {
+            s.glutes_d += val * 0.36;
+            s.glutes_w += val * 0.26;
+        }
+    } else if nm.contains("hip") {
+        if nm.contains("muscle") {
+            s.hips_w += val * 0.30;
+            s.hips_d += val * 0.16;
+        } else {
+            s.hips_w += val * 0.40;
+            s.hips_d += val * 0.14;
+        }
+    } else if nm.contains("waist") || nm.contains("oblique") || nm.contains("love handle") || reg.contains("hip") || reg.contains("waist") {
+        if nm.contains("oblique") {
+            s.waist_w += val * 0.26;
+            s.waist_d += val * 0.18;
+        } else {
+            s.waist_w += val * 0.34;
+            s.waist_d += val * 0.26;
+        }
+    } else if nm.contains("belly") || nm.contains("stomach") {
+        s.belly_d += val * 0.46;
+        s.belly_w += val * 0.24;
+    } else if nm.contains("abs") || nm.contains("core") || reg.contains("belly") || reg.contains("torso") {
+        s.belly_d += val * 0.22;
+        s.belly_w += val * 0.24;
+    } else if nm.contains("shoulder") || nm.contains("delt") {
+        if nm.contains("width") {
+            s.shoulders_w += val * 0.40;
+            s.shoulders_r += val * 0.28;
+        } else {
+            s.shoulders_w += val * 0.26;
+            s.shoulders_r += val * 0.36;
+        }
+    } else if nm.contains("back") || nm.contains("lat") || reg.contains("back") || reg.contains("shoulder") {
+        if nm.contains("lat") || nm.contains("muscle") {
+            s.back_w += val * 0.38;
+            s.back_d += val * 0.20;
+        } else {
+            s.back_w += val * 0.28;
+            s.back_d += val * 0.24;
+        }
+    } else if nm.contains("trap") {
+        s.neck_r += val * 0.28;
+        s.shoulders_w += val * 0.14;
+        s.shoulders_r += val * 0.18;
+    } else if nm.contains("neck") || reg.contains("neck") {
+        s.neck_r += val * 0.34;
+    } else if nm.contains("forearm") {
+        s.forearm_r += val * if nm.contains("muscle") { 0.34 } else { 0.30 };
+    } else if nm.contains("upper arm") || nm.contains("bicep") || reg.contains("arm") {
+        s.upper_arm_r += val * if nm.contains("bicep") || nm.contains("muscle") { 0.38 } else { 0.34 };
+    } else if nm.contains("calf") || nm.contains("calves") {
+        s.calf_r += val * if nm.contains("muscle") { 0.34 } else { 0.30 };
+    } else if nm.contains("thigh") || nm.contains("quad") || reg.contains("leg") {
+        s.thigh_r += val * if nm.contains("quad") || nm.contains("muscle") { 0.34 } else { 0.30 };
+    }
+}
+
+fn compute_granular_body_sculpt(
+    entries: &[(u32, f32)],
+    catalog: &[crate::names::BodyMorphEntry],
+) -> GranularBodySculpt {
+    let mut s = GranularBodySculpt::default();
+    for &(expr_hash, val) in entries {
+        if val.abs() < 0.005 {
+            continue;
+        }
+        if let Some(m) = catalog.iter().find(|c| c.expr_hash == expr_hash) {
+            accumulate_granular_morph(&mut s, &m.region, &m.name, val);
+        }
+    }
+    s
+}
+
+fn hash_custom_body_morphs(entries: &[(u32, f32)]) -> u64 {
+    if entries.is_empty() {
+        return 0;
+    }
+    let mut sig = 0xcbf2_9ce4_8422_2325u64;
+    for &(h, v) in entries {
+        sig ^= u64::from(h) | (u64::from(v.to_bits()) << 32);
+        sig = sig.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    sig.max(1)
 }
 
 #[derive(Clone, Copy)]
@@ -6004,7 +6506,11 @@ fn project_rule_to_bone_local(rule: BoneScaleRule, c0: [f32; 3], c1: [f32; 3], c
 fn sync_player_body_skeleton(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) {
     let fat_v = fat.clamp(-1.5, 2.0);
     let mus_v = muscle.clamp(-1.0, 2.0);
-    if fat_v.abs() < 0.01 && mus_v.abs() < 0.01 {
+    let sculpt_entries: Vec<(u32, f32)> = CUSTOM_BODY_MORPHS
+        .try_lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if fat_v.abs() < 0.01 && mus_v.abs() < 0.01 && sculpt_entries.is_empty() {
         clear_player_body_skeleton();
         return;
     }
@@ -6024,7 +6530,14 @@ fn sync_player_body_skeleton(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) 
         return;
     }
     let total_bones_peek = trainer::safe_read::<i32>((skel + 0x1d4) as usize).unwrap_or(0);
-    let key = (skel, total_bones_peek.max(0) as u32, fat_v.to_bits(), mus_v.to_bits());
+    let sculpt_sig = hash_custom_body_morphs(&sculpt_entries);
+    let key = (
+        skel,
+        total_bones_peek.max(0) as u32,
+        fat_v.to_bits(),
+        mus_v.to_bits(),
+        sculpt_sig,
+    );
     if let Ok(ck) = BODY_SKEL_CACHED_KEY.lock()
         && *ck == key
         && BODY_SKEL_ACTIVE.load(Ordering::Relaxed)
@@ -6032,6 +6545,11 @@ fn sync_player_body_skeleton(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) 
         BODY_SKEL_TARGET_PED.store(ped, Ordering::Release);
         return;
     }
+    let sculpt = if sculpt_entries.is_empty() {
+        GranularBodySculpt::default()
+    } else {
+        compute_granular_body_sculpt(&sculpt_entries, &crate::names::body_morphs())
+    };
 
     let Some(part0) = trainer::safe_read::<u64>((skel + 0x18) as usize).filter(|&p| p > 0x10000) else {
         return;
@@ -6124,25 +6642,75 @@ fn sync_player_body_skeleton(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) 
     // Anatomical torso curves:
     // - Fat expands belly/waist depth (`Spine0..2`) & hips (`Pelvis`) smoothly with a natural curve.
     // - Muscle creates a clear athletic V-taper: tight waist (`Spine0..1`), broad barrel chest & lats (`Spine2..6`).
-    let torso_specs: [(&[u8], f32, f32, f32, f32, f32); 10] = [
-        (b"SKEL_Pelvis",     0.19, 0.04, 0.21, 0.04, 0.80),
-        (b"SKEL_Spine_Root", 0.24, 0.05, 0.26, 0.05, 0.74),
-        (b"SKEL_Spine0",     0.28, 0.06, 0.34, 0.07, 0.70),
-        (b"SKEL_Spine1",     0.30, 0.10, 0.37, 0.11, 0.68),
-        (b"SKEL_Spine2",     0.28, 0.18, 0.34, 0.18, 0.68),
-        (b"SKEL_Spine3",     0.24, 0.26, 0.26, 0.24, 0.70),
-        (b"SKEL_Spine4",     0.21, 0.24, 0.22, 0.22, 0.72),
-        (b"SKEL_Spine5",     0.18, 0.20, 0.19, 0.19, 0.75),
-        (b"SKEL_Spine6",     0.15, 0.16, 0.16, 0.16, 0.78),
-        (b"SKEL_Neck0",      0.11, 0.14, 0.12, 0.14, 0.82),
+    let torso_specs: [(&[u8], f32, f32, f32, f32, f32, f32, f32); 10] = [
+        (
+            b"SKEL_Pelvis",
+            0.19, 0.04, 0.21, 0.04, 0.64,
+            sculpt.glutes_w + sculpt.hips_w,
+            sculpt.glutes_d + sculpt.hips_d,
+        ),
+        (
+            b"SKEL_Spine_Root",
+            0.24, 0.05, 0.26, 0.05, 0.64,
+            0.65 * (sculpt.glutes_w + sculpt.hips_w) + 0.35 * sculpt.waist_w,
+            0.65 * (sculpt.glutes_d + sculpt.hips_d) + 0.35 * (sculpt.waist_d + sculpt.belly_d),
+        ),
+        (
+            b"SKEL_Spine0",
+            0.28, 0.06, 0.34, 0.07, 0.62,
+            sculpt.waist_w + 0.65 * sculpt.belly_w + 0.30 * sculpt.hips_w,
+            sculpt.waist_d + 0.85 * sculpt.belly_d + 0.25 * sculpt.glutes_d,
+        ),
+        (
+            b"SKEL_Spine1",
+            0.30, 0.10, 0.37, 0.11, 0.62,
+            0.85 * sculpt.waist_w + sculpt.belly_w + 0.25 * sculpt.bust_w,
+            0.70 * sculpt.waist_d + sculpt.belly_d + 0.30 * sculpt.bust_d,
+        ),
+        (
+            b"SKEL_Spine2",
+            0.28, 0.18, 0.34, 0.18, 0.62,
+            0.40 * sculpt.waist_w + 0.65 * sculpt.belly_w + 0.70 * sculpt.bust_w + 0.45 * sculpt.back_w,
+            0.65 * sculpt.belly_d + 0.75 * sculpt.bust_d + 0.45 * sculpt.back_d,
+        ),
+        (
+            b"SKEL_Spine3",
+            0.24, 0.26, 0.26, 0.24, 0.62,
+            sculpt.bust_w + 0.85 * sculpt.back_w + 0.45 * sculpt.shoulders_w,
+            sculpt.bust_d + 0.75 * sculpt.back_d,
+        ),
+        (
+            b"SKEL_Spine4",
+            0.21, 0.24, 0.22, 0.22, 0.64,
+            0.90 * sculpt.bust_w + sculpt.back_w + 0.80 * sculpt.shoulders_w,
+            0.95 * sculpt.bust_d + 0.85 * sculpt.back_d,
+        ),
+        (
+            b"SKEL_Spine5",
+            0.18, 0.20, 0.19, 0.19, 0.66,
+            0.55 * sculpt.bust_w + 0.80 * sculpt.back_w + sculpt.shoulders_w,
+            0.55 * sculpt.bust_d + 0.75 * sculpt.back_d,
+        ),
+        (
+            b"SKEL_Spine6",
+            0.15, 0.16, 0.16, 0.16, 0.68,
+            0.25 * sculpt.bust_w + 0.55 * sculpt.back_w + 0.85 * sculpt.shoulders_w + 0.30 * sculpt.neck_r,
+            0.25 * sculpt.bust_d + 0.55 * sculpt.back_d + 0.30 * sculpt.neck_r,
+        ),
+        (
+            b"SKEL_Neck0",
+            0.11, 0.14, 0.12, 0.14, 0.72,
+            sculpt.neck_r,
+            sculpt.neck_r,
+        ),
     ];
     let mut no_pos_shift_from_parent = vec![false; nb];
-    for (name, fw, mw, fd, md, min_s) in torso_specs {
+    for (name, fw, mw, fd, md, min_s, sw, sd) in torso_specs {
         if let Some(b) = find_bone(name)
             && !is_excluded[b]
         {
-            let w = (1.0 + fw * fat_v + mw * mus_v).clamp(min_s, 1.85);
-            let d = (1.0 + fd * fat_v + md * mus_v).clamp(min_s, 1.85);
+            let w = (1.0 + fw * fat_v + mw * mus_v + sw).clamp(min_s, 1.95);
+            let d = (1.0 + fd * fat_v + md * mus_v + sd).clamp(min_s, 1.95);
             rules[b] = Some(BoneScaleRule::Torso { w, d });
             // Keep axial spine/neck vertebrae upright on their natural centerline so stacked spine
             // offsets never compound into a forward hunch, while lateral children (clavicles, arms,
@@ -6155,21 +6723,23 @@ fn sync_player_body_skeleton(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) 
     }
 
     // Limb radial thickness specs: length axis stays locked at 1.0x so limbs never detach or telescope.
-    // Thighs stay centered on their hip socket (`no_pos_shift_from_parent`) and gently capped at 1.10x
-    // so Verlet-simulated shorts hems never clip sideways or front-to-back even at max Fat / Hulk.
-    let limb_specs: [(&[u8], &[u8], f32, f32, f32, f32, bool, [f32; 3]); 10] = [
-        (b"SKEL_L_Clavicle", b"SKEL_L_UpperArm", 0.16, 0.22, 0.72, 1.75, false, [1.0, 0.0, 0.0]),
-        (b"SKEL_R_Clavicle", b"SKEL_R_UpperArm", 0.16, 0.22, 0.72, 1.75, false, [-1.0, 0.0, 0.0]),
-        (b"SKEL_L_UpperArm", b"SKEL_L_Forearm",  0.23, 0.32, 0.68, 1.78, false, [1.0, 0.0, 0.0]),
-        (b"SKEL_R_UpperArm", b"SKEL_R_Forearm",  0.23, 0.32, 0.68, 1.78, false, [-1.0, 0.0, 0.0]),
-        (b"SKEL_L_Forearm",  b"SKEL_L_Hand",     0.17, 0.23, 0.72, 1.58, false, [1.0, 0.0, 0.0]),
-        (b"SKEL_R_Forearm",  b"SKEL_R_Hand",     0.17, 0.23, 0.72, 1.58, false, [-1.0, 0.0, 0.0]),
-        (b"SKEL_L_Thigh",    b"SKEL_L_Calf",     0.05, 0.06, 0.78, 1.09, true,  [0.0, 0.0, -1.0]),
-        (b"SKEL_R_Thigh",    b"SKEL_R_Calf",     0.05, 0.06, 0.78, 1.09, true,  [0.0, 0.0, -1.0]),
-        (b"SKEL_L_Calf",     b"SKEL_L_Foot",     0.14, 0.16, 0.72, 1.32, false, [0.0, 0.0, -1.0]),
-        (b"SKEL_R_Calf",     b"SKEL_R_Foot",     0.14, 0.16, 0.72, 1.32, false, [0.0, 0.0, -1.0]),
+    // Thighs stay gently capped at 1.09x in Fat/Muscle mode (shorts-clip-safe) and widen up to 1.45x
+    // when the user explicitly dials granular Thighs sliders.
+    let thigh_max = if sculpt.thigh_r.abs() > 0.01 { 1.45 } else { 1.09 };
+    let calf_max = if sculpt.calf_r.abs() > 0.01 { 1.55 } else { 1.32 };
+    let limb_specs: [(&[u8], &[u8], f32, f32, f32, f32, f32, bool, [f32; 3]); 10] = [
+        (b"SKEL_L_Clavicle", b"SKEL_L_UpperArm", 0.16, 0.22, sculpt.shoulders_r, 0.64, 1.85, false, [1.0, 0.0, 0.0]),
+        (b"SKEL_R_Clavicle", b"SKEL_R_UpperArm", 0.16, 0.22, sculpt.shoulders_r, 0.64, 1.85, false, [-1.0, 0.0, 0.0]),
+        (b"SKEL_L_UpperArm", b"SKEL_L_Forearm",  0.23, 0.32, sculpt.upper_arm_r, 0.62, 1.88, false, [1.0, 0.0, 0.0]),
+        (b"SKEL_R_UpperArm", b"SKEL_R_Forearm",  0.23, 0.32, sculpt.upper_arm_r, 0.62, 1.88, false, [-1.0, 0.0, 0.0]),
+        (b"SKEL_L_Forearm",  b"SKEL_L_Hand",     0.17, 0.23, sculpt.forearm_r,   0.64, 1.68, false, [1.0, 0.0, 0.0]),
+        (b"SKEL_R_Forearm",  b"SKEL_R_Hand",     0.17, 0.23, sculpt.forearm_r,   0.64, 1.68, false, [-1.0, 0.0, 0.0]),
+        (b"SKEL_L_Thigh",    b"SKEL_L_Calf",     0.05, 0.06, sculpt.thigh_r,     0.68, thigh_max, true,  [0.0, 0.0, -1.0]),
+        (b"SKEL_R_Thigh",    b"SKEL_R_Calf",     0.05, 0.06, sculpt.thigh_r,     0.68, thigh_max, true,  [0.0, 0.0, -1.0]),
+        (b"SKEL_L_Calf",     b"SKEL_L_Foot",     0.14, 0.16, sculpt.calf_r,      0.66, calf_max,  false, [0.0, 0.0, -1.0]),
+        (b"SKEL_R_Calf",     b"SKEL_R_Foot",     0.14, 0.16, sculpt.calf_r,      0.66, calf_max,  false, [0.0, 0.0, -1.0]),
     ];
-    for (name, child_name, fr, mr, min_r, max_r, lock_socket, fallback_dir) in limb_specs {
+    for (name, child_name, fr, mr, sr, min_r, max_r, lock_socket, fallback_dir) in limb_specs {
         if let Some(b) = find_bone(name)
             && !is_excluded[b]
         {
@@ -6187,7 +6757,7 @@ fn sync_player_body_skeleton(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) 
                     l_ped = [dx / len, dy / len, dz / len];
                 }
             }
-            let radial = (1.0 + fr * fat_v + mr * mus_v).clamp(min_r, max_r);
+            let radial = (1.0 + fr * fat_v + mr * mus_v + sr).clamp(min_r, max_r);
             rules[b] = Some(BoneScaleRule::Limb { radial, l_ped });
             if lock_socket {
                 no_pos_shift_from_parent[b] = true;
@@ -6375,23 +6945,32 @@ fn ensure_body_axes(base: u64, rvas: &RvaTable) -> trainer::BodyMorphAxes {
     trainer::classify_body_morph_axes(base, rvas)
 }
 
+#[inline]
+fn metaped_expr_ns(rvas: &RvaTable) -> u64 {
+    u64::from(rvas.metaped_expr_ns_prefix) << 32
+}
+
 fn write_body_fat_muscle_keys(
+    rvas: &RvaTable,
     set_expr: extern "system" fn(u64, u64, f32),
     ped: u64,
     axes: &trainer::BodyMorphAxes,
     fat_v: f32,
     mus_v: f32,
 ) {
-    const BODY_EXPR_NS: u64 = 0x8332_88fb << 32;
+    let ns = metaped_expr_ns(rvas);
+    if ns == 0 {
+        return;
+    }
     for &id in &axes.fat_ids {
-        set_expr(ped, BODY_EXPR_NS | u64::from(id), fat_v);
+        set_expr(ped, ns | u64::from(id), fat_v);
     }
     let belly_v = fat_v.max(0.0).clamp(0.0, 2.0);
     for &id in &axes.belly_ids {
-        set_expr(ped, BODY_EXPR_NS | u64::from(id), belly_v);
+        set_expr(ped, ns | u64::from(id), belly_v);
     }
     for &id in &axes.muscle_ids {
-        set_expr(ped, BODY_EXPR_NS | u64::from(id), mus_v);
+        set_expr(ped, ns | u64::from(id), mus_v);
     }
 }
 
@@ -6413,7 +6992,7 @@ fn apply_body_fat_muscle(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) {
     let axes = ensure_body_axes(base, rvas);
     let set_expr: extern "system" fn(u64, u64, f32) =
         unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
-    write_body_fat_muscle_keys(set_expr, ped, &axes, fat_v, mus_v);
+    write_body_fat_muscle_keys(rvas, set_expr, ped, &axes, fat_v, mus_v);
 }
 
 fn apply_body_preset_idx(base: u64, rvas: &RvaTable, idx: usize) {
@@ -6449,15 +7028,18 @@ fn apply_body_preset_idx(base: u64, rvas: &RvaTable, idx: usize) {
     if rvas.fn_set_ped_metaped_expr == 0 {
         return;
     }
+    let ns = metaped_expr_ns(rvas);
+    if ns == 0 {
+        return;
+    }
     let set_expr: extern "system" fn(u64, u64, f32) =
         unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
-    const BODY_EXPR_NS: u64 = 0x8332_88fb << 32;
     for (ch, id, vals) in &preset.morphs {
         if *ch != 0 || *id == 0 {
             continue;
         }
         let v = vals.last().copied().unwrap_or(0.0).clamp(-2.0, 2.5);
-        set_expr(ped, BODY_EXPR_NS | u64::from(*id), v);
+        set_expr(ped, ns | u64::from(*id), v);
     }
 }
 
@@ -6468,12 +7050,15 @@ fn reset_body_morphs(base: u64, rvas: &RvaTable) {
     if rvas.fn_set_ped_metaped_expr == 0 {
         return;
     }
+    let ns = metaped_expr_ns(rvas);
+    if ns == 0 {
+        return;
+    }
     let axes = ensure_body_axes(base, rvas);
     let set_expr: extern "system" fn(u64, u64, f32) =
         unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
-    const BODY_EXPR_NS: u64 = 0x8332_88fb << 32;
     for &id in &axes.all_ids {
-        set_expr(ped, BODY_EXPR_NS | u64::from(id), 0.0);
+        set_expr(ped, ns | u64::from(id), 0.0);
     }
     // Rebind WITHOUT re-zeroing afterwards so the ped's own authentic model defaults are restored cleanly!
     rebind_ped_metaped_exprs(base, rvas, ped);
@@ -7397,8 +7982,9 @@ fn read_weapon_clip_counts(cur: u64, rvas: &RvaTable) -> (i32, i32) {
     (cur_clip, max_clip)
 }
 
+/// Native ped-wide `SET_PED_INFINITE_AMMO` on `CPedInventory` ammo storage.
+/// Leaves per-weapon chamber/cocked state untouched so bolt/charging-handle rifles fire cleanly!
 fn apply_weapon_inf_ammo(base: u64, rvas: &RvaTable, enable: bool) {
-    // 1. Native ped-wide `SET_PED_INFINITE_AMMO` on `CPedInventory->m_AmmoStorage (+0x190)`.
     if rvas.fn_set_ped_inf_ammo != 0
         && let Some((_ped, _ent_id, inv)) = read_local_ped_inventory_alt(base, rvas)
     {
@@ -7406,40 +7992,10 @@ fn apply_weapon_inf_ammo(base: u64, rvas: &RvaTable, enable: bool) {
             unsafe { std::mem::transmute((base + rvas.fn_set_ped_inf_ammo) as usize) };
         set_ped_inf(inv + 0x190, u8::from(enable));
     }
-    // 2. Per-weapon `CWeapon::SetInfiniteAmmo` (bit 4 on `wep_inf_ammo_byte`).
-    if rvas.fn_set_weapon_infinite_ammo == 0 {
-        return;
-    }
-    let Some((mgr, cur)) = get_active_weapon_mgr_and_cur(base, rvas) else {
-        return;
-    };
-    let set_inf: extern "system" fn(u64, u8) =
-        unsafe { std::mem::transmute((base + rvas.fn_set_weapon_infinite_ammo) as usize) };
-    if cur > 0x10000 {
-        let _ = read_weapon_clip_counts(cur, rvas);
-        set_inf(cur, u8::from(enable));
-    }
-    if rvas.fn_resolve_wep_from_slot != 0
-        && let (Some(arr_ptr), Some(cnt)) = (
-            trainer::safe_read::<u64>((mgr + rvas.wep_mgr_array) as usize),
-            trainer::safe_read::<u16>((mgr + rvas.wep_mgr_count) as usize),
-        )
-        && arr_ptr > 0x10000
+    if let Some((_mgr, cur)) = get_active_weapon_mgr_and_cur(base, rvas)
+        && cur > 0x10000
     {
-        // SAFETY: verified 1-arg `ResolveWeaponFromSlot(slot_entry*) -> CWeapon*`.
-        // Elements of `[mgr + wep_mgr_array]` are weapon-slot descriptors, NOT raw `CWeapon*`!
-        let resolve_slot: extern "system" fn(u64) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_resolve_wep_from_slot) as usize) };
-        for i in 0..usize::from(cnt.min(32)) {
-            if let Some(slot_entry) = trainer::safe_read::<u64>((arr_ptr + (i as u64) * 8) as usize)
-                && slot_entry > 0x10000
-            {
-                let wep = resolve_slot(slot_entry);
-                if wep > 0x10000 && wep != cur {
-                    set_inf(wep, u8::from(enable));
-                }
-            }
-        }
+        let _ = read_weapon_clip_counts(cur, rvas);
     }
 }
 
@@ -9605,13 +10161,10 @@ fn apply_ped_wardrobe_seed(base: u64, rvas: &RvaTable, seed: u32) {
     if rvas.meta_ped_outfit_store != 0
         && rvas.fn_lookup_metaped_outfit != 0
         && rvas.fn_stream_and_apply_metaped_outfit != 0
+        && let Some(pick) = trainer::pick_live_player_outfit_hash_by_seed(base, rvas, seed)
     {
-        let outfits = trainer::scan_live_player_outfits(base, rvas);
-        if !outfits.is_empty() {
-            let pick = outfits[(seed as usize) % outfits.len()].handle;
-            apply_ped_outfit_handle_cmd(base, rvas, pick);
-            return;
-        }
+        apply_ped_outfit_handle_cmd(base, rvas, pick);
+        return;
     }
     if rvas.fn_pick_random_metaped_outfit != 0 && rvas.fn_stream_and_apply_metaped_outfit != 0 {
         apply_ped_outfit_handle_cmd(base, rvas, 0);
@@ -10775,9 +11328,9 @@ fn finish_ped_spawn_now(
 
     if role == 5 || role == 7 {
         // Live Player Skin / Animal Model Swap (`change_player_ped_mgr` / `ChangePlayerPed`)!
-        // Save the active protagonist interaction profile ID BEFORE swap so Greetings & Taunts
-        // can be restored cleanly even when swapping into non-protagonist skins!
-        let saved_protag_id = if role == 5 && rvas.fn_get_protag_mgr != 0 {
+        // Capture & cache the original protagonist interaction profile ID once BEFORE any swap
+        // (both human AND animal!) so `Protagonist -> Animal -> Human NPC` preserves Greetings & Taunts!
+        let live_protag_id = if rvas.fn_get_protag_mgr != 0 {
             let get_pm: extern "system" fn() -> u64 =
                 unsafe { std::mem::transmute((base + rvas.fn_get_protag_mgr) as usize) };
             let pm = get_pm();
@@ -10788,6 +11341,14 @@ fn finish_ped_spawn_now(
             }
         } else {
             0
+        };
+        if live_protag_id != 0 && ORIG_PROTAG_ID.load(Ordering::Relaxed) == 0 {
+            ORIG_PROTAG_ID.store(live_protag_id, Ordering::Relaxed);
+        }
+        let saved_protag_id = if live_protag_id != 0 {
+            live_protag_id
+        } else {
+            ORIG_PROTAG_ID.load(Ordering::Relaxed)
         };
         if rvas.fn_clear_ped_tasks != 0 {
             let clr: extern "system" fn(u64) =
@@ -11298,6 +11859,67 @@ fn restore_player_greetings_and_taunts(base: u64, rvas: &RvaTable, saved_protag_
             }
         }
     }
+}
+
+/// One-click world interaction / prompt recovery helper (zero new RVAs):
+/// 1. Re-activates protagonist focus interaction profile + clears `0x10` ForceDisabled across
+///    `g_PlayerInteractionMgr` and fires `vt+0x128` prompt refresh notify.
+/// 2. Clears stuck primary & secondary tasks (`clear_ped_tasks_both` with fallback) so scenario
+///    or duffel/carry task filters cannot suppress store/safe/cashier/NPC prompts.
+/// 3. Disables stuck `Ignored By Everyone` / `No Witnesses` (`PCF 380` on player, `PCF 113` on
+///    player + nearby NPCs), unfreezes world if stuck frozen, and restores `ped_density` from `0.0`.
+/// 4. Polls active mission status so the UI can warn if an active mission locks ambient robberies.
+fn apply_fix_world_prompts(base: u64, rvas: &RvaTable) {
+    let live_protag_id = if rvas.fn_get_protag_mgr != 0 {
+        let get_pm: extern "system" fn() -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_protag_mgr) as usize) };
+        let pm = get_pm();
+        if pm > 0x10000 {
+            trainer::safe_read::<u32>((pm + 0x68) as usize).unwrap_or(0)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let saved_protag_id = if live_protag_id != 0 {
+        live_protag_id
+    } else {
+        ORIG_PROTAG_ID.load(Ordering::Relaxed)
+    };
+    restore_player_greetings_and_taunts(base, rvas, saved_protag_id);
+    apply_clear_player_tasks(base, rvas);
+    apply_ignored_by_all(base, rvas, false);
+    if let Some(ped) = read_local_ped(base, rvas) {
+        set_ped_config_flag(base, rvas, ped, 380, false);
+        set_ped_config_flag(base, rvas, ped, 113, false);
+        if let Some((_r, _f, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) {
+            let nearby = trainer::find_nearby_entities_in_pool(
+                base,
+                rvas,
+                rvas.ped_pool,
+                pos,
+                95.0,
+                &[ped],
+                32,
+            );
+            for (_d, npc) in nearby {
+                set_ped_config_flag(base, rvas, npc, 113, false);
+                set_ped_config_flag(base, rvas, npc, 224, false);
+                set_ped_config_flag(base, rvas, npc, 69, false);
+            }
+        }
+    }
+    if f32::from_bits(PED_DENSITY_BITS.load(Ordering::Relaxed)) < 0.05 {
+        PED_DENSITY_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+        let _ = trainer::direct_set_ped_density(base, rvas, 1.0);
+    }
+    if WORLD_FROZEN_ACTIVE.swap(false, Ordering::Relaxed) {
+        apply_freeze_nearby_vehicles(base, rvas, 140.0, false);
+        apply_freeze_nearby_peds(base, rvas, 140.0, false);
+        let _ = trainer::direct_set_clock_paused(base, rvas, false);
+    }
+    let _ = poll_mission_active_status(base, rvas);
 }
 
 /// Triggers a natural relaxed NM ragdoll (`CTaskNMRelax`) on any live `CPed*` (zero fake launch!).
@@ -12074,6 +12696,42 @@ fn step_no_witnesses(base: u64, rvas: &RvaTable) {
         trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, 85.0, &[ped], 24);
     for (_d, npc) in nearby {
         set_ped_config_flag(base, rvas, npc, 113, true);
+    }
+}
+
+fn clear_no_witnesses_flags(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    set_ped_config_flag(base, rvas, ped, 380, false);
+    set_ped_config_flag(base, rvas, ped, 113, false);
+    let Some((_r, _f, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let nearby =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, 95.0, &[ped], 32);
+    for (_d, npc) in nearby {
+        set_ped_config_flag(base, rvas, npc, 113, false);
+    }
+}
+
+fn clear_no_open_carry_flags(base: u64, rvas: &RvaTable, keep_ignored: bool) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if !keep_ignored {
+        set_ped_config_flag(base, rvas, ped, 7, false);
+        set_ped_config_flag(base, rvas, ped, 193, false);
+    }
+    let Some((_r, _f, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let nearby =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, 50.0, &[ped], 28);
+    for (_d, npc) in nearby {
+        set_ped_config_flag(base, rvas, npc, 113, false);
+        set_ped_config_flag(base, rvas, npc, 224, false);
+        set_ped_config_flag(base, rvas, npc, 69, false);
     }
 }
 
@@ -13605,7 +14263,8 @@ fn step_veh_drive_on_water(base: u64, rvas: &RvaTable) {
     let Some((_r, fwd, _u, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
         return;
     };
-    let plane_z = f32::from_bits(WATER_PLANE_Z_BITS.load(Ordering::Relaxed));
+    let plane_z = f32::from_bits(WATER_PLANE_Z_BITS.load(Ordering::Relaxed))
+        + f32::from_bits(SEA_LEVEL_OFFSET_BITS.load(Ordering::Relaxed));
     if pos[2] < plane_z {
         pos[2] = plane_z;
         let _ = trainer::safe_write::<[u32; 4]>(
@@ -13787,11 +14446,8 @@ fn step_anti_grav_traffic(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Chaos Mode: Rainbow Traffic cycles neon RGB paint across nearby NPC vehicles!
+/// Chaos Mode: Rainbow Traffic cycles real MetaVehicle body paint across nearby NPC vehicles!
 fn step_rainbow_traffic(base: u64, rvas: &RvaTable) {
-    if rvas.fn_get_veh_shader_effect == 0 || rvas.fn_commit_veh_color == 0 {
-        return;
-    }
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
@@ -13799,28 +14455,24 @@ fn step_rainbow_traffic(base: u64, rvas: &RvaTable) {
         return;
     };
     let mut hue = f32::from_bits(RAINBOW_TRAFFIC_HUE_BITS.load(Ordering::Relaxed));
-    hue = (hue + 9.0) % 360.0;
+    hue = (hue + 24.0) % 360.0;
     RAINBOW_TRAFFIC_HUE_BITS.store(hue.to_bits(), Ordering::Relaxed);
     let mut exclude = Vec::new();
     if let Some(cur_v) = read_current_vehicle(base, rvas) {
         exclude.push(cur_v);
     }
-    let get_fx: extern "system" fn(u64) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_veh_shader_effect) as usize) };
-    let commit: extern "system" fn(u64) =
-        unsafe { std::mem::transmute((base + rvas.fn_commit_veh_color) as usize) };
+    const VIVID_IDS: [u8; 12] = [9, 10, 13, 14, 18, 19, 22, 24, 25, 27, 31, 8];
     let vehs =
-        trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, ppos, 85.0, &exclude, 10);
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, ppos, 75.0, &exclude, 3);
     for (idx, (_d, v)) in vehs.into_iter().enumerate() {
-        let rgb = trainer::hsv_to_rgb_f32((hue + (idx as f32) * 32.0) % 360.0, 1.0, 1.0);
-        if let Some(dh) = trainer::safe_read::<u64>((v + rvas.entity_draw_handler) as usize)
-            && dh > 0x10000
-        {
-            let fx = get_fx(dh);
-            if fx > 0x10000 && trainer::safe_write::<[f32; 3]>((fx + rvas.veh_shader_rgb) as usize, rgb) {
-                commit(fx);
-            }
-        }
+        let rgb_f = trainer::hsv_to_rgb_f32((hue + (idx as f32) * 55.0) % 360.0, 1.0, 1.0);
+        let rgb_u8 = [
+            (rgb_f[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (rgb_f[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (rgb_f[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ];
+        let preset = VIVID_IDS[(((hue as usize) / 30) + idx) % VIVID_IDS.len()];
+        apply_vehicle_body_paint_rgb(base, rvas, v, 0, rgb_u8, preset, true);
     }
 }
 
@@ -13888,6 +14540,51 @@ fn spooner_reset_attach_transform() {
 // ---------------------------------------------------------------------------
 // Schema v11.0 Complete Master Edition Helpers & Extended Loops
 // ---------------------------------------------------------------------------
+
+/// Reads the player's effective live wanted level from both the wanted component and the
+/// network-player wanted floor (matching the engine's own two-source max).
+fn read_live_wanted_level(base: u64, rvas: &RvaTable, ped: u64) -> i32 {
+    if ped < 0x10000 {
+        return 0;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return 0;
+    };
+    let mut stars = 0i32;
+    if rvas.fn_get_wanted_comp_ex != 0 && rvas.wanted_level_off != 0 {
+        let get_wc: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_wanted_comp_ex) as usize) };
+        let wc = get_wc(ent_id);
+        if wc > 0x10000 {
+            DIAG_WANTED_COMP.store(wc, Ordering::Relaxed);
+            let cur = trainer::safe_read::<i32>((wc + rvas.wanted_level_off) as usize).unwrap_or(0);
+            stars = stars.max(cur);
+        }
+    }
+    if rvas.fn_get_ped_net_player != 0 {
+        let get_np: extern "system" fn(u32, u8, u8) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_net_player) as usize) };
+        let np = get_np(ent_id, 0, 0);
+        if np > 0x10000 {
+            let floor = trainer::safe_read::<i32>((np + 0xb224) as usize).unwrap_or(0);
+            stars = stars.max(floor);
+        }
+    }
+    stars
+}
+
+/// Safe `Never Wanted` maintenance step: clears wanted stars ONLY when `read_live_wanted_level > 0`.
+/// Avoids spamming `fn_set_wanted_level(0)` at 0 stars, which otherwise resets world object/keypad/safe
+/// prompts, wipes robbery zone state, cancels partner tasks, and runs full-pool scans 4x/sec!
+fn apply_never_wanted_step(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if read_live_wanted_level(base, rvas, ped) > 0 {
+        DIAG_NEVER_WANTED_CLEARS.fetch_add(1, Ordering::Relaxed);
+        apply_set_wanted_level_6star(base, rvas, 0);
+    }
+}
 
 /// True 6-Star Wanted Setter: raises `g_max_wanted_level` to 6 when `stars == 6` (native engine supports 6!),
 /// locks 6-star cleanly via `LOOP_EX_SIX_STAR_LOCK`, and cleanly clears both `[net_player + 0xb224]` wanted floor
@@ -14062,11 +14759,10 @@ fn apply_entity_basis_scale(ent: u64, rvas: &RvaTable, scale: f32) {
 fn apply_player_scale(base: u64, rvas: &RvaTable, scale: f32) {
     let sc = scale.clamp(0.35, 3.0);
     PLAYER_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
-    let cur = LOOP_MASK_EX.load(Ordering::Relaxed);
     if (sc - 1.0).abs() <= 0.02 {
-        LOOP_MASK_EX.store(cur & !LOOP_EX_PLAYER_SCALE, Ordering::Release);
+        LOOP_MASK_EX.fetch_and(!LOOP_EX_PLAYER_SCALE, Ordering::AcqRel);
     } else {
-        LOOP_MASK_EX.store(cur | LOOP_EX_PLAYER_SCALE, Ordering::Release);
+        LOOP_MASK_EX.fetch_or(LOOP_EX_PLAYER_SCALE, Ordering::AcqRel);
     }
     if let Some(ped) = read_local_ped(base, rvas) {
         apply_entity_basis_scale(ped, rvas, sc);
@@ -14157,20 +14853,21 @@ fn read_active_ped_outfit_state(base: u64, rvas: &RvaTable, ent_id: u32) -> (u64
     if comp < 0x10000 {
         return (0, 0);
     }
-    let active_cnt = trainer::safe_read::<u32>((comp + 0x154) as usize).unwrap_or(0);
-    let stack_ptr = trainer::safe_read::<u64>((comp + 0x158) as usize).unwrap_or(0);
+    let mut reader = trainer::FastSafeReader::new();
+    let active_cnt = reader.read::<u32>((comp + 0x154) as usize).unwrap_or(0);
+    let stack_ptr = reader.read::<u64>((comp + 0x158) as usize).unwrap_or(0);
     if active_cnt == 0 || stack_ptr < 0x10000 {
         return (comp, 0);
     }
-    let slot0 = trainer::safe_read::<u64>(stack_ptr as usize).unwrap_or(0);
+    let slot0 = reader.read::<u64>(stack_ptr as usize).unwrap_or(0);
     if slot0 < 0x10000 {
         return (comp, 0);
     }
-    let type_nib = trainer::safe_read::<u8>((slot0 + 0x3e8) as usize).unwrap_or(3) & 0x0f;
+    let type_nib = reader.read::<u8>((slot0 + 0x3e8) as usize).unwrap_or(3) & 0x0f;
     if type_nib == 3 {
         return (comp, 0);
     }
-    let active_hash = trainer::safe_read::<u32>((slot0 + 0x3e0) as usize).unwrap_or(0);
+    let active_hash = reader.read::<u32>((slot0 + 0x3e0) as usize).unwrap_or(0);
     (comp, active_hash)
 }
 
@@ -14182,16 +14879,17 @@ fn apply_metaped_outfit_for_ped(
     ped: u64,
     outfit_hash: u32,
 ) -> (u64, u32) {
-    if ped < 0x10000 {
+    if ped < 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped) {
         return (0, 0);
     }
-    let Some(model_info) = trainer::safe_read::<u64>((ped + 0x20) as usize) else {
+    let mut reader = trainer::FastSafeReader::new();
+    let Some(model_info) = reader.read::<u64>((ped + 0x20) as usize) else {
         return (0, 0);
     };
     if model_info < 0x10000 {
         return (0, 0);
     }
-    let Some(model_id) = trainer::safe_read::<u32>((model_info + 0x5c) as usize) else {
+    let Some(model_id) = reader.read::<u32>((model_info + 0x5c) as usize) else {
         return (0, 0);
     };
 
@@ -14263,20 +14961,48 @@ fn apply_metaped_outfit_for_ped(
 }
 
 /// Applies a verified Story Mode `MetaPed` outfit preset by `outfit_hash` (`0` = random valid outfit)
-/// to the local player ped.
+/// to the local player ped with non-blocking debounce (`>= 10` ticks between rapid submissions)
+/// so holding Left/Right on outfit steppers never floods `g_MetaPedQueueA` or freezes the menu.
 fn apply_ped_outfit_handle_cmd(base: u64, rvas: &RvaTable, outfit_hash: u32) {
+    let now_tick = MAIN_TICKS_SEQ.load(Ordering::Relaxed);
+    let last_tick = LAST_OUTFIT_APPLY_TICK.load(Ordering::Relaxed);
+    if last_tick != 0 && now_tick.saturating_sub(last_tick) < 10 {
+        PENDING_OUTFIT_APPLY_HASH.store(outfit_hash, Ordering::Relaxed);
+        HAS_PENDING_OUTFIT_APPLY.store(true, Ordering::Release);
+        return;
+    }
+    apply_ped_outfit_handle_now(base, rvas, outfit_hash, now_tick);
+}
+
+fn apply_ped_outfit_handle_now(base: u64, rvas: &RvaTable, outfit_hash: u32, now_tick: u64) {
+    HAS_PENDING_OUTFIT_APPLY.store(false, Ordering::Release);
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
-    if IS_ANIMAL_PLAYER.load(Ordering::Relaxed) || !ped_has_metaped(base, rvas, ped) {
+    if IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+        || !ped_has_metaped(base, rvas, ped)
+    {
         return;
     }
+    LAST_OUTFIT_APPLY_TICK.store(now_tick.max(1), Ordering::Relaxed);
     let (mp_comp, active_oh) = apply_metaped_outfit_for_ped(base, rvas, ped, outfit_hash);
     if mp_comp > 0x10000 {
         DIAG_PED_METAPED_ENTRY.store(mp_comp, Ordering::Relaxed);
     }
     if active_oh != 0 {
         DIAG_PED_OUTFIT_HANDLE.store(active_oh, Ordering::Relaxed);
+    }
+}
+
+fn step_pending_outfit_apply(base: u64, rvas: &RvaTable, tick: u64) {
+    let last_tick = LAST_OUTFIT_APPLY_TICK.load(Ordering::Relaxed);
+    if last_tick != 0 && tick.saturating_sub(last_tick) < 10 {
+        return;
+    }
+    if HAS_PENDING_OUTFIT_APPLY.swap(false, Ordering::AcqRel) {
+        let oh = PENDING_OUTFIT_APPLY_HASH.load(Ordering::Relaxed);
+        apply_ped_outfit_handle_now(base, rvas, oh, tick);
     }
 }
 
@@ -14312,8 +15038,10 @@ fn apply_ped_stance_native(base: u64, rvas: &RvaTable, ped: u64, stance: u32, im
 /// (both protagonists, custom skins, and world NPCs) while preserving base body geometry via
 /// `fn_is_base_body_cat`, then invokes batch `fn_metaped_remove_categories` (auto-rebuilds mesh!).
 fn strip_ped_clothes_dynamic(base: u64, rvas: &RvaTable, ped: u64) -> usize {
+    let local_ped = read_local_ped(base, rvas).unwrap_or(0);
     if ped < 0x10000
-        || (read_local_ped(base, rvas) == Some(ped) && IS_ANIMAL_PLAYER.load(Ordering::Relaxed))
+        || (local_ped == ped && IS_ANIMAL_PLAYER.load(Ordering::Relaxed))
+        || (local_ped != ped && !is_safe_human_npc(base, rvas, ped, local_ped))
         || !ped_has_metaped(base, rvas, ped)
         || rvas.fn_get_ped_metaped_data == 0
         || rvas.fn_is_base_body_cat == 0
@@ -14330,7 +15058,9 @@ fn strip_ped_clothes_dynamic(base: u64, rvas: &RvaTable, ped: u64) -> usize {
     if mp_data <= 0x10000 {
         return 0;
     }
-    let count = trainer::safe_read::<u32>((mp_data + 0x160) as usize)
+    let mut reader = trainer::FastSafeReader::new();
+    let count = reader
+        .read::<u32>((mp_data + 0x160) as usize)
         .unwrap_or(0)
         .min(256);
     if count == 0 {
@@ -14341,20 +15071,20 @@ fn strip_ped_clothes_dynamic(base: u64, rvas: &RvaTable, ped: u64) -> usize {
     let mut cats = Vec::<u32>::with_capacity(24);
     for i in 0..count {
         let chunk_addr = (mp_data + 0x168 + u64::from(i / 3) * 8) as usize;
-        let Some(chunk) = trainer::safe_read::<u64>(chunk_addr) else {
+        let Some(chunk) = reader.read::<u64>(chunk_addr) else {
             break;
         };
         if chunk <= 0x10000 {
             continue;
         }
         let entry = chunk + u64::from(i % 3) * 0x28;
-        let Some(asset_ptr) = trainer::safe_read::<u64>(entry as usize) else {
+        let Some(asset_ptr) = reader.read::<u64>(entry as usize) else {
             continue;
         };
         if asset_ptr <= 0x10000 {
             continue;
         }
-        let Some(cat_hash) = trainer::safe_read::<u32>((asset_ptr + 0x54) as usize) else {
+        let Some(cat_hash) = reader.read::<u32>((asset_ptr + 0x54) as usize) else {
             continue;
         };
         if cat_hash == 0 {
@@ -14519,8 +15249,12 @@ fn apply_restrain_nearest_ped(base: u64, rvas: &RvaTable) {
         return;
     };
     let nearby =
-        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 14.0, &[ped], 1);
-    if let Some(&(_, target)) = nearby.first() {
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 14.0, &[ped], 16);
+    if let Some(&(_, target)) = nearby
+        .iter()
+        .find(|&&(_, p)| is_safe_human_npc(base, rvas, p, ped))
+    {
+        LAST_RESTRAINED_PED_PTR.store(target, Ordering::Relaxed);
         let _ = issue_task_hands_up(base, rvas, target, ped, 60_000);
         if rvas.fn_set_enable_handcuffs != 0 {
             let cuff: extern "system" fn(u64, u8, u8) =
@@ -14537,6 +15271,43 @@ fn apply_restrain_nearest_ped(base: u64, rvas: &RvaTable) {
                 unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
             f(target);
         }
+    }
+}
+
+fn apply_unrestrain_nearest_ped(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let mut target = LAST_RESTRAINED_PED_PTR.swap(0, Ordering::AcqRel);
+    if target <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, target) {
+        target = resolve_player_or_nearest_npc(base, rvas, true).unwrap_or(0);
+    }
+    if target <= 0x10000 || !is_safe_human_npc(base, rvas, target, ped) {
+        return;
+    }
+    if rvas.fn_set_enable_handcuffs != 0 {
+        let cuff: extern "system" fn(u64, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_enable_handcuffs) as usize) };
+        cuff(target, 0, 0);
+    }
+    if rvas.fn_set_enable_bound_ankles != 0 {
+        let bind: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_enable_bound_ankles) as usize) };
+        bind(target, 0);
+    }
+    if rvas.fn_phys_unfreeze != 0 {
+        let u: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+        u(target);
+    }
+    if rvas.fn_clear_ped_tasks_both != 0 {
+        let clr: extern "system" fn(u64, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks_both) as usize) };
+        clr(target, 1, 1);
+    } else if rvas.fn_clear_ped_tasks != 0 {
+        let clr: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+        clr(target);
     }
 }
 
@@ -15897,10 +16668,11 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         }
     }
 
-    // 19. No Open-Carry Civilian Panic (verified GTA `ePedScriptConfigFlags` every 15 ticks!)
+    // 19. No Open-Carry Civilian Panic (`ePedScriptConfigFlags` every 15 ticks!)
     if (ex & LOOP_EX_NO_OPEN_CARRY_PANIC) != 0 && tick % 15 == 0
         && let Some(ped) = read_local_ped(base, rvas)
     {
+        NO_OPEN_CARRY_WAS_ACTIVE.store(true, Ordering::Relaxed);
         set_ped_config_flag(base, rvas, ped, 7, true); // PCF_DontInfluenceWantedLevel
         set_ped_config_flag(base, rvas, ped, 193, true); // PCF_DontAttackPlayerWithoutWantedLevel
         if let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) {
@@ -16675,6 +17447,12 @@ fn convert_ped_to_zombie(base: u64, rvas: &RvaTable, npc: u64, player: u64) {
 fn step_zombie_apocalypse(base: u64, rvas: &RvaTable, active: bool, tick: u64) {
     if !active {
         if ZOMBIE_MODE_WAS_ACTIVE.swap(false, Ordering::AcqRel) {
+            if let Ok(mut guard) = ZOMBIE_CONVERTED.try_lock()
+                && let Some(set) = guard.as_mut()
+            {
+                set.clear();
+            }
+            ZOMBIE_CONVERTED_COUNT.store(0, Ordering::Relaxed);
             // Restore original max wanted level cleanly!
             let orig_max = ZOMBIE_ORIG_MAX_WANTED.swap(-1, Ordering::Relaxed);
             if orig_max > 0 && rvas.max_wanted_level != 0 {
@@ -16729,7 +17507,7 @@ fn step_zombie_apocalypse(base: u64, rvas: &RvaTable, active: bool, tick: u64) {
         set_ped_config_flag(base, rvas, player, 96, true); // DontBehaveLikeLaw
         set_ped_config_flag(base, rvas, player, 97, true); // DisablePoliceInvestigatingBody
         set_ped_config_flag(base, rvas, player, 113, true); // CantWitnessCrimes
-        if rvas.fn_set_wanted_level != 0 {
+        if rvas.fn_set_wanted_level != 0 && read_live_wanted_level(base, rvas, player) > 0 {
             let set_w: extern "system" fn(u64, i32, u8, u8, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_set_wanted_level) as usize) };
             set_w(player, 0, 1, 1, 1);
@@ -16757,6 +17535,9 @@ fn step_zombie_apocalypse(base: u64, rvas: &RvaTable, active: bool, tick: u64) {
             set.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
         }
         for &(_d, npc) in &nearby {
+            if !is_safe_human_npc(base, rvas, npc, player) {
+                continue;
+            }
             if !set.contains(&npc) {
                 if to_convert.len() < 4 {
                     set.insert(npc);
@@ -17082,11 +17863,13 @@ struct QueuedMetaPedItem {
     item_hash: u32,
     var_hash: u32,
     nearest_npc: bool,
+    target_ped: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct ActiveMetaPedStream {
     ped: u64,
+    item_hash: u32,
     handle12b: [u8; 12],
     ticks_left: u16,
 }
@@ -17583,7 +18366,8 @@ fn step_permanent_skin_watchdog(base: u64, rvas: &RvaTable) {
     start_ped_spawn_full(base, rvas, override_h, 5, 0, false, false, None, None);
 }
 
-/// Finds either the local player ped or the closest live world NPC within 25m.
+/// Finds either the local player ped or the closest alive human world NPC within 25m
+/// (strictly skips animals and dead peds via `is_safe_human_npc`).
 fn resolve_player_or_nearest_npc(base: u64, rvas: &RvaTable, nearest_npc: bool) -> Option<u64> {
     let player = read_local_ped(base, rvas)?;
     if !nearest_npc {
@@ -17591,8 +18375,11 @@ fn resolve_player_or_nearest_npc(base: u64, rvas: &RvaTable, nearest_npc: bool) 
     }
     let (_, _, _, ppos) = trainer::read_entity_basis_and_pos(player, rvas)?;
     let nearby =
-        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 25.0, &[player], 1);
-    nearby.first().map(|&(_, p)| p)
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 25.0, &[player], 16);
+    nearby
+        .into_iter()
+        .find(|&(_, p)| is_safe_human_npc(base, rvas, p, player))
+        .map(|(_, p)| p)
 }
 
 /// W3C: Reads all live equipped removable MetaPed `(category_hash, item_hash, var_hash)` entries
@@ -17617,7 +18404,9 @@ fn apply_inspect_equipped_metaped_parts(base: u64, rvas: &RvaTable, nearest_npc:
     if mp_data <= 0x10000 {
         return;
     }
-    let count = trainer::safe_read::<u32>((mp_data + 0x160) as usize)
+    let mut reader = trainer::FastSafeReader::new();
+    let count = reader
+        .read::<u32>((mp_data + 0x160) as usize)
         .unwrap_or(0)
         .min(128);
     let default_var = rvas.metaped_default_var_hash;
@@ -17625,23 +18414,23 @@ fn apply_inspect_equipped_metaped_parts(base: u64, rvas: &RvaTable, nearest_npc:
     let mut parts = Vec::<trainer::SavedMetaPedPart>::with_capacity(count as usize);
     for i in 0..count {
         let chunk_addr = (mp_data + 0x168 + u64::from(i / 3) * 8) as usize;
-        let Some(chunk) = trainer::safe_read::<u64>(chunk_addr) else {
+        let Some(chunk) = reader.read::<u64>(chunk_addr) else {
             break;
         };
         if chunk <= 0x10000 {
             continue;
         }
         let slot_ptr = chunk + u64::from(i % 3) * 0x28;
-        let Some(item_ptr) = trainer::safe_read::<u64>(slot_ptr as usize) else {
+        let Some(item_ptr) = reader.read::<u64>(slot_ptr as usize) else {
             continue;
         };
         if item_ptr <= 0x10000 {
             continue;
         }
-        let Some(item_hash) = trainer::safe_read::<u32>((item_ptr + 0x50) as usize) else {
+        let Some(item_hash) = reader.read::<u32>((item_ptr + 0x50) as usize) else {
             continue;
         };
-        let Some(cat_hash) = trainer::safe_read::<u32>((item_ptr + 0x54) as usize) else {
+        let Some(cat_hash) = reader.read::<u32>((item_ptr + 0x54) as usize) else {
             continue;
         };
         if item_hash == 0 {
@@ -17655,10 +18444,29 @@ fn apply_inspect_equipped_metaped_parts(base: u64, rvas: &RvaTable, nearest_npc:
             }
         }
         if !parts.iter().any(|p| p.item_hash == item_hash) {
+            // Probe live equipped variation hash from the 0x28-byte MetaPed slot, accepting only a
+            // value explicitly validated by `metaped_validate_item_var` (safe fallback: `default_var`).
+            let mut equipped_var = default_var;
+            if rvas.fn_metaped_validate_item_var != 0 {
+                let validate: extern "system" fn(u8, u32, u32) -> u8 = unsafe {
+                    std::mem::transmute((base + rvas.fn_metaped_validate_item_var) as usize)
+                };
+                for off in [0x08u64, 0x0cu64, 0x10u64, 0x14u64, 0x18u64] {
+                    if let Some(cand) = reader.read::<u32>((slot_ptr + off) as usize)
+                        && cand != 0
+                        && cand != item_hash
+                        && cand != cat_hash
+                        && validate(mp_type, item_hash, cand) != 0
+                    {
+                        equipped_var = cand;
+                        break;
+                    }
+                }
+            }
             parts.push(trainer::SavedMetaPedPart {
                 category_hash: cat_hash,
                 item_hash,
-                var_hash: default_var,
+                var_hash: equipped_var,
             });
         }
     }
@@ -17688,16 +18496,50 @@ fn apply_remove_metaped_category(base: u64, rvas: &RvaTable, cat_hash: u32, near
     rem(&ped_h, cat_hash);
 }
 
-fn enqueue_metaped_item_on_main(item_hash: u32, var_hash: u32, nearest_npc: bool) {
+fn enqueue_metaped_item_on_main(
+    base: u64,
+    rvas: &RvaTable,
+    item_hash: u32,
+    var_hash: u32,
+    nearest_npc: bool,
+) {
     if item_hash == 0 {
         return;
     }
     if let Ok(mut q) = METAPED_ITEM_QUEUE.try_lock() {
         if q.len() < 128 {
+            // Pin the target NPC ped pointer ONCE across the batch so nearby pedestrians walking
+            // past mid-transfer can never hijack the remaining queued clothing parts!
+            let target_ped = if nearest_npc {
+                let existing = q
+                    .back()
+                    .filter(|prev| {
+                        prev.nearest_npc
+                            && prev.target_ped > 0x10000
+                            && trainer::is_entity_live_in_pool(
+                                base,
+                                rvas,
+                                rvas.ped_pool,
+                                prev.target_ped,
+                            )
+                    })
+                    .map(|prev| prev.target_ped);
+                existing.unwrap_or_else(|| {
+                    resolve_player_or_nearest_npc(base, rvas, true).unwrap_or(0)
+                })
+            } else {
+                0
+            };
+            if q.iter()
+                .any(|prev| prev.item_hash == item_hash && prev.var_hash == var_hash && prev.nearest_npc == nearest_npc)
+            {
+                return;
+            }
             q.push_back(QueuedMetaPedItem {
                 item_hash,
                 var_hash,
                 nearest_npc,
+                target_ped,
             });
             METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
             HAS_METAPED_WORK.store(true, Ordering::Release);
@@ -17748,7 +18590,7 @@ fn invoke_apply_metaped_item_ped(
 /// `ped_has_metaped -> get_metaped_type -> metaped_lookup_item + metaped_validate_item_var
 ///  -> build_metaped_item_handle_12b + metaped_set_handle_lod_mask
 ///  -> request_metaped_handle_stream -> poll is_metaped_handle_loaded -> invoke_apply_metaped_item_ped`.
-fn step_metaped_item_queue(base: u64, rvas: &RvaTable) {
+fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
     let apply_rva = if rvas.fn_apply_metaped_item_direct != 0 {
         rvas.fn_apply_metaped_item_direct
     } else {
@@ -17763,21 +18605,32 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable) {
         return;
     }
 
+    // Space consecutive `apply_metaped_item_direct` commits cleanly so `g_MetaPedQueueA` never stalls.
+    if tick < METAPED_APPLY_COOLDOWN_UNTIL.load(Ordering::Relaxed) {
+        return;
+    }
+
     // 1. Poll active streaming item if one is in flight.
     let active_opt = ACTIVE_METAPED_STREAM
         .try_lock()
         .ok()
         .and_then(|mut g| g.take());
     if let Some(mut act) = active_opt {
-        let ped_alive = trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, act.ped);
+        let ped_alive = trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, act.ped)
+            && ped_has_metaped(base, rvas, act.ped);
         let is_loaded: extern "system" fn(*const [u8; 12]) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_is_metaped_handle_loaded) as usize) };
         if ped_alive && is_loaded(&act.handle12b) != 0 {
             if invoke_apply_metaped_item_ped(base, rvas, act.ped, &act.handle12b) {
                 METAPED_APPLIED_COUNT.fetch_add(1, Ordering::Relaxed);
+                METAPED_APPLY_COOLDOWN_UNTIL.store(tick.saturating_add(4), Ordering::Relaxed);
+                if crate::names::lookup_tattoo(act.item_hash).is_some() {
+                    DIAG_W6_TATTOOS_APPLIED.fetch_add(1, Ordering::Relaxed);
+                }
             } else {
                 METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
             }
+            return;
         } else if ped_alive && act.ticks_left > 1 {
             act.ticks_left -= 1;
             if let Ok(mut g) = ACTIVE_METAPED_STREAM.try_lock() {
@@ -17800,7 +18653,16 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable) {
         return;
     };
 
-    let Some(ped) = resolve_player_or_nearest_npc(base, rvas, item.nearest_npc) else {
+    let ped_opt = if item.nearest_npc && item.target_ped > 0x10000 {
+        if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, item.target_ped) {
+            Some(item.target_ped)
+        } else {
+            None
+        }
+    } else {
+        resolve_player_or_nearest_npc(base, rvas, item.nearest_npc)
+    };
+    let Some(ped) = ped_opt else {
         METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
         return;
     };
@@ -17811,7 +18673,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable) {
         return;
     }
     let mp_type = read_ped_metaped_type(base, rvas, ped);
-    let var_hash = if item.var_hash != 0 {
+    let mut var_hash = if item.var_hash != 0 {
         item.var_hash
     } else {
         rvas.metaped_default_var_hash
@@ -17825,12 +18687,17 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable) {
             return;
         }
     }
-    if rvas.fn_metaped_validate_item_var != 0 && var_hash != 0 {
+    if rvas.fn_metaped_validate_item_var != 0 {
         let validate: extern "system" fn(u8, u32, u32) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_metaped_validate_item_var) as usize) };
-        if validate(mp_type, item.item_hash, var_hash) == 0 {
-            METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
-            return;
+        if var_hash != 0 && validate(mp_type, item.item_hash, var_hash) == 0 {
+            // Items without colorway variations (such as tattoos) validate cleanly with `var_hash = 0`.
+            if item.var_hash == 0 && validate(mp_type, item.item_hash, 0) != 0 {
+                var_hash = 0;
+            } else {
+                METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
         }
     }
 
@@ -17875,6 +18742,10 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable) {
     if is_loaded(&handle12b) != 0 {
         if invoke_apply_metaped_item_ped(base, rvas, ped, &handle12b) {
             METAPED_APPLIED_COUNT.fetch_add(1, Ordering::Relaxed);
+            METAPED_APPLY_COOLDOWN_UNTIL.store(tick.saturating_add(4), Ordering::Relaxed);
+            if crate::names::lookup_tattoo(item.item_hash).is_some() {
+                DIAG_W6_TATTOOS_APPLIED.fetch_add(1, Ordering::Relaxed);
+            }
         } else {
             METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
         }
@@ -17896,8 +18767,9 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable) {
     if let Ok(mut g) = ACTIVE_METAPED_STREAM.try_lock() {
         *g = Some(ActiveMetaPedStream {
             ped,
+            item_hash: item.item_hash,
             handle12b,
-            ticks_left: 180,
+            ticks_left: 90,
         });
     }
 }
@@ -18023,11 +18895,9 @@ fn step_pending_anim(base: u64, rvas: &RvaTable) {
 }
 
 fn apply_stop_scripted_anim(base: u64, rvas: &RvaTable, nearest_npc: bool, _immediate: bool) {
-    if !nearest_npc {
-        if let Ok(mut slot) = PENDING_ANIM.try_lock() {
-            *slot = None;
-            HAS_PENDING_ANIM.store(false, Ordering::Relaxed);
-        }
+    if let Ok(mut slot) = PENDING_ANIM.try_lock() {
+        *slot = None;
+        HAS_PENDING_ANIM.store(false, Ordering::Relaxed);
     }
     let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
         return;
@@ -18480,8 +19350,35 @@ fn apply_stat_set_bool(base: u64, rvas: &RvaTable, id: trainer::CStatId, val: bo
     ok
 }
 
+fn apply_stat_set_u32(base: u64, rvas: &RvaTable, id: trainer::CStatId, val: u32) -> bool {
+    if rvas.fn_stat_id_set_u32_ext == 0 || !stat_id_is_valid_live(base, rvas, &id) {
+        return apply_stat_set_int(base, rvas, id, val.min(i32::MAX as u32) as i32);
+    }
+    let set_u: extern "system" fn(*const trainer::CStatId, u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_stat_id_set_u32_ext) as usize) };
+    set_u(&id, val);
+    DIAG_W4_STAT_WRITES_OK.fetch_add(1, Ordering::Relaxed);
+    update_cached_stat_entry(base, rvas, id);
+    true
+}
+
 fn apply_stat_inc_int(base: u64, rvas: &RvaTable, id: trainer::CStatId, delta: i32) {
-    if rvas.fn_stat_id_inc_int == 0 || !stat_id_is_valid_live(base, rvas, &id) {
+    if !stat_id_is_valid_live(base, rvas, &id) {
+        return;
+    }
+    let u32_cur = CACHED_LIVE_STATS.try_lock().ok().and_then(|g| {
+        g.iter()
+            .find(|s| s.id == id && matches!(s.base_type, 5 | 6 | 7))
+            .map(|s| s.int_val)
+    });
+    if let Some(cur) = u32_cur
+        && rvas.fn_stat_id_set_u32_ext != 0
+    {
+        let next = cur.saturating_add(delta).max(0) as u32;
+        let _ = apply_stat_set_u32(base, rvas, id, next);
+        return;
+    }
+    if rvas.fn_stat_id_inc_int == 0 {
         return;
     }
     let inc_i: extern "system" fn(*const trainer::CStatId, i32) =
@@ -18556,12 +19453,14 @@ fn apply_official_body_shape_preset(base: u64, rvas: &RvaTable, idx: usize) {
     if let Some(ped) = read_local_ped(base, rvas)
         && rvas.fn_set_ped_metaped_expr != 0
     {
-        let axes = ensure_body_axes(base, rvas);
-        let set_expr: extern "system" fn(u64, u64, f32) =
-            unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
-        const BODY_EXPR_NS: u64 = 0x8332_88fb << 32;
-        for &id in &axes.belly_ids {
-            set_expr(ped, BODY_EXPR_NS | u64::from(id), spec.belly);
+        let ns = metaped_expr_ns(rvas);
+        if ns != 0 {
+            let axes = ensure_body_axes(base, rvas);
+            let set_expr: extern "system" fn(u64, u64, f32) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
+            for &id in &axes.belly_ids {
+                set_expr(ped, ns | u64::from(id), spec.belly);
+            }
         }
     }
 }
@@ -18578,7 +19477,9 @@ fn ensure_live_stats_cached(base: u64, rvas: &RvaTable) -> Vec<trainer::LiveStat
 fn stat_name_is_counter_not_level(up: &str) -> bool {
     [
         "KILLED",
+        "KILLS",
         "DEATH",
+        "DIED",
         "TIME",
         "SPENT",
         "EARNED",
@@ -18586,11 +19487,97 @@ fn stat_name_is_counter_not_level(up: &str) -> bool {
         "TOTAL ",
         "NUM_",
         "NUM ",
+        " NUM",
         "COUNT",
         "DISTANCE",
+        "DIST:",
+        "ROBBED",
+        "STOLEN",
+        "LOOTED",
+        "BUSTED",
+        "HOLDUPS",
+        "DRIVE BY",
+        "REACHED",
+        "EVADED",
+        "CHALLENGE",
+        "BUFF",
+        "OVERPOWER",
+        "ACTIVATE",
+        "SHOTS",
+        "KNOCKOUTS",
+        "INCAPACITATIONS",
+        "RACES WON",
     ]
     .iter()
     .any(|bad| up.contains(bad))
+}
+
+/// Filters stat rows strictly to the active protagonist prefix tag:
+/// `[P0]` = shared story scope, `[P1]` = Protagonist 1 (`metaped_type == 0`),
+/// `[P2]` = Protagonist 2 (`metaped_type == 1`). Rejects other/unused slots (`[P3]`, `[P4]`).
+fn stat_matches_active_protag_scope(up: &str, active_tag: Option<&str>) -> bool {
+    if up.contains("[P3]") || up.contains("[P4]") {
+        return false;
+    }
+    let Some(tag) = active_tag else {
+        return false;
+    };
+    if up.contains("[P0]") && tag != "[P0]" {
+        return false;
+    }
+    if up.contains("[P1]") && tag != "[P1]" {
+        return false;
+    }
+    if up.contains("[P2]") && tag != "[P2]" {
+        return false;
+    }
+    up.contains(tag)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FitnessStatTarget {
+    BodyWeightLevel,
+    MuscleLevel,
+    CardioLevel,
+    FocusLevel,
+    StaminaMaxPct,
+    FocusMaxPct,
+    SpecialMaxPct,
+    HealthMaxPct,
+}
+
+/// Exact Fitness stat allowlist (never writes lifetime counters, Buff/Overpower counters,
+/// or non-existent calorie/nutrition rows; preserves 0..100 scale on Max Points / Rank rows).
+fn fitness_stat_exact_target(up: &str) -> Option<FitnessStatTarget> {
+    if stat_name_is_counter_not_level(up) {
+        return None;
+    }
+    if up.contains("CURRENT LEVEL: BODY WEIGHT") {
+        return Some(FitnessStatTarget::BodyWeightLevel);
+    }
+    if up.contains("CURRENT LEVEL: MUSCLE") {
+        return Some(FitnessStatTarget::MuscleLevel);
+    }
+    if up.contains("CURRENT LEVEL: CARDIO") {
+        return Some(FitnessStatTarget::CardioLevel);
+    }
+    if up.contains("CURRENT LEVEL: FOCUS") {
+        return Some(FitnessStatTarget::FocusLevel);
+    }
+    let is_max_pct = up.contains("POINTS") || up.contains("RANK");
+    if is_max_pct && up.contains("STAMINA MAX") {
+        return Some(FitnessStatTarget::StaminaMaxPct);
+    }
+    if is_max_pct && up.contains("FOCUS MAX") {
+        return Some(FitnessStatTarget::FocusMaxPct);
+    }
+    if is_max_pct && up.contains("SPECIAL ABILITY MAX") {
+        return Some(FitnessStatTarget::SpecialMaxPct);
+    }
+    if is_max_pct && up.contains("HEALTH MAX") {
+        return Some(FitnessStatTarget::HealthMaxPct);
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -18633,105 +19620,39 @@ fn apply_sync_body_nutrition_and_stats(
     }
 
     let stats = ensure_live_stats_cached(base, rvas);
-    let fat_pct = ((fat_v + 1.0) * 50.0).clamp(0.0, 100.0);
-    let fat_tier = (((fat_v + 1.5) / 3.5) * 4.0).round().clamp(0.0, 4.0) as i32;
-    let mus_pct = ((mus_v + 0.5) * 50.0).clamp(0.0, 100.0);
-    let cal_f = match cal_mode {
-        -1 => -500.0f32,
-        1 => 500.0f32,
-        _ => 0.0f32,
-    };
+    // Active protagonist mapping: metaped_type 0 => `[P1]` (Protagonist 1), 1 => `[P2]` (Protagonist 2).
+    let active_tag = read_local_ped(base, rvas).and_then(|ped| match read_ped_metaped_type(base, rvas, ped) {
+        0 => Some("[P1]"),
+        1 => Some("[P2]"),
+        _ => None,
+    });
+    let body_weight_lvl = (((fat_v + 1.5) / 3.5) * 4.0 + (cal_mode as f32) * 0.5)
+        .round()
+        .clamp(0.0, 4.0) as i32;
 
     for s in stats
         .iter()
         .filter(|s| s.category == trainer::LiveStatCategory::Fitness)
     {
         let up = s.name.to_ascii_uppercase();
-        if stat_name_is_counter_not_level(&up) {
+        if !stat_matches_active_protag_scope(&up, active_tag) {
             continue;
         }
-        let is_flt = s.base_type == 2;
-        let is_tier = up.contains("LEVEL") || up.contains("TIER") || up.contains("RANK");
-        if up.contains("STRENGTH") || (up.contains("MUSCLE") && (is_tier || up.contains("POINTS"))) {
-            let v = if is_tier { str_lvl } else { str_lvl * 25 };
-            let _ = apply_stat_write_smart(base, rvas, s.id, v, v as f32, is_flt);
-        } else if up.contains("CARDIO") || up.contains("STAMINA") {
-            let v = if is_tier { car_lvl } else { car_lvl * 25 };
-            let _ = apply_stat_write_smart(base, rvas, s.id, v, v as f32, is_flt);
-        } else if up.contains("FOCUS") || up.contains("SPECIAL ABILITY") {
-            let v = if is_tier { foc_lvl } else { foc_lvl * 25 };
-            let _ = apply_stat_write_smart(base, rvas, s.id, v, v as f32, is_flt);
-        } else if up.contains("CALORIE") || up.contains("NUTRITION") {
-            let _ = apply_stat_write_smart(base, rvas, s.id, cal_mode, cal_f, is_flt);
-        } else if up.contains("MUSCLE") {
-            let _ = apply_stat_write_smart(base, rvas, s.id, mus_pct.round() as i32, mus_pct, is_flt);
-        } else if up.contains("FAT")
-            || up.contains("WEIGHT")
-            || up.contains("BODYSHAPE")
-            || up.contains("BODY_SHAPE")
-        {
-            let (iv, fv) = if is_tier {
-                (fat_tier, fat_tier as f32)
-            } else {
-                (fat_pct.round() as i32, fat_pct)
-            };
-            let _ = apply_stat_write_smart(base, rvas, s.id, iv, fv, is_flt);
-        }
-    }
-}
-
-fn refresh_protagonist_profile_bindings(base: u64, rvas: &RvaTable) {
-    let saved_protag_id = if rvas.fn_get_protag_mgr != 0 {
-        let get_pm: extern "system" fn() -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_protag_mgr) as usize) };
-        let pm = get_pm();
-        if pm > 0x10000 {
-            trainer::safe_read::<u32>((pm + 0x68) as usize).unwrap_or(0)
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-    if saved_protag_id != 0 {
-        restore_player_greetings_and_taunts(base, rvas, saved_protag_id);
-    } else if rvas.fn_refresh_protag_interactions != 0 {
-        let refresh: extern "system" fn() =
-            unsafe { std::mem::transmute((base + rvas.fn_refresh_protag_interactions) as usize) };
-        refresh();
-    }
-}
-
-fn apply_sync_profile_stats(
-    base: u64,
-    rvas: &RvaTable,
-    is_criminal: bool,
-    tier: i32,
-    normalized: f32,
-) {
-    let target_cat = if is_criminal {
-        trainer::LiveStatCategory::Criminal
-    } else {
-        trainer::LiveStatCategory::Relationship
-    };
-    let clamped_tier = tier.clamp(0, 4);
-    let pct = normalized.clamp(0.0, 100.0);
-    let stats = ensure_live_stats_cached(base, rvas);
-    for s in stats.iter().filter(|s| s.category == target_cat) {
-        let up = s.name.to_ascii_uppercase();
-        if stat_name_is_counter_not_level(&up) {
+        let Some(target) = fitness_stat_exact_target(&up) else {
             continue;
-        }
-        let is_tier = up.contains("TIER") || up.contains("STATUS") || up.contains("LEVEL");
-        let iv = if is_tier {
-            clamped_tier
-        } else {
-            pct.round() as i32
         };
-        let fv = if is_tier { clamped_tier as f32 } else { pct };
-        let _ = apply_stat_write_smart(base, rvas, s.id, iv, fv, !is_tier);
+        let is_flt = s.base_type == 2;
+        let v = match target {
+            FitnessStatTarget::BodyWeightLevel => body_weight_lvl,
+            FitnessStatTarget::MuscleLevel => str_lvl,
+            FitnessStatTarget::CardioLevel => car_lvl,
+            FitnessStatTarget::FocusLevel => foc_lvl,
+            FitnessStatTarget::StaminaMaxPct => car_lvl * 25,
+            FitnessStatTarget::FocusMaxPct | FitnessStatTarget::SpecialMaxPct => foc_lvl * 25,
+            FitnessStatTarget::HealthMaxPct => str_lvl * 25,
+        };
+        let _ = apply_stat_write_smart(base, rvas, s.id, v, v as f32, is_flt);
     }
-    refresh_protagonist_profile_bindings(base, rvas);
 }
 
 /// Applies Vehicle Driving Style / Handling Preset (`0..=32`) via `veh_set_mod_kit_handle`
@@ -19658,16 +20579,66 @@ fn poll_mission_active_status(base: u64, rvas: &RvaTable) -> bool {
     active
 }
 
+/// Checks the live UI script-event subscription SwissTable (`mgr + 0x38/+0x40`, stride `0xd0`)
+/// to verify whether any active script thread is currently subscribed to `channel_hash`.
+fn is_ui_channel_subscribed(base: u64, rvas: &RvaTable, channel_hash: u32) -> bool {
+    if channel_hash == 0 || rvas.g_ui_script_event_mgr == 0 {
+        return false;
+    }
+    let mut reader = trainer::FastSafeReader::new();
+    let Some(mgr) = reader.read::<u64>((base + rvas.g_ui_script_event_mgr) as usize) else {
+        return false;
+    };
+    if mgr <= 0x10000 {
+        return false;
+    }
+    let num_groups = reader.read::<u32>(mgr.wrapping_add(0x38) as usize).unwrap_or(0);
+    let groups_ptr = reader.read::<u64>(mgr.wrapping_add(0x40) as usize).unwrap_or(0);
+    if groups_ptr <= 0x10000 {
+        return false;
+    }
+    for g in 0..(num_groups as usize).min(1024) {
+        let g_addr = groups_ptr.wrapping_add((g as u64).wrapping_mul(0xd0));
+        for s in 0..16u64 {
+            let Some(ctrl) = reader.read::<u8>(g_addr.wrapping_add(s) as usize) else {
+                continue;
+            };
+            if (ctrl & 0x80) != 0 {
+                continue;
+            }
+            let slot_addr = g_addr.wrapping_add(0x10 + s * 12);
+            let ch = reader.read::<u32>(slot_addr as usize).unwrap_or(0);
+            let tid = reader.read::<u32>(slot_addr.wrapping_add(8) as usize).unwrap_or(0);
+            if ch == channel_hash && tid != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Path B fallback: Official Pause Menu Progress -> Missions Replay dispatcher
-/// (`dispatch_ui_script_event` with externalized channel/event hashes from `rvas.json`).
+/// (`dispatch_ui_script_event` with live subscription pre-check so Free Roam never reports a false success).
 fn dispatch_ui_replay_event(base: u64, rvas: &RvaTable, mission_id_hash: u32) -> u8 {
+    let event_type = if rvas.ui_event_item_selected != 0 {
+        rvas.ui_event_item_selected
+    } else {
+        rvas.ui_event_type_item_select
+    };
     if mission_id_hash == 0
         || rvas.g_ui_script_event_mgr == 0
         || rvas.fn_dispatch_ui_script_event == 0
         || rvas.ui_event_channel_progress == 0
-        || rvas.ui_event_type_item_select == 0
+        || event_type == 0
     {
         DIAG_W5_UI_REPLAY_RET.store(2, Ordering::Relaxed);
+        return 0;
+    }
+    let subscribed = is_ui_channel_subscribed(base, rvas, rvas.ui_event_channel_progress);
+    DIAG_W6_PROGRESS_CHANNEL_SUBSCRIBED.store(subscribed, Ordering::Relaxed);
+    if !subscribed {
+        // Code `3`: Progress replay channel is unsubscribed in Free Roam (open Pause -> Progress -> Missions).
+        DIAG_W5_UI_REPLAY_RET.store(3, Ordering::Relaxed);
         return 0;
     }
     let Some(mgr) = trainer::safe_read::<u64>((base + rvas.g_ui_script_event_mgr) as usize) else {
@@ -19679,7 +20650,7 @@ fn dispatch_ui_replay_event(base: u64, rvas: &RvaTable, mission_id_hash: u32) ->
         return 0;
     }
     let payload = trainer::UiScriptEventPayload {
-        event_type_hash: rvas.ui_event_type_item_select,
+        event_type_hash: event_type,
         int_param: 0,
         hash_param: mission_id_hash,
         pad_0c: 0,
@@ -20089,6 +21060,7 @@ fn finish_loaded_mission_script(base: u64, rvas: &RvaTable, job: &mut PendingMis
         let tid = start_scr(job.script_hash32, &mut params);
         drop(gc_guard);
         DIAG_W5_LAST_LAUNCHED_HASH.store(job.script_hash32, Ordering::Relaxed);
+        DIAG_W5_LAST_LAUNCHED_MISSION_ID.store(job.mission_id_hash32, Ordering::Relaxed);
         DIAG_W5_LAST_THREAD_ID.store(tid, Ordering::Relaxed);
         if tid != 0 {
             DIAG_W5_MISSIONS_LAUNCHED_OK.fetch_add(1, Ordering::Relaxed);
@@ -20105,7 +21077,7 @@ fn finish_loaded_mission_script(base: u64, rvas: &RvaTable, job: &mut PendingMis
         };
         let ui_ret = dispatch_ui_replay_event(base, rvas, replay_hash);
         if ui_ret != 0 {
-            DIAG_W5_LAST_LAUNCHED_HASH.store(replay_hash, Ordering::Relaxed);
+            DIAG_W5_LAST_LAUNCHED_MISSION_ID.store(replay_hash, Ordering::Relaxed);
             DIAG_W5_MISSIONS_LAUNCHED_OK.fetch_add(1, Ordering::Relaxed);
         }
         if DIAG_W5_SCRIPT_DUMP_WRITTEN.load(Ordering::Relaxed) == 0
@@ -20207,7 +21179,7 @@ fn start_async_mission_launch(
     DIAG_W5_PENDING_STREAM_IDX.store(0, Ordering::Relaxed);
     let ui_ret = dispatch_ui_replay_event(base, rvas, mission_id_hash32);
     if ui_ret != 0 {
-        DIAG_W5_LAST_LAUNCHED_HASH.store(mission_id_hash32, Ordering::Relaxed);
+        DIAG_W5_LAST_LAUNCHED_MISSION_ID.store(mission_id_hash32, Ordering::Relaxed);
         DIAG_W5_MISSIONS_LAUNCHED_OK.fetch_add(1, Ordering::Relaxed);
     }
     let _ = poll_mission_active_status(base, rvas);
@@ -20269,6 +21241,17 @@ fn apply_abort_launched_mission(base: u64, rvas: &RvaTable) {
         DIAG_W5_PENDING_MISSION_HASH.store(0, Ordering::Relaxed);
         DIAG_W5_PENDING_STREAM_IDX.store(0, Ordering::Relaxed);
     }
+    let mut aborted = false;
+    // 1. If a managed story mission is currently active, dispatch the official Pause-Menu Quit
+    //    action first so the main story controller cleans up mission state cleanly!
+    if poll_mission_active_status(base, rvas)
+        && apply_dispatch_pause_menu_mission_action(base, rvas, 3) != 0
+    {
+        DIAG_W5_MISSIONS_ABORTED.fetch_add(1, Ordering::Relaxed);
+        aborted = true;
+    }
+    // 2. For direct-launched standalone scripts, match ONLY real script thread IDs / script hashes
+    //    (NEVER compare mission IDs against thread script hashes, and NEVER kill the main controller!).
     let mut tid = DIAG_W5_LAST_THREAD_ID.swap(0, Ordering::AcqRel);
     if tid == 0
         && rvas.g_scr_threads != 0
@@ -20278,42 +21261,42 @@ fn apply_abort_launched_mission(base: u64, rvas: &RvaTable) {
     {
         let target_a = DIAG_W5_RESOLVED_SCRIPT_HASH.load(Ordering::Relaxed);
         let target_b = DIAG_W5_LAST_LAUNCHED_HASH.load(Ordering::Relaxed);
-        let target_c = DIAG_W5_ACTIVE_MISSION_HASH.load(Ordering::Relaxed);
-        let mut reader = trainer::FastSafeReader::new();
-        if let Some(arr_ptr) = reader.read::<u64>((base + rvas.g_scr_threads) as usize)
-            && arr_ptr > 0x10000
-        {
-            let arr_cnt = reader
-                .read::<u16>((base + rvas.g_scr_threads + 8) as usize)
-                .unwrap_or(0) as usize;
-            for i in 0..arr_cnt.min(512) {
-                let Some(tptr) = reader.read::<u64>((arr_ptr + (i as u64) * 8) as usize) else {
-                    continue;
-                };
-                if tptr <= 0x10000 {
-                    continue;
-                }
-                let state = reader
-                    .read::<u8>((tptr + rvas.scr_thread_state) as usize)
-                    .unwrap_or(0xFF);
-                if state > 3 {
-                    continue;
-                }
-                let shash = reader
-                    .read::<u32>((tptr + rvas.scr_thread_script_hash) as usize)
-                    .unwrap_or(0);
-                if shash == 0 || (rvas.script_hash_main != 0 && shash == rvas.script_hash_main) {
-                    continue;
-                }
-                if (target_a != 0 && shash == target_a)
-                    || (target_b != 0 && shash == target_b)
-                    || (target_c != 0 && shash == target_c)
-                {
-                    tid = reader
-                        .read::<u32>((tptr + rvas.scr_thread_id) as usize)
+        if target_a != 0 || target_b != 0 {
+            let mut reader = trainer::FastSafeReader::new();
+            if let Some(arr_ptr) = reader.read::<u64>((base + rvas.g_scr_threads) as usize)
+                && arr_ptr > 0x10000
+            {
+                let arr_cnt = reader
+                    .read::<u16>((base + rvas.g_scr_threads + 8) as usize)
+                    .unwrap_or(0) as usize;
+                for i in 0..arr_cnt.min(512) {
+                    let Some(tptr) = reader.read::<u64>((arr_ptr + (i as u64) * 8) as usize) else {
+                        continue;
+                    };
+                    if tptr <= 0x10000 {
+                        continue;
+                    }
+                    let state = reader
+                        .read::<u8>((tptr + rvas.scr_thread_state) as usize)
+                        .unwrap_or(0xFF);
+                    if state > 3 {
+                        continue;
+                    }
+                    let shash = reader
+                        .read::<u32>((tptr + rvas.scr_thread_script_hash) as usize)
                         .unwrap_or(0);
-                    if tid != 0 {
-                        break;
+                    if shash == 0 || (rvas.script_hash_main != 0 && shash == rvas.script_hash_main)
+                    {
+                        continue;
+                    }
+                    if (target_a != 0 && shash == target_a) || (target_b != 0 && shash == target_b)
+                    {
+                        tid = reader
+                            .read::<u32>((tptr + rvas.scr_thread_id) as usize)
+                            .unwrap_or(0);
+                        if tid != 0 {
+                            break;
+                        }
                     }
                 }
             }
@@ -20323,9 +21306,978 @@ fn apply_abort_launched_mission(base: u64, rvas: &RvaTable) {
         let term: extern "system" fn(u32) =
             unsafe { std::mem::transmute((base + rvas.fn_terminate_script_thread) as usize) };
         term(tid);
-        DIAG_W5_MISSIONS_ABORTED.fetch_add(1, Ordering::Relaxed);
+        if !aborted {
+            DIAG_W5_MISSIONS_ABORTED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let _ = DIAG_W5_LAST_LAUNCHED_MISSION_ID.swap(0, Ordering::Relaxed);
+    let _ = poll_mission_active_status(base, rvas);
+}
+
+// =================================================================================================
+// Wave 6 (`v2.6.0`):
+//   W6A — Immobilizer / Keyless Lock Bypass + Ped Key Cloner & Lockpick Capability
+//   W6B — Granular Body Proportions (`27` Expressions) & Tattoo Studio (`1,458` Items / `140` Slots)
+//   W6C — Official Pause-Menu Active Mission Controls (Skip Stage / Restart Stage / Restart / Quit)
+//   W6D — Exact Save-Persisted Relationship (`Frosty`, `1/4..4/4` + Native Lock) & Temperament
+// =================================================================================================
+
+/// Pure W6A ignition/immobilizer bitmask transform: sets hotwired/key-bypass bit 2,
+/// clears immobilizer/key-required/keyless bits 12, 13, and 19.
+#[inline]
+fn compute_bypassed_ignition_flags(old: u32) -> u32 {
+    (old | (1u32 << 2)) & !((1u32 << 12) | (1u32 << 13) | (1u32 << 19))
+}
+
+/// Pure W6A door-lock bitfield transform: clears locked mask `0x38` and ensures low 3 bits = `1` (unlocked).
+#[inline]
+fn compute_unlocked_door_flags(old: u32) -> Option<u32> {
+    if (old & 0x38) != 0 || (old & 7) >= 2 {
+        Some((old & !0x3f) | 1)
+    } else {
+        None
+    }
+}
+
+/// Pure W6A ped capability bitmask transform: grants Key Cloner (bit 20) + Lockpick/Hotwire (bit 8).
+#[inline]
+fn compute_ped_key_cloner_flags(old: u32) -> u32 {
+    old | (1u32 << 20) | (1u32 << 8)
+}
+
+fn set_disable_veh_keyless_global(base: u64, rvas: &RvaTable, disable: bool) {
+    let want = u8::from(disable);
+    if rvas.fn_set_disable_veh_keyless_global != 0 {
+        let setter: extern "system" fn(u8) = unsafe {
+            std::mem::transmute((base + rvas.fn_set_disable_veh_keyless_global) as usize)
+        };
+        setter(want);
+    } else if rvas.g_disable_veh_keyless != 0 {
+        let _ = trainer::safe_write((base + rvas.g_disable_veh_keyless) as usize, want);
+    }
+    let live = if rvas.g_disable_veh_keyless != 0 {
+        trainer::safe_read::<u8>((base + rvas.g_disable_veh_keyless) as usize).unwrap_or(want)
+    } else {
+        want
+    };
+    DIAG_W6_DISABLE_CLONE_KEY_GLOBAL.store(u32::from(live), Ordering::Relaxed);
+}
+
+fn bypass_vehicle_immobilizer(base: u64, rvas: &RvaTable, veh: u64, force_count: bool) -> bool {
+    if veh <= 0x10000 {
+        return false;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return false;
+    };
+    let mut changed = false;
+
+    // 1. Per-vehicle ignition/keyless component + dirty-notify callback
+    if rvas.fn_get_veh_fuel_comp != 0 && rvas.veh_ign_flags_off != 0 {
+        let get_comp: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_veh_fuel_comp) as usize) };
+        let comp = get_comp(ent_id);
+        if comp > 0x10000 {
+            let flags_addr = comp.wrapping_add(rvas.veh_ign_flags_off) as usize;
+            if let Some(old) = trainer::safe_read::<u32>(flags_addr) {
+                let new_val = compute_bypassed_ignition_flags(old);
+                if new_val != old && trainer::safe_write(flags_addr, new_val) {
+                    changed = true;
+                    DIAG_W6_LAST_BYPASS_BEFORE.store(old, Ordering::Relaxed);
+                    DIAG_W6_LAST_BYPASS_AFTER.store(new_val, Ordering::Relaxed);
+                    if rvas.veh_ign_cb_a_off != 0
+                        && rvas.veh_ign_cb_b_off != 0
+                        && rvas.veh_ign_cb_fn_off != 0
+                    {
+                        let cb_a = trainer::safe_read::<u64>(
+                            comp.wrapping_add(rvas.veh_ign_cb_a_off) as usize,
+                        )
+                        .unwrap_or(0);
+                        let cb_b = trainer::safe_read::<u64>(
+                            comp.wrapping_add(rvas.veh_ign_cb_b_off) as usize,
+                        )
+                        .unwrap_or(0);
+                        let fn_ptr = trainer::safe_read::<usize>(
+                            comp.wrapping_add(rvas.veh_ign_cb_fn_off) as usize,
+                        )
+                        .unwrap_or(0);
+                        if (cb_a | cb_b) != 0 && fn_ptr > 0x10000 {
+                            let notify: extern "system" fn(u64, u32) =
+                                unsafe { std::mem::transmute(fn_ptr) };
+                            let cb_target = comp.wrapping_add(rvas.veh_ign_cb_a_off);
+                            for bit in [2u32, 12, 13, 19] {
+                                if ((old ^ new_val) & (1u32 << bit)) != 0 {
+                                    notify(cb_target, bit);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Door unlock on seat manager + door lock component
+    if rvas.fn_get_veh_seat_mgr != 0 && rvas.veh_seat_mgr_lock_off != 0 {
+        let get_sm: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_veh_seat_mgr) as usize) };
+        let sm = get_sm(ent_id);
+        if sm > 0x10000 {
+            let addr = sm.wrapping_add(rvas.veh_seat_mgr_lock_off) as usize;
+            if let Some(cur) = trainer::safe_read::<u32>(addr)
+                && cur >= 2
+                && trainer::safe_write(addr, 1u32)
+            {
+                changed = true;
+            }
+        }
+    }
+    if rvas.fn_get_veh_door_lock_comp != 0 && rvas.veh_door_lock_flags_off != 0 {
+        let get_dc: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_veh_door_lock_comp) as usize) };
+        let dc = get_dc(ent_id);
+        if dc > 0x10000 {
+            let addr = dc.wrapping_add(rvas.veh_door_lock_flags_off) as usize;
+            if let Some(cur) = trainer::safe_read::<u32>(addr)
+                && let Some(unlocked) = compute_unlocked_door_flags(cur)
+                && trainer::safe_write(addr, unlocked)
+            {
+                changed = true;
+            }
+        }
+    }
+
+    if changed || force_count {
+        DIAG_W6_VEHS_BYPASSED.fetch_add(1, Ordering::Relaxed);
+    }
+    changed
+}
+
+fn apply_bypass_current_or_nearest_veh_clone_key(base: u64, rvas: &RvaTable, force_count: bool) {
+    let mut handled = false;
+    if let Some(cur_v) = read_current_vehicle(base, rvas) {
+        let _ = bypass_vehicle_immobilizer(base, rvas, cur_v, force_count);
+        handled = true;
+    }
+    if let Some(ped) = read_local_ped(base, rvas)
+        && let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+    {
+        let nearby = trainer::find_nearby_entities_in_pool(
+            base,
+            rvas,
+            rvas.vehicle_pool,
+            ppos,
+            14.0,
+            &[],
+            4,
+        );
+        for (idx, (_, veh)) in nearby.into_iter().enumerate() {
+            let _ = bypass_vehicle_immobilizer(base, rvas, veh, force_count && !handled && idx == 0);
+        }
+    }
+}
+
+fn step_disable_clone_key(base: u64, rvas: &RvaTable, enabled: bool, tick: u64) {
+    if enabled {
+        let entered = !DISABLE_CLONE_KEY_WAS_ACTIVE.swap(true, Ordering::Relaxed);
+        if entered || tick % 60 == 0 {
+            set_disable_veh_keyless_global(base, rvas, true);
+        }
+        if entered || tick % 15 == 0 {
+            apply_bypass_current_or_nearest_veh_clone_key(base, rvas, false);
+        }
+    } else if DISABLE_CLONE_KEY_WAS_ACTIVE.swap(false, Ordering::Relaxed) {
+        set_disable_veh_keyless_global(base, rvas, false);
+    }
+}
+
+fn apply_grant_ped_key_cloner(base: u64, rvas: &RvaTable) {
+    if rvas.fn_get_ped_cap_comp == 0 || rvas.ped_cap_flags_off == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let get_cap: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_cap_comp) as usize) };
+    let comp = get_cap(ent_id);
+    if comp <= 0x10000 {
+        return;
+    }
+    let addr = comp.wrapping_add(rvas.ped_cap_flags_off) as usize;
+    if let Some(old) = trainer::safe_read::<u32>(addr) {
+        let new_val = compute_ped_key_cloner_flags(old);
+        if trainer::safe_write(addr, new_val) {
+            DIAG_W6_KEY_CLONER_GRANTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// W6B: Applies a single granular body proportion expression hash onto Player or Nearest safe human NPC.
+/// Strictly guarded by `ped_has_metaped` + `!IS_ANIMAL_PLAYER`; never touches height or stat maps.
+fn apply_granular_body_morph(
+    base: u64,
+    rvas: &RvaTable,
+    expr_hash: u32,
+    value: f32,
+    nearest_npc: bool,
+) {
+    let ns = metaped_expr_ns(rvas);
+    if expr_hash == 0 || ns == 0 || rvas.fn_set_ped_metaped_expr == 0 {
+        return;
+    }
+    let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
+        return;
+    };
+    if (!nearest_npc && IS_ANIMAL_PLAYER.load(Ordering::Relaxed)) || !ped_has_metaped(base, rvas, ped)
+    {
+        return;
+    }
+    let v = value.clamp(-2.0, 2.5);
+    let key64 = ns | u64::from(expr_hash);
+    let set_expr: extern "system" fn(u64, u64, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
+    set_expr(ped, key64, v);
+    rebind_ped_metaped_exprs(base, rvas, ped);
+    set_expr(ped, key64, v);
+    DIAG_W6_BODY_MORPHS_APPLIED.fetch_add(1, Ordering::Relaxed);
+
+    if !nearest_npc {
+        if let Ok(mut map) = CUSTOM_BODY_MORPHS.try_lock() {
+            if v.abs() < 0.005 {
+                map.retain(|&(h, _)| h != expr_hash);
+            } else if let Some(slot) = map.iter_mut().find(|(h, _)| *h == expr_hash) {
+                slot.1 = v;
+            } else if map.len() < 64 {
+                map.push((expr_hash, v));
+            }
+            HAS_CUSTOM_BODY_MORPHS.store(!map.is_empty(), Ordering::Release);
+            DIAG_W6_ACTIVE_MORPH_OVERRIDES.store(map.len() as u32, Ordering::Relaxed);
+        }
+        let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
+        let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
+        sync_player_body_skeleton(base, rvas, fat, muscle);
+    }
+}
+
+fn reapply_locked_granular_body_morphs(base: u64, rvas: &RvaTable) {
+    let ns = metaped_expr_ns(rvas);
+    if ns == 0 || rvas.fn_set_ped_metaped_expr == 0 || IS_ANIMAL_PLAYER.load(Ordering::Relaxed) {
+        return;
+    }
+    let entries: Vec<(u32, f32)> = match CUSTOM_BODY_MORPHS.try_lock() {
+        Ok(g) if !g.is_empty() => g.clone(),
+        _ => return,
+    };
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if !ped_has_metaped(base, rvas, ped) {
+        return;
+    }
+    let set_expr: extern "system" fn(u64, u64, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
+    for &(h, v) in &entries {
+        set_expr(ped, ns | u64::from(h), v);
+    }
+}
+
+fn apply_reset_all_granular_body_morphs(base: u64, rvas: &RvaTable, nearest_npc: bool) {
+    let ns = metaped_expr_ns(rvas);
+    if !nearest_npc {
+        if let Ok(mut map) = CUSTOM_BODY_MORPHS.try_lock() {
+            map.clear();
+            DIAG_W6_ACTIVE_MORPH_OVERRIDES.store(0, Ordering::Relaxed);
+        }
+        HAS_CUSTOM_BODY_MORPHS.store(false, Ordering::Release);
+        let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
+        let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
+        sync_player_body_skeleton(base, rvas, fat, muscle);
+    }
+    if ns == 0 || rvas.fn_set_ped_metaped_expr == 0 {
+        return;
+    }
+    let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
+        return;
+    };
+    if (!nearest_npc && IS_ANIMAL_PLAYER.load(Ordering::Relaxed)) || !ped_has_metaped(base, rvas, ped)
+    {
+        return;
+    }
+    let morphs = crate::names::body_morphs();
+    let set_expr: extern "system" fn(u64, u64, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
+    for m in &morphs {
+        if m.expr_hash != 0 {
+            set_expr(ped, ns | u64::from(m.expr_hash), 0.0);
+        }
+    }
+    rebind_ped_metaped_exprs(base, rvas, ped);
+    DIAG_W6_BODY_MORPHS_APPLIED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// W6B: Atomic 1-call tattoo removal via `metaped_remove_categories(ped, &MetaPedCatSlice, NULL, 1)`
+/// across all `140` tattoo slots (or a single anatomical zone) on Player or Nearest safe human NPC.
+fn apply_remove_tattoo_categories(
+    base: u64,
+    rvas: &RvaTable,
+    nearest_npc: bool,
+    cats: &[u32],
+) {
+    if cats.is_empty() || rvas.fn_metaped_remove_categories == 0 {
+        return;
+    }
+    let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
+        return;
+    };
+    if (!nearest_npc && IS_ANIMAL_PLAYER.load(Ordering::Relaxed)) || !ped_has_metaped(base, rvas, ped)
+    {
+        return;
+    }
+    let slice = trainer::MetaPedCatSlice {
+        ptr: cats.as_ptr(),
+        count: cats.len() as u32,
+        _pad: 0,
+    };
+    let remove_cats: extern "system" fn(u64, *const trainer::MetaPedCatSlice, *mut u8, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_metaped_remove_categories) as usize) };
+    remove_cats(ped, &slice, std::ptr::null_mut(), 1u8);
+    DIAG_W6_TATTOOS_REMOVED_OPS.fetch_add(1, Ordering::Relaxed);
+    DIAG_W6_LAST_TATTOO_CATS_REMOVED.store(cats.len() as u32, Ordering::Relaxed);
+}
+
+fn apply_remove_tattoo_zone(base: u64, rvas: &RvaTable, zone_idx: u16, nearest_npc: bool) {
+    let all = crate::names::tattoos();
+    let mut zones: Vec<String> = Vec::new();
+    for t in &all {
+        if !zones.iter().any(|z| z == &t.zone) {
+            zones.push(t.zone.clone());
+        }
+    }
+    zones.sort();
+    let Some(target_zone) = zones.get(zone_idx as usize) else {
+        return;
+    };
+    let mut cats: Vec<u32> = Vec::new();
+    for t in &all {
+        if &t.zone == target_zone && t.cat_hash != 0 && !cats.contains(&t.cat_hash) {
+            cats.push(t.cat_hash);
+        }
+    }
+    apply_remove_tattoo_categories(base, rvas, nearest_npc, &cats);
+}
+
+/// W6C: Dispatches one of the 4 official Pause-Menu active mission actions (`0=SkipStage`,
+/// `1=RestartStage`, `2=RestartMission`, `3=QuitMission`) on the live-subscribed Pause channel.
+fn apply_dispatch_pause_menu_mission_action(base: u64, rvas: &RvaTable, action: u8) -> u8 {
+    let hash_param = match action {
+        0 => rvas.ui_event_skip_stage,
+        1 => rvas.ui_event_restart_stage,
+        2 => rvas.ui_event_restart_mission,
+        3 => rvas.ui_event_quit_mission,
+        _ => 0,
+    };
+    let event_type = if rvas.ui_event_item_selected != 0 {
+        rvas.ui_event_item_selected
+    } else {
+        rvas.ui_event_type_item_select
+    };
+    DIAG_W6_LAST_PAUSE_ACTION.store(u32::from(action), Ordering::Relaxed);
+    let pause_sub = is_ui_channel_subscribed(base, rvas, rvas.ui_event_channel_pause);
+    let prog_sub = is_ui_channel_subscribed(base, rvas, rvas.ui_event_channel_progress);
+    DIAG_W6_PAUSE_CHANNEL_SUBSCRIBED.store(pause_sub, Ordering::Relaxed);
+    DIAG_W6_PROGRESS_CHANNEL_SUBSCRIBED.store(prog_sub, Ordering::Relaxed);
+
+    if hash_param == 0
+        || event_type == 0
+        || rvas.ui_event_channel_pause == 0
+        || rvas.g_ui_script_event_mgr == 0
+        || rvas.fn_dispatch_ui_script_event == 0
+    {
+        DIAG_W6_LAST_PAUSE_RET.store(0, Ordering::Relaxed);
+        return 0;
+    }
+    let Some(mgr) = trainer::safe_read::<u64>((base + rvas.g_ui_script_event_mgr) as usize) else {
+        DIAG_W6_LAST_PAUSE_RET.store(0, Ordering::Relaxed);
+        return 0;
+    };
+    if mgr <= 0x10000 {
+        DIAG_W6_LAST_PAUSE_RET.store(0, Ordering::Relaxed);
+        return 0;
+    }
+    let payload = trainer::UiScriptEventPayload {
+        event_type_hash: event_type,
+        int_param: 0,
+        hash_param,
+        pad_0c: 0,
+        data_hash: 0,
+        pad_14: 0,
+    };
+    let dispatch_fn: extern "system" fn(
+        *const std::ffi::c_void,
+        u32,
+        *const trainer::UiScriptEventPayload,
+    ) -> u8 = unsafe { std::mem::transmute((base + rvas.fn_dispatch_ui_script_event) as usize) };
+    let ret = dispatch_fn(
+        mgr as *const std::ffi::c_void,
+        rvas.ui_event_channel_pause,
+        &payload,
+    );
+    DIAG_W6_LAST_PAUSE_RET.store(u32::from(ret), Ordering::Relaxed);
+    if ret != 0 {
+        DIAG_W6_PAUSE_ACTIONS_OK.fetch_add(1, Ordering::Relaxed);
     }
     let _ = poll_mission_active_status(base, rvas);
+    ret
+}
+
+/// W6D: Pure relationship tier midpoint helper (from live-queried threshold values `t1, t2, t3`).
+#[inline]
+fn compute_relationship_tier_midpoint(tier: i32, t1: i32, t2: i32, t3: i32) -> i32 {
+    let c1 = t1.clamp(15, 45);
+    let c2 = t2.clamp(40, 75);
+    let c3 = t3.clamp(70, 99);
+    match tier {
+        0 => (c1 / 2).max(5),
+        1 => ((c1 + c2) / 2).max(25),
+        2 => ((c2 + c3) / 2).max(55),
+        _ => 100,
+    }
+}
+
+fn read_rel_temp_mgr(base: u64, rvas: &RvaTable) -> Option<u64> {
+    if rvas.g_rel_temp_mgr == 0 {
+        return None;
+    }
+    let mgr = trainer::safe_read::<u64>((base + rvas.g_rel_temp_mgr) as usize)?;
+    (mgr > 0x10000).then_some(mgr)
+}
+
+fn apply_relationship_status(
+    base: u64,
+    rvas: &RvaTable,
+    mode: u8,
+    custom_score: Option<i32>,
+    locked: bool,
+) {
+    let Some(mgr) = read_rel_temp_mgr(base, rvas) else {
+        DIAG_W6_REL_MGR_VALID.store(false, Ordering::Relaxed);
+        return;
+    };
+    let clamped_mode = mode.min(4);
+    if clamped_mode == 0 {
+        if rvas.rel_frozen_off != 0 {
+            let _ = trainer::safe_write(mgr.wrapping_add(rvas.rel_frozen_off) as usize, 0u8);
+        }
+        if rvas.fn_set_relationship_frosty != 0 {
+            let set_frosty: extern "system" fn() = unsafe {
+                std::mem::transmute((base + rvas.fn_set_relationship_frosty) as usize)
+            };
+            set_frosty();
+        } else if rvas.rel_frosty_off != 0 {
+            let _ = trainer::safe_write(mgr.wrapping_add(rvas.rel_frosty_off) as usize, 1u8);
+        }
+        if locked && rvas.rel_frozen_off != 0 {
+            let _ = trainer::safe_write(mgr.wrapping_add(rvas.rel_frozen_off) as usize, 1u8);
+        }
+        REL_LOCK_TARGET_MODE.store(0, Ordering::Relaxed);
+        REL_LOCK_TARGET_SCORE.store(0, Ordering::Relaxed);
+        DIAG_W6_REL_OPS_OK.fetch_add(1, Ordering::Relaxed);
+        poll_wave6_status_all(base, rvas);
+        return;
+    }
+
+    let tier = (clamped_mode - 1).min(3) as i32;
+    if rvas.rel_frosty_off != 0 {
+        let _ = trainer::safe_write(mgr.wrapping_add(rvas.rel_frosty_off) as usize, 0u8);
+    }
+    if rvas.rel_frozen_off != 0 {
+        let _ = trainer::safe_write(mgr.wrapping_add(rvas.rel_frozen_off) as usize, 0u8);
+    }
+    if rvas.fn_set_relationship_min_floor != 0 {
+        let set_min: extern "system" fn(i32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_relationship_min_floor) as usize) };
+        set_min(0);
+    }
+    if rvas.fn_set_relationship_max_cap != 0 {
+        let set_max: extern "system" fn(i32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_relationship_max_cap) as usize) };
+        set_max(100);
+    }
+    let score = if let Some(s) = custom_score {
+        s.clamp(0, 100)
+    } else {
+        let (t1, t2, t3) = if rvas.fn_get_rel_threshold != 0
+            && rvas.rel_thresh_t1 != 0
+            && rvas.rel_thresh_t2 != 0
+            && rvas.rel_thresh_t3 != 0
+        {
+            let get_t: extern "system" fn(u32) -> i32 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_rel_threshold) as usize) };
+            (
+                get_t(rvas.rel_thresh_t1),
+                get_t(rvas.rel_thresh_t2),
+                get_t(rvas.rel_thresh_t3),
+            )
+        } else {
+            (25, 50, 75)
+        };
+        compute_relationship_tier_midpoint(tier, t1, t2, t3)
+    };
+    if rvas.fn_set_relationship_tier != 0 {
+        let set_tier: extern "system" fn(i32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_relationship_tier) as usize) };
+        set_tier(tier);
+    } else if rvas.rel_tier_off != 0 {
+        let _ = trainer::safe_write(mgr.wrapping_add(rvas.rel_tier_off) as usize, tier);
+    }
+    if rvas.fn_set_relationship_score != 0 {
+        let set_score: extern "system" fn(i32, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_relationship_score) as usize) };
+        set_score(score, 0);
+    } else if rvas.rel_score_off != 0 {
+        let _ = trainer::safe_write(mgr.wrapping_add(rvas.rel_score_off) as usize, score);
+    }
+    if locked {
+        if rvas.fn_set_relationship_frozen != 0 {
+            let freeze: extern "system" fn() =
+                unsafe { std::mem::transmute((base + rvas.fn_set_relationship_frozen) as usize) };
+            freeze();
+        } else if rvas.rel_frozen_off != 0 {
+            let _ = trainer::safe_write(mgr.wrapping_add(rvas.rel_frozen_off) as usize, 1u8);
+        }
+    }
+    REL_LOCK_TARGET_MODE.store(u32::from(clamped_mode), Ordering::Relaxed);
+    REL_LOCK_TARGET_SCORE.store(score, Ordering::Relaxed);
+    DIAG_W6_REL_OPS_OK.fetch_add(1, Ordering::Relaxed);
+    poll_wave6_status_all(base, rvas);
+}
+
+fn apply_set_relationship_lock(base: u64, rvas: &RvaTable, locked: bool) {
+    let Some(mgr) = read_rel_temp_mgr(base, rvas) else {
+        return;
+    };
+    if locked {
+        if REL_LOCK_TARGET_MODE.load(Ordering::Relaxed) == 0xFF {
+            let frosty = rvas.rel_frosty_off != 0
+                && trainer::safe_read::<u8>(mgr.wrapping_add(rvas.rel_frosty_off) as usize)
+                    .unwrap_or(0)
+                    != 0;
+            if frosty {
+                REL_LOCK_TARGET_MODE.store(0, Ordering::Relaxed);
+                REL_LOCK_TARGET_SCORE.store(0, Ordering::Relaxed);
+            } else {
+                let tier = if rvas.fn_get_relationship_tier != 0 {
+                    let f: extern "system" fn() -> i32 = unsafe {
+                        std::mem::transmute((base + rvas.fn_get_relationship_tier) as usize)
+                    };
+                    f().clamp(0, 3)
+                } else if rvas.rel_tier_off != 0 {
+                    trainer::safe_read::<i32>(mgr.wrapping_add(rvas.rel_tier_off) as usize)
+                        .unwrap_or(1)
+                        .clamp(0, 3)
+                } else {
+                    1
+                };
+                let score = if rvas.fn_get_relationship_score != 0 {
+                    let f: extern "system" fn() -> f32 = unsafe {
+                        std::mem::transmute((base + rvas.fn_get_relationship_score) as usize)
+                    };
+                    f().round().clamp(0.0, 100.0) as i32
+                } else if rvas.rel_score_off != 0 {
+                    trainer::safe_read::<i32>(mgr.wrapping_add(rvas.rel_score_off) as usize)
+                        .unwrap_or(36)
+                        .clamp(0, 100)
+                } else {
+                    36
+                };
+                REL_LOCK_TARGET_MODE.store((tier as u32) + 1, Ordering::Relaxed);
+                REL_LOCK_TARGET_SCORE.store(score, Ordering::Relaxed);
+            }
+        }
+        if rvas.fn_set_relationship_frozen != 0 {
+            let freeze: extern "system" fn() =
+                unsafe { std::mem::transmute((base + rvas.fn_set_relationship_frozen) as usize) };
+            freeze();
+        } else if rvas.rel_frozen_off != 0 {
+            let _ = trainer::safe_write(mgr.wrapping_add(rvas.rel_frozen_off) as usize, 1u8);
+        }
+    } else if rvas.rel_frozen_off != 0 {
+        let _ = trainer::safe_write(mgr.wrapping_add(rvas.rel_frozen_off) as usize, 0u8);
+    }
+    DIAG_W6_REL_OPS_OK.fetch_add(1, Ordering::Relaxed);
+    poll_wave6_status_all(base, rvas);
+}
+
+fn step_lock_relationship(base: u64, rvas: &RvaTable) {
+    let mode = REL_LOCK_TARGET_MODE.load(Ordering::Relaxed);
+    if mode > 4 {
+        return;
+    }
+    let Some(mgr) = read_rel_temp_mgr(base, rvas) else {
+        return;
+    };
+    let frosty = rvas.rel_frosty_off != 0
+        && trainer::safe_read::<u8>(mgr.wrapping_add(rvas.rel_frosty_off) as usize).unwrap_or(0)
+            != 0;
+    let frozen = rvas.rel_frozen_off != 0
+        && trainer::safe_read::<u8>(mgr.wrapping_add(rvas.rel_frozen_off) as usize).unwrap_or(0)
+            != 0;
+    if mode == 0 {
+        if !frosty || !frozen {
+            apply_relationship_status(base, rvas, 0, Some(0), true);
+        }
+        return;
+    }
+    let want_tier = (mode - 1) as i32;
+    let want_score = REL_LOCK_TARGET_SCORE.load(Ordering::Relaxed);
+    let cur_tier = if rvas.rel_tier_off != 0 {
+        trainer::safe_read::<i32>(mgr.wrapping_add(rvas.rel_tier_off) as usize).unwrap_or(-1)
+    } else {
+        want_tier
+    };
+    let cur_score = if rvas.rel_score_off != 0 {
+        trainer::safe_read::<i32>(mgr.wrapping_add(rvas.rel_score_off) as usize).unwrap_or(-1)
+    } else {
+        want_score
+    };
+    if frosty || !frozen || cur_tier != want_tier || (want_score >= 0 && cur_score != want_score) {
+        let score_opt = (want_score >= 0).then_some(want_score);
+        apply_relationship_status(base, rvas, mode as u8, score_opt, true);
+    }
+}
+
+fn resolve_active_temp_char_key(base: u64, rvas: &RvaTable) -> u32 {
+    if rvas.fn_get_local_temp_entry != 0 && rvas.temp_entry_char_key_off != 0 {
+        let get_local: extern "system" fn() -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_local_temp_entry) as usize) };
+        let entry = get_local();
+        if entry > 0x10000
+            && let Some(k) =
+                trainer::safe_read::<u32>(entry.wrapping_add(rvas.temp_entry_char_key_off) as usize)
+            && k != 0
+        {
+            return k;
+        }
+    }
+    if let Some(ped) = read_local_ped(base, rvas) {
+        return match read_ped_metaped_type(base, rvas, ped) {
+            0 => rvas.rel_temp_char_key_p0,
+            1 => rvas.rel_temp_char_key_p1,
+            _ => 0,
+        };
+    }
+    0
+}
+
+fn resolve_temp_char_keys(base: u64, rvas: &RvaTable, target: u8) -> Vec<u32> {
+    let mut keys = Vec::with_capacity(2);
+    match target {
+        0 => {
+            let k = resolve_active_temp_char_key(base, rvas);
+            if k != 0 {
+                keys.push(k);
+            }
+        }
+        1 => {
+            if rvas.rel_temp_char_key_p0 != 0 {
+                keys.push(rvas.rel_temp_char_key_p0);
+            }
+        }
+        2 => {
+            if rvas.rel_temp_char_key_p1 != 0 {
+                keys.push(rvas.rel_temp_char_key_p1);
+            }
+        }
+        _ => {
+            if rvas.rel_temp_char_key_p0 != 0 {
+                keys.push(rvas.rel_temp_char_key_p0);
+            }
+            if rvas.rel_temp_char_key_p1 != 0 && !keys.contains(&rvas.rel_temp_char_key_p1) {
+                keys.push(rvas.rel_temp_char_key_p1);
+            }
+        }
+    }
+    keys
+}
+
+/// Dynamic tunable-proof Temperament preset score finder: probes candidate scores through the
+/// live `get_temp_tier_from_score -> temp_tier_to_hud` functions so preset buttons always hit the
+/// exact target HUD tier regardless of runtime threshold tunables.
+fn probe_temperament_score_for_hud_tier(base: u64, rvas: &RvaTable, target_hud: i32) -> f32 {
+    let clamped_hud = target_hud.clamp(0, 4);
+    if rvas.fn_get_temp_tier_from_score != 0 && rvas.fn_temp_tier_to_hud != 0 {
+        let to_tier: extern "system" fn(f32) -> i32 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_temp_tier_from_score) as usize) };
+        let to_hud: extern "system" fn(i32) -> i32 =
+            unsafe { std::mem::transmute((base + rvas.fn_temp_tier_to_hud) as usize) };
+        const CANDIDATES: &[f32] = &[
+            -250.0, -220.0, -200.0, -180.0, -160.0, -140.0, -120.0, -100.0, -80.0, -60.0, -40.0,
+            -25.0, -15.0, -10.0, -5.0, -2.0, 0.0, 10.0, 25.0, 40.0,
+        ];
+        let mut exact_matches: Vec<f32> = Vec::new();
+        let mut best_score = 25.0f32;
+        let mut best_dist = i32::MAX;
+        for &s in CANDIDATES {
+            let hud = to_hud(to_tier(s));
+            if hud == clamped_hud {
+                exact_matches.push(s);
+            }
+            let d = (hud - clamped_hud).abs();
+            if d < best_dist {
+                best_dist = d;
+                best_score = s;
+            }
+        }
+        if !exact_matches.is_empty() {
+            return exact_matches[exact_matches.len() / 2];
+        }
+        return best_score;
+    }
+    match clamped_hud {
+        0 => -250.0,
+        1 => -180.0,
+        2 => -120.0,
+        3 => -35.0,
+        _ => 25.0,
+    }
+}
+
+fn apply_temperament_profile(
+    base: u64,
+    rvas: &RvaTable,
+    target: u8,
+    preset_hud: Option<i32>,
+    raw_score: f32,
+    locked: bool,
+) {
+    if rvas.fn_set_temperament_score == 0 {
+        return;
+    }
+    let keys = resolve_temp_char_keys(base, rvas, target);
+    if keys.is_empty() {
+        return;
+    }
+    let score = if let Some(hud) = preset_hud {
+        probe_temperament_score_for_hud_tier(base, rvas, hud)
+    } else {
+        raw_score.clamp(-250.0, 50.0)
+    };
+    let set_score: extern "system" fn(u32, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_temperament_score) as usize) };
+    let lock_mode = if locked { 3i32 } else { 0i32 };
+    for key in keys {
+        set_score(key, score);
+        if rvas.fn_set_temperament_lock != 0 {
+            let set_lock: extern "system" fn(u32, i32) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_temperament_lock) as usize) };
+            set_lock(key, lock_mode);
+        }
+        if key == rvas.rel_temp_char_key_p0 {
+            TEMP_LOCK_P0_ACTIVE.store(locked, Ordering::Relaxed);
+            TEMP_LOCK_P0_SCORE_BITS.store(score.to_bits(), Ordering::Relaxed);
+        } else if key == rvas.rel_temp_char_key_p1 {
+            TEMP_LOCK_P1_ACTIVE.store(locked, Ordering::Relaxed);
+            TEMP_LOCK_P1_SCORE_BITS.store(score.to_bits(), Ordering::Relaxed);
+        }
+    }
+    DIAG_W6_TEMP_OPS_OK.fetch_add(1, Ordering::Relaxed);
+    poll_wave6_status_all(base, rvas);
+}
+
+fn apply_set_temperament_lock(base: u64, rvas: &RvaTable, target: u8, locked: bool) {
+    if rvas.fn_set_temperament_lock == 0 {
+        return;
+    }
+    let keys = resolve_temp_char_keys(base, rvas, target);
+    if keys.is_empty() {
+        return;
+    }
+    let set_lock: extern "system" fn(u32, i32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_temperament_lock) as usize) };
+    let lock_mode = if locked { 3i32 } else { 0i32 };
+    for key in keys {
+        if locked && rvas.fn_get_temperament_score != 0 {
+            let get_s: extern "system" fn(u32) -> f32 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_temperament_score) as usize) };
+            let cur = get_s(key);
+            if key == rvas.rel_temp_char_key_p0 {
+                TEMP_LOCK_P0_SCORE_BITS.store(cur.to_bits(), Ordering::Relaxed);
+            } else if key == rvas.rel_temp_char_key_p1 {
+                TEMP_LOCK_P1_SCORE_BITS.store(cur.to_bits(), Ordering::Relaxed);
+            }
+        }
+        set_lock(key, lock_mode);
+        if key == rvas.rel_temp_char_key_p0 {
+            TEMP_LOCK_P0_ACTIVE.store(locked, Ordering::Relaxed);
+        } else if key == rvas.rel_temp_char_key_p1 {
+            TEMP_LOCK_P1_ACTIVE.store(locked, Ordering::Relaxed);
+        }
+    }
+    DIAG_W6_TEMP_OPS_OK.fetch_add(1, Ordering::Relaxed);
+    poll_wave6_status_all(base, rvas);
+}
+
+fn step_lock_temperament(base: u64, rvas: &RvaTable) {
+    if rvas.fn_set_temperament_score == 0
+        || rvas.fn_set_temperament_lock == 0
+        || rvas.fn_get_temperament_score == 0
+        || rvas.fn_get_temperament_lock == 0
+    {
+        return;
+    }
+    let get_s: extern "system" fn(u32) -> f32 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_temperament_score) as usize) };
+    let get_l: extern "system" fn(u32) -> i32 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_temperament_lock) as usize) };
+    let set_s: extern "system" fn(u32, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_temperament_score) as usize) };
+    let set_l: extern "system" fn(u32, i32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_temperament_lock) as usize) };
+
+    for (active, key, bits) in [
+        (
+            TEMP_LOCK_P0_ACTIVE.load(Ordering::Relaxed),
+            rvas.rel_temp_char_key_p0,
+            TEMP_LOCK_P0_SCORE_BITS.load(Ordering::Relaxed),
+        ),
+        (
+            TEMP_LOCK_P1_ACTIVE.load(Ordering::Relaxed),
+            rvas.rel_temp_char_key_p1,
+            TEMP_LOCK_P1_SCORE_BITS.load(Ordering::Relaxed),
+        ),
+    ] {
+        if !active || key == 0 {
+            continue;
+        }
+        let want = f32::from_bits(bits);
+        let cur_s = get_s(key);
+        let cur_l = get_l(key);
+        if (cur_s - want).abs() > 0.5 {
+            set_s(key, want);
+        }
+        if cur_l != 3 {
+            set_l(key, 3);
+        }
+    }
+}
+
+fn read_temperament_for_key(base: u64, rvas: &RvaTable, char_key: u32) -> Option<(f32, i32, i32, i32)> {
+    if char_key == 0 {
+        return None;
+    }
+    if rvas.fn_find_temp_entry_by_key != 0 {
+        let find_e: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_find_temp_entry_by_key) as usize) };
+        if find_e(char_key) <= 0x10000 {
+            return None;
+        }
+    }
+    let score = if rvas.fn_get_temperament_score != 0 {
+        let f: extern "system" fn(u32) -> f32 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_temperament_score) as usize) };
+        f(char_key)
+    } else {
+        0.0
+    };
+    let tier = if rvas.fn_get_temperament_tier != 0 {
+        let f: extern "system" fn(u32) -> i32 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_temperament_tier) as usize) };
+        f(char_key)
+    } else {
+        0
+    };
+    let hud = if rvas.fn_temp_tier_to_hud != 0 && tier > 0 {
+        let f: extern "system" fn(i32) -> i32 =
+            unsafe { std::mem::transmute((base + rvas.fn_temp_tier_to_hud) as usize) };
+        f(tier)
+    } else {
+        -1
+    };
+    let lock = if rvas.fn_get_temperament_lock != 0 {
+        let f: extern "system" fn(u32) -> i32 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_temperament_lock) as usize) };
+        f(char_key)
+    } else {
+        0
+    };
+    Some((score, tier, hud, lock))
+}
+
+fn poll_wave6_status_all(base: u64, rvas: &RvaTable) {
+    // W6A global keyless kill-switch live byte
+    if rvas.g_disable_veh_keyless != 0 {
+        let v = trainer::safe_read::<u8>((base + rvas.g_disable_veh_keyless) as usize).unwrap_or(0);
+        DIAG_W6_DISABLE_CLONE_KEY_GLOBAL.store(u32::from(v), Ordering::Relaxed);
+    }
+    // W6C UI script-event channel live subscription check
+    DIAG_W6_PAUSE_CHANNEL_SUBSCRIBED.store(
+        is_ui_channel_subscribed(base, rvas, rvas.ui_event_channel_pause),
+        Ordering::Relaxed,
+    );
+    DIAG_W6_PROGRESS_CHANNEL_SUBSCRIBED.store(
+        is_ui_channel_subscribed(base, rvas, rvas.ui_event_channel_progress),
+        Ordering::Relaxed,
+    );
+    let _ = poll_mission_active_status(base, rvas);
+    // W6D Relationship live readback from `g_RelTempMgr`
+    if let Some(mgr) = read_rel_temp_mgr(base, rvas) {
+        DIAG_W6_REL_MGR_VALID.store(true, Ordering::Relaxed);
+        let score = if rvas.fn_get_relationship_score != 0 {
+            let f: extern "system" fn() -> f32 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_relationship_score) as usize) };
+            f().round() as i32
+        } else if rvas.rel_score_off != 0 {
+            trainer::safe_read::<i32>(mgr.wrapping_add(rvas.rel_score_off) as usize).unwrap_or(0)
+        } else {
+            0
+        };
+        let tier = if rvas.fn_get_relationship_tier != 0 {
+            let f: extern "system" fn() -> i32 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_relationship_tier) as usize) };
+            f()
+        } else if rvas.rel_tier_off != 0 {
+            trainer::safe_read::<i32>(mgr.wrapping_add(rvas.rel_tier_off) as usize).unwrap_or(0)
+        } else {
+            0
+        };
+        let frosty = rvas.rel_frosty_off != 0
+            && trainer::safe_read::<u8>(mgr.wrapping_add(rvas.rel_frosty_off) as usize)
+                .unwrap_or(0)
+                != 0;
+        let frozen = rvas.rel_frozen_off != 0
+            && trainer::safe_read::<u8>(mgr.wrapping_add(rvas.rel_frozen_off) as usize)
+                .unwrap_or(0)
+                != 0;
+        DIAG_W6_REL_SCORE.store(score, Ordering::Relaxed);
+        DIAG_W6_REL_TIER.store(tier, Ordering::Relaxed);
+        DIAG_W6_REL_FROSTY.store(frosty, Ordering::Relaxed);
+        DIAG_W6_REL_FROZEN.store(frozen, Ordering::Relaxed);
+    } else {
+        DIAG_W6_REL_MGR_VALID.store(false, Ordering::Relaxed);
+    }
+    // W6D Temperament live readback (Active + Protagonist 1 + Protagonist 2)
+    let active_key = resolve_active_temp_char_key(base, rvas);
+    DIAG_W6_TEMP_ACTIVE_KEY.store(active_key, Ordering::Relaxed);
+    if let Some((s, t, h, l)) = read_temperament_for_key(base, rvas, active_key) {
+        DIAG_W6_TEMP_ACTIVE_SCORE_BITS.store(s.to_bits(), Ordering::Relaxed);
+        DIAG_W6_TEMP_ACTIVE_TIER.store(t, Ordering::Relaxed);
+        DIAG_W6_TEMP_ACTIVE_HUD.store(h, Ordering::Relaxed);
+        DIAG_W6_TEMP_ACTIVE_LOCK.store(l, Ordering::Relaxed);
+    }
+    if let Some((s, _t, h, l)) = read_temperament_for_key(base, rvas, rvas.rel_temp_char_key_p0) {
+        DIAG_W6_TEMP_P0_SCORE_BITS.store(s.to_bits(), Ordering::Relaxed);
+        DIAG_W6_TEMP_P0_HUD.store(h, Ordering::Relaxed);
+        DIAG_W6_TEMP_P0_LOCK.store(l, Ordering::Relaxed);
+    }
+    if let Some((s, _t, h, l)) = read_temperament_for_key(base, rvas, rvas.rel_temp_char_key_p1) {
+        DIAG_W6_TEMP_P1_SCORE_BITS.store(s.to_bits(), Ordering::Relaxed);
+        DIAG_W6_TEMP_P1_HUD.store(h, Ordering::Relaxed);
+        DIAG_W6_TEMP_P1_LOCK.store(l, Ordering::Relaxed);
+    }
 }
 
 fn step_chaos_auto_mission(base: u64, rvas: &RvaTable) {
@@ -20432,6 +22384,37 @@ fn pick_vivid_chaos_paint() -> (u8, [u8; 3]) {
     (preset, paint_preset_id_to_rgb(preset))
 }
 
+/// Safely detaches & moves any seated NPC occupants (e.g. pursuing cop drivers) out of a
+/// vehicle before `destroy_entity`, preventing dangling seat/driver refs during wanted chases!
+fn eject_seated_npcs_from_vehicle(base: u64, rvas: &RvaTable, veh: u64) {
+    let Some((vr, _vf, _vu, vpos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return;
+    };
+    let mut exclude = Vec::with_capacity(1);
+    if let Some(lp) = read_local_ped(base, rvas) {
+        exclude.push(lp);
+    }
+    let seat_peds = trainer::find_nearby_entities_in_pool(
+        base,
+        rvas,
+        rvas.ped_pool,
+        vpos,
+        2.6,
+        &exclude,
+        4,
+    );
+    for (idx, (_pd, npc)) in seat_peds.into_iter().enumerate() {
+        detach_ped_from_vehicle(base, rvas, npc);
+        let side = if idx % 2 == 0 { 2.8 } else { -2.8 };
+        let eject = [
+            vpos[0] + vr[0] * side,
+            vpos[1] + vr[1] * side,
+            vpos[2] + 0.65,
+        ];
+        let _ = teleport_entity_native(base, rvas, npc, eject, None, true);
+    }
+}
+
 fn apply_chaos_spawned_vehicle(base: u64, rvas: &RvaTable, veh: u64, spec: ChaosVehSpec) {
     if veh <= 0x10000 {
         return;
@@ -20452,6 +22435,7 @@ fn apply_chaos_spawned_vehicle(base: u64, rvas: &RvaTable, veh: u64, spec: Chaos
         && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, old)
         && rvas.fn_destroy_entity != 0
     {
+        eject_seated_npcs_from_vehicle(base, rvas, old);
         let destroy: extern "system" fn(u64, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
         destroy(old, 0);
@@ -20463,6 +22447,7 @@ fn apply_chaos_spawned_vehicle(base: u64, rvas: &RvaTable, veh: u64, spec: Chaos
         && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, spec.replace_old_veh)
         && rvas.fn_destroy_entity != 0
     {
+        eject_seated_npcs_from_vehicle(base, rvas, spec.replace_old_veh);
         let destroy: extern "system" fn(u64, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
         destroy(spec.replace_old_veh, 0);
@@ -20941,5 +22926,123 @@ mod tests {
         ];
         assert_eq!(choose_script_entrypoint(&eps), Some((0, 12)));
         assert_eq!(choose_script_entrypoint(&eps[..1]), Some((0x1111_2222, 4)));
+    }
+
+    #[test]
+    fn qa_stat_guards_reject_lifetime_counters_and_wrong_protag_scope() {
+        // BUG-02: lifetime crime/kill counters must NEVER pass
+        assert!(stat_name_is_counter_not_level("KILLS: PISTOL [P0]"));
+        assert!(stat_name_is_counter_not_level("ROBBED: SAFES [P0]"));
+        assert!(stat_name_is_counter_not_level("STOLEN: VEHICLES [P0]"));
+        assert!(stat_name_is_counter_not_level("DRIVE BY KILLS [P0]"));
+        assert!(stat_name_is_counter_not_level("BUSTED [P0]"));
+        assert!(stat_name_is_counter_not_level("HOLDUPS [P0]"));
+        // BUG-03b/c: Buff/Overpower Activate Num must NEVER pass
+        assert!(stat_name_is_counter_not_level("BUFF ACTIVATE NUM: FOCUS [P0]"));
+        assert!(stat_name_is_counter_not_level("OVERPOWER ACTIVATE NUM: STAMINA [P1]"));
+        // BUG-03c: exact Fitness allowlist + [P1]/[P2] active protagonist scope mapping
+        assert!(stat_matches_active_protag_scope("RANK: STAMINA MAX [P1]", Some("[P1]")));
+        assert!(!stat_matches_active_protag_scope("RANK: STAMINA MAX [P0]", Some("[P1]")));
+        assert!(!stat_matches_active_protag_scope("RANK: STAMINA MAX [P2]", Some("[P1]")));
+        assert!(stat_matches_active_protag_scope("CURRENT LEVEL: MUSCLE [P2]", Some("[P2]")));
+        assert!(!stat_matches_active_protag_scope("CURRENT LEVEL: MUSCLE [P1]", Some("[P2]")));
+        assert!(!stat_matches_active_protag_scope("CURRENT LEVEL: MUSCLE [P3]", Some("[P1]")));
+        assert_eq!(
+            fitness_stat_exact_target("CURRENT LEVEL: BODY WEIGHT [P1]"),
+            Some(FitnessStatTarget::BodyWeightLevel)
+        );
+        assert_eq!(
+            fitness_stat_exact_target("CURRENT LEVEL: MUSCLE [P1]"),
+            Some(FitnessStatTarget::MuscleLevel)
+        );
+        assert_eq!(
+            fitness_stat_exact_target("CURRENT LEVEL: CARDIO [P1]"),
+            Some(FitnessStatTarget::CardioLevel)
+        );
+        assert!(stat_name_is_counter_not_level("NUM LEVEL UPS: CARDIO [P1]"));
+        assert_eq!(fitness_stat_exact_target("NUM LEVEL UPS: CARDIO [P1]"), None);
+        assert_eq!(
+            fitness_stat_exact_target("CURRENT LEVEL: FOCUS [P2]"),
+            Some(FitnessStatTarget::FocusLevel)
+        );
+        assert_eq!(
+            fitness_stat_exact_target("POINTS: STAMINA MAX [P1]"),
+            Some(FitnessStatTarget::StaminaMaxPct)
+        );
+        assert_eq!(
+            fitness_stat_exact_target("RANK: FOCUS MAX ATTRIBUTE [P2]"),
+            Some(FitnessStatTarget::FocusMaxPct)
+        );
+        assert_eq!(
+            fitness_stat_exact_target("POINTS: SPECIAL ABILITY MAX [P1]"),
+            Some(FitnessStatTarget::SpecialMaxPct)
+        );
+        assert_eq!(
+            fitness_stat_exact_target("RANK: HEALTH MAX [P1]"),
+            Some(FitnessStatTarget::HealthMaxPct)
+        );
+        assert_eq!(fitness_stat_exact_target("BUFF ACTIVATE NUM: STAMINA MAX [P1]"), None);
+        assert_eq!(fitness_stat_exact_target("CALORIE INTAKE [P1]"), None);
+    }
+
+    #[test]
+    fn wave6_clone_key_bitmasks_and_rel_midpoints() {
+        // W6A: Ignition/immobilizer bitmask: set bit 2, clear bits 12, 13, 19, preserve unrelated bits
+        let locked_keyless = (1u32 << 12) | (1u32 << 13) | (1u32 << 19) | (1u32 << 5);
+        let bypassed = compute_bypassed_ignition_flags(locked_keyless);
+        assert_ne!(bypassed & (1u32 << 2), 0);
+        assert_eq!(bypassed & ((1u32 << 12) | (1u32 << 13) | (1u32 << 19)), 0);
+        assert_ne!(bypassed & (1u32 << 5), 0);
+        // W6A: Door lock bitfield clears 0x38 and sets low 3 bits to 1 (unlocked)
+        assert_eq!(compute_unlocked_door_flags(0x12), Some(0x01));
+        assert_eq!(compute_unlocked_door_flags(0x82), Some(0x81));
+        assert_eq!(compute_unlocked_door_flags(0x81), None);
+        // W6A: Ped Key Cloner (bit 20) + Lockpick (bit 8)
+        let cap = compute_ped_key_cloner_flags(0x03);
+        assert_eq!(cap, 0x03 | (1u32 << 20) | (1u32 << 8));
+        // W6B: Atomic category removal slice is exact 16-byte ABI layout
+        assert_eq!(std::mem::size_of::<trainer::MetaPedCatSlice>(), 16);
+        // W6D: Relationship tier midpoints stay monotonically ordered inside 0..=100
+        let m0 = compute_relationship_tier_midpoint(0, 25, 50, 75);
+        let m1 = compute_relationship_tier_midpoint(1, 25, 50, 75);
+        let m2 = compute_relationship_tier_midpoint(2, 25, 50, 75);
+        let m3 = compute_relationship_tier_midpoint(3, 25, 50, 75);
+        assert!(m0 > 0 && m0 < m1 && m1 < m2 && m2 < m3 && m3 == 100);
+    }
+
+    #[test]
+    fn granular_body_sculpt_maps_all_regions_and_scale_active_guard() {
+        let catalog = vec![
+            crate::names::BodyMorphEntry { expr_hash: 1, region: "Bust / Chest".into(), name: "Breasts Size".into(), min: -1.0, max: 1.0 },
+            crate::names::BodyMorphEntry { expr_hash: 2, region: "Glutes / Buttocks".into(), name: "Buttocks Size".into(), min: -1.0, max: 1.0 },
+            crate::names::BodyMorphEntry { expr_hash: 3, region: "Hips & Waist".into(), name: "Hips Width".into(), min: -1.0, max: 1.0 },
+            crate::names::BodyMorphEntry { expr_hash: 4, region: "Hips & Waist".into(), name: "Waist / Love Handles".into(), min: -1.0, max: 1.0 },
+            crate::names::BodyMorphEntry { expr_hash: 5, region: "Belly & Torso".into(), name: "Belly / Stomach Size".into(), min: -1.0, max: 1.0 },
+            crate::names::BodyMorphEntry { expr_hash: 6, region: "Back & Shoulders".into(), name: "Shoulders Width".into(), min: -1.0, max: 1.0 },
+            crate::names::BodyMorphEntry { expr_hash: 7, region: "Neck".into(), name: "Neck Thickness".into(), min: -1.0, max: 1.0 },
+            crate::names::BodyMorphEntry { expr_hash: 8, region: "Arms".into(), name: "Upper Arms / Biceps".into(), min: -1.0, max: 1.0 },
+            crate::names::BodyMorphEntry { expr_hash: 9, region: "Arms".into(), name: "Forearms Muscle".into(), min: -1.0, max: 1.0 },
+            crate::names::BodyMorphEntry { expr_hash: 10, region: "Legs".into(), name: "Thighs / Quads Muscle".into(), min: -1.0, max: 1.0 },
+            crate::names::BodyMorphEntry { expr_hash: 11, region: "Legs".into(), name: "Calves Muscle".into(), min: -1.0, max: 1.0 },
+        ];
+        let entries: Vec<(u32, f32)> = (1..=11).map(|h| (h, 1.0)).collect();
+        let sc = compute_granular_body_sculpt(&entries, &catalog);
+        assert!(sc.bust_d > 0.3 && sc.glutes_d > 0.3 && sc.hips_w > 0.3 && sc.waist_w > 0.2);
+        assert!(sc.belly_d > 0.3 && sc.shoulders_w > 0.3 && sc.neck_r > 0.2);
+        assert!(sc.upper_arm_r > 0.3 && sc.forearm_r > 0.2 && sc.thigh_r > 0.2 && sc.calf_r > 0.2);
+        // Empty morph list produces zero offsets and zero hash signature
+        assert_eq!(hash_custom_body_morphs(&[]), 0);
+        assert_ne!(hash_custom_body_morphs(&entries), 0);
+        // Player scale active guard reflects PLAYER_SCALE_BITS cleanly
+        PLAYER_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+        assert!(!player_scale_is_active());
+        PLAYER_SCALE_BITS.store(1.167f32.to_bits(), Ordering::Relaxed);
+        assert!(player_scale_is_active());
+        PLAYER_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+        assert!(!player_scale_is_active());
+        // Main-tick re-entrancy guard prevents resolve_text_hashes_blocking from ever blocking
+        IN_MAIN_TICK.with(|c| c.set(true));
+        let _g = MainTickReentrancyGuard;
+        assert!(resolve_text_hashes_blocking(&[0x1234_5678]).is_empty());
     }
 }

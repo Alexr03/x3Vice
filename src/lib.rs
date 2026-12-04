@@ -30,7 +30,7 @@ pub mod render;
 pub mod sound;
 pub mod trainer;
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,28 @@ static PENDING_WHEEL: AtomicI32 = AtomicI32::new(0);
 static START_INSTANT: OnceLock<Instant> = OnceLock::new();
 /// Lock-free mirror of `MenyooState::text_prompt.is_some()` for zero-contention OS input hooks.
 static TEXT_PROMPT_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Lock-free mirror of `MenyooState::pending_rebind.is_some()` for zero-contention OS input hooks.
+static AWAITING_REBIND_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Lock-free mirrors of config HUD/hotkey flags so closed-menu `Present()` & 125 Hz input polling
+/// execute ZERO `RUNTIME` mutex locks and ZERO OS memory queries when idle.
+static DISPLAY_FPS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DISPLAY_TELEMETRY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static QUICK_HOTKEYS_ACTIVE: AtomicBool = AtomicBool::new(true);
+/// Per-slot XInput connection tracking & backoff timestamps (disconnected ports re-probed at 1 Hz
+/// instead of 500 HID calls/sec; connected ports stay at full 125 Hz).
+static XINPUT_CONNECTED: [AtomicBool; 4] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
+static XINPUT_LAST_PROBE_MS: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+const XINPUT_DISCONNECTED_REPROBE_MS: u64 = 1000;
 /// True while the `RB + D-Pad Left` controller toggle chord is held (until `D-Pad Left` releases).
 static PAD_TOGGLE_CHORD_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Brief release latch armed when exiting `text_prompt` or `awaiting_rebind` (e.g. `Esc`/`Enter`)
@@ -62,6 +84,28 @@ static PAD_TOGGLE_CHORD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CAPTURE_CLOSE_VK: AtomicU32 = AtomicU32::new(0);
 static CAPTURE_CLOSE_MIN_MS: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_CLOSE_MAX_MS: AtomicU64 = AtomicU64::new(0);
+/// Controller capture-exit release latch mirroring `CAPTURE_CLOSE_*`: keeps captured buttons
+/// (`D-Pad + A/B/X/Y/LB/RB/Start/Back`) suppressed across modal exit until released (50..500 ms).
+static PAD_CAPTURE_PREV_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PAD_CAPTURE_CLOSE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PAD_CAPTURE_CLOSE_MIN_MS: AtomicU64 = AtomicU64::new(0);
+static PAD_CAPTURE_CLOSE_MAX_MS: AtomicU64 = AtomicU64::new(0);
+static PAD_CAPTURE_NAV_HELD: AtomicU32 = AtomicU32::new(0);
+static PAD_CAPTURE_XINPUT_HELD: [AtomicU16; 4] = [
+    AtomicU16::new(0),
+    AtomicU16::new(0),
+    AtomicU16::new(0),
+    AtomicU16::new(0),
+];
+
+/// XInput `wButtons` mask for normal open-menu mode: D-Pad only (`UP | DOWN | LEFT | RIGHT`).
+pub const XINPUT_MENU_DPAD_MASK: u16 = 0x000F;
+/// XInput `wButtons` mask while `text_prompt` or `awaiting_rebind` (or its exit latch) is active:
+/// D-Pad (`0x000F`) + Start/Back (`0x0030`) + LB/RB (`0x0300`) + A/B/X/Y (`0xF000`).
+pub const XINPUT_CAPTURE_BUTTONS_MASK: u16 = 0xF33F;
+/// Host/WinRT `BRIDGE.pad_buttons` mask matching [`XINPUT_CAPTURE_BUTTONS_MASK`]:
+/// Menu/Start (`0x001`) + View/Back (`0x002`) + A/B/X/Y (`0x03C`) + D-Pad (`0x3C0`) + LB/RB (`0xC00`).
+const PAD_CAPTURE_BUTTONS_MASK: u32 = 0x0FFF;
 
 const CAPTURE_CLOSE_MIN_GRACE_MS: u64 = 50;
 const CAPTURE_CLOSE_MAX_HOLD_MS: u64 = 500;
@@ -73,9 +117,64 @@ fn monotonic_ms() -> u64 {
 
 #[inline]
 fn sync_capture_flags(state: &MenyooState) {
-    let active = state.text_prompt.is_some();
-    TEXT_PROMPT_ACTIVE.store(active, Ordering::Release);
-    BRIDGE.text_prompt_active.store(active, Ordering::Release);
+    let prompt_active = state.text_prompt.is_some();
+    let rebind_active = state.pending_rebind.is_some();
+    TEXT_PROMPT_ACTIVE.store(prompt_active, Ordering::Release);
+    BRIDGE.text_prompt_active.store(prompt_active, Ordering::Release);
+    AWAITING_REBIND_ACTIVE.store(rebind_active, Ordering::Release);
+    BRIDGE.awaiting_rebind.store(rebind_active, Ordering::Release);
+    DISPLAY_FPS_ACTIVE.store(state.cfg.display_fps, Ordering::Relaxed);
+    DISPLAY_TELEMETRY_ACTIVE.store(state.cfg.display_telemetry, Ordering::Relaxed);
+    QUICK_HOTKEYS_ACTIVE.store(state.cfg.quick_hotkeys, Ordering::Relaxed);
+    if prompt_active || rebind_active {
+        PAD_CAPTURE_PREV_ACTIVE.store(true, Ordering::Release);
+    } else if PAD_CAPTURE_PREV_ACTIVE.swap(false, Ordering::AcqRel) {
+        arm_pad_capture_close_latch();
+    }
+}
+
+fn arm_pad_capture_close_latch() {
+    let now = monotonic_ms();
+    PAD_CAPTURE_CLOSE_MIN_MS.store(
+        now.saturating_add(CAPTURE_CLOSE_MIN_GRACE_MS),
+        Ordering::Relaxed,
+    );
+    PAD_CAPTURE_CLOSE_MAX_MS.store(
+        now.saturating_add(CAPTURE_CLOSE_MAX_HOLD_MS),
+        Ordering::Relaxed,
+    );
+    PAD_CAPTURE_CLOSE_ACTIVE.store(true, Ordering::Release);
+    PAD_CAPTURE_PREV_ACTIVE.store(false, Ordering::Release);
+}
+
+fn clear_pad_capture_close_latch() {
+    PAD_CAPTURE_CLOSE_ACTIVE.store(false, Ordering::Release);
+    PAD_CAPTURE_PREV_ACTIVE.store(false, Ordering::Release);
+    PAD_CAPTURE_CLOSE_MIN_MS.store(0, Ordering::Relaxed);
+    PAD_CAPTURE_CLOSE_MAX_MS.store(0, Ordering::Relaxed);
+    PAD_CAPTURE_NAV_HELD.store(0, Ordering::Relaxed);
+    for slot in &PAD_CAPTURE_XINPUT_HELD {
+        slot.store(0, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn pad_capture_any_held() -> bool {
+    if PAD_CAPTURE_NAV_HELD.load(Ordering::Relaxed) != 0 {
+        return true;
+    }
+    PAD_CAPTURE_XINPUT_HELD
+        .iter()
+        .any(|slot| slot.load(Ordering::Relaxed) != 0)
+}
+
+#[inline]
+fn maybe_clear_pad_capture_close_latch() {
+    if !pad_capture_any_held() {
+        PAD_CAPTURE_CLOSE_ACTIVE.store(false, Ordering::Release);
+        PAD_CAPTURE_CLOSE_MIN_MS.store(0, Ordering::Relaxed);
+        PAD_CAPTURE_CLOSE_MAX_MS.store(0, Ordering::Relaxed);
+    }
 }
 
 fn arm_capture_close_latch(closing_vk: u32) {
@@ -89,12 +188,14 @@ fn arm_capture_close_latch(closing_vk: u32) {
         Ordering::Relaxed,
     );
     CAPTURE_CLOSE_VK.store(closing_vk, Ordering::Release);
+    arm_pad_capture_close_latch();
 }
 
 fn clear_capture_close_latch() {
     CAPTURE_CLOSE_VK.store(0, Ordering::Release);
     CAPTURE_CLOSE_MIN_MS.store(0, Ordering::Relaxed);
     CAPTURE_CLOSE_MAX_MS.store(0, Ordering::Relaxed);
+    clear_pad_capture_close_latch();
 }
 
 #[inline]
@@ -253,18 +354,50 @@ pub fn auto_detect_title_image_base(rvas: &trainer::RvaTable) -> Option<usize> {
         }
     }
 
-    // 3. Fallback: scan committed PE (`MZ` + `PE\0\0`) headers across virtual memory
+    // 3. Fallback: scan committed 64 KB-aligned PE (`MZ` + `PE\0\0`) headers across virtual memory
     //    (covers custom non-LoadLibrary loaders & arena-mapped images where `region_base != alloc_base`).
+    //    Uses kernel-guarded `ReadProcessMemory` directly (zero duplicate `VirtualQuery` syscalls!)
+    //    and skips non-64KB-aligned sub-regions to eliminate Windows VAD-lock contention.
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let proc = unsafe { GetCurrentProcess() };
     let check_pe = |cand: usize| -> bool {
-        cand >= 0x10000
-            && cand != main_mod
-            && trainer::safe_read::<u16>(cand) == Some(0x5A4D)
-            && trainer::safe_read::<u32>(cand + 0x3C)
-                .is_some_and(|e| (0x40..0x4000).contains(&e) && trainer::safe_read::<u32>(cand + e as usize) == Some(0x0000_4550))
-            && matches_base(cand)
+        if cand < 0x10000 || cand == main_mod || (cand & 0xFFFF) != 0 {
+            return false;
+        }
+        let mut dos = [0u8; 64];
+        let mut got = 0usize;
+        let ok = unsafe {
+            ReadProcessMemory(
+                proc,
+                cand as *const _,
+                dos.as_mut_ptr().cast(),
+                dos.len(),
+                &mut got,
+            ) != 0
+        };
+        if !ok || got < 64 || dos[0] != b'M' || dos[1] != b'Z' {
+            return false;
+        }
+        let e_lfanew = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]);
+        if !(0x40..0x4000).contains(&e_lfanew) {
+            return false;
+        }
+        let mut sig = 0u32;
+        let mut sig_got = 0usize;
+        let sig_ok = unsafe {
+            ReadProcessMemory(
+                proc,
+                cand.wrapping_add(e_lfanew as usize) as *const _,
+                (&mut sig as *mut u32).cast(),
+                4,
+                &mut sig_got,
+            ) != 0
+        };
+        sig_ok && sig_got == 4 && sig == 0x0000_4550 && matches_base(cand)
     };
     let mut cur: usize = 0x10000;
     let mut mbi = MEMORY_BASIC_INFORMATION::default();
@@ -289,12 +422,12 @@ pub fn auto_detect_title_image_base(rvas: &trainer::RvaTable) -> Option<usize> {
             && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0
             && mbi.Protect != 0;
         if readable {
-            if check_pe(region_base) {
+            if (region_base & 0xFFFF) == 0 && check_pe(region_base) {
                 return Some(region_base);
             }
             if alloc_base != region_base && alloc_base != last_alloc {
                 last_alloc = alloc_base;
-                if check_pe(alloc_base) {
+                if (alloc_base & 0xFFFF) == 0 && check_pe(alloc_base) {
                     return Some(alloc_base);
                 }
             }
@@ -456,8 +589,10 @@ static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
 
 fn runtime() -> &'static Mutex<Runtime> {
     RUNTIME.get_or_init(|| {
+        let state = MenyooState::new();
+        sync_capture_flags(&state);
         Mutex::new(Runtime {
-            state: MenyooState::new(),
+            state,
             renderer: MenyooRenderer::new(),
             timer: PressTimer::default(),
             last_render: Instant::now() - Duration::from_secs(1),
@@ -560,57 +695,108 @@ fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
     })
 }
 
+#[inline]
+fn should_probe_xinput_slot(connected: bool, last_probe_ms: u64, now_ms: u64) -> bool {
+    connected
+        || last_probe_ms == 0
+        || now_ms.saturating_sub(last_probe_ms) >= XINPUT_DISCONNECTED_REPROBE_MS
+}
+
+#[inline]
+fn publish_xinput_connected_state(state: &XInputState) {
+    let norm_axis = |v: i16| -> f32 {
+        const DZ: f32 = 7849.0;
+        let fv = f32::from(v);
+        if fv.abs() <= DZ {
+            0.0
+        } else {
+            ((fv.abs() - DZ) / (32767.0 - DZ)).clamp(0.0, 1.0).copysign(fv)
+        }
+    };
+    BRIDGE.pad_lt_u8.store(u32::from(state.gamepad.b_left_trigger), Ordering::Relaxed);
+    BRIDGE.pad_rt_u8.store(u32::from(state.gamepad.b_right_trigger), Ordering::Relaxed);
+    BRIDGE.pad_lx_bits.store(norm_axis(state.gamepad.s_thumb_lx).to_bits(), Ordering::Relaxed);
+    BRIDGE.pad_ly_bits.store(norm_axis(state.gamepad.s_thumb_ly).to_bits(), Ordering::Relaxed);
+    // When running via standalone proxy DLL (or when host reports no connected pad),
+    // translate XInput buttons directly so `RB + D-Pad Left` works on any DX12 app!
+    if !HOST_FEEDS_GAMEPAD.load(Ordering::Relaxed) {
+        let xb = state.gamepad.w_buttons;
+        let mut mask = 0u32;
+        if (xb & 0x0010) != 0 { mask |= 0x0001; } // Start (Menu)
+        if (xb & 0x0020) != 0 { mask |= 0x0002; } // Back (View)
+        if (xb & 0x1000) != 0 { mask |= 0x0004; } // A
+        if (xb & 0x2000) != 0 { mask |= 0x0008; } // B
+        if (xb & 0x4000) != 0 { mask |= 0x0010; } // X
+        if (xb & 0x8000) != 0 { mask |= 0x0020; } // Y
+        if (xb & 0x0001) != 0 { mask |= 0x0040; } // D-Pad Up
+        if (xb & 0x0002) != 0 { mask |= 0x0080; } // D-Pad Down
+        if (xb & 0x0004) != 0 { mask |= 0x0100; } // D-Pad Left
+        if (xb & 0x0008) != 0 { mask |= 0x0200; } // D-Pad Right
+        if (xb & 0x0100) != 0 { mask |= 0x0400; } // LB
+        if (xb & 0x0200) != 0 { mask |= 0x0800; } // RB
+        if (xb & 0x0040) != 0 { mask |= 0x1000; } // L3
+        if (xb & 0x0080) != 0 { mask |= 0x2000; } // R3
+        let _ = feed_gamepad_buttons_inner(mask, true);
+    }
+}
+
 fn poll_xinput_analog(focused: bool) {
     if !focused {
-        BRIDGE.pad_lt_u8.store(0, Ordering::Relaxed);
-        BRIDGE.pad_rt_u8.store(0, Ordering::Relaxed);
-        BRIDGE.pad_lx_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-        BRIDGE.pad_ly_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        if BRIDGE.pad_connected.load(Ordering::Relaxed)
+            || BRIDGE.pad_lt_u8.load(Ordering::Relaxed) != 0
+            || BRIDGE.pad_rt_u8.load(Ordering::Relaxed) != 0
+        {
+            BRIDGE.pad_lt_u8.store(0, Ordering::Relaxed);
+            BRIDGE.pad_rt_u8.store(0, Ordering::Relaxed);
+            BRIDGE.pad_lx_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+            BRIDGE.pad_ly_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        }
         return;
     }
     let Some(get_state) = resolve_xinput_get_state() else {
         return;
     };
+    let now_ms = monotonic_ms();
     let mut state = XInputState::default();
-    for idx in 0..4u32 {
-        // SAFETY: valid XInputGetState entrypoint & initialized `XInputState` buffer.
-        if unsafe { get_state(idx, &mut state) } == 0 {
-            let norm_axis = |v: i16| -> f32 {
-                const DZ: f32 = 7849.0;
-                let fv = f32::from(v);
-                if fv.abs() <= DZ {
-                    0.0
-                } else {
-                    ((fv.abs() - DZ) / (32767.0 - DZ)).clamp(0.0, 1.0).copysign(fv)
-                }
-            };
-            BRIDGE.pad_lt_u8.store(u32::from(state.gamepad.b_left_trigger), Ordering::Relaxed);
-            BRIDGE.pad_rt_u8.store(u32::from(state.gamepad.b_right_trigger), Ordering::Relaxed);
-            BRIDGE.pad_lx_bits.store(norm_axis(state.gamepad.s_thumb_lx).to_bits(), Ordering::Relaxed);
-            BRIDGE.pad_ly_bits.store(norm_axis(state.gamepad.s_thumb_ly).to_bits(), Ordering::Relaxed);
-            // When running via standalone proxy DLL (or when host reports no connected pad),
-            // translate XInput buttons directly so `RB + D-Pad Left` works on any DX12 app!
-            if !HOST_FEEDS_GAMEPAD.load(Ordering::Relaxed) {
-                let xb = state.gamepad.w_buttons;
-                let mut mask = 0u32;
-                if (xb & 0x1000) != 0 { mask |= 0x4; }   // A
-                if (xb & 0x2000) != 0 { mask |= 0x8; }   // B
-                if (xb & 0x0001) != 0 { mask |= 0x40; }  // D-Pad Up
-                if (xb & 0x0002) != 0 { mask |= 0x80; }  // D-Pad Down
-                if (xb & 0x0004) != 0 { mask |= 0x100; } // D-Pad Left
-                if (xb & 0x0008) != 0 { mask |= 0x200; } // D-Pad Right
-                if (xb & 0x0200) != 0 { mask |= 0x800; } // RB
-                let _ = feed_gamepad_buttons_inner(mask, true);
+
+    // Pass 1: Poll already-connected controller slot(s) at full 125 Hz (zero added latency,
+    // and never probes disconnected ports 1..3 while an active controller is present).
+    for idx in 0..4usize {
+        if XINPUT_CONNECTED[idx].load(Ordering::Relaxed) {
+            // SAFETY: valid XInputGetState entrypoint & initialized `XInputState` buffer.
+            if unsafe { get_state(idx as u32, &mut state) } == 0 {
+                publish_xinput_connected_state(&state);
+                return;
             }
+            XINPUT_CONNECTED[idx].store(false, Ordering::Relaxed);
+            XINPUT_LAST_PROBE_MS[idx].store(now_ms, Ordering::Relaxed);
+        }
+    }
+
+    // Pass 2: Back off disconnected ports to 1 Hz (1000 ms) so KB+M users incur 4 HID calls/sec
+    // instead of 500 `XInputGetState` calls/sec!
+    for idx in 0..4usize {
+        let last = XINPUT_LAST_PROBE_MS[idx].load(Ordering::Relaxed);
+        if !should_probe_xinput_slot(false, last, now_ms) {
+            continue;
+        }
+        XINPUT_LAST_PROBE_MS[idx].store(now_ms, Ordering::Relaxed);
+        // SAFETY: valid XInputGetState entrypoint & initialized `XInputState` buffer.
+        if unsafe { get_state(idx as u32, &mut state) } == 0 {
+            XINPUT_CONNECTED[idx].store(true, Ordering::Relaxed);
+            publish_xinput_connected_state(&state);
             return;
         }
     }
-    BRIDGE.pad_lt_u8.store(0, Ordering::Relaxed);
-    BRIDGE.pad_rt_u8.store(0, Ordering::Relaxed);
-    BRIDGE.pad_lx_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-    BRIDGE.pad_ly_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-    if !HOST_FEEDS_GAMEPAD.load(Ordering::Relaxed) {
-        let _ = feed_gamepad_buttons_inner(0, false);
+
+    if BRIDGE.pad_connected.load(Ordering::Relaxed) {
+        BRIDGE.pad_lt_u8.store(0, Ordering::Relaxed);
+        BRIDGE.pad_rt_u8.store(0, Ordering::Relaxed);
+        BRIDGE.pad_lx_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        BRIDGE.pad_ly_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        if !HOST_FEEDS_GAMEPAD.load(Ordering::Relaxed) {
+            let _ = feed_gamepad_buttons_inner(0, false);
+        }
     }
 }
 
@@ -643,16 +829,103 @@ fn poll_keyboard_now() {
         return;
     }
     poll_xinput_analog(true);
+
     let open_vk = BRIDGE.open_vk.load(Ordering::Relaxed) as i32;
-    let ctrl = key_down(0x11); // VK_CONTROL
-    let open_raw = key_down(open_vk);
+    let open_raw = open_vk != 0 && key_down(open_vk);
+    let ctrl = open_raw && key_down(0x11); // Only query VK_CONTROL when open_vk is held!
 
     // Hot-reload `menyooConfig.ini`, `rvas.json`, `Favourites.ini`, and `Sounds/*.wav` on Ctrl + OpenKey!
     static PREV_RELOAD: AtomicBool = AtomicBool::new(false);
     let reload_chord = ctrl && open_raw;
     let trigger_reload = reload_chord && !PREV_RELOAD.swap(reload_chord, Ordering::Relaxed);
 
+    static PREV_OPEN_KEY: AtomicBool = AtomicBool::new(false);
     let open = open_raw && !ctrl;
+    let was_open_key = PREV_OPEN_KEY.swap(open, Ordering::Relaxed);
+
+    static PREV_F6: AtomicBool = AtomicBool::new(false);
+    let f6_down = key_down(0x75); // VK_F6
+    let trigger_f6 = f6_down && !PREV_F6.swap(f6_down, Ordering::Relaxed);
+    if !f6_down {
+        PREV_F6.store(false, Ordering::Relaxed);
+    }
+
+    let menu_open = BRIDGE.menu_open.load(Ordering::Acquire);
+    let capture_active = full_keyboard_capture_active();
+
+    // Closed-menu fast path: skip all 12 nav-key syscalls AND never lock `RUNTIME` at 125 Hz
+    // unless the open key (press/release), hot-reload, or a closed-menu hotkey actually fired!
+    if !menu_open && !capture_active {
+        let fc_tog_vk = BRIDGE.fc_toggle_vk.load(Ordering::Relaxed) as i32;
+        static PREV_FC_TOG: AtomicBool = AtomicBool::new(false);
+        let fc_down = fc_tog_vk != 0 && key_down(fc_tog_vk);
+        let trigger_fc = fc_down && !PREV_FC_TOG.swap(fc_down, Ordering::Relaxed);
+        if !fc_down {
+            PREV_FC_TOG.store(false, Ordering::Relaxed);
+        }
+
+        let mut quick_triggered: Option<u8> = None;
+        if QUICK_HOTKEYS_ACTIVE.load(Ordering::Relaxed) {
+            let alt = key_down(0x12);
+            static PREV_QUICK_BITS: AtomicU32 = AtomicU32::new(0);
+            if alt {
+                let mut prev_bits = PREV_QUICK_BITS.load(Ordering::Relaxed);
+                for (i, vk) in [(0u32, 0x48), (1, 0x42), (2, 0x56), (3, 0x54)] {
+                    let bit = 1u32 << i;
+                    let down = key_down(vk);
+                    if down && (prev_bits & bit) == 0 && quick_triggered.is_none() {
+                        quick_triggered = Some(i as u8);
+                    }
+                    if down {
+                        prev_bits |= bit;
+                    } else {
+                        prev_bits &= !bit;
+                    }
+                }
+                PREV_QUICK_BITS.store(prev_bits, Ordering::Relaxed);
+            } else if PREV_QUICK_BITS.load(Ordering::Relaxed) != 0 {
+                PREV_QUICK_BITS.store(0, Ordering::Relaxed);
+            }
+        }
+
+        if !trigger_reload
+            && !open
+            && !was_open_key
+            && !trigger_f6
+            && !trigger_fc
+            && quick_triggered.is_none()
+        {
+            if PENDING_WHEEL.load(Ordering::Relaxed) != 0 {
+                PENDING_WHEEL.store(0, Ordering::Relaxed);
+            }
+            return;
+        }
+
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        if trigger_reload {
+            rt.state.hot_reload_all();
+            rt.renderer.clear_preview_cache();
+        }
+        if trigger_f6 {
+            let shift_held = key_down(0x10);
+            if shift_held || !rt.state.is_open {
+                rt.state.trigger_waypoint_hotkey(shift_held);
+            }
+        }
+        if trigger_fc && !rt.state.is_open {
+            rt.state.trigger_freecam_toggle_hotkey();
+        }
+        if let Some(qidx) = quick_triggered && !rt.state.is_open && rt.state.cfg.quick_hotkeys {
+            rt.state.run_quick_hotkey(qidx);
+        }
+        if open || was_open_key {
+            let Runtime { state, timer, .. } = &mut *rt;
+            timer.step(open, false, false, false, false, false, false, false, state);
+        }
+        sync_capture_flags(&rt.state);
+        return;
+    }
+
     let up = key_down(0x26) || key_down(0x68); // Up Arrow / Numpad 8
     let down = key_down(0x28) || key_down(0x62); // Down Arrow / Numpad 2
     let left = key_down(0x25) || key_down(0x64); // Left Arrow / Numpad 4
@@ -716,7 +989,7 @@ fn poll_keyboard_now() {
     // 1. If an in-menu keyboard text prompt is open, capture typing cleanly!
     static PREV_TEXT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
     if rt.state.text_prompt.is_some() {
-        TEXT_PROMPT_ACTIVE.store(true, Ordering::Release);
+        sync_capture_flags(&rt.state);
         static PREV_KEYS: Mutex<[bool; 256]> = Mutex::new([false; 256]);
         let mut prev = PREV_KEYS.lock().unwrap_or_else(|e| e.into_inner());
         if !PREV_TEXT_PROMPT_OPEN.swap(true, Ordering::Relaxed) {
@@ -789,40 +1062,11 @@ fn poll_keyboard_now() {
     PREV_TEXT_PROMPT_OPEN.store(false, Ordering::Relaxed);
     sync_capture_flags(&rt.state);
 
-    // 2. Quick Hotkeys when menu is closed (`F6` Waypoint TP, `Shift+F6` Waypoint Manager,
-    //    `Alt+H/B/V/T` + optional custom FreeCam Toggle key).
-    {
-        static PREV_F6: AtomicBool = AtomicBool::new(false);
-        let f6_down = key_down(0x75); // VK_F6
-        if f6_down && !PREV_F6.swap(true, Ordering::Relaxed) {
-            let shift_held = key_down(0x10);
-            if shift_held || !rt.state.is_open {
-                rt.state.trigger_waypoint_hotkey(shift_held);
-            }
-        } else if !f6_down {
-            PREV_F6.store(false, Ordering::Relaxed);
-        }
-    }
-    if !rt.state.is_open {
-        let fc_tog_vk = BRIDGE.fc_toggle_vk.load(Ordering::Relaxed) as i32;
-        static PREV_FC_TOG: AtomicBool = AtomicBool::new(false);
-        let fc_down = fc_tog_vk != 0 && key_down(fc_tog_vk);
-        if fc_down && !PREV_FC_TOG.swap(fc_down, Ordering::Relaxed) {
-            rt.state.trigger_freecam_toggle_hotkey();
-        } else if !fc_down {
-            PREV_FC_TOG.store(false, Ordering::Relaxed);
-        }
-    }
-    let alt = key_down(0x12);
-    if alt && !rt.state.is_open && rt.state.cfg.quick_hotkeys {
-        static PREV_QUICK: Mutex<[bool; 4]> = Mutex::new([false; 4]);
-        let mut pq = PREV_QUICK.lock().unwrap_or_else(|e| e.into_inner());
-        for (i, vk) in [(0usize, 0x48), (1, 0x42), (2, 0x56), (3, 0x54)] {
-            let down = key_down(vk);
-            if down && !pq[i] {
-                rt.state.run_quick_hotkey(i as u8);
-            }
-            pq[i] = down;
+    // 2. Quick Hotkey when menu is open (`Shift+F6` jumps directly to Waypoint Manager).
+    if trigger_f6 {
+        let shift_held = key_down(0x10);
+        if shift_held || !rt.state.is_open {
+            rt.state.trigger_waypoint_hotkey(shift_held);
         }
     }
 
@@ -866,6 +1110,7 @@ fn poll_keyboard_now() {
 // Public hooks called by `host-input` (`gameinput.rs`, `pc_kbm.rs`) & `run.rs`
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 pub(crate) fn with_state_mut<R>(f: impl FnOnce(&mut MenyooState) -> R) -> R {
     let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
     let out = f(&mut rt.state);
@@ -915,10 +1160,48 @@ pub fn feed_gamepad_buttons(buttons: u32, pad_connected: bool) -> bool {
     feed_gamepad_buttons_inner(buttons, pad_connected)
 }
 
+fn pad_capture_nav_suppress_mask(buttons: u32, pad_connected: bool) -> u32 {
+    let held_now = if pad_connected {
+        buttons & PAD_CAPTURE_BUTTONS_MASK
+    } else {
+        0
+    };
+    if full_keyboard_capture_active() {
+        PAD_CAPTURE_PREV_ACTIVE.store(true, Ordering::Release);
+        PAD_CAPTURE_NAV_HELD.store(held_now, Ordering::Relaxed);
+        return PAD_CAPTURE_BUTTONS_MASK;
+    }
+    if PAD_CAPTURE_PREV_ACTIVE.swap(false, Ordering::AcqRel) {
+        arm_pad_capture_close_latch();
+        PAD_CAPTURE_NAV_HELD.fetch_or(held_now, Ordering::Relaxed);
+        return PAD_CAPTURE_BUTTONS_MASK;
+    }
+    if PAD_CAPTURE_CLOSE_ACTIVE.load(Ordering::Acquire) {
+        let now = monotonic_ms();
+        let max_ms = PAD_CAPTURE_CLOSE_MAX_MS.load(Ordering::Relaxed);
+        if now >= max_ms {
+            clear_pad_capture_close_latch();
+            return 0;
+        }
+        if now < PAD_CAPTURE_CLOSE_MIN_MS.load(Ordering::Relaxed) {
+            PAD_CAPTURE_NAV_HELD.store(held_now, Ordering::Relaxed);
+            return PAD_CAPTURE_BUTTONS_MASK;
+        }
+        let prev_held = PAD_CAPTURE_NAV_HELD.load(Ordering::Relaxed);
+        let still_held = prev_held & held_now;
+        PAD_CAPTURE_NAV_HELD.store(still_held, Ordering::Relaxed);
+        if still_held == 0 {
+            maybe_clear_pad_capture_close_latch();
+        }
+        return still_held;
+    }
+    0
+}
+
 fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
     BRIDGE.pad_connected.store(pad_connected, Ordering::Relaxed);
-    BRIDGE.pad_buttons.store(buttons, Ordering::Relaxed);
     if !enabled() {
+        BRIDGE.pad_buttons.store(buttons, Ordering::Relaxed);
         return false;
     }
     ensure_input_thread();
@@ -929,20 +1212,6 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
     const LEFT: u32 = 0x100;
     const RIGHT: u32 = 0x200;
     const RB: u32 = 0x800;
-
-    let open = (buttons & RB != 0) && (buttons & LEFT != 0);
-    let left_down = (buttons & LEFT) != 0;
-    if !pad_connected || !left_down {
-        PAD_TOGGLE_CHORD_ACTIVE.store(false, Ordering::Relaxed);
-    } else if open {
-        PAD_TOGGLE_CHORD_ACTIVE.store(true, Ordering::Relaxed);
-    }
-    let up = buttons & UP != 0;
-    let down = buttons & DOWN != 0;
-    let left = left_down && (buttons & RB == 0);
-    let right = buttons & RIGHT != 0;
-    let select = buttons & A != 0;
-    let back = buttons & B != 0;
 
     static PAD_PREV_OPEN: AtomicBool = AtomicBool::new(false);
     static PAD_TIMER: Mutex<PressTimer> = Mutex::new(PressTimer {
@@ -957,14 +1226,96 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
         hold_started: None,
         last_repeat: None,
     });
+
+    let nav_suppress = pad_capture_nav_suppress_mask(buttons, pad_connected);
+    let effective = buttons & !nav_suppress;
+    BRIDGE.pad_buttons.store(effective, Ordering::Relaxed);
+
+    let sync_timer_to_raw = |pt: &mut PressTimer, raw: u32| {
+        let r_left = (raw & LEFT) != 0;
+        let r_open = (raw & RB != 0) && r_left;
+        PAD_PREV_OPEN.store(r_open, Ordering::Relaxed);
+        pt.prev_open = r_open;
+        pt.prev_up = (raw & UP) != 0;
+        pt.prev_down = (raw & DOWN) != 0;
+        pt.prev_left = r_left && (raw & RB == 0);
+        pt.prev_right = (raw & RIGHT) != 0;
+        pt.prev_select = (raw & A) != 0;
+        pt.prev_back = (raw & B) != 0;
+        pt.held_dir = 0;
+        pt.hold_started = None;
+        pt.last_repeat = None;
+    };
+
+    // During active `text_prompt` / `awaiting_rebind` (and its post-exit grace window), completely
+    // suppress controller navigation & toggle chords so nothing leaks behind the modal!
+    if nav_suppress == PAD_CAPTURE_BUTTONS_MASK {
+        PAD_TOGGLE_CHORD_ACTIVE.store(false, Ordering::Relaxed);
+        let mut pt = PAD_TIMER.lock().unwrap_or_else(|e| e.into_inner());
+        sync_timer_to_raw(&mut pt, buttons);
+        return true;
+    }
+
+    let open = (effective & RB != 0) && (effective & LEFT != 0);
+    let left_down = (effective & LEFT) != 0;
+    if !pad_connected || !left_down {
+        PAD_TOGGLE_CHORD_ACTIVE.store(false, Ordering::Relaxed);
+    } else if open {
+        PAD_TOGGLE_CHORD_ACTIVE.store(true, Ordering::Relaxed);
+    }
+    let up = effective & UP != 0;
+    let down = effective & DOWN != 0;
+    let left = left_down && (effective & RB == 0);
+    let right = effective & RIGHT != 0;
+    let select = effective & A != 0;
+    let back = effective & B != 0;
+
     let was_open_chord = PAD_PREV_OPEN.swap(open, Ordering::Relaxed);
     if open || was_open_chord || BRIDGE.menu_open.load(Ordering::Relaxed) {
         let mut pt = PAD_TIMER.lock().unwrap_or_else(|e| e.into_inner());
         let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        if rt.state.text_prompt.is_some() || rt.state.pending_rebind.is_some() {
+            sync_capture_flags(&rt.state);
+            PAD_CAPTURE_NAV_HELD.store(
+                if pad_connected { buttons & PAD_CAPTURE_BUTTONS_MASK } else { 0 },
+                Ordering::Relaxed,
+            );
+            BRIDGE
+                .pad_buttons
+                .store(buttons & !PAD_CAPTURE_BUTTONS_MASK, Ordering::Relaxed);
+            PAD_TOGGLE_CHORD_ACTIVE.store(false, Ordering::Relaxed);
+            sync_timer_to_raw(&mut pt, buttons);
+            return true;
+        }
         pt.step(open, up, down, left, right, select, back, true, &mut rt.state);
+        // Keep `prev_*` latched for any button still held from capture exit so it cannot fire
+        // a phantom edge even if held past the safety timeout.
+        if nav_suppress != 0 {
+            if (nav_suppress & UP) != 0 { pt.prev_up = true; }
+            if (nav_suppress & DOWN) != 0 { pt.prev_down = true; }
+            if (nav_suppress & LEFT) != 0 { pt.prev_left = true; }
+            if (nav_suppress & RIGHT) != 0 { pt.prev_right = true; }
+            if (nav_suppress & A) != 0 { pt.prev_select = true; }
+            if (nav_suppress & B) != 0 { pt.prev_back = true; }
+            if (nav_suppress & (RB | LEFT)) != 0 {
+                pt.prev_open = (buttons & RB != 0) && (buttons & LEFT != 0);
+                PAD_PREV_OPEN.store(pt.prev_open, Ordering::Relaxed);
+            }
+        }
         sync_capture_flags(&rt.state);
+        if rt.state.text_prompt.is_some() || rt.state.pending_rebind.is_some() {
+            PAD_CAPTURE_NAV_HELD.store(
+                if pad_connected { buttons & PAD_CAPTURE_BUTTONS_MASK } else { 0 },
+                Ordering::Relaxed,
+            );
+            BRIDGE
+                .pad_buttons
+                .store(buttons & !PAD_CAPTURE_BUTTONS_MASK, Ordering::Relaxed);
+        }
     }
     BRIDGE.menu_open.load(Ordering::Relaxed)
+        || full_keyboard_capture_active()
+        || nav_suppress != 0
 }
 
 /// True while Menyoo is open (used by `gameinput.rs` for `Menu::DisableControls()`).
@@ -976,12 +1327,30 @@ pub fn is_open() -> bool {
 fn full_keyboard_capture_active() -> bool {
     TEXT_PROMPT_ACTIVE.load(Ordering::Acquire)
         || BRIDGE.text_prompt_active.load(Ordering::Acquire)
+        || AWAITING_REBIND_ACTIVE.load(Ordering::Acquire)
         || BRIDGE.awaiting_rebind.load(Ordering::Relaxed)
 }
 
 /// Returns whether `menyooStuff/menyoo_proxy.log` diagnostic logging is enabled in config.
 pub fn proxy_log_enabled() -> bool {
     BRIDGE.proxy_log_enabled.load(Ordering::Relaxed)
+}
+
+/// Lock-free gate for per-frame FPS/frametime sampling in `dxgi.dll`:
+/// false whenever Menyoo is closed and both FPS & Telemetry HUD widgets are disabled!
+pub fn wants_fps_telemetry() -> bool {
+    enabled()
+        && (BRIDGE.menu_open.load(Ordering::Relaxed)
+            || DISPLAY_FPS_ACTIVE.load(Ordering::Relaxed)
+            || DISPLAY_TELEMETRY_ACTIVE.load(Ordering::Relaxed))
+}
+
+/// Lock-free gate for `QueryVideoMemoryInfo` / `K32GetProcessMemoryInfo` OS queries in `dxgi.dll`:
+/// true ONLY while Menyoo is open OR `display_telemetry` is explicitly enabled!
+pub fn wants_memory_telemetry() -> bool {
+    enabled()
+        && (BRIDGE.menu_open.load(Ordering::Relaxed)
+            || DISPLAY_TELEMETRY_ACTIVE.load(Ordering::Relaxed))
 }
 
 /// Returns whether Win32 virtual key `vk` should be blocked from reaching the host game.
@@ -1019,14 +1388,112 @@ pub fn blocks_key(vk: u32) -> bool {
     blocks_game_vk(vk)
 }
 
+/// Returns `true` when modal controller button capture is active (`text_prompt` or
+/// `awaiting_rebind`, plus its brief post-exit release latch).
+pub fn blocks_game_pad_capture() -> bool {
+    if !enabled() {
+        return false;
+    }
+    if full_keyboard_capture_active() {
+        return true;
+    }
+    if !PAD_CAPTURE_CLOSE_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    let now = monotonic_ms();
+    if now >= PAD_CAPTURE_CLOSE_MAX_MS.load(Ordering::Relaxed) {
+        clear_pad_capture_close_latch();
+        return false;
+    }
+    if now < PAD_CAPTURE_CLOSE_MIN_MS.load(Ordering::Relaxed) {
+        return true;
+    }
+    if pad_capture_any_held() {
+        true
+    } else {
+        maybe_clear_pad_capture_close_latch();
+        false
+    }
+}
+
+/// Returns the exact `XINPUT_GAMEPAD_*` `wButtons` bitmask that should be cleared from the
+/// host game's `XInputGetState` result for controller `user_index` (`0..4`).
+///
+/// - While a Menyoo `text_prompt` or keybind rebind is active (or during its 50 ms post-exit
+///   grace window): returns [`XINPUT_CAPTURE_BUTTONS_MASK`] (`0xF33F`: D-Pad + Start/Back +
+///   LB/RB + A/B/X/Y), leaving thumbstick clicks (`L3`/`R3`), sticks, and triggers untouched.
+/// - After the grace window while captured buttons remain held (capped at 500 ms): keeps masking
+///   only those still-held buttons until released (plus D-Pad if the menu is open).
+/// - During normal open-menu navigation or an active `RB + D-Pad Left` toggle chord: returns
+///   ONLY [`XINPUT_MENU_DPAD_MASK`] (`0x000F`: D-Pad Up/Down/Left/Right).
+/// - When closed with no active capture or toggle chord: returns `0`.
+pub fn xinput_suppressed_buttons_mask_for(user_index: u32, raw_buttons: u16) -> u16 {
+    if !enabled() {
+        return 0;
+    }
+    let slot = if (user_index as usize) < PAD_CAPTURE_XINPUT_HELD.len() {
+        user_index as usize
+    } else {
+        0
+    };
+    let held_now = raw_buttons & XINPUT_CAPTURE_BUTTONS_MASK;
+    if full_keyboard_capture_active() {
+        PAD_CAPTURE_PREV_ACTIVE.store(true, Ordering::Release);
+        PAD_CAPTURE_XINPUT_HELD[slot].store(held_now, Ordering::Relaxed);
+        return XINPUT_CAPTURE_BUTTONS_MASK;
+    }
+    if PAD_CAPTURE_PREV_ACTIVE.swap(false, Ordering::AcqRel) {
+        arm_pad_capture_close_latch();
+        PAD_CAPTURE_XINPUT_HELD[slot].fetch_or(held_now, Ordering::Relaxed);
+        return XINPUT_CAPTURE_BUTTONS_MASK;
+    }
+    if PAD_CAPTURE_CLOSE_ACTIVE.load(Ordering::Acquire) {
+        let now = monotonic_ms();
+        let max_ms = PAD_CAPTURE_CLOSE_MAX_MS.load(Ordering::Relaxed);
+        if now >= max_ms {
+            clear_pad_capture_close_latch();
+        } else if now < PAD_CAPTURE_CLOSE_MIN_MS.load(Ordering::Relaxed) {
+            PAD_CAPTURE_XINPUT_HELD[slot].store(held_now, Ordering::Relaxed);
+            return XINPUT_CAPTURE_BUTTONS_MASK;
+        } else {
+            let prev_held = PAD_CAPTURE_XINPUT_HELD[slot].load(Ordering::Relaxed);
+            let still_held = prev_held & held_now;
+            PAD_CAPTURE_XINPUT_HELD[slot].store(still_held, Ordering::Relaxed);
+            if still_held != 0 {
+                let normal = if BRIDGE.menu_open.load(Ordering::Relaxed)
+                    || PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed)
+                {
+                    XINPUT_MENU_DPAD_MASK
+                } else {
+                    0
+                };
+                return still_held | normal;
+            }
+            maybe_clear_pad_capture_close_latch();
+        }
+    }
+    if BRIDGE.menu_open.load(Ordering::Relaxed) || PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed) {
+        XINPUT_MENU_DPAD_MASK
+    } else {
+        0
+    }
+}
+
+/// Convenience wrapper around [`xinput_suppressed_buttons_mask_for`] for controller slot `0`.
+pub fn xinput_suppressed_buttons_mask(raw_buttons: u16) -> u16 {
+    xinput_suppressed_buttons_mask_for(0, raw_buttons)
+}
+
 /// Returns `true` when Controller D-Pad bits (`0x000F`: Up/Down/Left/Right) should be masked
-/// from the host game's `XInputGetState`: while Menyoo is open OR while the `RB + D-Pad Left`
-/// toggle chord is active (until `D-Pad Left` releases).
+/// from the host game's `XInputGetState`: while Menyoo is open, while the `RB + D-Pad Left`
+/// toggle chord is active (until `D-Pad Left` releases), or during modal input capture.
 pub fn blocks_game_dpad() -> bool {
     if !enabled() {
         return false;
     }
-    BRIDGE.menu_open.load(Ordering::Relaxed) || PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed)
+    BRIDGE.menu_open.load(Ordering::Relaxed)
+        || PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed)
+        || blocks_game_pad_capture()
 }
 
 /// Returns `true` when `WM_CHAR` / `WM_SYSCHAR` should be swallowed from the host game:
@@ -1244,7 +1711,12 @@ pub fn record_present_overlay(
         renderer.render(state);
     }
     let dirty_pixels = should_render.then_some(rt.renderer.canvas.pixels.as_slice());
-    gpu::record_overlay(device, list, back, format, size, dirty_pixels)
+    let dirty_rect = if need_gpu_upload {
+        None
+    } else {
+        rt.renderer.last_upload_rect()
+    };
+    gpu::record_overlay_rect(device, list, back, format, size, dirty_pixels, dirty_rect)
 }
 
 /// Cached optional real DirectX 12 3D gameplay backdrop PNG (`frame-3655.png` / `backdrop.png`)
@@ -1318,12 +1790,13 @@ pub(crate) fn render_preview_frame() -> Option<Vec<u32>> {
     Some(out)
 }
 
+/// Serializes unit tests across modules that mutate global `BRIDGE` / input-capture atomics.
+#[cfg(test)]
+pub(crate) static TEST_INPUT_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Serializes tests that touch global `BRIDGE` / input-capture atomics.
-    static TEST_INPUT_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn renders_menyoo_main_postfx_banners_and_mouse_cleanly() {
@@ -1751,6 +2224,137 @@ mod tests {
     }
 
     #[test]
+    fn controller_suppressed_during_text_prompt_and_rebind_with_release_latch() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        PREVIEW_FORCED.store(true, Ordering::Release);
+        clear_capture_close_latch();
+        BRIDGE.awaiting_rebind.store(false, Ordering::Relaxed);
+        PAD_TOGGLE_CHORD_ACTIVE.store(false, Ordering::Relaxed);
+
+        const PAD_A: u32 = 0x0004;
+        const PAD_B: u32 = 0x0008;
+        const PAD_DOWN: u32 = 0x0080;
+        const PAD_LEFT: u32 = 0x0100;
+        const PAD_RB: u32 = 0x0800;
+        const PAD_L3: u32 = 0x1000;
+        const RB_LEFT: u32 = PAD_RB | PAD_LEFT;
+
+        // Start cleanly open on MainMenu row 0.
+        with_state_mut(|s| {
+            s.text_prompt = None;
+            s.pending_rebind = None;
+            s.open_menu();
+            s.current_sub = menu::SubmenuId::MainMenu;
+            s.current_op = 0;
+        });
+        assert!(!blocks_game_pad_capture());
+        assert!(blocks_game_dpad());
+        // Normal open-menu mode masks ONLY D-Pad (0x000F), leaving A/B/X/Y/LB/RB/Start/Back untouched!
+        assert_eq!(xinput_suppressed_buttons_mask(0xFFFF), XINPUT_MENU_DPAD_MASK);
+
+        // Normal controller navigation advances selection cleanly.
+        assert!(feed_gamepad_buttons_inner(0, true));
+        assert!(feed_gamepad_buttons_inner(PAD_DOWN, true));
+        assert!(feed_gamepad_buttons_inner(0, true));
+        assert_eq!(with_state_mut(|s| s.current_op), 1);
+
+        // 1. Open text_prompt -> full capture (D-Pad + A/B/X/Y/LB/RB/Start/Back = 0xF33F) suppressed!
+        with_state_mut(|s| s.open_text_prompt(menu::TextPromptKind::CustomCoords));
+        assert!(blocks_game_pad_capture());
+        assert!(blocks_game_dpad());
+        assert_eq!(
+            xinput_suppressed_buttons_mask(0xF3FF),
+            XINPUT_CAPTURE_BUTTONS_MASK,
+            "text_prompt must suppress 0xF33F while preserving L3/R3 (0x00C0)"
+        );
+        // Pressing D-Pad Down, B, or RB+D-Pad Left must NOT navigate or close menu behind prompt!
+        assert!(feed_gamepad_buttons_inner(PAD_DOWN | PAD_L3, true));
+        assert_eq!(
+            BRIDGE.pad_buttons.load(Ordering::Relaxed),
+            PAD_L3,
+            "captured pad buttons (0x0FFF) must be stripped from BRIDGE.pad_buttons"
+        );
+        assert!(feed_gamepad_buttons_inner(PAD_B, true));
+        assert!(feed_gamepad_buttons_inner(RB_LEFT, true));
+        assert!(with_state_mut(|s| s.is_open && s.text_prompt.is_some() && s.current_op == 1));
+
+        // Simulate holding A (0x1000) + Start (0x0010) on XInput & A on host pad across prompt close.
+        assert_eq!(xinput_suppressed_buttons_mask(0x1010), XINPUT_CAPTURE_BUTTONS_MASK);
+        assert!(feed_gamepad_buttons_inner(PAD_A, true));
+
+        // 2. Exit text_prompt -> release latch arms (50 ms grace + per-button hold until released).
+        arm_capture_close_latch(0x1B);
+        with_state_mut(|s| s.handle_text_input(None, false, false, true));
+        assert!(with_state_mut(|s| s.text_prompt.is_none() && s.is_open));
+
+        // Inside 50 ms grace window: ALL 0xF33F stay suppressed & RB+Left cannot close menu.
+        assert!(blocks_game_pad_capture());
+        assert_eq!(xinput_suppressed_buttons_mask(0xF3FF), XINPUT_CAPTURE_BUTTONS_MASK);
+        assert!(feed_gamepad_buttons_inner(RB_LEFT, true));
+        assert!(with_state_mut(|s| s.is_open));
+
+        // Keep ONLY A (0x1000) held at the end of grace (slot 0) while slot 1 is idle.
+        assert_eq!(xinput_suppressed_buttons_mask_for(0, 0x1000), XINPUT_CAPTURE_BUTTONS_MASK);
+        assert_eq!(xinput_suppressed_buttons_mask_for(1, 0x0000), XINPUT_CAPTURE_BUTTONS_MASK);
+        assert!(feed_gamepad_buttons_inner(PAD_A, true));
+
+        // Wait just past the 50 ms grace window (still well inside 500 ms max hold cap).
+        std::thread::sleep(Duration::from_millis(65));
+
+        // Slot 1 idle must NOT clear Slot 0's held A button!
+        assert_eq!(xinput_suppressed_buttons_mask_for(1, 0x4000), XINPUT_MENU_DPAD_MASK);
+        // Slot 0 holding A (0x1000) + freshly pressed X (0x4000) + D-Pad Up (0x0001):
+        // A stays latched + D-Pad masked (open menu), while fresh X is NOT masked!
+        assert_eq!(
+            xinput_suppressed_buttons_mask_for(0, 0x1000 | 0x4000 | 0x0001),
+            0x1000 | XINPUT_MENU_DPAD_MASK
+        );
+        // Host pad still holding A stays stripped and does NOT trigger nav_select!
+        let sub_before = with_state_mut(|s| s.current_sub);
+        assert!(feed_gamepad_buttons_inner(PAD_A, true));
+        assert_eq!(BRIDGE.pad_buttons.load(Ordering::Relaxed) & PAD_A, 0);
+        assert_eq!(with_state_mut(|s| s.current_sub), sub_before);
+
+        // Releasing A clears the release latch immediately -> back to D-Pad-only open mode!
+        assert_eq!(xinput_suppressed_buttons_mask_for(0, 0x0000), XINPUT_MENU_DPAD_MASK);
+        assert!(feed_gamepad_buttons_inner(0, true));
+        assert!(!blocks_game_pad_capture());
+        assert_eq!(xinput_suppressed_buttons_mask(0xFFFF), XINPUT_MENU_DPAD_MASK);
+
+        // Controller navigation resumes normally after release.
+        assert!(feed_gamepad_buttons_inner(PAD_DOWN, true));
+        assert!(feed_gamepad_buttons_inner(0, true));
+        assert_eq!(with_state_mut(|s| s.current_op), 2);
+
+        // 3. Keybind rebind active (`pending_rebind = Some(0)`): full 0xF33F + nav suppressed!
+        with_state_mut(|s| {
+            s.pending_rebind = Some(0);
+        });
+        assert!(blocks_game_pad_capture());
+        assert_eq!(xinput_suppressed_buttons_mask(0xF3FF), XINPUT_CAPTURE_BUTTONS_MASK);
+        assert!(feed_gamepad_buttons_inner(PAD_DOWN, true));
+        assert!(feed_gamepad_buttons_inner(RB_LEFT, true));
+        assert!(with_state_mut(|s| s.is_open && s.pending_rebind == Some(0) && s.current_op == 2));
+
+        // Canceling rebind auto-arms the controller exit release latch!
+        with_state_mut(|s| s.cancel_rebind());
+        assert!(blocks_game_pad_capture());
+        assert_eq!(xinput_suppressed_buttons_mask(0xF3FF), XINPUT_CAPTURE_BUTTONS_MASK);
+        assert!(feed_gamepad_buttons_inner(0, true));
+        assert_eq!(xinput_suppressed_buttons_mask(0x0000), XINPUT_CAPTURE_BUTTONS_MASK);
+        std::thread::sleep(Duration::from_millis(65));
+        assert_eq!(xinput_suppressed_buttons_mask(0x0000), XINPUT_MENU_DPAD_MASK);
+        assert!(feed_gamepad_buttons_inner(0, true));
+        assert!(!blocks_game_pad_capture());
+
+        // Cleanup: close menu and confirm closed mode passes everything through.
+        clear_capture_close_latch();
+        with_state_mut(|s| s.close_menu());
+        assert_eq!(xinput_suppressed_buttons_mask(0xFFFF), 0);
+        assert!(!blocks_game_dpad());
+    }
+
+    #[test]
     fn universal_memory_scanner_finds_live_data_in_any_exe() {
         static SENTINEL: std::sync::atomic::AtomicU32 =
             std::sync::atomic::AtomicU32::new(0x4996_02D2); // 1234567890
@@ -1793,5 +2397,55 @@ mod tests {
         assert_eq!(loaded.freecam_down_vk, 0x43);
         assert_eq!(loaded.freecam_toggle_vk, 0x78);
         assert_eq!(config::vk_name(loaded.freecam_toggle_vk), "F9");
+    }
+
+    #[test]
+    fn xinput_disconnected_backoff_and_telemetry_gates() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        PREVIEW_FORCED.store(true, Ordering::Release);
+
+        // Connected slots poll every tick; disconnected slots back off to 1000 ms (1 Hz).
+        assert!(should_probe_xinput_slot(true, 500, 508));
+        assert!(should_probe_xinput_slot(false, 0, 10));
+        assert!(!should_probe_xinput_slot(false, 1000, 1008));
+        assert!(!should_probe_xinput_slot(false, 1000, 1999));
+        assert!(should_probe_xinput_slot(false, 1000, 2000));
+
+        // Closed + HUD widgets OFF => zero FPS/memory OS telemetry queries!
+        with_state_mut(|s| {
+            s.close_menu();
+            s.cfg.display_fps = false;
+            s.cfg.display_telemetry = false;
+        });
+        assert!(!wants_fps_telemetry());
+        assert!(!wants_memory_telemetry());
+
+        // FPS-only HUD => FPS enabled, OS VRAM/RAM queries remain gated OFF!
+        with_state_mut(|s| {
+            s.cfg.display_fps = true;
+            s.cfg.display_telemetry = false;
+        });
+        assert!(wants_fps_telemetry());
+        assert!(!wants_memory_telemetry());
+
+        // Telemetry HUD => both enabled!
+        with_state_mut(|s| {
+            s.cfg.display_fps = false;
+            s.cfg.display_telemetry = true;
+        });
+        assert!(wants_fps_telemetry());
+        assert!(wants_memory_telemetry());
+
+        // Open menu => both enabled even with HUD widgets OFF!
+        with_state_mut(|s| {
+            s.cfg.display_fps = false;
+            s.cfg.display_telemetry = false;
+            s.open_menu();
+        });
+        assert!(wants_fps_telemetry());
+        assert!(wants_memory_telemetry());
+
+        // Restore clean closed state.
+        with_state_mut(|s| s.close_menu());
     }
 }

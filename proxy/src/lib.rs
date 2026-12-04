@@ -424,6 +424,24 @@ struct VtableHooks {
 }
 
 static VTABLE_HOOKS: OnceLock<Mutex<VtableHooks>> = OnceLock::new();
+/// Lock-free single-vtable fast paths for `IDXGISwapChain::Present` / `Present1`
+/// so steady-state frames execute ZERO mutex locks on `Present()`.
+static FAST_PRESENT_VT: AtomicUsize = AtomicUsize::new(0);
+static FAST_PRESENT_FN: AtomicUsize = AtomicUsize::new(0);
+static FAST_PRESENT1_VT: AtomicUsize = AtomicUsize::new(0);
+static FAST_PRESENT1_FN: AtomicUsize = AtomicUsize::new(0);
+
+fn base_scan_backoff_duration(attempts: u32) -> Duration {
+    if attempts < 10 {
+        Duration::from_millis(500)
+    } else if attempts < 35 {
+        Duration::from_secs(2)
+    } else if attempts < 50 {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(10)
+    }
+}
 
 fn vtable_hooks() -> &'static Mutex<VtableHooks> {
     VTABLE_HOOKS.get_or_init(|| Mutex::new(VtableHooks::default()))
@@ -875,23 +893,29 @@ fn boot_menyoo_proxy_once() {
         }
         // Start a lightweight background thread to auto-detect a matching PE image base when
         // a local `menyooStuff/rvas.json` has `main_tick_callsite` configured.
-        // Never gives up during slow shader compilation: polls 500 ms for 60 s, then 2 s cleanly.
+        // Ramps cleanly 500 ms (5 s) -> 2 s (~55 s) -> 5 s -> 10 s to avoid VAD-lock contention!
         if !BASE_SCAN_STARTED.swap(true, Ordering::Relaxed) {
             let _ = std::thread::Builder::new()
                 .name("menyoo-dx12-base-scan".into())
                 .spawn(|| {
+                    let stuff = menyoo_dx12::config::resolve_stuff_dir();
+                    let mut rvas = menyoo_dx12::trainer::RvaTable::load(&stuff);
+                    if !rvas.loaded || rvas.main_tick_callsite == 0 {
+                        proxy_log("[Menyoo DX12] Universal DX12 Mode (no active rvas.json hook configured).");
+                        maybe_run_proxy_verify(0);
+                        return;
+                    }
                     let mut attempts = 0u32;
                     let mut verify_ran = false;
                     loop {
                         if menyoo_dx12::hook::is_installed() {
                             return;
                         }
-                        let stuff = menyoo_dx12::config::resolve_stuff_dir();
-                        let rvas = menyoo_dx12::trainer::RvaTable::load(&stuff);
-                        if !rvas.loaded || rvas.main_tick_callsite == 0 {
-                            proxy_log("[Menyoo DX12] Universal DX12 Mode (no active rvas.json hook configured).");
-                            maybe_run_proxy_verify(0);
-                            return;
+                        if attempts > 0 && attempts % 10 == 0 {
+                            rvas = menyoo_dx12::trainer::RvaTable::load(&stuff);
+                            if !rvas.loaded || rvas.main_tick_callsite == 0 {
+                                return;
+                            }
                         }
                         if let Some(base) = menyoo_dx12::auto_detect_title_image_base(&rvas) {
                             menyoo_dx12::set_title_image_base(base);
@@ -903,16 +927,12 @@ fn boot_menyoo_proxy_once() {
                             return;
                         }
                         attempts = attempts.saturating_add(1);
-                        if attempts == 120 && !verify_ran {
+                        if attempts == 35 && !verify_ran {
                             verify_ran = true;
-                            proxy_log("[Menyoo DX12] Target PE not mapped yet after 60s; continuing slow scan every 2s...");
+                            proxy_log("[Menyoo DX12] Target PE not mapped yet after ~55s; backing off scan to 5s -> 10s...");
                             maybe_run_proxy_verify(0);
                         }
-                        std::thread::sleep(if attempts < 120 {
-                            Duration::from_millis(500)
-                        } else {
-                            Duration::from_secs(2)
-                        });
+                        std::thread::sleep(base_scan_backoff_duration(attempts));
                     }
                 });
         }
@@ -1382,6 +1402,10 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
                     unsafe { patch_vtable_slot(vt, 8, hooked_present as *const () as usize) }
                 {
                     hooks.sc_present.insert(vt_key, orig);
+                    if FAST_PRESENT_VT.load(Ordering::Relaxed) == 0 {
+                        FAST_PRESENT_FN.store(orig, Ordering::Relaxed);
+                        FAST_PRESENT_VT.store(vt_key, Ordering::Release);
+                    }
                 }
             }
             if !hooks.sc_resize.contains_key(&vt_key) {
@@ -1400,6 +1424,10 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
                     unsafe { patch_vtable_slot(vt1, 22, hooked_present1 as *const () as usize) }
                 {
                     hooks.sc_present1.insert(vt1_key, orig);
+                    if FAST_PRESENT1_VT.load(Ordering::Relaxed) == 0 {
+                        FAST_PRESENT1_FN.store(orig, Ordering::Relaxed);
+                        FAST_PRESENT1_VT.store(vt1_key, Ordering::Release);
+                    }
                 }
             }
         }
@@ -1482,6 +1510,15 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
         proxy_log("[Menyoo DX12] SwapChain Present active — overlay ready! Press your open key (default F7) or RB + D-Pad Left.");
     }
 
+    let want_postfx = menyoo_dx12::live_postfx_params().is_some();
+    let want_overlay = menyoo_dx12::has_overlay_to_draw();
+    let want_fps = menyoo_dx12::wants_fps_telemetry();
+    // Ultra-fast 0.00 ms closed-menu passthrough: ZERO mutex locks, ZERO OS memory queries,
+    // and ZERO Direct-queue `ExecuteCommandLists` / `Signal` submits (preserves Smooth Motion / FG!).
+    if !want_postfx && !want_overlay && !want_fps {
+        return;
+    }
+
     let Ok(mut reg) = swapchains().lock() else {
         return;
     };
@@ -1492,38 +1529,40 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
         return;
     };
 
-    // Keep live FPS, frametime, VRAM & system RAM HUD accurate on every DX12 game!
-    ctx.fps_frames = ctx.fps_frames.saturating_add(1);
-    let elapsed = ctx.fps_last_time.elapsed();
-    if elapsed >= Duration::from_millis(250) {
-        let secs = elapsed.as_secs_f32().max(0.001);
-        let fps = ctx.fps_frames as f32 / secs;
-        let frame_ms = 1000.0 / fps.max(0.1);
-        let mut snap = menyoo_dx12::host_bridge::latest_perf();
-        snap.fps = fps;
-        snap.frame_ms = frame_ms;
-        if ctx.mem_last_time.elapsed() >= Duration::from_millis(500) {
-            if let Some(ref adapter) = ctx.adapter3 {
-                let mut vmi = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                if unsafe {
-                    adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut vmi)
+    if want_fps {
+        // Keep live FPS, frametime (and VRAM/RAM strictly when menu or telemetry HUD is active) accurate!
+        ctx.fps_frames = ctx.fps_frames.saturating_add(1);
+        let elapsed = ctx.fps_last_time.elapsed();
+        if elapsed >= Duration::from_millis(250) {
+            let secs = elapsed.as_secs_f32().max(0.001);
+            let fps = ctx.fps_frames as f32 / secs;
+            let frame_ms = 1000.0 / fps.max(0.1);
+            let mut snap = menyoo_dx12::host_bridge::latest_perf();
+            snap.fps = fps;
+            snap.frame_ms = frame_ms;
+            if menyoo_dx12::wants_memory_telemetry()
+                && ctx.mem_last_time.elapsed() >= Duration::from_millis(500)
+            {
+                if let Some(ref adapter) = ctx.adapter3 {
+                    let mut vmi = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                    if unsafe {
+                        adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut vmi)
+                    }
+                    .is_ok()
+                    {
+                        snap.vram_used_mb = (vmi.CurrentUsage / (1024 * 1024)) as u32;
+                        snap.vram_budget_mb = (vmi.Budget / (1024 * 1024)) as u32;
+                    }
                 }
-                .is_ok()
-                {
-                    snap.vram_used_mb = (vmi.CurrentUsage / (1024 * 1024)) as u32;
-                    snap.vram_budget_mb = (vmi.Budget / (1024 * 1024)) as u32;
-                }
+                snap.ram_ws_mb = query_process_ram_mb();
+                ctx.mem_last_time = Instant::now();
             }
-            snap.ram_ws_mb = query_process_ram_mb();
-            ctx.mem_last_time = Instant::now();
+            menyoo_dx12::host_bridge::update_perf(snap);
+            ctx.fps_last_time = Instant::now();
+            ctx.fps_frames = 0;
         }
-        menyoo_dx12::host_bridge::update_perf(snap);
-        ctx.fps_last_time = Instant::now();
-        ctx.fps_frames = 0;
     }
 
-    let want_postfx = menyoo_dx12::live_postfx_params().is_some();
-    let want_overlay = menyoo_dx12::has_overlay_to_draw();
     if !want_postfx && !want_overlay {
         return;
     }
@@ -1613,11 +1652,15 @@ unsafe extern "system" fn hooked_present(
     flags: u32,
 ) -> HRESULT {
     let vt_key = unsafe { *(this as *const usize) };
-    let orig_ptr = vtable_hooks()
-        .lock()
-        .ok()
-        .and_then(|h| h.sc_present.get(&vt_key).copied())
-        .unwrap_or(0);
+    let orig_ptr = if FAST_PRESENT_VT.load(Ordering::Acquire) == vt_key {
+        FAST_PRESENT_FN.load(Ordering::Relaxed)
+    } else {
+        vtable_hooks()
+            .lock()
+            .ok()
+            .and_then(|h| h.sc_present.get(&vt_key).copied())
+            .unwrap_or(0)
+    };
     if orig_ptr == 0 {
         return HRESULT(-2147467259i32);
     }
@@ -1647,11 +1690,15 @@ unsafe extern "system" fn hooked_present1(
     present_params: *const DXGI_PRESENT_PARAMETERS,
 ) -> HRESULT {
     let vt_key = unsafe { *(this as *const usize) };
-    let orig_ptr = vtable_hooks()
-        .lock()
-        .ok()
-        .and_then(|h| h.sc_present1.get(&vt_key).copied())
-        .unwrap_or(0);
+    let orig_ptr = if FAST_PRESENT1_VT.load(Ordering::Acquire) == vt_key {
+        FAST_PRESENT1_FN.load(Ordering::Relaxed)
+    } else {
+        vtable_hooks()
+            .lock()
+            .ok()
+            .and_then(|h| h.sc_present1.get(&vt_key).copied())
+            .unwrap_or(0)
+    };
     if orig_ptr == 0 {
         return HRESULT(-2147467259i32);
     }
@@ -1745,6 +1792,8 @@ unsafe extern "system" fn hooked_resize_buffers1(
 // ---------------------------------------------------------------------------
 
 static ORIG_WNDPROCS: OnceLock<Mutex<HashMap<usize, isize>>> = OnceLock::new();
+static FAST_WNDPROC_HWND: AtomicUsize = AtomicUsize::new(0);
+static FAST_WNDPROC_FN: AtomicUsize = AtomicUsize::new(0);
 
 fn orig_wndprocs() -> &'static Mutex<HashMap<usize, isize>> {
     ORIG_WNDPROCS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1761,6 +1810,10 @@ fn install_wheel_subclass(hwnd: HWND) {
     let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proxy_wndproc as *const () as isize) };
     if prev != 0 {
         map.insert(key, prev);
+        if FAST_WNDPROC_HWND.load(Ordering::Relaxed) == 0 {
+            FAST_WNDPROC_FN.store(prev as usize, Ordering::Relaxed);
+            FAST_WNDPROC_HWND.store(key, Ordering::Release);
+        }
     }
 }
 
@@ -1785,11 +1838,16 @@ unsafe extern "system" fn proxy_wndproc(
     if matches!(msg, WM_CHAR | WM_SYSCHAR) && menyoo_dx12::blocks_game_char() {
         return 0;
     }
-    let prev = orig_wndprocs()
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&(hwnd as usize)).copied())
-        .unwrap_or(0);
+    let key = hwnd as usize;
+    let prev = if FAST_WNDPROC_HWND.load(Ordering::Acquire) == key {
+        FAST_WNDPROC_FN.load(Ordering::Relaxed) as isize
+    } else {
+        orig_wndprocs()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&key).copied())
+            .unwrap_or(0)
+    };
     if prev != 0 {
         let f: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
             unsafe { std::mem::transmute(prev) };
@@ -1823,7 +1881,6 @@ type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 
 const RID_INPUT: u32 = 0x1000_0003;
 const RIM_TYPEKEYBOARD: u32 = 1;
-const XINPUT_DPAD_MASK: u16 = 0x000F; // UP(0x1) | DOWN(0x2) | LEFT(0x4) | RIGHT(0x8)
 const XINPUT_DPAD_LEFT: u16 = 0x0004;
 const XINPUT_RB: u16 = 0x0200;
 
@@ -1975,8 +2032,10 @@ unsafe fn xinput_get_state_filtered(
     let res = unsafe { orig(dw_user_index, p_state) };
     if res == 0 && !p_state.is_null() && menyoo_dx12::enabled() {
         let gp = unsafe { &mut (*p_state).gamepad };
-        if menyoo_dx12::blocks_game_dpad() {
-            gp.w_buttons &= !XINPUT_DPAD_MASK;
+        let suppress_mask =
+            menyoo_dx12::xinput_suppressed_buttons_mask_for(dw_user_index, gp.w_buttons);
+        if suppress_mask != 0 {
+            gp.w_buttons &= !suppress_mask;
         } else if (gp.w_buttons & (XINPUT_RB | XINPUT_DPAD_LEFT)) == (XINPUT_RB | XINPUT_DPAD_LEFT) {
             // Suppress D-Pad Left on the exact toggle-chord frame before the 120 Hz poller wakes.
             gp.w_buttons &= !XINPUT_DPAD_LEFT;
@@ -2382,6 +2441,21 @@ fn hook_module_input_iat(base: usize) -> Vec<&'static str> {
 mod tests {
     use super::*;
 
+    /// Serializes proxy hook tests that mutate global `ORIG_*` slots or `BRIDGE` atomics.
+    static TEST_HOOK_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn base_scan_backoff_schedule_ramps_cleanly() {
+        assert_eq!(base_scan_backoff_duration(0), Duration::from_millis(500));
+        assert_eq!(base_scan_backoff_duration(9), Duration::from_millis(500));
+        assert_eq!(base_scan_backoff_duration(10), Duration::from_secs(2));
+        assert_eq!(base_scan_backoff_duration(34), Duration::from_secs(2));
+        assert_eq!(base_scan_backoff_duration(35), Duration::from_secs(5));
+        assert_eq!(base_scan_backoff_duration(49), Duration::from_secs(5));
+        assert_eq!(base_scan_backoff_duration(50), Duration::from_secs(10));
+        assert_eq!(base_scan_backoff_duration(500), Duration::from_secs(10));
+    }
+
     #[test]
     fn raw_input_and_xinput_struct_layouts_match_win64_abi() {
         assert_eq!(std::mem::size_of::<RawInputHeader>(), 24);
@@ -2438,6 +2512,7 @@ mod tests {
 
     #[test]
     fn hooks_suppress_only_arrows_dpad_and_open_key_while_open() {
+        let _guard = TEST_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe extern "system" fn mock_get_async(vk: i32) -> i16 {
             let _ = vk;
             -32768i16 // 0x8000 (key held)
@@ -2669,6 +2744,149 @@ mod tests {
         ORIG_GET_KEY_STATE.store(0, Ordering::Release);
         ORIG_GET_KEYBOARD_STATE.store(0, Ordering::Release);
         ORIG_GET_RAW_INPUT_DATA.store(0, Ordering::Release);
+        ORIG_XINPUT_1_4.store(0, Ordering::Release);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hooks_suppress_controller_capture_during_text_prompt_and_rebind() {
+        use std::sync::atomic::AtomicU16;
+        use std::time::Duration;
+
+        static MOCK_PAD_BUTTONS: AtomicU16 = AtomicU16::new(0);
+        unsafe extern "system" fn mock_xinput_atomic(idx: u32, p_state: *mut XInputState) -> u32 {
+            if p_state.is_null() || idx >= 4 {
+                return 1167;
+            }
+            unsafe {
+                (*p_state) = XInputState {
+                    dw_packet_number: 11,
+                    gamepad: XInputGamepad {
+                        w_buttons: MOCK_PAD_BUTTONS.load(Ordering::Relaxed),
+                        b_left_trigger: 180,
+                        b_right_trigger: 90,
+                        s_thumb_lx: 9876,
+                        s_thumb_ly: -5432,
+                        s_thumb_rx: 2222,
+                        s_thumb_ry: -3333,
+                    },
+                };
+            }
+            0
+        }
+
+        let _guard = TEST_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join("menyoo_proxy_pad_capture_test_stuff");
+        let _ = std::fs::create_dir_all(&tmp);
+        assert!(menyoo_dx12::enable_proxy_mode(Some(tmp.clone())));
+        ORIG_XINPUT_1_4.store(mock_xinput_atomic as *const () as usize, Ordering::Release);
+
+        const RB_LEFT: u32 = 0x800 | 0x100;
+        const ALL_CAPTURED: u16 = menyoo_dx12::XINPUT_CAPTURE_BUTTONS_MASK; // 0xF33F
+        const L3_R3: u16 = 0x00C0;
+
+        // Ensure menu is open in normal navigation mode.
+        if !menyoo_dx12::is_open() {
+            assert!(menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true));
+            let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        }
+        assert!(menyoo_dx12::is_open());
+
+        let mut xst = XInputState {
+            dw_packet_number: 0,
+            gamepad: XInputGamepad {
+                w_buttons: 0,
+                b_left_trigger: 0,
+                b_right_trigger: 0,
+                s_thumb_lx: 0,
+                s_thumb_ly: 0,
+                s_thumb_rx: 0,
+                s_thumb_ry: 0,
+            },
+        };
+
+        // 1. Normal open-menu mode: mask ONLY D-Pad (0x000F); A/B/X/Y/LB/RB/Start/Back/L3/R3 pass!
+        MOCK_PAD_BUTTONS.store(ALL_CAPTURED | L3_R3, Ordering::Relaxed);
+        assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut xst) }, 0);
+        assert_eq!(
+            xst.gamepad.w_buttons,
+            (ALL_CAPTURED | L3_R3) & !menyoo_dx12::XINPUT_MENU_DPAD_MASK
+        );
+        assert_eq!(xst.gamepad.b_left_trigger, 180);
+        assert_eq!(xst.gamepad.s_thumb_lx, 9876);
+
+        // 2. text_prompt active: mask ALL D-Pad + A/B/X/Y/LB/RB/Start/Back (0xF33F), keep L3/R3 + analog!
+        menyoo_dx12::menu::BRIDGE
+            .text_prompt_active
+            .store(true, Ordering::Release);
+        MOCK_PAD_BUTTONS.store(ALL_CAPTURED | L3_R3, Ordering::Relaxed);
+        assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut xst) }, 0);
+        assert_eq!(xst.gamepad.w_buttons, L3_R3);
+        assert_eq!(xst.gamepad.b_left_trigger, 180);
+        assert_eq!(xst.gamepad.b_right_trigger, 90);
+        assert_eq!(xst.gamepad.s_thumb_lx, 9876);
+        assert_eq!(xst.gamepad.s_thumb_ly, -5432);
+        // Toggle chord must NOT close the menu behind an open text_prompt!
+        assert!(menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true));
+        assert!(menyoo_dx12::is_open());
+
+        // 3. Exit text_prompt while holding B (0x2000): grace window suppresses 0xF33F, then per-button latch holds B!
+        MOCK_PAD_BUTTONS.store(0x2000, Ordering::Relaxed);
+        assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut xst) }, 0);
+        assert_eq!(xst.gamepad.w_buttons, 0);
+        menyoo_dx12::menu::BRIDGE
+            .text_prompt_active
+            .store(false, Ordering::Release);
+        // Immediately on exit (inside 50 ms grace): all 0xF33F remain suppressed.
+        MOCK_PAD_BUTTONS.store(ALL_CAPTURED | L3_R3, Ordering::Relaxed);
+        assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut xst) }, 0);
+        assert_eq!(xst.gamepad.w_buttons, L3_R3);
+        // Hold ONLY B (0x2000) across the end of the 50 ms grace window.
+        MOCK_PAD_BUTTONS.store(0x2000, Ordering::Relaxed);
+        assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut xst) }, 0);
+        let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        std::thread::sleep(Duration::from_millis(65));
+        // B stays suppressed while still held, whereas freshly pressed Y (0x8000) passes!
+        MOCK_PAD_BUTTONS.store(0x2000 | 0x8000 | 0x0001, Ordering::Relaxed);
+        assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut xst) }, 0);
+        assert_eq!(xst.gamepad.w_buttons, 0x8000);
+        // Release B -> release latch clears immediately, returning to D-Pad-only open mode!
+        MOCK_PAD_BUTTONS.store(0x0000, Ordering::Relaxed);
+        assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut xst) }, 0);
+        let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        assert!(!menyoo_dx12::blocks_game_pad_capture());
+        MOCK_PAD_BUTTONS.store(ALL_CAPTURED, Ordering::Relaxed);
+        assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut xst) }, 0);
+        assert_eq!(xst.gamepad.w_buttons, ALL_CAPTURED & !menyoo_dx12::XINPUT_MENU_DPAD_MASK);
+
+        // 4. awaiting_rebind active: mask ALL 0xF33F + suppress toggle chord + release latch on exit!
+        menyoo_dx12::menu::BRIDGE
+            .awaiting_rebind
+            .store(true, Ordering::Release);
+        MOCK_PAD_BUTTONS.store(ALL_CAPTURED | L3_R3, Ordering::Relaxed);
+        assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut xst) }, 0);
+        assert_eq!(xst.gamepad.w_buttons, L3_R3);
+        assert!(menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true));
+        assert!(menyoo_dx12::is_open());
+
+        menyoo_dx12::menu::BRIDGE
+            .awaiting_rebind
+            .store(false, Ordering::Release);
+        MOCK_PAD_BUTTONS.store(ALL_CAPTURED, Ordering::Relaxed);
+        assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut xst) }, 0);
+        assert_eq!(xst.gamepad.w_buttons, 0);
+        MOCK_PAD_BUTTONS.store(0x0000, Ordering::Relaxed);
+        assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut xst) }, 0);
+        let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        std::thread::sleep(Duration::from_millis(65));
+        assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut xst) }, 0);
+        let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        assert!(!menyoo_dx12::blocks_game_pad_capture());
+
+        // Close menu cleanly and restore static hook slots.
+        assert!(!menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true));
+        let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        assert!(!menyoo_dx12::is_open());
         ORIG_XINPUT_1_4.store(0, Ordering::Release);
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -478,6 +478,7 @@ pub struct MenyooConfig {
     pub cinematic_bars: bool,
     pub crosshair_style: usize,
     pub show_notifications: bool,
+    pub startup_toast: bool,
     pub show_instructional: bool,
     pub show_description_bar: bool,
     pub uptime_badge: bool,
@@ -522,6 +523,9 @@ pub struct MenyooConfig {
     // Persisted Permanent Protagonist Skin Override (Gameplay & Cutscenes).
     pub permanent_skin_enabled: bool,
     pub permanent_skin_hash64: u64,
+
+    // Persisted Vehicle Clone Key / Immobilizer bypass (Wave 6).
+    pub disable_clone_key: bool,
 }
 
 /// Ordered list of common Win32 VK codes for Left/Right cycling FreeCam keybinds.
@@ -723,6 +727,7 @@ impl Default for MenyooConfig {
             cinematic_bars: false,
             crosshair_style: 0,
             show_notifications: true,
+            startup_toast: true,
             show_instructional: true,
             show_description_bar: false,
             uptime_badge: false,
@@ -757,6 +762,7 @@ impl Default for MenyooConfig {
             car_launch_random: true,
             permanent_skin_enabled: false,
             permanent_skin_hash64: 0,
+            disable_clone_key: false,
         }
     }
 }
@@ -995,6 +1001,9 @@ impl MenyooConfig {
                     }
                 }
                 ("hud", "show_notifications") => cfg.show_notifications = b(),
+                ("hud", "startup_toast")
+                | ("settings", "startup_toast")
+                | ("", "startup_toast") => cfg.startup_toast = b(),
                 ("hud", "show_instructional") => cfg.show_instructional = b(),
                 ("hud", "show_description_bar") => cfg.show_description_bar = b(),
                 ("hud", "uptime_badge") => cfg.uptime_badge = b(),
@@ -1087,6 +1096,9 @@ impl MenyooConfig {
                         cfg.permanent_skin_hash64 = h;
                     }
                 }
+                ("vehicle", "disable_clone_key") | ("settings", "disable_clone_key") => {
+                    cfg.disable_clone_key = b();
+                }
                 _ => {}
             }
         }
@@ -1174,6 +1186,7 @@ impl MenyooConfig {
              cinematic_bars = {}\n\
              crosshair_style = {}\n\
              show_notifications = {}\n\
+             startup_toast = {}\n\
              show_instructional = {}\n\
              show_description_bar = {}\n\
              uptime_badge = {}\n\n\
@@ -1199,7 +1212,9 @@ impl MenyooConfig {
              car_launch_random = {}\n\n\
              [player]\n\
              permanent_skin_enabled = {}\n\
-             permanent_skin_hash64 = 0x{:016X}\n",
+             permanent_skin_hash64 = 0x{:016X}\n\n\
+             [vehicle]\n\
+             disable_clone_key = {}\n",
             b(self.sync_with_config),
             self.open_key_vk,
             self.menu_pos_x,
@@ -1272,6 +1287,7 @@ impl MenyooConfig {
             b(self.cinematic_bars),
             self.crosshair_style,
             b(self.show_notifications),
+            b(self.startup_toast),
             b(self.show_instructional),
             b(self.show_description_bar),
             b(self.uptime_badge),
@@ -1294,6 +1310,7 @@ impl MenyooConfig {
             b(self.car_launch_random),
             b(self.permanent_skin_enabled),
             self.permanent_skin_hash64,
+            b(self.disable_clone_key),
         )
     }
 
@@ -1410,8 +1427,13 @@ mod tests {
 
         cfg.permanent_skin_enabled = true;
         cfg.permanent_skin_hash64 = 0x1234_5678_9ABC_DEF0;
+        cfg.disable_clone_key = true;
+        assert!(cfg.startup_toast);
+        cfg.startup_toast = false;
         let parsed = MenyooConfig::parse_ini(&cfg.format_ini());
         assert!(parsed.permanent_skin_enabled);
         assert_eq!(parsed.permanent_skin_hash64, 0x1234_5678_9ABC_DEF0);
+        assert!(parsed.disable_clone_key);
+        assert!(!parsed.startup_toast);
     }
 }

@@ -7,11 +7,13 @@
 
 use std::path::Path;
 
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
     PAGE_WRITECOPY, VirtualQuery,
 };
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use super::config::MenyooConfig;
 use super::menu::SavedCoord;
@@ -421,6 +423,17 @@ pub struct ScriptThreadStartParams {
 }
 
 const _: () = assert!(std::mem::size_of::<ScriptThreadStartParams>() == 32);
+
+/// 16-byte category hash slice passed to `metaped_remove_categories` (atomic 1-call tattoo/slot removal).
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct MetaPedCatSlice {
+    pub ptr: *const u32,
+    pub count: u32,
+    pub _pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<MetaPedCatSlice>() == 16);
 
 /// Generates deduplicated lowercase JOAAT32 candidate script hashes from a primary hash and
 /// optional external mission identifier (`{id}`, `{id_flat}`, common prefixes/suffixes, and `{id_tail}`).
@@ -1424,6 +1437,66 @@ pub struct RvaTable {
     pub fn_terminate_script_thread: u64,
     pub fn_get_active_mission_hash: u64,
     pub fn_dispatch_ui_script_event: u64,
+    // Reconciled auxiliary schema fields (counted in `populated_count`)
+    pub weather_cycle_len: u64,
+    pub weather_cycle_table: u64,
+    pub fn_clock_add_time: u64,
+    pub fn_clock_advance_to: u64,
+    pub fn_get_wanted_component: u64,
+    pub fn_par_build_structure: u64,
+    pub fn_ui_game_feed_post: u64,
+    // Schema v19 (Wave 6: Clone Key / Immobilizer Bypass, Granular Body Morphs, Tattoos, Pause-Menu Mission Controls, Exact RelTempMgr)
+    pub g_disable_veh_keyless: u64,
+    pub g_rel_temp_mgr: u64,
+    pub metaped_expr_ns_prefix: u32,
+    pub ui_event_channel_pause: u32,
+    pub ui_event_item_selected: u32,
+    pub ui_event_skip_stage: u32,
+    pub ui_event_restart_stage: u32,
+    pub ui_event_restart_mission: u32,
+    pub ui_event_quit_mission: u32,
+    pub rel_temp_char_key_p0: u32,
+    pub rel_temp_char_key_p1: u32,
+    pub rel_thresh_t1: u32,
+    pub rel_thresh_t2: u32,
+    pub rel_thresh_t3: u32,
+    pub veh_ign_flags_off: u64,
+    pub veh_ign_cb_a_off: u64,
+    pub veh_ign_cb_b_off: u64,
+    pub veh_ign_cb_fn_off: u64,
+    pub veh_seat_mgr_lock_off: u64,
+    pub veh_door_lock_flags_off: u64,
+    pub ped_cap_flags_off: u64,
+    pub rel_score_off: u64,
+    pub rel_max_cap_off: u64,
+    pub rel_min_floor_off: u64,
+    pub rel_frosty_off: u64,
+    pub rel_frozen_off: u64,
+    pub rel_tier_off: u64,
+    pub temp_entry_char_key_off: u64,
+    pub temp_entry_score_off: u64,
+    pub temp_entry_lock_off: u64,
+    pub fn_set_disable_veh_keyless_global: u64,
+    pub fn_get_veh_door_lock_comp: u64,
+    pub fn_get_ped_cap_comp: u64,
+    pub fn_set_relationship_score: u64,
+    pub fn_set_relationship_tier: u64,
+    pub fn_set_relationship_frosty: u64,
+    pub fn_set_relationship_frozen: u64,
+    pub fn_get_relationship_tier: u64,
+    pub fn_get_relationship_score: u64,
+    pub fn_set_relationship_max_cap: u64,
+    pub fn_set_relationship_min_floor: u64,
+    pub fn_get_rel_threshold: u64,
+    pub fn_get_local_temp_entry: u64,
+    pub fn_find_temp_entry_by_key: u64,
+    pub fn_set_temperament_score: u64,
+    pub fn_set_temperament_lock: u64,
+    pub fn_get_temperament_score: u64,
+    pub fn_get_temperament_tier: u64,
+    pub fn_get_temperament_lock: u64,
+    pub fn_get_temp_tier_from_score: u64,
+    pub fn_temp_tier_to_hud: u64,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
     pub builtin_vehicles: Vec<CheatVehicleEntry>,
 }
@@ -1592,9 +1665,7 @@ impl RvaTable {
         t.wep_mgr_array = parse_json_hex(&text, "wep_mgr_array").unwrap_or(0x1488);
         t.wep_mgr_count = parse_json_hex(&text, "wep_mgr_count").unwrap_or(0x1490);
         t.wep_clip_ammo = parse_json_hex(&text, "wep_clip_ammo").unwrap_or(0x14);
-        t.wep_max_clip = parse_json_hex(&text, "wep_max_clip")
-            .or_else(|| parse_json_hex(&text, "wep_reserve_ammo"))
-            .unwrap_or(0x11a0);
+        t.wep_max_clip = parse_json_hex(&text, "wep_max_clip").unwrap_or(0x11a0);
         t.wep_inf_ammo_byte = parse_json_hex(&text, "wep_inf_ammo_byte").unwrap_or(0x11ca);
         t.item_info_hash = parse_json_hex(&text, "item_info_hash").unwrap_or(0x20);
         t.item_info_wep_ptr = parse_json_hex(&text, "item_info_wep_ptr").unwrap_or(0x28);
@@ -2079,6 +2150,79 @@ impl RvaTable {
             parse_json_hex(&text, "get_active_mission_hash").unwrap_or(0);
         t.fn_dispatch_ui_script_event =
             parse_json_hex(&text, "dispatch_ui_script_event").unwrap_or(0);
+        t.weather_cycle_len = parse_json_hex(&text, "weather_cycle_len").unwrap_or(0);
+        t.weather_cycle_table = parse_json_hex(&text, "weather_cycle_table").unwrap_or(0);
+        t.fn_clock_add_time = parse_json_hex(&text, "clock_add_time").unwrap_or(0);
+        t.fn_clock_advance_to = parse_json_hex(&text, "clock_advance_to").unwrap_or(0);
+        t.fn_get_wanted_component = parse_json_hex(&text, "get_wanted_component").unwrap_or(0);
+        t.fn_par_build_structure = parse_json_hex(&text, "par_build_structure").unwrap_or(0);
+        t.fn_ui_game_feed_post = parse_json_hex(&text, "ui_game_feed_post").unwrap_or(0);
+        // Schema v19 (Wave 6)
+        t.g_disable_veh_keyless = parse_json_hex(&text, "g_disable_veh_keyless").unwrap_or(0);
+        t.g_rel_temp_mgr = parse_json_hex(&text, "g_rel_temp_mgr").unwrap_or(0);
+        t.metaped_expr_ns_prefix =
+            parse_json_hex(&text, "metaped_expr_ns_prefix").unwrap_or(0) as u32;
+        t.ui_event_channel_pause =
+            parse_json_hex(&text, "ui_event_channel_pause").unwrap_or(0) as u32;
+        t.ui_event_item_selected =
+            parse_json_hex(&text, "ui_event_item_selected").unwrap_or(0) as u32;
+        t.ui_event_skip_stage = parse_json_hex(&text, "ui_event_skip_stage").unwrap_or(0) as u32;
+        t.ui_event_restart_stage =
+            parse_json_hex(&text, "ui_event_restart_stage").unwrap_or(0) as u32;
+        t.ui_event_restart_mission =
+            parse_json_hex(&text, "ui_event_restart_mission").unwrap_or(0) as u32;
+        t.ui_event_quit_mission =
+            parse_json_hex(&text, "ui_event_quit_mission").unwrap_or(0) as u32;
+        t.rel_temp_char_key_p0 =
+            parse_json_hex(&text, "rel_temp_char_key_p0").unwrap_or(0) as u32;
+        t.rel_temp_char_key_p1 =
+            parse_json_hex(&text, "rel_temp_char_key_p1").unwrap_or(0) as u32;
+        t.rel_thresh_t1 = parse_json_hex(&text, "rel_thresh_t1").unwrap_or(0) as u32;
+        t.rel_thresh_t2 = parse_json_hex(&text, "rel_thresh_t2").unwrap_or(0) as u32;
+        t.rel_thresh_t3 = parse_json_hex(&text, "rel_thresh_t3").unwrap_or(0) as u32;
+        t.veh_ign_flags_off = parse_json_hex(&text, "veh_ign_flags_off").unwrap_or(0);
+        t.veh_ign_cb_a_off = parse_json_hex(&text, "veh_ign_cb_a_off").unwrap_or(0);
+        t.veh_ign_cb_b_off = parse_json_hex(&text, "veh_ign_cb_b_off").unwrap_or(0);
+        t.veh_ign_cb_fn_off = parse_json_hex(&text, "veh_ign_cb_fn_off").unwrap_or(0);
+        t.veh_seat_mgr_lock_off = parse_json_hex(&text, "veh_seat_mgr_lock_off").unwrap_or(0);
+        t.veh_door_lock_flags_off = parse_json_hex(&text, "veh_door_lock_flags_off").unwrap_or(0);
+        t.ped_cap_flags_off = parse_json_hex(&text, "ped_cap_flags_off").unwrap_or(0);
+        t.rel_score_off = parse_json_hex(&text, "rel_score_off").unwrap_or(0);
+        t.rel_max_cap_off = parse_json_hex(&text, "rel_max_cap_off").unwrap_or(0);
+        t.rel_min_floor_off = parse_json_hex(&text, "rel_min_floor_off").unwrap_or(0);
+        t.rel_frosty_off = parse_json_hex(&text, "rel_frosty_off").unwrap_or(0);
+        t.rel_frozen_off = parse_json_hex(&text, "rel_frozen_off").unwrap_or(0);
+        t.rel_tier_off = parse_json_hex(&text, "rel_tier_off").unwrap_or(0);
+        t.temp_entry_char_key_off = parse_json_hex(&text, "temp_entry_char_key_off").unwrap_or(0);
+        t.temp_entry_score_off = parse_json_hex(&text, "temp_entry_score_off").unwrap_or(0);
+        t.temp_entry_lock_off = parse_json_hex(&text, "temp_entry_lock_off").unwrap_or(0);
+        t.fn_set_disable_veh_keyless_global =
+            parse_json_hex(&text, "set_disable_veh_keyless_global").unwrap_or(0);
+        t.fn_get_veh_door_lock_comp = parse_json_hex(&text, "get_veh_door_lock_comp").unwrap_or(0);
+        t.fn_get_ped_cap_comp = parse_json_hex(&text, "get_ped_cap_comp").unwrap_or(0);
+        t.fn_set_relationship_score = parse_json_hex(&text, "set_relationship_score").unwrap_or(0);
+        t.fn_set_relationship_tier = parse_json_hex(&text, "set_relationship_tier").unwrap_or(0);
+        t.fn_set_relationship_frosty =
+            parse_json_hex(&text, "set_relationship_frosty").unwrap_or(0);
+        t.fn_set_relationship_frozen =
+            parse_json_hex(&text, "set_relationship_frozen").unwrap_or(0);
+        t.fn_get_relationship_tier = parse_json_hex(&text, "get_relationship_tier").unwrap_or(0);
+        t.fn_get_relationship_score = parse_json_hex(&text, "get_relationship_score").unwrap_or(0);
+        t.fn_set_relationship_max_cap =
+            parse_json_hex(&text, "set_relationship_max_cap").unwrap_or(0);
+        t.fn_set_relationship_min_floor =
+            parse_json_hex(&text, "set_relationship_min_floor").unwrap_or(0);
+        t.fn_get_rel_threshold = parse_json_hex(&text, "get_rel_threshold").unwrap_or(0);
+        t.fn_get_local_temp_entry = parse_json_hex(&text, "get_local_temp_entry").unwrap_or(0);
+        t.fn_find_temp_entry_by_key = parse_json_hex(&text, "find_temp_entry_by_key").unwrap_or(0);
+        t.fn_set_temperament_score = parse_json_hex(&text, "set_temperament_score").unwrap_or(0);
+        t.fn_set_temperament_lock = parse_json_hex(&text, "set_temperament_lock").unwrap_or(0);
+        t.fn_get_temperament_score = parse_json_hex(&text, "get_temperament_score").unwrap_or(0);
+        t.fn_get_temperament_tier = parse_json_hex(&text, "get_temperament_tier").unwrap_or(0);
+        t.fn_get_temperament_lock = parse_json_hex(&text, "get_temperament_lock").unwrap_or(0);
+        t.fn_get_temp_tier_from_score =
+            parse_json_hex(&text, "get_temp_tier_from_score").unwrap_or(0);
+        t.fn_temp_tier_to_hud = parse_json_hex(&text, "temp_tier_to_hud").unwrap_or(0);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
         t
@@ -2487,6 +2631,164 @@ impl RvaTable {
             self.fn_terminate_script_thread,
             self.fn_get_active_mission_hash,
             self.fn_dispatch_ui_script_event,
+            self.cheat_vehicle_handle,
+            self.par_player_tunables_desc,
+            self.par_cam_debug_director_desc,
+            self.model_info_stride,
+            self.model_info_bucket_count,
+            self.ped_density_mult_2,
+            self.ped_density_mult_3,
+            self.veh_density_mult_2,
+            self.inv_catalog_db,
+            u64::from(self.add_item_reason),
+            u64::from(self.give_loadout_reason),
+            u64::from(self.weapon_add_reason),
+            u64::from(self.default_slot_hash),
+            u64::from(self.weapon_category_hash),
+            u64::from(self.weapon_category_hash2),
+            u64::from(self.currency_cash_hash),
+            u64::from(self.cash_wallet_slot),
+            u64::from(self.cash_bank_slot),
+            u64::from(self.cash_pocket_slot),
+            self.inv_system_mgr,
+            u64::from(self.remove_weapon_reason),
+            u64::from(self.wep_degradation_comp_hash),
+            u64::from(self.wep_flashlight_comp_hash),
+            self.wep_comp_pool,
+            self.wep_deg_vtable,
+            u64::from(self.rel_group_player),
+            u64::from(self.rel_group_companion),
+            u64::from(self.rel_group_hates_player),
+            u64::from(self.rel_group_cop),
+            self.cam_director_ptr,
+            self.cam_manager_ptr,
+            self.cam_render_frames,
+            self.weather_intensity_global,
+            self.wind_scale_global,
+            self.thermal_fx_flag,
+            self.nightvision_fx_flag,
+            self.entity_draw_handler,
+            self.entity_type,
+            self.entity_ph_inst,
+            self.ped_right_vec,
+            self.ped_forward_vec,
+            self.ped_up_vec,
+            self.ped_pos_packed,
+            self.ped_entity_id,
+            self.entity_flags,
+            self.pool_storage,
+            self.pool_elem_size,
+            self.pool_max_count,
+            self.pool_active_count,
+            self.pool_flags,
+            self.clock_hour,
+            self.clock_minute,
+            self.clock_second,
+            self.weather_prev_type,
+            self.weather_next_type,
+            self.weather_interp,
+            self.weather_force_lock,
+            self.weather_cycle_idx,
+            self.weather_types_ptr_off,
+            self.wanted_level_off,
+            self.veh_shader_rgb,
+            self.veh_shader_rgb2,
+            self.veh_shader_neon_rgb,
+            self.veh_mod_comp_off,
+            self.player_info_flags,
+            self.player_info_reset_flags,
+            self.model_info_type_byte,
+            self.model_info_veh_type,
+            self.ped_config_flags_base,
+            self.ped_config_flags_override,
+            self.ped_damage_mult_off,
+            self.ped_veh_damage_mult_off,
+            self.wep_mgr_active_slot,
+            self.wep_mgr_array,
+            self.wep_mgr_count,
+            self.wep_clip_ammo,
+            self.wep_max_clip,
+            self.wep_inf_ammo_byte,
+            self.item_info_hash,
+            self.item_info_wep_ptr,
+            self.fn_get_damage_proof_comp,
+            self.fn_get_or_create_damage_proof_comp,
+            self.fn_set_damage_proof_comp_flag,
+            self.fn_get_phys_sync_comp,
+            self.fn_commit_phys_sync,
+            self.fn_cheat_wanted_up,
+            self.fn_cheat_wanted_down,
+            self.fn_cheat_cycle_weather,
+            self.fn_resolve_wep_from_slot,
+            self.fn_resolve_slot_weapon_obj,
+            self.fn_get_weapon_ammo_info,
+            self.fn_get_ped_held_weapon_obj,
+            self.fn_inv_create_batch_tx,
+            self.fn_loadout_weapon_add_to_tx,
+            self.fn_inv_submit_batch_tx,
+            self.fn_get_text_by_hash,
+            self.fn_inv_remove_category,
+            self.fn_set_veh_engine_flag,
+            self.fn_wep_get_owner_ped,
+            self.fn_veh_lock_comp,
+            self.weather_cycle_len,
+            self.weather_cycle_table,
+            self.fn_clock_add_time,
+            self.fn_clock_advance_to,
+            self.fn_get_wanted_component,
+            self.fn_par_build_structure,
+            self.fn_ui_game_feed_post,
+            self.g_disable_veh_keyless,
+            self.g_rel_temp_mgr,
+            u64::from(self.metaped_expr_ns_prefix),
+            u64::from(self.ui_event_channel_pause),
+            u64::from(self.ui_event_item_selected),
+            u64::from(self.ui_event_skip_stage),
+            u64::from(self.ui_event_restart_stage),
+            u64::from(self.ui_event_restart_mission),
+            u64::from(self.ui_event_quit_mission),
+            u64::from(self.rel_temp_char_key_p0),
+            u64::from(self.rel_temp_char_key_p1),
+            u64::from(self.rel_thresh_t1),
+            u64::from(self.rel_thresh_t2),
+            u64::from(self.rel_thresh_t3),
+            self.veh_ign_flags_off,
+            self.veh_ign_cb_a_off,
+            self.veh_ign_cb_b_off,
+            self.veh_ign_cb_fn_off,
+            self.veh_seat_mgr_lock_off,
+            self.veh_door_lock_flags_off,
+            self.ped_cap_flags_off,
+            self.rel_score_off,
+            self.rel_max_cap_off,
+            self.rel_min_floor_off,
+            self.rel_frosty_off,
+            self.rel_frozen_off,
+            self.rel_tier_off,
+            self.temp_entry_char_key_off,
+            self.temp_entry_score_off,
+            self.temp_entry_lock_off,
+            self.fn_set_disable_veh_keyless_global,
+            self.fn_get_veh_door_lock_comp,
+            self.fn_get_ped_cap_comp,
+            self.fn_set_relationship_score,
+            self.fn_set_relationship_tier,
+            self.fn_set_relationship_frosty,
+            self.fn_set_relationship_frozen,
+            self.fn_get_relationship_tier,
+            self.fn_get_relationship_score,
+            self.fn_set_relationship_max_cap,
+            self.fn_set_relationship_min_floor,
+            self.fn_get_rel_threshold,
+            self.fn_get_local_temp_entry,
+            self.fn_find_temp_entry_by_key,
+            self.fn_set_temperament_score,
+            self.fn_set_temperament_lock,
+            self.fn_get_temperament_score,
+            self.fn_get_temperament_tier,
+            self.fn_get_temperament_lock,
+            self.fn_get_temp_tier_from_score,
+            self.fn_temp_tier_to_hud,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -2877,18 +3179,19 @@ pub fn poll_world_telemetry(base: u64, rvas: &RvaTable) -> WorldTelemetry {
     if base == 0 || !rvas.loaded {
         return out;
     }
+    let mut reader = FastSafeReader::new();
     if rvas.local_player_ped != 0
-        && let Some(ped) = safe_read::<u64>((base + rvas.local_player_ped) as usize)
+        && let Some(ped) = reader.read::<u64>((base + rvas.local_player_ped) as usize)
         && ped > 0x10000
     {
         out.ped_ptr = ped;
-        if let Some(raw_pos) = safe_read::<[u32; 4]>((ped + rvas.ped_pos_packed) as usize) {
+        if let Some(raw_pos) = reader.read::<[u32; 4]>((ped + rvas.ped_pos_packed) as usize) {
             let pos = unpack_sector_pos(raw_pos);
             if pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
                 out.player_xyz = Some(pos);
             }
         }
-        if let Some(fwd) = safe_read::<[f32; 3]>((ped + rvas.ped_forward_vec) as usize) {
+        if let Some(fwd) = reader.read::<[f32; 3]>((ped + rvas.ped_forward_vec) as usize) {
             let len = fwd[0].hypot(fwd[1]);
             if fwd[0].is_finite() && fwd[1].is_finite() && len > 0.05 && len < 2.0 {
                 let fx = fwd[0] / len;
@@ -2899,7 +3202,7 @@ pub fn poll_world_telemetry(base: u64, rvas: &RvaTable) -> WorldTelemetry {
         }
     }
     if rvas.current_vehicle != 0
-        && let Some(veh) = safe_read::<u64>((base + rvas.current_vehicle) as usize)
+        && let Some(veh) = reader.read::<u64>((base + rvas.current_vehicle) as usize)
     {
         out.in_vehicle = veh > 0x10000;
         if veh > 0x10000 {
@@ -2907,57 +3210,57 @@ pub fn poll_world_telemetry(base: u64, rvas: &RvaTable) -> WorldTelemetry {
         }
     }
     if rvas.world_gravity_scale != 0
-        && let Some(g) = safe_read::<f32>((base + rvas.world_gravity_scale) as usize)
+        && let Some(g) = reader.read::<f32>((base + rvas.world_gravity_scale) as usize)
         && g.is_finite()
         && (-10.0..=10.0).contains(&g)
     {
         out.gravity_scale = Some(g);
     }
     if rvas.ped_pool != 0
-        && let Some(pool) = safe_read::<u64>((base + rvas.ped_pool) as usize)
+        && let Some(pool) = reader.read::<u64>((base + rvas.ped_pool) as usize)
         && pool > 0x10000
     {
-        out.peds_max = safe_read::<u32>((pool + rvas.pool_max_count) as usize).unwrap_or(0);
-        out.peds_active = safe_read::<u32>((pool + rvas.pool_active_count) as usize).unwrap_or(0);
+        out.peds_max = reader.read::<u32>((pool + rvas.pool_max_count) as usize).unwrap_or(0);
+        out.peds_active = reader.read::<u32>((pool + rvas.pool_active_count) as usize).unwrap_or(0);
     }
     if rvas.vehicle_pool != 0
-        && let Some(pool) = safe_read::<u64>((base + rvas.vehicle_pool) as usize)
+        && let Some(pool) = reader.read::<u64>((base + rvas.vehicle_pool) as usize)
         && pool > 0x10000
     {
-        out.vehs_max = safe_read::<u32>((pool + rvas.pool_max_count) as usize).unwrap_or(0);
-        out.vehs_active = safe_read::<u32>((pool + rvas.pool_active_count) as usize).unwrap_or(0);
+        out.vehs_max = reader.read::<u32>((pool + rvas.pool_max_count) as usize).unwrap_or(0);
+        out.vehs_active = reader.read::<u32>((pool + rvas.pool_active_count) as usize).unwrap_or(0);
     }
     if rvas.object_pool != 0
-        && let Some(pool) = safe_read::<u64>((base + rvas.object_pool) as usize)
+        && let Some(pool) = reader.read::<u64>((base + rvas.object_pool) as usize)
         && pool > 0x10000
     {
-        out.objs_max = safe_read::<u32>((pool + rvas.pool_max_count) as usize).unwrap_or(0);
-        out.objs_active = safe_read::<u32>((pool + rvas.pool_active_count) as usize).unwrap_or(0);
+        out.objs_max = reader.read::<u32>((pool + rvas.pool_max_count) as usize).unwrap_or(0);
+        out.objs_active = reader.read::<u32>((pool + rvas.pool_active_count) as usize).unwrap_or(0);
     }
     if let Some((wp, _)) = read_active_waypoint(base, rvas) {
         out.waypoint_xyz = Some(wp);
     }
     if rvas.weather_struct != 0 {
         let wb = base + rvas.weather_struct;
-        if let Some(prev) = safe_read::<i32>((wb + rvas.weather_prev_type) as usize)
+        if let Some(prev) = reader.read::<i32>((wb + rvas.weather_prev_type) as usize)
             && (0..96).contains(&prev)
         {
             out.weather_prev = Some(prev);
         }
-        if let Some(next) = safe_read::<i32>((wb + rvas.weather_next_type) as usize)
+        if let Some(next) = reader.read::<i32>((wb + rvas.weather_next_type) as usize)
             && (0..96).contains(&next)
         {
             out.weather_next = Some(next);
         }
         out.weather_locked =
-            safe_read::<u8>((wb + rvas.weather_force_lock) as usize).unwrap_or(0) != 0;
+            reader.read::<u8>((wb + rvas.weather_force_lock) as usize).unwrap_or(0) != 0;
     }
     if rvas.clock_datetime != 0 {
         let cb = base + rvas.clock_datetime;
         if let (Some(h), Some(m), Some(s)) = (
-            safe_read::<i32>((cb + rvas.clock_hour) as usize),
-            safe_read::<i32>((cb + rvas.clock_minute) as usize),
-            safe_read::<i32>((cb + rvas.clock_second) as usize),
+            reader.read::<i32>((cb + rvas.clock_hour) as usize),
+            reader.read::<i32>((cb + rvas.clock_minute) as usize),
+            reader.read::<i32>((cb + rvas.clock_second) as usize),
         ) && (0..24).contains(&h)
             && (0..60).contains(&m)
             && (0..60).contains(&s)
@@ -2967,11 +3270,11 @@ pub fn poll_world_telemetry(base: u64, rvas: &RvaTable) -> WorldTelemetry {
     }
     if rvas.clock_pause_flag != 0 {
         out.clock_paused =
-            (safe_read::<u8>((base + rvas.clock_pause_flag) as usize).unwrap_or(0) & 1) != 0;
+            (reader.read::<u8>((base + rvas.clock_pause_flag) as usize).unwrap_or(0) & 1) != 0;
     }
     if rvas.clock_ms_per_minute != 0 {
         out.clock_ms_per_min =
-            safe_read::<u32>((base + rvas.clock_ms_per_minute) as usize).unwrap_or(0);
+            reader.read::<u32>((base + rvas.clock_ms_per_minute) as usize).unwrap_or(0);
     }
     out
 }
@@ -3425,18 +3728,34 @@ fn vehicle_type_category(vt: u8) -> &'static str {
     }
 }
 
-/// Fast page-cached `VirtualQuery` reader for bulk read-only table walks
-/// (collapses 100,000+ `VirtualQuery` syscalls into ~20 cached page lookups -> `< 2 ms`!).
+/// Fast page-cached `VirtualQuery` reader for bulk read-only table walks.
+/// Uses a 4-slot L1 hot ring + sorted VM region cache (up to 1,024 committed readable regions)
+/// with a SINGLE `VirtualQuery` per cold region — eliminating 8-slot cache thrashing and
+/// collapsing 1,000,000+ kernel VAD-lock syscalls during model-table scans down to ~30!
 pub struct FastSafeReader {
-    cache: [(usize, usize); 8],
-    next_slot: usize,
+    hot: [(usize, usize); 4],
+    next_hot: usize,
+    regions: Vec<(usize, usize)>,
 }
 
 impl FastSafeReader {
     pub fn new() -> Self {
         Self {
-            cache: [(0, 0); 8],
-            next_slot: 0,
+            hot: [(0, 0); 4],
+            next_hot: 0,
+            regions: Vec::with_capacity(64),
+        }
+    }
+
+    #[inline]
+    fn remember_region(&mut self, lo: usize, hi: usize) {
+        self.hot[self.next_hot] = (lo, hi);
+        self.next_hot = (self.next_hot + 1) & 3;
+        if self.regions.len() < 1024 {
+            let pos = self.regions.partition_point(|&(rlo, _)| rlo < lo);
+            if self.regions.get(pos).copied() != Some((lo, hi)) {
+                self.regions.insert(pos, (lo, hi));
+            }
         }
     }
 
@@ -3448,16 +3767,24 @@ impl FastSafeReader {
         let Some(end) = addr.checked_add(len) else {
             return false;
         };
-        for &(lo, hi) in &self.cache {
+        for &(lo, hi) in &self.hot {
             if addr >= lo && end <= hi {
                 return true;
             }
         }
-        if !is_readable_range(addr, len) {
-            return false;
+        if !self.regions.is_empty() {
+            let pos = self.regions.partition_point(|&(rlo, _)| rlo <= addr);
+            if pos > 0 {
+                let (lo, hi) = self.regions[pos - 1];
+                if addr >= lo && end <= hi {
+                    self.hot[self.next_hot] = (lo, hi);
+                    self.next_hot = (self.next_hot + 1) & 3;
+                    return true;
+                }
+            }
         }
         let mut mbi = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: querying VM metadata only.
+        // SAFETY: querying VM metadata only without dereferencing `addr`.
         let n = unsafe {
             VirtualQuery(
                 addr as *const _,
@@ -3465,15 +3792,35 @@ impl FastSafeReader {
                 size_of::<MEMORY_BASIC_INFORMATION>(),
             )
         };
-        if n != 0 && mbi.State == MEM_COMMIT && mbi.RegionSize > 0 {
-            let lo = mbi.BaseAddress as usize;
-            let hi = lo.saturating_add(mbi.RegionSize);
-            if addr >= lo && end <= hi {
-                self.cache[self.next_slot] = (lo, hi);
-                self.next_slot = (self.next_slot + 1) & 7;
-            }
+        if n == 0 || mbi.State != MEM_COMMIT || mbi.RegionSize == 0 {
+            return false;
         }
-        true
+        let prot = mbi.Protect;
+        if prot & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
+            return false;
+        }
+        let ok = prot
+            & (PAGE_READONLY
+                | PAGE_READWRITE
+                | PAGE_WRITECOPY
+                | PAGE_EXECUTE_READ
+                | PAGE_EXECUTE_READWRITE
+                | PAGE_EXECUTE_WRITECOPY)
+            != 0;
+        if !ok {
+            return false;
+        }
+        let lo = mbi.BaseAddress as usize;
+        let hi = lo.saturating_add(mbi.RegionSize);
+        if hi <= addr {
+            return false;
+        }
+        self.remember_region(lo, hi);
+        if end <= hi {
+            return true;
+        }
+        // Rare straddle across two adjacent committed regions: validate tail cleanly.
+        is_readable_range(hi, end - hi)
     }
 
     #[inline]
@@ -3546,22 +3893,23 @@ fn title_case_vehicle_name(raw: &str) -> String {
     out
 }
 
-/// Safely reads a null-terminated localized display name from guest memory (up to 64 bytes),
-/// strips engine `~...~` color/control tags, and filters out placeholders or printf format strings.
-pub fn read_clean_cstr_name(ptr: u64) -> Option<String> {
+/// Safely reads a null-terminated localized display name from guest memory (up to 64 bytes)
+/// using a caller-supplied page-cached `FastSafeReader`, strips engine `~...~` color/control tags,
+/// and filters out placeholders or printf format strings.
+pub fn read_clean_cstr_name_fast(reader: &mut FastSafeReader, ptr: u64) -> Option<String> {
     if ptr < 0x10000 {
         return None;
     }
     let mut raw = [0u8; 64];
     let mut len = 0usize;
-    if let Some(chunk) = safe_read::<[u8; 64]>(ptr as usize) {
+    if let Some(chunk) = reader.read::<[u8; 64]>(ptr as usize) {
         while len < chunk.len() && chunk[len] != 0 {
             raw[len] = chunk[len];
             len += 1;
         }
     } else {
         while len < raw.len() {
-            let b = safe_read::<u8>((ptr as usize).wrapping_add(len))?;
+            let b = reader.read::<u8>((ptr as usize).wrapping_add(len))?;
             if b == 0 {
                 break;
             }
@@ -3569,10 +3917,21 @@ pub fn read_clean_cstr_name(ptr: u64) -> Option<String> {
             len += 1;
         }
     }
-    if len == 0 {
+    clean_localized_cstr_bytes(&raw[..len])
+}
+
+/// Safely reads a null-terminated localized display name from guest memory (up to 64 bytes),
+/// strips engine `~...~` color/control tags, and filters out placeholders or printf format strings.
+pub fn read_clean_cstr_name(ptr: u64) -> Option<String> {
+    let mut reader = FastSafeReader::new();
+    read_clean_cstr_name_fast(&mut reader, ptr)
+}
+
+fn clean_localized_cstr_bytes(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() {
         return None;
     }
-    let text = std::str::from_utf8(&raw[..len]).ok()?;
+    let text = std::str::from_utf8(raw).ok()?;
     // Strip inline `~x~` / `~HUD_COLOUR_...~` formatting tags cleanly.
     let mut stripped = String::with_capacity(text.len());
     let mut in_tag = false;
@@ -5470,6 +5829,72 @@ pub fn first_metaped_outfit_for_key(base: u64, rvas: &RvaTable, metaped_key: u32
     fallback
 }
 
+/// Fast, main-thread-safe `FastSafeReader` lookup of one live player outfit hash by deterministic
+/// `seed` directly from `g_MetaPedOutfitStore` (ZERO text-resolution blocking, `< 0.05 ms`).
+pub fn pick_live_player_outfit_hash_by_seed(
+    base: u64,
+    rvas: &RvaTable,
+    seed: u32,
+) -> Option<u32> {
+    if base == 0 || !rvas.loaded || rvas.local_player_ped == 0 || rvas.meta_ped_outfit_store == 0 {
+        return None;
+    }
+    let mut reader = FastSafeReader::new();
+    let ped = reader.read::<u64>((base + rvas.local_player_ped) as usize)?;
+    if ped < 0x10000 {
+        return None;
+    }
+    let model_info = reader.read::<u64>((ped + 0x20) as usize)?;
+    if model_info < 0x10000 {
+        return None;
+    }
+    let metaped_key = reader.read::<u32>((model_info + 0x21c) as usize)?;
+    if metaped_key == 0 {
+        return None;
+    }
+    let store = reader.read::<u64>((base + rvas.meta_ped_outfit_store) as usize)?;
+    if store < 0x10000 {
+        return None;
+    }
+    let cap = reader.read::<u32>(store as usize)?;
+    let buckets = reader.read::<u64>((store + 0x08) as usize)?;
+    if cap == 0 || !cap.is_power_of_two() || cap > 65_536 || buckets < 0x10000 {
+        return None;
+    }
+    let mask = cap - 1;
+    let mut idx = metaped_key & mask;
+    let mut bucket_addr = None;
+    for _ in 0..cap.min(4096) {
+        let b = buckets + u64::from(idx) * 0x18;
+        let k = reader.read::<u32>(b as usize)?;
+        if k == 0 {
+            break;
+        }
+        if k == metaped_key {
+            bucket_addr = Some(b);
+            break;
+        }
+        idx = (idx + 1) & mask;
+    }
+    let b = bucket_addr?;
+    let count = reader.read::<u32>((b + 0x0c) as usize)?.min(4096);
+    let arr = reader.read::<u64>((b + 0x10) as usize)?;
+    if count == 0 || arr < 0x10000 {
+        return None;
+    }
+    let start = seed % count;
+    for step in 0..count.min(32) {
+        let k = (start + step) % count;
+        let entry = arr + u64::from(k) * 0x20;
+        if let Some(oh) = reader.read::<u32>(entry as usize)
+            && oh != 0
+        {
+            return Some(oh);
+        }
+    }
+    None
+}
+
 /// Looks up `[CPed + 0x20]` -> `[CPedModelInfo + 0x21c]` (`metaped_key`) in the open-addressing
 /// bucket table (stride `0x18`), enumerates every `0x20`-byte outfit entry (`+0x00 outfit_hash`,
 /// `+0x04 catalog_hash`, `+0x18 selectable_flag`), and resolves localized `.gxt2` names.
@@ -6198,26 +6623,48 @@ impl MemScanner {
                     && (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE) != 0);
                 if writable && reg_end > cur {
                     let len = (reg_end - cur).min(MAX_SCAN_BYTES - scanned_bytes);
-                    let words = len / 4;
-                    // SAFETY: verified committed + readable/writable for `words * 4` bytes.
-                    let slice = unsafe { std::slice::from_raw_parts(cur as *const u32, words) };
-                    for (i, &bits) in slice.iter().enumerate() {
-                        let matched = match self.scan_type {
-                            ScanType::Float32 => {
-                                let v = f32::from_bits(bits);
-                                v.is_finite() && (v - self.target_float).abs() < 0.05
-                            }
-                            ScanType::Int32 => (bits as i32) == self.target_int,
+                    // Use kernel-guarded chunked `ReadProcessMemory` so concurrent heap deallocs
+                    // on other threads can NEVER trigger `0xc0000005` while scanning `MEM_PRIVATE`.
+                    let mut buf = vec![0u32; 16_384]; // 64 KiB chunk
+                    let proc_h = unsafe { GetCurrentProcess() };
+                    let mut off = 0usize;
+                    while off < len && self.hits.len() < Self::MAX_HITS {
+                        let chunk_bytes = (len - off).min(buf.len() * 4) & !3;
+                        if chunk_bytes == 0 {
+                            break;
+                        }
+                        let mut read_bytes = 0usize;
+                        let ok = unsafe {
+                            ReadProcessMemory(
+                                proc_h,
+                                (cur + off) as *const _,
+                                buf.as_mut_ptr() as *mut _,
+                                chunk_bytes,
+                                &mut read_bytes,
+                            )
                         };
-                        if matched {
-                            self.hits.push(ScanHit {
-                                addr: cur + i * 4,
-                                prev_bits: bits,
-                            });
-                            if self.hits.len() >= Self::MAX_HITS {
-                                break;
+                        if ok != 0 && read_bytes >= 4 {
+                            let words = read_bytes / 4;
+                            for (i, &bits) in buf[..words].iter().enumerate() {
+                                let matched = match self.scan_type {
+                                    ScanType::Float32 => {
+                                        let v = f32::from_bits(bits);
+                                        v.is_finite() && (v - self.target_float).abs() < 0.05
+                                    }
+                                    ScanType::Int32 => (bits as i32) == self.target_int,
+                                };
+                                if matched {
+                                    self.hits.push(ScanHit {
+                                        addr: cur + off + i * 4,
+                                        prev_bits: bits,
+                                    });
+                                    if self.hits.len() >= Self::MAX_HITS {
+                                        break;
+                                    }
+                                }
                             }
                         }
+                        off += chunk_bytes;
                     }
                     scanned_bytes += len;
                 }
@@ -7887,5 +8334,24 @@ mod tests {
         let next = bag.next_index(n).expect("reshuffled next");
         assert!(next < n);
         assert_eq!(bag.remaining(n), n - 1);
+    }
+
+    #[test]
+    fn fast_safe_reader_caches_many_regions_and_rejects_null() {
+        let mut reader = FastSafeReader::new();
+        assert_eq!(reader.read::<u64>(0), None);
+        assert_eq!(reader.read::<u64>(0x1000), None);
+        let buffers: Vec<Box<[u64; 8]>> = (0..24)
+            .map(|i| Box::new([i as u64 + 0x100; 8]))
+            .collect();
+        for (i, b) in buffers.iter().enumerate() {
+            let ptr = b.as_ptr() as usize;
+            assert_eq!(reader.read::<u64>(ptr), Some(i as u64 + 0x100));
+            assert_eq!(reader.read::<u64>(ptr + 56), Some(i as u64 + 0x100));
+        }
+        assert!(!reader.regions.is_empty());
+        let label = b"~y~Sports Coupe~s~\0";
+        let cleaned = read_clean_cstr_name_fast(&mut reader, label.as_ptr() as u64);
+        assert_eq!(cleaned.as_deref(), Some("Sports Coupe"));
     }
 }

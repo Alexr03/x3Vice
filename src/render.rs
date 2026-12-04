@@ -50,8 +50,8 @@ fn blend_premul(dst: u32, r: u8, g: u8, b: u8, a: u8) -> u32 {
     if a == 0 {
         return dst;
     }
-    if a == 255 {
-        return pack_premul(r, g, b, 255);
+    if a == 255 || dst == 0 {
+        return pack_premul(r, g, b, a);
     }
     let sa = u32::from(a);
     let inv = 255 - sa;
@@ -173,7 +173,57 @@ pub fn register_private_fonts(stuff_dir: &std::path::Path) -> usize {
     })
 }
 
-/// Reusable Win32 GDI anti-aliased text rasterizer into a black scratch DIB.
+const MAX_MEASURE_CACHE: usize = 1024;
+const MAX_GLYPH_CACHE: usize = 256;
+
+#[inline]
+fn fnv1a_text_key(style: u8, px_h: i32, bold: bool, outline_rad: i32, text: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, b: u8| {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, style);
+    for b in px_h.to_le_bytes() {
+        mix(&mut h, b);
+    }
+    mix(&mut h, u8::from(bold));
+    for b in outline_rad.to_le_bytes() {
+        mix(&mut h, b);
+    }
+    for &b in text.as_bytes() {
+        mix(&mut h, b);
+    }
+    h
+}
+
+struct CachedMeasure {
+    text: String,
+    style: u8,
+    px_h: i32,
+    bold: bool,
+    w: i32,
+    h: i32,
+    last_use: u64,
+}
+
+struct CachedGlyphRun {
+    text: String,
+    style: u8,
+    px_h: i32,
+    bold: bool,
+    outline_rad: i32,
+    bw: usize,
+    bh: usize,
+    pad: i32,
+    advance_x: i32,
+    mask: Vec<u8>,
+    outline: Vec<u8>,
+    last_use: u64,
+}
+
+/// Reusable Win32 GDI anti-aliased text rasterizer into a black scratch DIB,
+/// backed by bounded LRU caches so unchanged menu strings require zero GDI syscalls.
 struct TextRasterizer {
     hdc: HDC,
     hbmp: HBITMAP,
@@ -182,6 +232,13 @@ struct TextRasterizer {
     fonts: HashMap<(u8, i32, bool), HFONT>,
     mask: Vec<u8>,
     outline: Vec<u8>,
+    measure_cache: HashMap<u64, CachedMeasure>,
+    glyph_cache: HashMap<u64, CachedGlyphRun>,
+    use_seq: u64,
+    #[cfg(test)]
+    glyph_cache_hits: u64,
+    #[cfg(test)]
+    glyph_cache_misses: u64,
 }
 
 // SAFETY: accessed only under the renderer's single mutex.
@@ -244,6 +301,50 @@ impl TextRasterizer {
             fonts: HashMap::new(),
             mask: vec![0u8; TEXT_SCRATCH_W * TEXT_SCRATCH_H],
             outline: vec![0u8; TEXT_SCRATCH_W * TEXT_SCRATCH_H],
+            measure_cache: HashMap::with_capacity(256),
+            glyph_cache: HashMap::with_capacity(128),
+            use_seq: 0,
+            #[cfg(test)]
+            glyph_cache_hits: 0,
+            #[cfg(test)]
+            glyph_cache_misses: 0,
+        }
+    }
+
+    fn clear_cache(&mut self) {
+        self.measure_cache.clear();
+        self.glyph_cache.clear();
+    }
+
+    fn evict_measure_cache_if_full(&mut self) {
+        if self.measure_cache.len() < MAX_MEASURE_CACHE {
+            return;
+        }
+        let mut ages: Vec<(u64, u64)> = self
+            .measure_cache
+            .iter()
+            .map(|(&k, v)| (v.last_use, k))
+            .collect();
+        ages.sort_unstable_by_key(|&(age, _)| age);
+        let drop_n = (MAX_MEASURE_CACHE / 4).min(ages.len());
+        for &(_, k) in &ages[..drop_n] {
+            self.measure_cache.remove(&k);
+        }
+    }
+
+    fn evict_glyph_cache_if_full(&mut self) {
+        if self.glyph_cache.len() < MAX_GLYPH_CACHE {
+            return;
+        }
+        let mut ages: Vec<(u64, u64)> = self
+            .glyph_cache
+            .iter()
+            .map(|(&k, v)| (v.last_use, k))
+            .collect();
+        ages.sort_unstable_by_key(|&(age, _)| age);
+        let drop_n = (MAX_GLYPH_CACHE / 4).min(ages.len());
+        for &(_, k) in &ages[..drop_n] {
+            self.glyph_cache.remove(&k);
         }
     }
 
@@ -297,6 +398,20 @@ impl TextRasterizer {
         if self.hdc.is_invalid() || text.is_empty() {
             return (0, px_h);
         }
+        let style_id = style as u8;
+        let key = fnv1a_text_key(style_id, px_h, bold, 0, text);
+        self.use_seq = self.use_seq.wrapping_add(1);
+        let seq = self.use_seq;
+        if let Some(hit) = self.measure_cache.get_mut(&key)
+            && hit.style == style_id
+            && hit.px_h == px_h
+            && hit.bold == bold
+            && hit.text == text
+        {
+            hit.last_use = seq;
+            return (hit.w, hit.h);
+        }
+
         let f = self.font(style, px_h, bold);
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mut sz = SIZE::default();
@@ -306,7 +421,90 @@ impl TextRasterizer {
             let _ = GetTextExtentPoint32W(self.hdc, &wide, &mut sz);
             SelectObject(self.hdc, old);
         }
-        (sz.cx, sz.cy.max(px_h))
+        let w = sz.cx;
+        let h = sz.cy.max(px_h);
+        if text.len() <= 160 {
+            self.evict_measure_cache_if_full();
+            self.measure_cache.insert(
+                key,
+                CachedMeasure {
+                    text: text.to_owned(),
+                    style: style_id,
+                    px_h,
+                    bold,
+                    w,
+                    h,
+                    last_use: seq,
+                },
+            );
+        }
+        (w, h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composite_cached_run(
+        canvas: &mut Canvas,
+        run: &CachedGlyphRun,
+        x: i32,
+        y: i32,
+        color: Rgba,
+        outline_col: Option<Rgba>,
+    ) {
+        let ox = x - run.pad;
+        let oy = y - run.pad;
+        let bw = run.bw;
+        let bh = run.bh;
+        canvas.mark_dirty(ox, oy, ox + bw as i32, oy + bh as i32);
+
+        if let Some(oc) = outline_col
+            && !run.outline.is_empty()
+        {
+            let oca = u32::from(oc.a);
+            for row in 0..bh {
+                let py = oy + row as i32;
+                if py < 0 || py >= CANVAS_H as i32 {
+                    continue;
+                }
+                let row_off = row * bw;
+                let dst_row = py as usize * CANVAS_W;
+                for col in 0..bw {
+                    let m = run.outline[row_off + col];
+                    if m == 0 {
+                        continue;
+                    }
+                    let px = ox + col as i32;
+                    if px < 0 || px >= CANVAS_W as i32 {
+                        continue;
+                    }
+                    let a = ((oca * u32::from(m) + 127) / 255) as u8;
+                    let idx = dst_row + px as usize;
+                    canvas.pixels[idx] = blend_premul(canvas.pixels[idx], oc.r, oc.g, oc.b, a);
+                }
+            }
+        }
+
+        let ca = u32::from(color.a);
+        for row in 0..bh {
+            let py = oy + row as i32;
+            if py < 0 || py >= CANVAS_H as i32 {
+                continue;
+            }
+            let row_off = row * bw;
+            let dst_row = py as usize * CANVAS_W;
+            for col in 0..bw {
+                let m = run.mask[row_off + col];
+                if m == 0 {
+                    continue;
+                }
+                let px = ox + col as i32;
+                if px < 0 || px >= CANVAS_W as i32 {
+                    continue;
+                }
+                let a = ((ca * u32::from(m) + 127) / 255) as u8;
+                let idx = dst_row + px as usize;
+                canvas.pixels[idx] = blend_premul(canvas.pixels[idx], color.r, color.g, color.b, a);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -324,6 +522,34 @@ impl TextRasterizer {
     ) -> i32 {
         if self.hdc.is_invalid() || self.bits.is_null() || text.is_empty() || color.a == 0 {
             return 0;
+        }
+        let style_id = style as u8;
+        let outline_rad = outline.map_or(0, |(_, r)| r.max(0));
+        let outline_col = outline.map(|(oc, _)| oc);
+        let key = fnv1a_text_key(style_id, px_h, bold, outline_rad, text);
+        self.use_seq = self.use_seq.wrapping_add(1);
+        let seq = self.use_seq;
+
+        if let Some(hit) = self.glyph_cache.get_mut(&key)
+            && hit.style == style_id
+            && hit.px_h == px_h
+            && hit.bold == bold
+            && hit.outline_rad == outline_rad
+            && hit.text == text
+        {
+            hit.last_use = seq;
+            #[cfg(test)]
+            {
+                self.glyph_cache_hits += 1;
+            }
+            let adv = hit.advance_x;
+            Self::composite_cached_run(canvas, hit, x, y, color, outline_col);
+            return adv;
+        }
+
+        #[cfg(test)]
+        {
+            self.glyph_cache_misses += 1;
         }
         let pad = outline.map_or(2, |(_, r)| r + 2);
         let f = self.font(style, px_h, bold);
@@ -375,11 +601,10 @@ impl TextRasterizer {
             }
         }
 
-        let ox = x - pad;
-        let oy = y - pad;
-
         // Optional silky anti-aliased dark outline (`SET_TEXT_OUTLINE()` for Pricedown titles!).
-        if let Some((oc, rad)) = outline {
+        let has_outline = outline_rad > 0 && outline_col.is_some();
+        if has_outline {
+            let rad = outline_rad;
             let r2 = rad * rad + 1;
             for row in 0..bh {
                 let row_off = row * TEXT_SCRATCH_W;
@@ -411,6 +636,54 @@ impl TextRasterizer {
                     self.outline[row_off + col] = best;
                 }
             }
+        }
+
+        // Pack tight `bw * bh` alpha buffers and cache for zero-GDI subsequent frames.
+        if text.len() <= 160 && bw * bh <= 65_536 {
+            let mut packed_mask = vec![0u8; bw * bh];
+            for row in 0..bh {
+                let src_off = row * TEXT_SCRATCH_W;
+                packed_mask[row * bw..(row + 1) * bw]
+                    .copy_from_slice(&self.mask[src_off..src_off + bw]);
+            }
+            let packed_outline = if has_outline {
+                let mut po = vec![0u8; bw * bh];
+                for row in 0..bh {
+                    let src_off = row * TEXT_SCRATCH_W;
+                    po[row * bw..(row + 1) * bw]
+                        .copy_from_slice(&self.outline[src_off..src_off + bw]);
+                }
+                po
+            } else {
+                Vec::new()
+            };
+            self.evict_glyph_cache_if_full();
+            let run = CachedGlyphRun {
+                text: text.to_owned(),
+                style: style_id,
+                px_h,
+                bold,
+                outline_rad,
+                bw,
+                bh,
+                pad,
+                advance_x: sz.cx,
+                mask: packed_mask,
+                outline: packed_outline,
+                last_use: seq,
+            };
+            Self::composite_cached_run(canvas, &run, x, y, color, outline_col);
+            self.glyph_cache.insert(key, run);
+            return sz.cx;
+        }
+
+        let ox = x - pad;
+        let oy = y - pad;
+        canvas.mark_dirty(ox, oy, ox + bw as i32, oy + bh as i32);
+
+        if let Some(oc) = outline_col
+            && has_outline
+        {
             for row in 0..bh {
                 let py = oy + row as i32;
                 if py < 0 || py >= CANVAS_H as i32 {
@@ -461,20 +734,92 @@ impl TextRasterizer {
     }
 }
 
-/// 1920x1080 premultiplied-BGRA drawing surface with smooth vector primitives.
+type ShadowCacheKey = (i32, i32, u32, i32, i32, u32, u8);
+
+struct CachedShadowMask {
+    key: ShadowCacheKey,
+    /// Relative `(px - x, py - y, alpha)` exterior shadow fringe pixels.
+    pixels: Vec<(i16, i16, u8)>,
+}
+
+const MAX_SHADOW_CACHE: usize = 4;
+
+type GlareCacheKey = (i32, i32, u32, u32, i32);
+
+struct CachedGlare {
+    key: GlareCacheKey,
+    /// Non-zero `(rx, ry, white_alpha, black_alpha)` pixels in header-local coordinates.
+    pixels: Vec<(u16, u16, u8, u8)>,
+}
+
+#[inline]
+fn union_rects(a: Option<[usize; 4]>, b: Option<[usize; 4]>) -> Option<[usize; 4]> {
+    match (a, b) {
+        (Some([ax0, ay0, ax1, ay1]), Some([bx0, by0, bx1, by1])) => {
+            Some([ax0.min(bx0), ay0.min(by0), ax1.max(bx1), ay1.max(by1)])
+        }
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
+
+/// 1920x1080 premultiplied-BGRA drawing surface with smooth vector primitives
+/// and exact dirty-rect tracking for minimal CPU clear & GPU partial upload.
 pub struct Canvas {
     pub pixels: Vec<u32>,
+    dirty_rect: Option<[usize; 4]>,
+    shadow_cache: Vec<CachedShadowMask>,
+    glare_cache: Option<CachedGlare>,
 }
 
 impl Canvas {
     pub fn new() -> Self {
         Self {
             pixels: vec![0u32; CANVAS_W * CANVAS_H],
+            dirty_rect: None,
+            shadow_cache: Vec::with_capacity(MAX_SHADOW_CACHE),
+            glare_cache: None,
         }
     }
 
     pub fn clear(&mut self) {
         self.pixels.fill(0);
+        self.dirty_rect = None;
+    }
+
+    /// Clears only `[x0, y0, x1, y1]` (half-open pixels) to transparent black.
+    pub fn clear_rect(&mut self, [x0, y0, x1, y1]: [usize; 4]) {
+        let x0 = x0.min(CANVAS_W);
+        let y0 = y0.min(CANVAS_H);
+        let x1 = x1.min(CANVAS_W);
+        let y1 = y1.min(CANVAS_H);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        if x0 == 0 && x1 == CANVAS_W {
+            self.pixels[y0 * CANVAS_W..y1 * CANVAS_W].fill(0);
+        } else {
+            for py in y0..y1 {
+                let row = py * CANVAS_W;
+                self.pixels[row + x0..row + x1].fill(0);
+            }
+        }
+    }
+
+    /// Expands this frame's dirty bounding rectangle by half-open `[x0, y0, x1, y1]`.
+    #[inline]
+    pub fn mark_dirty(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        let cx0 = x0.clamp(0, CANVAS_W as i32) as usize;
+        let cy0 = y0.clamp(0, CANVAS_H as i32) as usize;
+        let cx1 = x1.clamp(0, CANVAS_W as i32) as usize;
+        let cy1 = y1.clamp(0, CANVAS_H as i32) as usize;
+        if cx0 >= cx1 || cy0 >= cy1 {
+            return;
+        }
+        self.dirty_rect = Some(match self.dirty_rect {
+            Some([ax0, ay0, ax1, ay1]) => [ax0.min(cx0), ay0.min(cy0), ax1.max(cx1), ay1.max(cy1)],
+            None => [cx0, cy0, cx1, cy1],
+        });
     }
 
     #[inline(always)]
@@ -494,13 +839,19 @@ impl Canvas {
         let y0 = y.max(0) as usize;
         let x1 = (x + w).min(CANVAS_W as i32).max(0) as usize;
         let y1 = (y + h).min(CANVAS_H as i32).max(0) as usize;
+        self.mark_dirty(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
+        let premul = pack_premul(c.r, c.g, c.b, c.a);
         for py in y0..y1 {
             let row = &mut self.pixels[py * CANVAS_W + x0..py * CANVAS_W + x1];
             if c.a == 255 {
-                row.fill(pack_premul(c.r, c.g, c.b, 255));
+                row.fill(premul);
             } else {
                 for px in row {
-                    *px = blend_premul(*px, c.r, c.g, c.b, c.a);
+                    *px = if *px == 0 {
+                        premul
+                    } else {
+                        blend_premul(*px, c.r, c.g, c.b, c.a)
+                    };
                 }
             }
         }
@@ -511,6 +862,7 @@ impl Canvas {
         if w == 0 || h == 0 || src.len() < w * h {
             return;
         }
+        self.mark_dirty(x, y, x + w as i32, y + h as i32);
         for sy in 0..h {
             let dy = y + sy as i32;
             if dy < 0 || dy >= CANVAS_H as i32 {
@@ -538,6 +890,7 @@ impl Canvas {
         let y0 = y.max(0) as usize;
         let x1 = (x + w).min(CANVAS_W as i32).max(0) as usize;
         let y1 = (y + h).min(CANVAS_H as i32).max(0) as usize;
+        self.mark_dirty(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
         let hf = h.max(1) as f32;
         for py in y0..y1 {
             let t = ((py as i32 - y) as f32 / hf).clamp(0.0, 1.0);
@@ -563,6 +916,7 @@ impl Canvas {
         let y0 = y.max(0) as usize;
         let x1 = (x + w).min(CANVAS_W as i32).max(0) as usize;
         let y1 = (y + h).min(CANVAS_H as i32).max(0) as usize;
+        self.mark_dirty(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
         let hf = h.max(1) as f32;
         for py in y0..y1 {
             let t = ((py as i32 - y) as f32 / hf).clamp(0.0, 1.0);
@@ -585,6 +939,10 @@ impl Canvas {
         let y0 = y.max(0);
         let x1 = (x + w).min(CANVAS_W as i32);
         let y1 = (y + h).min(CANVAS_H as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        self.mark_dirty(x0, y0, x1, y1);
         let wf = w.max(1) as f32;
         let hf = h.max(1) as f32;
 
@@ -592,25 +950,37 @@ impl Canvas {
         let gy = y as f32 + hf * 0.47;
         let gr = hf * 0.64;
         let half_stroke = (hf * 0.026).max(1.2);
-        let spin = phase * 0.25;
+        let max_r = gr + half_stroke + 1.0;
+        let max_r_sq = max_r * max_r;
+        let spin = (phase / 0.15).floor() * 0.15 * 0.25;
         // Visible meridian offsets (front hemisphere only), 60 degrees apart.
-        let meridians: Vec<f32> = (0..6)
-            .map(|k| spin + k as f32 * std::f32::consts::FRAC_PI_3)
-            .filter(|lon| lon.cos() > 0.0)
-            .map(f32::sin)
-            .collect();
+        let mut meridians = [0.0f32; 6];
+        let mut m_len = 0usize;
+        for k in 0..6 {
+            let lon = spin + k as f32 * std::f32::consts::FRAC_PI_3;
+            if lon.cos() > 0.0 {
+                meridians[m_len] = lon.sin();
+                m_len += 1;
+            }
+        }
+        let meridians = &meridians[..m_len];
 
         for py in y0..y1 {
             let v = (py - y) as f32 / hf;
+            let top = (1.0 - v).powi(3) * 0.10;
             let dy = py as f32 + 0.5 - gy;
-            let chord = (gr * gr - dy * dy).max(0.0).sqrt();
+            let dy_sq = dy * dy;
+            let chord = (gr * gr - dy_sq).max(0.0).sqrt();
             for px in x0..x1 {
                 let u = (px - x) as f32 / wf;
 
                 // Soft sheen: brighter upper band plus a broad diagonal highlight.
-                let top = (1.0 - v).powi(3) * 0.10;
                 let diag = u * 0.8 + v * 0.6 - 0.55;
-                let sheen = (-diag * diag * 7.0).exp() * 0.08;
+                let sheen = if diag.abs() < 0.85 {
+                    (-diag * diag * 7.0).exp() * 0.08
+                } else {
+                    0.0
+                };
                 let light = top + sheen;
                 if light > 0.01 {
                     self.blend_px(px, py, 255, 255, 255, (light * 255.0) as u8);
@@ -618,15 +988,16 @@ impl Canvas {
 
                 // Wireframe globe strokes (distance-to-line coverage, anti-aliased).
                 let dx = px as f32 + 0.5 - gx;
-                let d = dx.hypot(dy);
-                if d > gr + half_stroke + 1.0 {
+                let d_sq = dx * dx + dy_sq;
+                if d_sq > max_r_sq {
                     continue;
                 }
+                let d = d_sq.sqrt();
                 let mut dist = (d - gr).abs();
                 if d < gr {
                     dist = dist.min(dy.abs()); // equator
                     dist = dist.min((dy.abs() - gr * 0.5).abs()); // latitudes
-                    for s in &meridians {
+                    for &s in meridians {
                         dist = dist.min((dx - s * chord).abs());
                     }
                 }
@@ -644,6 +1015,7 @@ impl Canvas {
         let y0 = (cy - radius - 1.5).floor() as i32;
         let x1 = (cx + radius + 1.5).ceil() as i32;
         let y1 = (cy + radius + 1.5).ceil() as i32;
+        self.mark_dirty(x0, y0, x1 + 1, y1 + 1);
         for py in y0..=y1 {
             for px in x0..=x1 {
                 let d = ((px as f32 + 0.5 - cx).hypot(py as f32 + 0.5 - cy)) - radius;
@@ -674,6 +1046,7 @@ impl Canvas {
         let y0 = (cy - ry - 1.5).floor() as i32;
         let x1 = (cx + rx + 1.5).ceil() as i32;
         let y1 = (cy + ry + 1.5).ceil() as i32;
+        self.mark_dirty(x0, y0, x1 + 1, y1 + 1);
         for py in y0..=y1 {
             for px in x0..=x1 {
                 let dx = px as f32 + 0.5 - cx;
@@ -731,6 +1104,7 @@ impl Canvas {
         if area.abs() < 1e-4 {
             return;
         }
+        self.mark_dirty(min_x, min_y, max_x + 1, max_y + 1);
         let sign = if area > 0.0 { 1.0 } else { -1.0 };
         let edge_dist = |a: (f32, f32), b: (f32, f32), x: f32, y: f32| -> f32 {
             let ex = b.0 - a.0;
@@ -766,6 +1140,7 @@ impl Canvas {
         let max_x = (x0.max(x1) + half + 1.5).ceil() as i32;
         let min_y = (y0.min(y1) - half - 1.5).floor() as i32;
         let max_y = (y0.max(y1) + half + 1.5).ceil() as i32;
+        self.mark_dirty(min_x, min_y, max_x + 1, max_y + 1);
         let dx = x1 - x0;
         let dy = y1 - y0;
         let len2 = (dx * dx + dy * dy).max(1e-4);
@@ -848,6 +1223,7 @@ impl Canvas {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        self.mark_dirty(x0, y0, x1, y1);
 
         let top_band = y + tl.max(tr).ceil() as i32 + 1;
         let bot_band = (y + h) - bl.max(br).ceil() as i32 - 1;
@@ -855,16 +1231,20 @@ impl Canvas {
         let fy = y as f32;
         let fw = w as f32;
         let fh = h as f32;
-        let opaque = pack_premul(c.r, c.g, c.b, 255);
+        let premul = pack_premul(c.r, c.g, c.b, c.a);
 
         for py in y0..y1 {
             if py >= top_band && py < bot_band {
                 let row = &mut self.pixels[py as usize * CANVAS_W + x0 as usize..py as usize * CANVAS_W + x1 as usize];
                 if c.a == 255 {
-                    row.fill(opaque);
+                    row.fill(premul);
                 } else {
                     for px in row {
-                        *px = blend_premul(*px, c.r, c.g, c.b, c.a);
+                        *px = if *px == 0 {
+                            premul
+                        } else {
+                            blend_premul(*px, c.r, c.g, c.b, c.a)
+                        };
                     }
                 }
                 continue;
@@ -916,6 +1296,7 @@ impl Canvas {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        self.mark_dirty(x0, y0, x1, y1);
 
         let fx = x as f32;
         let fy = y as f32;
@@ -987,6 +1368,7 @@ impl Canvas {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        self.mark_dirty(x0, y0, x1, y1);
 
         let fx = x as f32;
         let fy = y as f32;
@@ -1022,6 +1404,7 @@ impl Canvas {
     }
 
     /// Soft ambient Gaussian-like drop shadow behind a rounded card (only shades exterior fringe).
+    /// Caches up to 4 precomputed card-shadow masks so repeated frames skip SDF `hypot()` math.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_soft_shadow(
         &mut self,
@@ -1048,41 +1431,80 @@ impl Canvas {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        self.mark_dirty(x0, y0, x1, y1);
 
-        let fx = sx as f32;
-        let fy = sy as f32;
+        let rc = r.clamp(0.0, (w.min(h) as f32) * 0.5);
+        let key: ShadowCacheKey = (w, h, rc.to_bits(), dx, dy, blur.to_bits(), max_alpha);
+        if let Some(pos) = self.shadow_cache.iter().position(|c| c.key == key) {
+            let last = self.shadow_cache.len() - 1;
+            if pos != last {
+                self.shadow_cache.swap(pos, last);
+            }
+            let cached_len = self.shadow_cache[last].pixels.len();
+            for i in 0..cached_len {
+                let (rx, ry, a) = self.shadow_cache[last].pixels[i];
+                let px = x + i32::from(rx);
+                let py = y + i32::from(ry);
+                if px >= 0 && py >= 0 && px < CANVAS_W as i32 && py < CANVAS_H as i32 {
+                    let idx = py as usize * CANVAS_W + px as usize;
+                    self.pixels[idx] = blend_premul(self.pixels[idx], 0, 0, 0, a);
+                }
+            }
+            return;
+        }
+
+        // Compute shadow mask once in card-local coordinates `(0, 0, w, h)` and cache it.
+        let fx = dx as f32;
+        let fy = dy as f32;
         let fw = w as f32;
         let fh = h as f32;
-        let rc = r.clamp(0.0, (w.min(h) as f32) * 0.5);
-        // Fast skip rectangle inside the card itself (the card body covers it right after).
-        let card_in_x0 = x + rc.ceil() as i32 + 2;
-        let card_in_x1 = x + w - rc.ceil() as i32 - 2;
-        let card_in_y0 = y + rc.ceil() as i32 + 2;
-        let card_in_y1 = y + h - rc.ceil() as i32 - 2;
+        let card_in_x0 = rc.ceil() as i32 + 2;
+        let card_in_x1 = w - rc.ceil() as i32 - 2;
+        let card_in_y0 = rc.ceil() as i32 + 2;
+        let card_in_y1 = h - rc.ceil() as i32 - 2;
+        let lx0 = dx - pad;
+        let ly0 = dy - pad;
+        let lx1 = dx + w + pad;
+        let ly1 = dy + h + pad;
 
-        for py in y0..y1 {
-            let pfy = py as f32 + 0.5;
-            let row_off = py as usize * CANVAS_W;
-            let skip_row = py >= card_in_y0 && py < card_in_y1 && card_in_x0 < card_in_x1;
-            let mut px = x0;
-            while px < x1 {
-                if skip_row && px == card_in_x0 {
-                    px = card_in_x1;
+        let mut cached = Vec::with_capacity(((w + h) * pad * 2).max(256) as usize);
+        for ry in ly0..ly1 {
+            let pfy = ry as f32 + 0.5;
+            let py = y + ry;
+            let py_ok = py >= 0 && py < CANVAS_H as i32;
+            let row_off = if py_ok { py as usize * CANVAS_W } else { 0 };
+            let skip_row = ry >= card_in_y0 && ry < card_in_y1 && card_in_x0 < card_in_x1;
+            let mut rx = lx0;
+            while rx < lx1 {
+                if skip_row && rx == card_in_x0 {
+                    rx = card_in_x1;
                     continue;
                 }
-                let sdf = rounded_box_sdf(px as f32 + 0.5, pfy, fx, fy, fw, fh, rc, rc, rc, rc);
+                let sdf = rounded_box_sdf(rx as f32 + 0.5, pfy, fx, fy, fw, fh, rc, rc, rc, rc);
                 if sdf < blur {
                     let t = (sdf.max(0.0)) / blur;
                     let falloff = (1.0 - t) * (1.0 - t);
                     let a = (f32::from(max_alpha) * falloff * 0.85) as u8;
                     if a > 0 {
-                        let idx = row_off + px as usize;
-                        self.pixels[idx] = blend_premul(self.pixels[idx], 0, 0, 0, a);
+                        if let (Ok(rx16), Ok(ry16)) = (i16::try_from(rx), i16::try_from(ry)) {
+                            cached.push((rx16, ry16, a));
+                        }
+                        if py_ok {
+                            let px = x + rx;
+                            if px >= 0 && px < CANVAS_W as i32 {
+                                let idx = row_off + px as usize;
+                                self.pixels[idx] = blend_premul(self.pixels[idx], 0, 0, 0, a);
+                            }
+                        }
                     }
                 }
-                px += 1;
+                rx += 1;
             }
         }
+        if self.shadow_cache.len() >= MAX_SHADOW_CACHE {
+            self.shadow_cache.remove(0);
+        }
+        self.shadow_cache.push(CachedShadowMask { key, pixels: cached });
     }
 
     /// Rounded-corner opaque blit for 320x180 preview card PNG artwork.
@@ -1090,6 +1512,7 @@ impl Canvas {
         if w == 0 || h == 0 || src.len() < w * h {
             return;
         }
+        self.mark_dirty(x, y, x + w as i32, y + h as i32);
         let fx = x as f32;
         let fy = y as f32;
         let fw = w as f32;
@@ -1145,61 +1568,136 @@ impl Canvas {
         let y0 = y.max(0);
         let x1 = (x + w).min(CANVAS_W as i32);
         let y1 = (y + h).min(CANVAS_H as i32);
-        let fx = x as f32;
-        let fy = y as f32;
-        let wf = w.max(1) as f32;
-        let hf = h.max(1) as f32;
-
-        let gx = fx + wf * 0.82;
-        let gy = fy + hf * 0.48;
-        let gr = hf * 0.62;
-        let half_stroke = (hf * 0.022).max(1.1);
-        let spin = phase * 0.22;
-        let meridians: Vec<f32> = (0..6)
-            .map(|k| spin + k as f32 * std::f32::consts::FRAC_PI_3)
-            .filter(|lon| lon.cos() > 0.0)
-            .map(f32::sin)
-            .collect();
-
-        for py in y0..y1 {
-            let pfy = py as f32 + 0.5;
-            let v = (pfy - fy) / hf;
-            let dy = pfy - gy;
-            let chord = (gr * gr - dy * dy).max(0.0).sqrt();
-            for px in x0..x1 {
-                let pfx = px as f32 + 0.5;
-                let clip = (0.5 - rounded_box_sdf(pfx, pfy, fx, fy, wf, hf, tl, tr, 0.0, 0.0)).clamp(0.0, 1.0);
-                if clip <= 0.0 {
-                    continue;
-                }
-                let u = (pfx - fx) / wf;
-                let top = (1.0 - v).powi(3) * 0.14;
-                let diag = u * 0.75 + v * 0.65 - 0.48;
-                let sheen = (-diag * diag * 6.5).exp() * 0.10;
-                let light = (top + sheen) * clip;
-                if light > 0.01 {
-                    self.blend_px(px, py, 255, 255, 255, (light * 255.0) as u8);
-                }
-
-                let dx = pfx - gx;
-                let d = dx.hypot(dy);
-                if d > gr + half_stroke + 1.0 {
-                    continue;
-                }
-                let mut dist = (d - gr).abs();
-                if d < gr {
-                    dist = dist.min(dy.abs());
-                    dist = dist.min((dy.abs() - gr * 0.5).abs());
-                    for s in &meridians {
-                        dist = dist.min((dx - s * chord).abs());
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        self.mark_dirty(x0, y0, x1, y1);
+        let spin_bucket = (phase / 0.15).floor() as i32;
+        let gkey: GlareCacheKey = (w, h, tl.to_bits(), tr.to_bits(), spin_bucket);
+        if let Some(ref cached) = self.glare_cache
+            && cached.key == gkey
+        {
+            for &(rx, ry, wa, ba) in &cached.pixels {
+                let px = x + i32::from(rx);
+                let py = y + i32::from(ry);
+                if px >= x0 && px < x1 && py >= y0 && py < y1 {
+                    let idx = py as usize * CANVAS_W + px as usize;
+                    if wa > 0 {
+                        self.pixels[idx] = blend_premul(self.pixels[idx], 255, 255, 255, wa);
+                    }
+                    if ba > 0 {
+                        self.pixels[idx] = blend_premul(self.pixels[idx], 0, 0, 0, ba);
                     }
                 }
-                let cov = (half_stroke + 0.5 - dist).clamp(0.0, 1.0) * clip;
-                if cov > 0.0 {
-                    self.blend_px(px, py, 0, 0, 0, (cov * 26.0) as u8);
+            }
+            return;
+        }
+
+        let wf = w.max(1) as f32;
+        let hf = h.max(1) as f32;
+        let top_corner_ly = tl.max(tr).ceil() as i32 + 1;
+
+        let gx = wf * 0.82;
+        let gy = hf * 0.48;
+        let gr = hf * 0.62;
+        let half_stroke = (hf * 0.022).max(1.1);
+        let max_r = gr + half_stroke + 1.0;
+        let max_r_sq = max_r * max_r;
+        let spin = (spin_bucket as f32) * 0.15 * 0.22;
+        let mut meridians = [0.0f32; 6];
+        let mut m_len = 0usize;
+        for k in 0..6 {
+            let lon = spin + k as f32 * std::f32::consts::FRAC_PI_3;
+            if lon.cos() > 0.0 {
+                meridians[m_len] = lon.sin();
+                m_len += 1;
+            }
+        }
+        let meridians = &meridians[..m_len];
+
+        let mut cached_px = Vec::with_capacity(((w * h) / 2).max(256) as usize);
+        for ry in 0..h {
+            let lfy = ry as f32 + 0.5;
+            let v = lfy / hf;
+            let top = (1.0 - v).powi(3) * 0.14;
+            let dy = lfy - gy;
+            let dy_sq = dy * dy;
+            let chord = (gr * gr - dy_sq).max(0.0).sqrt();
+            let check_corner = ry < top_corner_ly;
+            let py = y + ry;
+            let py_ok = py >= y0 && py < y1;
+            let row_off = if py_ok { py as usize * CANVAS_W } else { 0 };
+            for rx in 0..w {
+                let lfx = rx as f32 + 0.5;
+                let clip = if check_corner {
+                    let c = (0.5 - rounded_box_sdf(lfx, lfy, 0.0, 0.0, wf, hf, tl, tr, 0.0, 0.0))
+                        .clamp(0.0, 1.0);
+                    if c <= 0.0 {
+                        continue;
+                    }
+                    c
+                } else {
+                    1.0
+                };
+                let u = lfx / wf;
+                let diag = u * 0.75 + v * 0.65 - 0.48;
+                let sheen = if diag.abs() < 0.85 {
+                    (-diag * diag * 6.5).exp() * 0.10
+                } else {
+                    0.0
+                };
+                let light = (top + sheen) * clip;
+                let wa = if light > 0.01 {
+                    (light * 255.0) as u8
+                } else {
+                    0
+                };
+
+                let dx = lfx - gx;
+                let d_sq = dx * dx + dy_sq;
+                let ba = if d_sq <= max_r_sq {
+                    let d = d_sq.sqrt();
+                    let mut dist = (d - gr).abs();
+                    if d < gr {
+                        dist = dist.min(dy.abs());
+                        dist = dist.min((dy.abs() - gr * 0.5).abs());
+                        for &s in meridians {
+                            dist = dist.min((dx - s * chord).abs());
+                        }
+                    }
+                    let cov = (half_stroke + 0.5 - dist).clamp(0.0, 1.0) * clip;
+                    if cov > 0.0 {
+                        (cov * 26.0) as u8
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+
+                if wa > 0 || ba > 0 {
+                    if let (Ok(rx16), Ok(ry16)) = (u16::try_from(rx), u16::try_from(ry)) {
+                        cached_px.push((rx16, ry16, wa, ba));
+                    }
+                    if py_ok {
+                        let px = x + rx;
+                        if px >= x0 && px < x1 {
+                            let idx = row_off + px as usize;
+                            if wa > 0 {
+                                self.pixels[idx] = blend_premul(self.pixels[idx], 255, 255, 255, wa);
+                            }
+                            if ba > 0 {
+                                self.pixels[idx] = blend_premul(self.pixels[idx], 0, 0, 0, ba);
+                            }
+                        }
+                    }
                 }
             }
         }
+        self.glare_cache = Some(CachedGlare {
+            key: gkey,
+            pixels: cached_px,
+        });
     }
 
     /// Sleek modern glowing emerald indicator for ON (`#10B981` + subtle halo) and clean muted ring for OFF.
@@ -1236,6 +1734,7 @@ impl Canvas {
         }
         let ox = cx - (size as i32) / 2;
         let oy = cy - (size as i32) / 2;
+        self.mark_dirty(ox, oy, ox + size as i32, oy + size as i32);
         let ca = u32::from(c.a);
         for sy in 0..size {
             let py = oy + sy as i32;
@@ -1524,10 +2023,12 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
             SubmenuId::PlayerOptions
             | SubmenuId::PlayerModelChanger
             | SubmenuId::PlayerBodyPhysique
+            | SubmenuId::BodyMorphs
             | SubmenuId::PlayerProofs => MenuIcon::Player,
             SubmenuId::WardrobeOutfits
             | SubmenuId::WardrobePartTransfer
-            | SubmenuId::WardrobeItemsBrowser => MenuIcon::Wardrobe,
+            | SubmenuId::WardrobeItemsBrowser
+            | SubmenuId::TattooStudio => MenuIcon::Wardrobe,
             SubmenuId::PlayerAnimations | SubmenuId::AnimationPlayer => MenuIcon::Anims,
             SubmenuId::SurvivalCores
             | SubmenuId::BodyProfiles
@@ -1590,7 +2091,8 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
             | TextPromptKind::OutfitSearch
             | TextPromptKind::SkinSearch
             | TextPromptKind::LiveStatSearch
-            | TextPromptKind::MissionSearch,
+            | TextPromptKind::MissionSearch
+            | TextPromptKind::TattooSearch,
         ) => Some(MenuIcon::Search),
         _ => {
             let low = item.label.to_ascii_lowercase();
@@ -2069,11 +2571,40 @@ impl IconPackCache {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ModernCardCacheKey {
+    menu_x: i32,
+    header_y: i32,
+    menu_w: i32,
+    card_h: i32,
+    banner_h: i32,
+    footer_h: i32,
+    gradients: bool,
+    body_bg: Rgba,
+    head_top: Rgba,
+    head_bot: Rgba,
+    foot_top: Rgba,
+    foot_bot: Rgba,
+    border: Rgba,
+}
+
+struct CachedModernCard {
+    key: ModernCardCacheKey,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    pixels: Vec<u32>,
+}
+
 pub struct MenyooRenderer {
     pub canvas: Canvas,
     text: TextRasterizer,
     previews: PreviewCache,
     icons: IconPackCache,
+    modern_card_cache: Option<CachedModernCard>,
+    prev_dirty_rect: Option<[usize; 4]>,
+    last_upload_rect: Option<[usize; 4]>,
 }
 
 impl MenyooRenderer {
@@ -2085,12 +2616,26 @@ impl MenyooRenderer {
             text: TextRasterizer::new(),
             previews: PreviewCache::default(),
             icons: IconPackCache::default(),
+            modern_card_cache: None,
+            prev_dirty_rect: None,
+            last_upload_rect: None,
         }
     }
 
     pub fn clear_preview_cache(&mut self) {
         self.previews.clear();
         self.icons.clear();
+        self.text.clear_cache();
+        self.canvas.shadow_cache.clear();
+        self.canvas.glare_cache = None;
+        self.modern_card_cache = None;
+    }
+
+    /// Bounding rectangle `[x0, y0, x1, y1]` (half-open pixels) covering every pixel
+    /// modified by the most recent `render()` call (`union(prev_dirty_rect, curr_dirty_rect)`),
+    /// for tight D3D12 partial `CopyTextureRegion` uploads in `gpu::record_overlay_rect`.
+    pub fn last_upload_rect(&self) -> Option<[usize; 4]> {
+        self.last_upload_rect
     }
 
     /// Renders the complete Menyoo PC (Revamped for GTA) frame into `self.canvas`.
@@ -2099,7 +2644,11 @@ impl MenyooRenderer {
             self.previews.clear();
             self.icons.clear();
         }
-        self.canvas.clear();
+        let prev_rect = self.prev_dirty_rect;
+        if let Some(r) = prev_rect {
+            self.canvas.clear_rect(r);
+        }
+        self.canvas.dirty_rect = None;
         let now = Instant::now();
         let phase = now.duration_since(state.start_time).as_secs_f32();
 
@@ -2158,6 +2707,10 @@ impl MenyooRenderer {
         if !state.toasts.is_empty() {
             self.draw_toasts(state, now);
         }
+
+        let curr_rect = self.canvas.dirty_rect;
+        self.last_upload_rect = union_rects(prev_rect, curr_rect);
+        self.prev_dirty_rect = curr_rect;
     }
 
     fn draw_menu_panel(&mut self, state: &MenyooState, phase: f32) {
@@ -2357,16 +2910,71 @@ impl MenyooRenderer {
             // Font 4 at scale 0.40 has a ~14px cap height at 1080p in real Menyoo; `Menu.cpp`
             // line 1210 drops Font 0 (`Arial`) to 0.33.
             let opt_px = if matches!(row_font, MenuFont::Arial) { 17 } else { 21 };
-            let (lw, lh) = self.text.measure(&item.label, row_font, opt_px, false);
-            let lx = if cfg.centre_options {
-                menu_x + (menu_w - lw) / 2
-            } else {
-                menu_x + 12
+            let right_edge = menu_x + menu_w - 8;
+            let max_right_w = (menu_w * RIGHT_CONTROL_MAX_FRAC_NUM) / RIGHT_CONTROL_MAX_FRAC_DEN;
+
+            // Prepare right-side control text & reserve horizontal space so Classic labels
+            // never collide with toggles/sliders/tags or overflow the 384px panel.
+            let (right_reserved, right_text_fitted) = match &item.right {
+                ItemRight::None => (0, None),
+                ItemRight::SubmenuArrow => {
+                    let glyph = if matches!(row_font, MenuFont::Pricedown | MenuFont::Caps) {
+                        "=="
+                    } else {
+                        ">"
+                    };
+                    let (gw, _) = self.text.measure(glyph, row_font, opt_px, false);
+                    (gw + 14, None)
+                }
+                ItemRight::ToggleGlobe(_) => (34, None),
+                ItemRight::Tick(_) => (26, None),
+                ItemRight::Slider { text, adjustable } => {
+                    let pad = if is_sel && *adjustable { 34 } else { 10 };
+                    let max_val_w = (max_right_w - pad).max(40);
+                    let fitted = fit_text_ellipsis(
+                        &mut self.text,
+                        text,
+                        MenuFont::Arial,
+                        15,
+                        false,
+                        max_val_w,
+                    );
+                    let (vw, _) = self.text.measure(&fitted, MenuFont::Arial, 15, false);
+                    (vw + pad, Some(fitted))
+                }
+                ItemRight::Tag(tag) => {
+                    let pad = 10;
+                    let max_tag_w = (max_right_w - pad).max(40);
+                    let fitted = fit_text_ellipsis(
+                        &mut self.text,
+                        tag,
+                        MenuFont::Arial,
+                        15,
+                        false,
+                        max_tag_w,
+                    );
+                    let (vw, _) = self.text.measure(&fitted, MenuFont::Arial, 15, false);
+                    (vw + pad, Some(fitted))
+                }
             };
+
+            let span_left = menu_x + 12;
+            let span_right = (right_edge - right_reserved - 6).max(span_left + 48);
+            let max_label_w = (span_right - span_left).max(48);
+            let label_shown = fit_text_ellipsis(
+                &mut self.text,
+                &item.label,
+                row_font,
+                opt_px,
+                false,
+                max_label_w,
+            );
+            let (lw, lh) = self.text.measure(&label_shown, row_font, opt_px, false);
+            let lx = compute_row_text_x(span_left, span_right, lw, cfg.centre_options);
             let ly = ry + (row_h - lh) / 2;
             self.text.draw(
                 &mut self.canvas,
-                &item.label,
+                &label_shown,
                 lx,
                 ly,
                 row_font,
@@ -2377,7 +2985,6 @@ impl MenyooRenderer {
             );
 
             // Right-side indicator (Submenu `"  ~b~>"`, `rankglobe_21x21_colour`, Tick, `< Value >`, Tag).
-            let right_edge = menu_x + menu_w - 8;
             let cy = ry as f32 + row_h as f32 * 0.5;
             match &item.right {
                 ItemRight::None => {}
@@ -2424,14 +3031,15 @@ impl MenyooRenderer {
                 ItemRight::Slider { text, adjustable } => {
                     // Exact `AddNumber`/`AddTexter` (`Menu.cpp` lines 1455-1484):
                     // Font 0 (`ChaletLondon`) at compact scale 0.26 (~17px) + solid `arrowleft`/`arrowright`!
-                    let (vw, vh) = self.text.measure(text, MenuFont::Arial, 15, false);
+                    let shown = right_text_fitted.as_deref().unwrap_or(text.as_str());
+                    let (vw, vh) = self.text.measure(shown, MenuFont::Arial, 15, false);
                     let vy = ry + (row_h - vh) / 2;
                     if is_sel && *adjustable {
                         let vx = right_edge - vw - 16;
                         self.canvas.draw_chevron((vx - 9) as f32, cy, 5.5, 2, text_col);
                         self.text.draw(
                             &mut self.canvas,
-                            text,
+                            shown,
                             vx,
                             vy,
                             MenuFont::Arial,
@@ -2444,7 +3052,7 @@ impl MenyooRenderer {
                     } else {
                         self.text.draw(
                             &mut self.canvas,
-                            text,
+                            shown,
                             right_edge - vw - 4,
                             vy,
                             MenuFont::Arial,
@@ -2456,11 +3064,12 @@ impl MenyooRenderer {
                     }
                 }
                 ItemRight::Tag(tag) => {
-                    let (vw, vh) = self.text.measure(tag, MenuFont::Arial, 15, false);
+                    let shown = right_text_fitted.as_deref().unwrap_or(tag.as_str());
+                    let (vw, vh) = self.text.measure(shown, MenuFont::Arial, 15, false);
                     let col = if is_sel { cfg.selectedtext } else { cfg.optiontext };
                     self.text.draw(
                         &mut self.canvas,
-                        tag,
+                        shown,
                         right_edge - vw - 4,
                         ry + (row_h - vh) / 2,
                         MenuFont::Arial,
@@ -2594,15 +3203,164 @@ impl MenyooRenderer {
         let footer_y = body_y + body_h;
         let card_h = (footer_y + footer_h) - header_y;
 
-        // 1. Soft ambient drop shadow behind the entire rounded card.
-        self.canvas
-            .draw_soft_shadow(menu_x, header_y, menu_w, card_h, card_r, 0, 10, 18.0, 155);
+        // 1-3, 5-6 (Static Card Chrome): soft shadow + glass body + header/footer gradients +
+        // divider rules + outer glow border — cached into a tight offscreen buffer so warm redraws
+        // blit in ~0.04 ms instead of re-evaluating SDF gradients and borders every tick!
+        let card_key = ModernCardCacheKey {
+            menu_x,
+            header_y,
+            menu_w,
+            card_h,
+            banner_h,
+            footer_h,
+            gradients: cfg.gradients,
+            body_bg: pal.body_bg,
+            head_top: pal.head_top,
+            head_bot: pal.head_bot,
+            foot_top: pal.foot_top,
+            foot_bot: pal.foot_bot,
+            border: pal.border,
+        };
+        let can_cache_card = !cfg.cinematic_bars
+            && (cfg.menu_pos_x.abs() < 0.15
+                || (cfg.crosshair_style == 0 && !cfg.display_compass));
+        let used_card_cache = if can_cache_card
+            && let Some(ref cached) = self.modern_card_cache
+            && cached.key == card_key
+        {
+            self.canvas.mark_dirty(
+                cached.x0 as i32,
+                cached.y0 as i32,
+                (cached.x0 + cached.w) as i32,
+                (cached.y0 + cached.h) as i32,
+            );
+            for dy in 0..cached.h {
+                let dst_off = (cached.y0 + dy) * CANVAS_W + cached.x0;
+                let src_off = dy * cached.w;
+                self.canvas.pixels[dst_off..dst_off + cached.w]
+                    .copy_from_slice(&cached.pixels[src_off..src_off + cached.w]);
+            }
+            true
+        } else {
+            self.canvas
+                .draw_soft_shadow(menu_x, header_y, menu_w, card_h, card_r, 0, 10, 18.0, 155);
+            self.canvas
+                .fill_rounded_rect(menu_x, header_y, menu_w, card_h, card_r, pal.body_bg);
+            if cfg.gradients {
+                self.canvas.fill_rounded_gradient(
+                    menu_x,
+                    header_y,
+                    menu_w,
+                    banner_h,
+                    card_r,
+                    card_r,
+                    0.0,
+                    0.0,
+                    pal.head_top,
+                    pal.head_bot,
+                    true,
+                );
+            } else {
+                self.canvas.fill_rounded_rect_corners(
+                    menu_x,
+                    header_y,
+                    menu_w,
+                    banner_h,
+                    card_r,
+                    card_r,
+                    0.0,
+                    0.0,
+                    pal.head_top,
+                );
+            }
+            // Subtle 1px highlight rule along header bottom edge for depth separation.
+            self.canvas.fill_rect(
+                menu_x + 2,
+                header_y + banner_h - 1,
+                menu_w - 4,
+                1,
+                Rgba::new(255, 255, 255, 48),
+            );
+            // Bottom-rounded theme-gradient footer bar & 1px top highlight rule.
+            if cfg.gradients {
+                self.canvas.fill_rounded_gradient(
+                    menu_x,
+                    footer_y,
+                    menu_w,
+                    footer_h,
+                    0.0,
+                    0.0,
+                    card_r,
+                    card_r,
+                    pal.foot_top,
+                    pal.foot_bot,
+                    true,
+                );
+            } else {
+                self.canvas.fill_rounded_rect_corners(
+                    menu_x,
+                    footer_y,
+                    menu_w,
+                    footer_h,
+                    0.0,
+                    0.0,
+                    card_r,
+                    card_r,
+                    pal.foot_top,
+                );
+            }
+            self.canvas.fill_rect(
+                menu_x + 2,
+                footer_y,
+                menu_w - 4,
+                1,
+                Rgba::new(255, 255, 255, 52),
+            );
+            // Crisp 1.5px theme-tinted outer glow border tying the entire rounded card together.
+            self.canvas.stroke_rounded_rect(
+                menu_x,
+                header_y,
+                menu_w,
+                card_h,
+                card_r,
+                card_r,
+                card_r,
+                card_r,
+                1.5,
+                pal.border,
+            );
 
-        // 2. Translucent midnight-glass rounded outer card body.
-        self.canvas
-            .fill_rounded_rect(menu_x, header_y, menu_w, card_h, card_r, pal.body_bg);
+            if can_cache_card {
+                let pad = 20i32;
+                let x0 = (menu_x - pad).clamp(0, CANVAS_W as i32) as usize;
+                let y0 = (header_y - pad).clamp(0, CANVAS_H as i32) as usize;
+                let x1 = (menu_x + menu_w + pad).clamp(0, CANVAS_W as i32) as usize;
+                let y1 = (header_y + card_h + 10 + pad).clamp(0, CANVAS_H as i32) as usize;
+                if x0 < x1 && y0 < y1 {
+                    let cw = x1 - x0;
+                    let ch = y1 - y0;
+                    let mut buf = vec![0u32; cw * ch];
+                    for dy in 0..ch {
+                        let src_off = (y0 + dy) * CANVAS_W + x0;
+                        let dst_off = dy * cw;
+                        buf[dst_off..dst_off + cw]
+                            .copy_from_slice(&self.canvas.pixels[src_off..src_off + cw]);
+                    }
+                    self.modern_card_cache = Some(CachedModernCard {
+                        key: card_key,
+                        x0,
+                        y0,
+                        w: cw,
+                        h: ch,
+                        pixels: buf,
+                    });
+                }
+            }
+            false
+        };
+        let _ = used_card_cache;
 
-        // 3. Top-rounded theme gradient header banner.
+        // 3b. Shop subtitle badge & optional animated header glare.
         let shop_sub_badge: Option<&str> = if cfg.category_banners && !cfg.rainbow_mode {
             match state.current_sub {
                 SubmenuId::WeaponOptions | SubmenuId::WeaponAttachments => Some("ARMORY  •  LOADOUTS"),
@@ -2618,45 +3376,10 @@ impl MenyooRenderer {
             None
         };
 
-        if cfg.gradients {
-            self.canvas.fill_rounded_gradient(
-                menu_x,
-                header_y,
-                menu_w,
-                banner_h,
-                card_r,
-                card_r,
-                0.0,
-                0.0,
-                pal.head_top,
-                pal.head_bot,
-                true,
-            );
-        } else {
-            self.canvas.fill_rounded_rect_corners(
-                menu_x,
-                header_y,
-                menu_w,
-                banner_h,
-                card_r,
-                card_r,
-                0.0,
-                0.0,
-                pal.head_top,
-            );
-        }
         if cfg.titlebox_globe {
             self.canvas
                 .draw_titlebox_glare_rounded(menu_x, header_y, menu_w, banner_h, card_r, card_r, phase);
         }
-        // Subtle 1px highlight rule along header bottom edge for depth separation.
-        self.canvas.fill_rect(
-            menu_x + 2,
-            header_y + banner_h - 1,
-            menu_w - 4,
-            1,
-            Rgba::new(255, 255, 255, 48),
-        );
 
         // Crisp title text (auto-fit horizontally so long titles never clip).
         let title = state.current_title();
@@ -2839,29 +3562,53 @@ impl MenyooRenderer {
             let right_edge = menu_x + menu_w - 16;
             let cy = ry as f32 + row_h as f32 * 0.5;
 
-            // Reserve exact horizontal space for right-side control so labels never collide.
-            let right_reserved = match &item.right {
-                ItemRight::None => 0,
-                ItemRight::SubmenuArrow => 20,
-                ItemRight::ToggleGlobe(_) => 32,
-                ItemRight::Tick(_) => 26,
+            // Cap right-side Slider/Tag pill width (<= 42% of menu_w) so long tag/slider
+            // values never starve left-hand row labels, and reserve exact space so labels
+            // (whether left-aligned or centered) never collide with right-side controls.
+            let max_right_w = (menu_w * RIGHT_CONTROL_MAX_FRAC_NUM) / RIGHT_CONTROL_MAX_FRAC_DEN;
+            let (right_reserved, right_text_fitted) = match &item.right {
+                ItemRight::None => (0, None),
+                ItemRight::SubmenuArrow => (20, None),
+                ItemRight::ToggleGlobe(_) => (32, None),
+                ItemRight::Tick(_) => (26, None),
                 ItemRight::Slider { text, adjustable } => {
-                    let (vw, _) = self.text.measure(text, MenuFont::Arial, 15, is_sel);
-                    vw + if is_sel && *adjustable { 36 } else { 22 }
+                    let pad = if is_sel && *adjustable { 36 } else { 22 };
+                    let max_val_w = (max_right_w - pad).max(40);
+                    let fitted = fit_text_ellipsis(
+                        &mut self.text,
+                        text,
+                        MenuFont::Arial,
+                        15,
+                        is_sel,
+                        max_val_w,
+                    );
+                    let (vw, _) = self.text.measure(&fitted, MenuFont::Arial, 15, is_sel);
+                    (vw + pad, Some(fitted))
                 }
                 ItemRight::Tag(tag) => {
-                    let (vw, _) = self.text.measure(tag, MenuFont::Arial, 14, true);
-                    vw + 22
+                    let pad = 22;
+                    let max_tag_w = (max_right_w - pad).max(40);
+                    let fitted = fit_text_ellipsis(
+                        &mut self.text,
+                        tag,
+                        MenuFont::Arial,
+                        14,
+                        true,
+                        max_tag_w,
+                    );
+                    let (vw, _) = self.text.measure(&fitted, MenuFont::Arial, 14, true);
+                    (vw + pad, Some(fitted))
                 }
             };
 
             let row_icon = detect_menu_icon(item, state.current_sub);
-            let lx_base = if row_icon.is_some() && !cfg.centre_options {
+            let span_left = if row_icon.is_some() {
                 menu_x + 44
             } else {
                 menu_x + 20
             };
-            let max_label_w = (right_edge - lx_base - right_reserved - 6).max(60);
+            let span_right = (right_edge - right_reserved - 6).max(span_left + 60);
+            let max_label_w = (span_right - span_left).max(60);
             let label_shown = fit_text_ellipsis(
                 &mut self.text,
                 &item.label,
@@ -2871,12 +3618,7 @@ impl MenyooRenderer {
                 max_label_w,
             );
             let (lw, lh) = self.text.measure(&label_shown, row_font, opt_px, is_sel);
-            let lx = if cfg.centre_options {
-                let shift = if row_icon.is_some() { 11 } else { 0 };
-                menu_x + (menu_w - lw) / 2 + shift
-            } else {
-                lx_base
-            };
+            let lx = compute_row_text_x(span_left, span_right, lw, cfg.centre_options);
             let ly = ry + (row_h - lh) / 2;
 
             if let Some(icon) = row_icon {
@@ -2940,14 +3682,15 @@ impl MenyooRenderer {
                     }
                 }
                 ItemRight::Slider { text, adjustable } => {
-                    let (vw, vh) = self.text.measure(text, MenuFont::Arial, 15, is_sel);
+                    let shown = right_text_fitted.as_deref().unwrap_or(text.as_str());
+                    let (vw, vh) = self.text.measure(shown, MenuFont::Arial, 15, is_sel);
                     let vy = ry + (row_h - vh) / 2;
                     if is_sel && *adjustable {
                         let vx = right_edge - vw - 16;
                         self.canvas.draw_chevron((vx - 9) as f32, cy, 4.8, 2, text_col);
                         self.text.draw(
                             &mut self.canvas,
-                            text,
+                            shown,
                             vx,
                             vy,
                             MenuFont::Arial,
@@ -2970,7 +3713,7 @@ impl MenyooRenderer {
                         self.canvas.fill_rounded_rect(px, py, pill_w, pill_h, 6.0, pill_bg);
                         self.text.draw(
                             &mut self.canvas,
-                            text,
+                            shown,
                             px + 7,
                             vy,
                             MenuFont::Arial,
@@ -2982,7 +3725,8 @@ impl MenyooRenderer {
                     }
                 }
                 ItemRight::Tag(tag) => {
-                    let (vw, vh) = self.text.measure(tag, MenuFont::Arial, 14, true);
+                    let shown = right_text_fitted.as_deref().unwrap_or(tag.as_str());
+                    let (vw, vh) = self.text.measure(shown, MenuFont::Arial, 14, true);
                     let pill_w = vw + 14;
                     let pill_h = 22;
                     let px = right_edge - pill_w;
@@ -2995,7 +3739,7 @@ impl MenyooRenderer {
                     self.canvas.fill_rounded_rect(px, py, pill_w, pill_h, 6.0, pill_bg);
                     self.text.draw(
                         &mut self.canvas,
-                        tag,
+                        shown,
                         px + 7,
                         ry + (row_h - vh) / 2,
                         MenuFont::Arial,
@@ -3008,51 +3752,20 @@ impl MenyooRenderer {
             }
         }
 
-        // 5. Bottom-rounded theme-gradient footer bar (`<KEY> TOGGLE • DX12` left, `<idx> / <total>` right).
-        if cfg.gradients {
-            self.canvas.fill_rounded_gradient(
-                menu_x,
-                footer_y,
-                menu_w,
-                footer_h,
-                0.0,
-                0.0,
-                card_r,
-                card_r,
-                pal.foot_top,
-                pal.foot_bot,
-                true,
-            );
-        } else {
-            self.canvas.fill_rounded_rect_corners(
-                menu_x,
-                footer_y,
-                menu_w,
-                footer_h,
-                0.0,
-                0.0,
-                card_r,
-                card_r,
-                pal.foot_top,
-            );
-        }
-        // Subtle 1px top highlight rule separating glass body and footer bar.
-        self.canvas.fill_rect(
-            menu_x + 2,
-            footer_y,
-            menu_w - 4,
-            1,
-            Rgba::new(255, 255, 255, 52),
+        // 5. Footer text & dynamic scroll indicators (`<KEY> TOGGLE • DX12` left, `<idx> / <total>` right).
+        let foot = compute_modern_footer_layout(
+            &mut self.text,
+            menu_x,
+            menu_w,
+            cfg.open_key_vk,
+            state.current_op,
+            total,
         );
-
-        let key_lbl = super::config::vk_name(cfg.open_key_vk).to_uppercase();
-        let left_badge = format!("{key_lbl} TOGGLE  •  DX12");
-        let (_, lh) = self.text.measure(&left_badge, MenuFont::Arial, 13, true);
         self.text.draw(
             &mut self.canvas,
-            &left_badge,
-            menu_x + 16,
-            footer_y + (footer_h - lh) / 2,
+            &foot.badge_text,
+            foot.badge_x,
+            footer_y + (footer_h - foot.badge_h) / 2,
             MenuFont::Arial,
             13,
             true,
@@ -3060,19 +3773,16 @@ impl MenyooRenderer {
             None,
         );
 
-        if total > MENU_MAXOP {
-            let fcx = (menu_x + menu_w / 2 + 12) as f32;
+        if let Some(fcx) = foot.scroll_arrows_cx {
             let fcy = footer_y as f32 + footer_h as f32 * 0.5;
             self.canvas.draw_scroll_arrows(fcx, fcy, pal.foot_text);
         }
 
-        let count_str = format!("{} / {}", state.current_op + 1, total);
-        let (cw, ch) = self.text.measure(&count_str, MenuFont::Arial, 14, true);
         self.text.draw(
             &mut self.canvas,
-            &count_str,
-            menu_x + menu_w - cw - 16,
-            footer_y + (footer_h - ch) / 2,
+            &foot.count_text,
+            foot.count_x,
+            footer_y + (footer_h - foot.count_h) / 2,
             MenuFont::Arial,
             14,
             true,
@@ -3080,19 +3790,7 @@ impl MenyooRenderer {
             None,
         );
 
-        // 6. Crisp 1.5px theme-tinted outer glow border tying the entire rounded card together.
-        self.canvas.stroke_rounded_rect(
-            menu_x,
-            header_y,
-            menu_w,
-            card_h,
-            card_r,
-            card_r,
-            card_r,
-            card_r,
-            1.5,
-            pal.border,
-        );
+        // 6. Outer glow border already rendered inside static card chrome above.
 
         // 7. Matching rounded Description Bar below footer (when enabled).
         if cfg.show_description_bar
@@ -3561,23 +4259,32 @@ impl MenyooRenderer {
             }
 
             let body_y = if has_header {
-                self.text.draw(
-                    &mut self.canvas,
+                let hdr = compute_toast_header_layout(
+                    &mut self.text,
+                    base_x,
+                    card_w,
+                    text_pad_x,
                     &toast.sender,
-                    base_x + text_pad_x,
-                    top_y + 7,
-                    MenuFont::Arial,
-                    16,
-                    true,
-                    Rgba::new(255, 255, 255, a_fg),
-                    None,
+                    &toast.subtitle,
                 );
-                if !toast.subtitle.is_empty() {
-                    let (sw, _) = self.text.measure(&toast.sender, MenuFont::Arial, 16, true);
+                if !hdr.sender_text.is_empty() {
                     self.text.draw(
                         &mut self.canvas,
-                        &toast.subtitle,
-                        base_x + text_pad_x + 7 + sw,
+                        &hdr.sender_text,
+                        hdr.sender_x,
+                        top_y + 7,
+                        MenuFont::Arial,
+                        16,
+                        true,
+                        Rgba::new(255, 255, 255, a_fg),
+                        None,
+                    );
+                }
+                if let Some((sub_text, sub_x)) = hdr.subtitle {
+                    self.text.draw(
+                        &mut self.canvas,
+                        &sub_text,
+                        sub_x,
                         top_y + 8,
                         MenuFont::Arial,
                         14,
@@ -4236,6 +4943,7 @@ impl MenyooRenderer {
                     | TextPromptKind::SkinSearch
                     | TextPromptKind::LiveStatSearch
                     | TextPromptKind::MissionSearch
+                    | TextPromptKind::TattooSearch
             );
             let title_x = if is_search {
                 let mask = *self.icons.resolve(stuff_dir, MenuIcon::Search);
@@ -4549,6 +5257,139 @@ impl MenyooRenderer {
     }
 }
 
+/// Maximum share of `menu_w` a right-hand Tag/Slider control may occupy (`42%`).
+const RIGHT_CONTROL_MAX_FRAC_NUM: i32 = 42;
+const RIGHT_CONTROL_MAX_FRAC_DEN: i32 = 100;
+
+/// Computes the x-coordinate for a row label inside `[span_left, span_right]` so centered
+/// labels never collide with left icons or right-side controls.
+#[inline]
+fn compute_row_text_x(span_left: i32, span_right: i32, text_w: i32, centered: bool) -> i32 {
+    if centered {
+        span_left + ((span_right - span_left) - text_w).max(0) / 2
+    } else {
+        span_left
+    }
+}
+
+struct ModernFooterLayout {
+    badge_text: String,
+    badge_x: i32,
+    #[cfg(test)]
+    badge_w: i32,
+    badge_h: i32,
+    count_text: String,
+    count_x: i32,
+    #[cfg(test)]
+    count_w: i32,
+    count_h: i32,
+    scroll_arrows_cx: Option<f32>,
+}
+
+/// Computes collision-free Modern UI footer coordinates for `<KEY> TOGGLE • DX12`,
+/// optional up/down scroll arrows, and the right-aligned `<cur> / <total>` counter.
+fn compute_modern_footer_layout(
+    text_rast: &mut TextRasterizer,
+    menu_x: i32,
+    menu_w: i32,
+    open_key_vk: u8,
+    current_op: usize,
+    total: usize,
+) -> ModernFooterLayout {
+    let count_text = format!("{} / {}", current_op + 1, total);
+    let (count_w, count_h) = text_rast.measure(&count_text, MenuFont::Arial, 14, true);
+    let count_x = menu_x + menu_w - count_w - 16;
+
+    let has_scroll = total > MENU_MAXOP;
+    let badge_x = menu_x + 16;
+    // Scroll arrows span ~18px wide (`HALF_W = 8` + stroke) plus 10px margin on each side.
+    let arrow_clearance = if has_scroll { 36 } else { 12 };
+    let max_badge_w = (count_x - badge_x - arrow_clearance).max(48);
+
+    let key_lbl = super::config::vk_name(open_key_vk).to_uppercase();
+    let full_badge = format!("{key_lbl} TOGGLE  •  DX12");
+    let badge_text = if text_rast.measure(&full_badge, MenuFont::Arial, 13, true).0 <= max_badge_w {
+        full_badge
+    } else {
+        let compact = format!("{key_lbl} TOGGLE");
+        fit_text_ellipsis(text_rast, &compact, MenuFont::Arial, 13, true, max_badge_w)
+    };
+    let (badge_w, badge_h) = text_rast.measure(&badge_text, MenuFont::Arial, 13, true);
+
+    let scroll_arrows_cx = if has_scroll {
+        let min_cx = badge_x + badge_w + 16;
+        let max_cx = count_x - 16;
+        if min_cx <= max_cx {
+            let ideal_cx = menu_x + menu_w / 2;
+            Some(ideal_cx.clamp(min_cx, max_cx) as f32)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    ModernFooterLayout {
+        badge_text,
+        badge_x,
+        #[cfg(test)]
+        badge_w,
+        badge_h,
+        count_text,
+        count_x,
+        #[cfg(test)]
+        count_w,
+        count_h,
+        scroll_arrows_cx,
+    }
+}
+
+struct ToastHeaderLayout {
+    sender_text: String,
+    sender_x: i32,
+    subtitle: Option<(String, i32)>,
+}
+
+/// Clamps toast `sender` and `subtitle` strictly inside the `card_w` horizontal bounds.
+fn compute_toast_header_layout(
+    text_rast: &mut TextRasterizer,
+    base_x: i32,
+    card_w: i32,
+    text_pad_x: i32,
+    sender: &str,
+    subtitle: &str,
+) -> ToastHeaderLayout {
+    const RIGHT_PAD: i32 = 12;
+    let sender_x = base_x + text_pad_x;
+    let right_limit = base_x + card_w - RIGHT_PAD;
+    let header_max_w = (right_limit - sender_x).max(0);
+    let sender_text = fit_text_ellipsis(text_rast, sender, MenuFont::Arial, 16, true, header_max_w);
+    let (sw, _) = text_rast.measure(&sender_text, MenuFont::Arial, 16, true);
+
+    let subtitle_out = if subtitle.is_empty() {
+        None
+    } else {
+        let sub_x = sender_x + 7 + sw;
+        let sub_max_w = (right_limit - sub_x).max(0);
+        if sub_max_w >= 18 {
+            let fitted = fit_text_ellipsis(text_rast, subtitle, MenuFont::Arial, 14, false, sub_max_w);
+            if fitted.is_empty() {
+                None
+            } else {
+                Some((fitted, sub_x))
+            }
+        } else {
+            None
+        }
+    };
+
+    ToastHeaderLayout {
+        sender_text,
+        sender_x,
+        subtitle: subtitle_out,
+    }
+}
+
 /// Truncates `text` cleanly on UTF-8 char boundaries with `"..."` if wider than `max_w`.
 fn fit_text_ellipsis(
     text_rast: &mut TextRasterizer,
@@ -4558,18 +5399,26 @@ fn fit_text_ellipsis(
     bold: bool,
     max_w: i32,
 ) -> String {
+    if max_w <= 0 {
+        return String::new();
+    }
     if text_rast.measure(text, style, px_h, bold).0 <= max_w {
         return text.to_owned();
     }
     let mut out: String = text.chars().collect();
-    while out.chars().count() > 2 {
+    while !out.is_empty() {
         out.pop();
-        let candidate = format!("{}...", out.trim_end());
+        let trimmed = out.trim_end();
+        let candidate = if trimmed.is_empty() {
+            "...".to_owned()
+        } else {
+            format!("{trimmed}...")
+        };
         if text_rast.measure(&candidate, style, px_h, bold).0 <= max_w {
             return candidate;
         }
     }
-    out
+    String::new()
 }
 
 /// Word-wraps `text` into at most 2 clean lines fitting within `max_w` pixels.
@@ -4603,6 +5452,11 @@ fn wrap_text(
     }
     if lines.len() < 2 && !cur.is_empty() {
         lines.push(cur);
+    }
+    for line in &mut lines {
+        if text_rast.measure(line, style, px_h, false).0 > max_w {
+            *line = fit_text_ellipsis(text_rast, line, style, px_h, false, max_w);
+        }
     }
     lines
 }
@@ -4779,5 +5633,223 @@ mod tests {
         renderer.render(&state);
         let classic_non_zero = renderer.canvas.pixels.iter().filter(|&&p| p != 0).count();
         assert!(classic_non_zero > 50_000, "classic menu rendered empty");
+    }
+
+    #[test]
+    fn row_label_ellipsis_and_centered_bounds_prevent_overlap() {
+        let mut text = TextRasterizer::new();
+        let menu_x = 115i32;
+        let menu_w = 384i32;
+        let right_edge = menu_x + menu_w - 16;
+        let max_right_w = (menu_w * RIGHT_CONTROL_MAX_FRAC_NUM) / RIGHT_CONTROL_MAX_FRAC_DEN;
+
+        // BUG-15a & BUG-15b: long tag is capped to <= 42% of menu_w, leaving >= 140px for labels.
+        let long_tag = "VERY LONG STATUS TAG VALUE THAT WOULD STARVE LABELS";
+        let fitted_tag = fit_text_ellipsis(&mut text, long_tag, MenuFont::Arial, 14, true, max_right_w - 22);
+        let (tag_w, _) = text.measure(&fitted_tag, MenuFont::Arial, 14, true);
+        let right_reserved = tag_w + 22;
+        assert!(
+            right_reserved <= max_right_w,
+            "right tag exceeded 42% cap: {right_reserved} > {max_right_w}"
+        );
+        assert!(fitted_tag.ends_with("..."), "expected ellipsis on truncated tag: {fitted_tag:?}");
+
+        // Centered label with icon + capped right control stays strictly inside [span_left, span_right].
+        let span_left = menu_x + 44;
+        let span_right = right_edge - right_reserved - 6;
+        assert!(span_right - span_left >= 140, "left label span starved: {}", span_right - span_left);
+
+        let long_label = "Ultra Long Option Label Crossing Thirty Nine Characters Easily";
+        let fitted_lbl = fit_text_ellipsis(&mut text, long_label, MenuFont::Arial, 17, false, span_right - span_left);
+        let (lw, _) = text.measure(&fitted_lbl, MenuFont::Arial, 17, false);
+        assert!(lw <= span_right - span_left, "label overflowed span: {lw} > {}", span_right - span_left);
+        assert!(fitted_lbl.ends_with("..."), "expected ellipsis on long label: {fitted_lbl:?}");
+
+        let centered_x = compute_row_text_x(span_left, span_right, lw, true);
+        assert!(centered_x >= span_left, "centered label clipped left icon");
+        assert!(centered_x + lw <= span_right, "centered label collided with right control");
+
+        // Short centered label stays inside unobstructed span without colliding with right control.
+        let (sw, _) = text.measure("Short", MenuFont::Arial, 17, false);
+        let short_cx = compute_row_text_x(span_left, span_right, sw, true);
+        assert!(short_cx >= span_left && short_cx + sw <= span_right);
+
+        // Zero or tiny max_w never overflows.
+        assert_eq!(fit_text_ellipsis(&mut text, "Hello", MenuFont::Arial, 16, false, 0), "");
+    }
+
+    #[test]
+    fn modern_footer_scroll_arrows_never_collide_across_toggle_keys() {
+        let mut text = TextRasterizer::new();
+        let menu_x = 115i32;
+        let menu_w = 384i32;
+        // Test short, medium, and long VK names: F8 (0x77), INSERT (0x2D), NUMPAD 0 (0x60),
+        // BACKSPACE (0x08), SCROLL LOCK (0x91), PAGE UP (0x21).
+        for vk in [0x77u8, 0x2D, 0x60, 0x08, 0x91, 0x21] {
+            for total in [8usize, 42, 2714] {
+                let foot = compute_modern_footer_layout(&mut text, menu_x, menu_w, vk, total - 1, total);
+                let badge_right = foot.badge_x + foot.badge_w;
+                assert!(
+                    badge_right + 10 <= foot.count_x,
+                    "vk=0x{vk:02X} total={total}: badge ({badge_right}) collided with counter ({})",
+                    foot.count_x
+                );
+                assert!(
+                    foot.count_x + foot.count_w <= menu_x + menu_w - 16 + 1,
+                    "vk=0x{vk:02X}: counter overflowed panel right edge"
+                );
+                if total > MENU_MAXOP {
+                    let fcx = foot.scroll_arrows_cx.expect("scroll arrows should appear when scrolling");
+                    let arrow_left = fcx - 9.5;
+                    let arrow_right = fcx + 9.5;
+                    assert!(
+                        arrow_left >= (badge_right as f32) + 4.0,
+                        "vk=0x{vk:02X} total={total}: scroll arrow left ({arrow_left:.1}) collided with badge right ({badge_right})"
+                    );
+                    assert!(
+                        arrow_right <= (foot.count_x as f32) - 4.0,
+                        "vk=0x{vk:02X} total={total}: scroll arrow right ({arrow_right:.1}) collided with counter ({})",
+                        foot.count_x
+                    );
+                } else {
+                    assert!(foot.scroll_arrows_cx.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn toast_header_clamps_long_subtitle_inside_card_width() {
+        let mut text = TextRasterizer::new();
+        let base_x = 34i32;
+        let card_w = 348i32;
+        let right_limit = base_x + card_w - 12;
+
+        for pad in [11i32, 18] {
+            let hdr = compute_toast_header_layout(
+                &mut text,
+                base_x,
+                card_w,
+                pad,
+                "Menyoo Trainer",
+                "Extremely Long Notification Subtitle That Would Overflow The 348px Toast Card Right Edge",
+            );
+            let (sw, _) = text.measure(&hdr.sender_text, MenuFont::Arial, 16, true);
+            assert!(hdr.sender_x + sw <= right_limit);
+            let (sub_text, sub_x) = hdr.subtitle.expect("subtitle should remain visible with ellipsis");
+            assert!(sub_text.ends_with("..."), "expected ellipsis on overflowing toast subtitle: {sub_text:?}");
+            let (sub_w, _) = text.measure(&sub_text, MenuFont::Arial, 14, false);
+            assert!(
+                sub_x + sub_w <= right_limit,
+                "toast subtitle overflowed right limit: {} > {right_limit}",
+                sub_x + sub_w
+            );
+        }
+    }
+
+    #[test]
+    fn dirty_rect_tracking_selective_clear_and_gdi_text_cache_are_exact() {
+        let mut renderer = MenyooRenderer::new();
+        let mut state = MenyooState::new();
+        state.toasts.clear();
+        state.is_open = false;
+        state.cfg.display_fps = true;
+        state.cfg.modern_ui = true;
+
+        // 1. HUD-only frame: tight top-right dirty rect (< 5% of 1080p canvas).
+        renderer.render(&state);
+        let hud_rect = renderer.last_upload_rect().expect("hud rect");
+        let hud_area = (hud_rect[2] - hud_rect[0]) * (hud_rect[3] - hud_rect[1]);
+        assert!(
+            hud_area < (CANVAS_W * CANVAS_H) / 10,
+            "HUD-only dirty rect too large: {hud_rect:?} ({hud_area} px)"
+        );
+        // Every non-zero pixel on the canvas must lie strictly inside `hud_rect`.
+        for y in 0..CANVAS_H {
+            let row = y * CANVAS_W;
+            for x in 0..CANVAS_W {
+                if renderer.canvas.pixels[row + x] != 0 {
+                    assert!(
+                        x >= hud_rect[0] && x < hud_rect[2] && y >= hud_rect[1] && y < hud_rect[3],
+                        "pixel ({x},{y}) escaped dirty rect {hud_rect:?}"
+                    );
+                }
+            }
+        }
+
+        // 2. Open menu (cold render populates GDI text + soft-shadow caches).
+        state.cfg.display_fps = false;
+        state.cfg.show_instructional = false;
+        state.is_open = true;
+        renderer.render(&state);
+        let first_misses = renderer.text.glyph_cache_misses;
+        assert!(first_misses > 0, "expected initial GDI cache misses");
+
+        // Second identical render hits GDI text cache + shadow cache with zero new GDI misses.
+        let hits_before = renderer.text.glyph_cache_hits;
+        let misses_before = renderer.text.glyph_cache_misses;
+        renderer.render(&state);
+        assert!(
+            renderer.text.glyph_cache_hits > hits_before,
+            "expected warm GDI text cache hits"
+        );
+        assert_eq!(
+            renderer.text.glyph_cache_misses, misses_before,
+            "expected zero new GDI misses on identical menu redraw"
+        );
+        let menu_rect = renderer.last_upload_rect().expect("menu rect");
+        let menu_area = (menu_rect[2] - menu_rect[0]) * (menu_rect[3] - menu_rect[1]);
+        assert!(
+            menu_area < (CANVAS_W * CANVAS_H) / 3,
+            "menu-only dirty rect should stay tight: {menu_rect:?}"
+        );
+        // Static cached shadow + GDI text redraw produces 100% bit-exact pixels.
+        state.cfg.titlebox_globe = false;
+        renderer.render(&state);
+        let static1 = renderer.canvas.pixels.clone();
+        renderer.render(&state);
+        assert_eq!(renderer.canvas.pixels, static1, "cached shadow/text redraw drifted");
+
+        // Measure warm open-menu Modern UI redraw latency (with Titlebox_Globe ON) + HUD-only latency.
+        state.cfg.titlebox_globe = true;
+        renderer.render(&state);
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            renderer.render(&state);
+        }
+        let open_ms = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
+        let open_rect = renderer.last_upload_rect().expect("open rect");
+        let open_kb = ((open_rect[2] - open_rect[0]) * (open_rect[3] - open_rect[1]) * 4) / 1024;
+
+        state.is_open = false;
+        state.cfg.display_fps = true;
+        renderer.render(&state);
+        renderer.render(&state);
+        let t1 = Instant::now();
+        for _ in 0..50 {
+            renderer.render(&state);
+        }
+        let hud_ms = t1.elapsed().as_secs_f64() * 1000.0 / 50.0;
+        let hud_r = renderer.last_upload_rect().expect("hud rect");
+        let hud_kb = ((hud_r[2] - hud_r[0]) * (hud_r[3] - hud_r[1]) * 4) / 1024;
+        println!(
+            "RENDER_BENCH: warm_open_modern={open_ms:.3}ms ({open_kb} KB upload vs 8100 KB full) | warm_hud_only={hud_ms:.3}ms ({hud_kb} KB upload)"
+        );
+
+        // 3. Close menu: selective clear zeroes all pixels and returns the union rect so GPU clears cleanly!
+        state.cfg.display_fps = false;
+        state.is_open = false;
+        renderer.render(&state);
+        assert!(
+            renderer.last_upload_rect().is_some(),
+            "closing frame must report prev dirty rect for GPU clear upload"
+        );
+        assert!(
+            renderer.canvas.pixels.iter().all(|&p| p == 0),
+            "selective clear left ghost pixels after closing menu"
+        );
+        // Subsequent completely empty frame reports None (0 bytes to upload).
+        renderer.render(&state);
+        assert_eq!(renderer.last_upload_rect(), None);
     }
 }

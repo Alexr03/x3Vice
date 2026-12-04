@@ -123,12 +123,13 @@ function Get-PopulatedNamesCount([string]$Path) {
         try {
             $j = $raw | ConvertFrom-Json
             $n = 0
-            foreach ($sec in @("peds", "vehicles", "weapons", "outfits", "animations", "wardrobe_items", "missions", "stats")) {
+            foreach ($sec in @("peds", "vehicles", "weapons", "outfits", "animations", "wardrobe_items", "missions", "stats", "body_morphs", "tattoos")) {
                 $obj = $j.$sec
                 if ($obj) {
                     if ($obj -is [System.Array]) {
                         foreach ($entry in $obj) {
                             $h = $entry.item_hash
+                            if (-not $h) { $h = $entry.expr_hash }
                             if (-not $h) { $h = $entry.dict_hash }
                             if (-not $h) { $h = $entry.script_hash }
                             if (-not $h) { $h = $entry.script_hash32 }

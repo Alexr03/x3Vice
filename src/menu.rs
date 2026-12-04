@@ -5,8 +5,10 @@
 //! `MENU_BETOP = 6`, `LOOCsub`, auto-skip breaks, wrap-around scrolling), and
 //! option taxonomy follow MAFINS's original MenyooSP (GPL-3.0).
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::config::{
@@ -136,6 +138,8 @@ pub struct LiveBridge {
     pub text_prompt_active: AtomicBool,
     /// Mirrors `menyooConfig.ini` `[settings] proxy_log_enabled` lock-free for `dxgi.dll`.
     pub proxy_log_enabled: AtomicBool,
+    /// Mirrors `menyooConfig.ini` `[hud] display_telemetry` lock-free for OS VRAM/RAM query gating.
+    pub display_telemetry: AtomicBool,
 }
 
 impl LiveBridge {
@@ -196,11 +200,214 @@ impl LiveBridge {
             awaiting_rebind: AtomicBool::new(false),
             text_prompt_active: AtomicBool::new(false),
             proxy_log_enabled: AtomicBool::new(true),
+            display_telemetry: AtomicBool::new(false),
         }
     }
 }
 
 pub static BRIDGE: LiveBridge = LiveBridge::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatalogScanKind {
+    Vehicles,
+    Peds,
+    Props,
+    Weapons { give_all_after: bool },
+    Attachments,
+    Outfits,
+    Weathers,
+}
+
+impl CatalogScanKind {
+    fn tag(self) -> u8 {
+        match self {
+            Self::Vehicles => 1,
+            Self::Peds => 2,
+            Self::Props => 3,
+            Self::Weapons { .. } => 4,
+            Self::Attachments => 5,
+            Self::Outfits => 6,
+            Self::Weathers => 7,
+        }
+    }
+
+    fn same_catalog(self, other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+struct CatalogScanJob {
+    kind: CatalogScanKind,
+    base: u64,
+    rvas: Arc<RvaTable>,
+    silent: bool,
+}
+
+enum CatalogScanResult {
+    Vehicles {
+        items: Vec<CheatVehicleEntry>,
+        silent: bool,
+    },
+    Peds {
+        items: Vec<PedCatalogEntry>,
+        silent: bool,
+    },
+    Props {
+        items: Vec<PropCatalogEntry>,
+        silent: bool,
+    },
+    Weapons {
+        items: Vec<WeaponCatalogEntry>,
+        give_items: Vec<(u32, u32, u32)>,
+        silent: bool,
+        give_all_after: bool,
+    },
+    Attachments {
+        items: Vec<WeaponAttachmentEntry>,
+        silent: bool,
+    },
+    Outfits {
+        items: Vec<OutfitCatalogEntry>,
+        silent: bool,
+    },
+    Weathers {
+        items: Vec<WeatherCatalogEntry>,
+        silent: bool,
+    },
+}
+
+static CATALOG_WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
+static CATALOG_HAS_RESULTS: AtomicBool = AtomicBool::new(false);
+static CATALOG_ACTIVE_KIND: AtomicU8 = AtomicU8::new(0);
+static CATALOG_JOB_QUEUE: Mutex<VecDeque<CatalogScanJob>> = Mutex::new(VecDeque::new());
+static CATALOG_RESULT_QUEUE: Mutex<VecDeque<CatalogScanResult>> = Mutex::new(VecDeque::new());
+
+/// Queues a catalog scan onto a SINGLE serialized background worker thread so neither first-open
+/// nor manual rescans ever stall `Present()` or flood Windows VAD locks with parallel threads.
+fn enqueue_catalog_scan(kind: CatalogScanKind, base: u64, rvas: &RvaTable, silent: bool) -> bool {
+    let mut queued = false;
+    {
+        let mut q = CATALOG_JOB_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = q.iter_mut().find(|j| j.kind.same_catalog(kind)) {
+            if !silent {
+                existing.silent = false;
+            }
+            if let (
+                CatalogScanKind::Weapons {
+                    give_all_after: existing_give,
+                },
+                CatalogScanKind::Weapons {
+                    give_all_after: true,
+                },
+            ) = (&mut existing.kind, kind)
+            {
+                *existing_give = true;
+            }
+        } else {
+            q.push_back(CatalogScanJob {
+                kind,
+                base,
+                rvas: Arc::new(rvas.clone()),
+                silent,
+            });
+            queued = true;
+        }
+    }
+    if !CATALOG_WORKER_RUNNING.swap(true, Ordering::AcqRel) {
+        let _ = std::thread::Builder::new()
+            .name("menyoo-dx12-catalog-worker".into())
+            .spawn(catalog_worker_loop);
+    }
+    queued
+}
+
+fn catalog_worker_loop() {
+    loop {
+        let job_opt = {
+            let mut q = CATALOG_JOB_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            q.pop_front()
+        };
+        let Some(job) = job_opt else {
+            CATALOG_ACTIVE_KIND.store(0, Ordering::Release);
+            CATALOG_WORKER_RUNNING.store(false, Ordering::Release);
+            // Guard against lost wakeup if a job arrived right before clearing RUNNING.
+            let has_more = {
+                let q = CATALOG_JOB_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                !q.is_empty()
+            };
+            if has_more && !CATALOG_WORKER_RUNNING.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            break;
+        };
+
+        CATALOG_ACTIVE_KIND.store(job.kind.tag(), Ordering::Release);
+        let res = match job.kind {
+            CatalogScanKind::Vehicles => CatalogScanResult::Vehicles {
+                items: trainer::scan_live_vehicle_catalog(job.base, &job.rvas),
+                silent: job.silent,
+            },
+            CatalogScanKind::Peds => CatalogScanResult::Peds {
+                items: trainer::scan_live_ped_catalog(job.base, &job.rvas),
+                silent: job.silent,
+            },
+            CatalogScanKind::Props => CatalogScanResult::Props {
+                items: trainer::scan_live_prop_catalog(job.base, &job.rvas),
+                silent: job.silent,
+            },
+            CatalogScanKind::Weapons { give_all_after } => {
+                let scanned = trainer::scan_live_weapon_catalog(job.base, &job.rvas);
+                let direct_items: Vec<(u32, u32, u32)> = scanned
+                    .iter()
+                    .filter(|w| w.cat_direct_ok)
+                    .map(|w| (w.hash32, w.award_hash32, w.ammo_award_hash32))
+                    .collect();
+                let give_items: Vec<(u32, u32, u32)> = if !direct_items.is_empty() {
+                    direct_items
+                } else {
+                    scanned
+                        .iter()
+                        .filter(|w| w.in_inv_db)
+                        .map(|w| (w.hash32, w.award_hash32, w.ammo_award_hash32))
+                        .collect()
+                };
+                CatalogScanResult::Weapons {
+                    items: scanned,
+                    give_items,
+                    silent: job.silent,
+                    give_all_after,
+                }
+            }
+            CatalogScanKind::Attachments => CatalogScanResult::Attachments {
+                items: trainer::scan_live_weapon_attachments(job.base, &job.rvas),
+                silent: job.silent,
+            },
+            CatalogScanKind::Outfits => CatalogScanResult::Outfits {
+                items: trainer::scan_live_player_outfits(job.base, &job.rvas),
+                silent: job.silent,
+            },
+            CatalogScanKind::Weathers => CatalogScanResult::Weathers {
+                items: trainer::scan_live_weather_catalog(job.base, &job.rvas),
+                silent: job.silent,
+            },
+        };
+        {
+            let mut out = CATALOG_RESULT_QUEUE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            out.push_back(res);
+            CATALOG_HAS_RESULTS.store(true, Ordering::Release);
+        }
+        // Brief breather between serialized scans so back-to-back initial scans never crowd frames.
+        let more_queued = {
+            let q = CATALOG_JOB_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            !q.is_empty()
+        };
+        if more_queued {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmenuId {
@@ -212,10 +419,12 @@ pub enum SubmenuId {
     WardrobeOutfits,
     WardrobePartTransfer,
     WardrobeItemsBrowser,
+    TattooStudio,
     PlayerModelChanger,
     PlayAsAnimals,
     PlayerBodyPhysique,
     BodyProfiles,
+    BodyMorphs,
     LiveStatsBrowser,
     PlayerAnimations,
     AnimationPlayer,
@@ -362,6 +571,7 @@ pub enum TextPromptKind {
     SavePartPreset,
     LiveStatSearch,
     MissionSearch,
+    TattooSearch,
 }
 
 #[derive(Clone, Debug)]
@@ -733,6 +943,7 @@ pub enum Action {
     AdjustWardrobeSlot(u8),
     PlayerEmoteAction(u8),
     RestrainNearestPed,
+    UnrestrainNearestPed,
     ToggleCarryNearestPed,
     SummonPetCompanion,
     ToggleRideNearestPed,
@@ -943,6 +1154,28 @@ pub enum Action {
     ToggleProxyLog,
     SaveConfigNow,
     ResetMenuSettings,
+    // Wave 6 (`v2.6.0`): Clone Key Bypass, Granular Body Morphs, Tattoo Studio, Pause Mission Controls, Exact RelTempMgr
+    ToggleDisableCloneKey,
+    BypassCurrentOrNearestVehCloneKey,
+    GrantPedKeyCloner,
+    CycleBodyMorphRegion,
+    AdjustBodyMorph(usize),
+    ToggleBodyMorphOverdrive,
+    ToggleBodyMorphTargetNpc,
+    ResetAllBodyMorphs,
+    CycleTattooZone,
+    ClearTattooSearch,
+    ToggleTattooTargetNpc,
+    ApplyCatalogTattoo(usize),
+    RemoveAllTattoos,
+    RemoveCurrentZoneTattoos,
+    DispatchPauseMissionAction(u8),
+    ToggleRelationshipLock,
+    CycleTemperamentTarget,
+    ToggleTemperamentLock,
+    RefreshWave6Status,
+    ToggleStartupToast,
+    FixWorldPrompts,
 }
 
 #[derive(Clone, Debug)]
@@ -1394,6 +1627,9 @@ pub struct MenyooState {
     /// Rainbow fader phase (0..360 deg).
     pub rainbow_hue: f32,
     pub last_rainbow_tick: Instant,
+    /// Throttled glare animation (`<= 6 Hz`) and HUD widget (`4..8 Hz`) redraw timers.
+    pub last_glare_tick: Instant,
+    pub last_hud_tick: Instant,
     /// Animated header glare sweep phase (seconds).
     pub start_time: Instant,
     /// Bottom-left Sandbox feed notifications (up to 3 stacked).
@@ -1684,6 +1920,7 @@ pub struct MenyooState {
     pub part_clipboard: Vec<trainer::SavedMetaPedPart>,
     pub part_clipboard_mp_type: u8,
     pub part_click_remove_mode: bool,
+    pub wardrobe_inspect_nearest_npc: bool,
     pub saved_part_presets: Vec<trainer::SavedWardrobePartPreset>,
     pub wardrobe_items_catalog: Vec<crate::names::WardrobeItemEntry>,
     pub wardrobe_item_slot_idx: usize,
@@ -1737,6 +1974,25 @@ pub struct MenyooState {
     pub chaos_npc_weapons: bool,
     pub chaos_police_vehs: bool,
     pub chaos_auto_mission: bool,
+    // Wave 6 (`v2.6.0`): Clone Key Bypass, Granular Body Morphs, Tattoo Studio, Exact RelTempMgr
+    pub disable_clone_key: bool,
+    pub body_morph_catalog: Vec<crate::names::BodyMorphEntry>,
+    pub body_morph_regions: Vec<String>,
+    pub body_morph_region_idx: usize,
+    pub body_morph_values: Vec<f32>,
+    pub body_morph_overdrive: bool,
+    pub body_morph_target_npc: bool,
+    pub filtered_body_morph_indices: Vec<usize>,
+    pub tattoo_catalog: Vec<crate::names::TattooEntry>,
+    pub tattoo_zones: Vec<String>,
+    pub tattoo_zone_idx: usize,
+    pub tattoo_search: String,
+    pub tattoo_target_npc: bool,
+    pub filtered_tattoo_indices: Vec<usize>,
+    pub rel_locked: bool,
+    pub temp_target_idx: u8,
+    pub temp_raw_score: f32,
+    pub temp_locked: bool,
     // Cached search & category filter indices (rebuilt only on catalog scan or search/filter change!)
     pub outfit_search: String,
     pub ped_filter_idx: usize,
@@ -1749,7 +2005,10 @@ pub struct MenyooState {
 
 impl MenyooState {
     pub fn new() -> Self {
-        let stuff_dir = resolve_stuff_dir();
+        Self::new_in_dir(resolve_stuff_dir())
+    }
+
+    fn new_in_dir(stuff_dir: PathBuf) -> Self {
         let cfg = MenyooConfig::load(&stuff_dir);
         let rvas = RvaTable::load(&stuff_dir);
         let favourite_coords = trainer::load_favourites(&stuff_dir);
@@ -1807,6 +2066,7 @@ impl MenyooState {
         let car_launch_random = cfg.car_launch_random;
         let permanent_skin_enabled = cfg.permanent_skin_enabled;
         let permanent_skin_hash64 = cfg.permanent_skin_hash64;
+        let disable_clone_key = cfg.disable_clone_key;
         let saved_part_presets = trainer::load_saved_part_presets(&stuff_dir);
         let wardrobe_items_catalog = crate::names::wardrobe_items();
         let anim_catalog = crate::names::animations();
@@ -1840,6 +2100,8 @@ impl MenyooState {
             using_controller: false,
             rainbow_hue: 180.0,
             last_rainbow_tick: Instant::now(),
+            last_glare_tick: Instant::now(),
+            last_hud_tick: Instant::now(),
             start_time: Instant::now(),
             toasts: Vec::new(),
             dirty: true,
@@ -2096,6 +2358,7 @@ impl MenyooState {
             part_clipboard: Vec::new(),
             part_clipboard_mp_type: 0,
             part_click_remove_mode: false,
+            wardrobe_inspect_nearest_npc: false,
             saved_part_presets,
             wardrobe_items_catalog,
             wardrobe_item_slot_idx: 0,
@@ -2118,8 +2381,8 @@ impl MenyooState {
             body_height_cm: 180,
             official_body_shape_idx: 2,
             relationship_tier: 2,
-            relationship_score: 50,
-            criminal_tier: 2,
+            relationship_score: -1,
+            criminal_tier: 3,
             criminal_score: 50,
             live_stat_search: String::new(),
             live_stat_filter_idx: 0,
@@ -2147,6 +2410,24 @@ impl MenyooState {
             chaos_npc_weapons: false,
             chaos_police_vehs: false,
             chaos_auto_mission: false,
+            disable_clone_key,
+            body_morph_catalog: Vec::new(),
+            body_morph_regions: vec!["All".to_string()],
+            body_morph_region_idx: 0,
+            body_morph_values: Vec::new(),
+            body_morph_overdrive: false,
+            body_morph_target_npc: false,
+            filtered_body_morph_indices: Vec::new(),
+            tattoo_catalog: Vec::new(),
+            tattoo_zones: vec!["All".to_string()],
+            tattoo_zone_idx: 0,
+            tattoo_search: String::new(),
+            tattoo_target_npc: false,
+            filtered_tattoo_indices: Vec::new(),
+            rel_locked: false,
+            temp_target_idx: 0,
+            temp_raw_score: -25.0,
+            temp_locked: false,
             outfit_search: String::new(),
             ped_filter_idx: 0,
             filtered_skin_indices: Vec::new(),
@@ -2165,6 +2446,7 @@ impl MenyooState {
         state.rebuild_wardrobe_item_filter();
         state.rebuild_anim_filter();
         state.rebuild_mission_filter();
+        state.refresh_wave6_catalogs();
         hook::set_mission_id_hints(state.mission_id_hints.clone());
         state.sync_chaos_catalogs();
         if state.permanent_skin_enabled && state.permanent_skin_hash64 != 0 {
@@ -2174,17 +2456,22 @@ impl MenyooState {
                 cutscene_hook: true,
             });
         }
+        if state.disable_clone_key {
+            let _ = hook::enqueue(MainThreadCmd::SetDisableCloneKey(true));
+        }
         state.sync_bridge();
         state.sync_hook_loops();
-        // Authentic Routine.cpp:94 compact Sandbox bottom-left load ticker (with a Sandbox Engine wink!)
-        let key = state.cfg.open_key_short().to_owned();
-        state.push_toast(
-            "",
-            "",
-            &format!("Menyoo PC (Metro) loaded. Press {key} or RB + Left. (Still not F8!)"),
-            Duration::from_secs(7),
-            false,
-        );
+        // Authentic Routine.cpp:94 compact Sandbox bottom-left load ticker (optional for zero frame-0 submits).
+        if state.cfg.startup_toast {
+            let key = state.cfg.open_key_short().to_owned();
+            state.push_toast(
+                "",
+                "",
+                &format!("Menyoo PC (Metro) loaded. Press {key} or RB + Left. (Still not F8!)"),
+                Duration::from_secs(7),
+                false,
+            );
+        }
         state
     }
 
@@ -2204,6 +2491,9 @@ impl MenyooState {
         BRIDGE.awaiting_rebind.store(self.pending_rebind.is_some(), Ordering::Relaxed);
         BRIDGE.text_prompt_active.store(self.text_prompt.is_some(), Ordering::Release);
         BRIDGE.proxy_log_enabled.store(self.cfg.proxy_log_enabled, Ordering::Relaxed);
+        BRIDGE
+            .display_telemetry
+            .store(self.cfg.display_telemetry, Ordering::Relaxed);
         BRIDGE
             .ambient_level_bits
             .store(self.ambient_level.to_bits(), Ordering::Relaxed);
@@ -2342,9 +2632,11 @@ impl MenyooState {
         hook::set_car_launch_params(self.car_launch_speed, self.car_launch_random, 0);
         self.permanent_skin_enabled = self.cfg.permanent_skin_enabled;
         self.permanent_skin_hash64 = self.cfg.permanent_skin_hash64;
+        self.disable_clone_key = self.cfg.disable_clone_key;
         self.saved_part_presets = trainer::load_saved_part_presets(&self.stuff_dir);
         self.refresh_wave3_catalogs();
         self.refresh_wave5_catalogs();
+        self.refresh_wave6_catalogs();
         if self.permanent_skin_enabled && self.permanent_skin_hash64 != 0 {
             let _ = hook::enqueue(MainThreadCmd::SetPermanentSkin {
                 enabled: true,
@@ -2352,6 +2644,7 @@ impl MenyooState {
                 cutscene_hook: true,
             });
         }
+        let _ = hook::enqueue(MainThreadCmd::SetDisableCloneKey(self.disable_clone_key));
         hook::refresh_rvas(&self.rvas);
         if !hook::is_installed()
             && self.rvas.loaded
@@ -2461,6 +2754,9 @@ impl MenyooState {
             | hook::LOOP_EX_SPOONER_TASK_SEQ
             | hook::LOOP_EX_SIX_STAR_LOCK;
         let mut mask_ex = hook::active_loop_mask_ex() & DYNAMIC_EX_BITS;
+        if hook::player_scale_is_active() {
+            mask_ex |= hook::LOOP_EX_PLAYER_SCALE;
+        }
         if self.player_breathe_fire { mask_ex |= hook::LOOP_EX_BREATHE_FIRE; }
         if self.player_ghost_rider { mask_ex |= hook::LOOP_EX_GHOST_RIDER; }
         if self.player_forcefield { mask_ex |= hook::LOOP_EX_FORCEFIELD; }
@@ -2497,6 +2793,9 @@ impl MenyooState {
         if self.chaos_npc_weapons { mask_ex |= hook::LOOP_EX_CHAOS_NPC_WEAPONS; }
         if self.chaos_police_vehs { mask_ex |= hook::LOOP_EX_CHAOS_POLICE_VEHS; }
         if self.chaos_auto_mission { mask_ex |= hook::LOOP_EX_CHAOS_AUTO_MISSION; }
+        if self.disable_clone_key { mask_ex |= hook::LOOP_EX_DISABLE_CLONE_KEY; }
+        if self.rel_locked { mask_ex |= hook::LOOP_EX_LOCK_RELATIONSHIP; }
+        if self.temp_locked { mask_ex |= hook::LOOP_EX_LOCK_TEMPERAMENT; }
         hook::set_loop_mask_ex(mask_ex);
         hook::set_first_person_params(
             self.fp_eye_z,
@@ -2519,6 +2818,157 @@ impl MenyooState {
         self.sync_default_ped_gear();
     }
 
+    fn drain_catalog_scan_results(&mut self) {
+        let mut drained = Vec::new();
+        if let Ok(mut q) = CATALOG_RESULT_QUEUE.try_lock() {
+            while let Some(r) = q.pop_front() {
+                drained.push(r);
+            }
+            CATALOG_HAS_RESULTS.store(!q.is_empty(), Ordering::Release);
+        }
+        if drained.is_empty() {
+            return;
+        }
+        for res in drained {
+            match res {
+                CatalogScanResult::Vehicles { items, silent } => {
+                    let n = items.len();
+                    let named = items.iter().any(|v| v.has_display_name);
+                    self.live_vehicles = items;
+                    self.live_vehicles_scanned = n > 0;
+                    self.live_vehicles_named = named;
+                    self.sync_builtin_vehicle_names();
+                    self.rebuild_veh_filter();
+                    if !silent {
+                        self.push_toast(
+                            "Vehicle Spawner",
+                            "LIVE Catalog",
+                            &format!("Found {n} vehicles in background!"),
+                            Duration::from_secs(4),
+                            n > 0,
+                        );
+                    }
+                }
+                CatalogScanResult::Peds { items, silent } => {
+                    let n = items.len();
+                    self.live_peds = items;
+                    self.live_peds_scanned = n > 0;
+                    self.rebuild_skin_filter();
+                    self.rebuild_ped_filter();
+                    self.sync_default_ped_gear();
+                    if !silent {
+                        self.push_toast(
+                            "Ped & Bodyguard Spawner",
+                            "LIVE Ped Catalog",
+                            &format!("Found {n} live ped models in background!"),
+                            Duration::from_secs(4),
+                            n > 0,
+                        );
+                    }
+                }
+                CatalogScanResult::Props { items, silent } => {
+                    let n = items.len();
+                    self.live_props = items;
+                    self.live_props_scanned = n > 0;
+                    if !silent {
+                        self.push_toast(
+                            "Object Spooner",
+                            "LIVE Prop Catalog",
+                            &format!("Found {n} live props in background!"),
+                            Duration::from_secs(4),
+                            n > 0,
+                        );
+                    }
+                }
+                CatalogScanResult::Weapons {
+                    items,
+                    give_items,
+                    silent,
+                    give_all_after,
+                } => {
+                    let n = items.len();
+                    let named = items.iter().any(|w| w.has_display_name);
+                    self.live_weapons = items;
+                    self.live_weapons_scanned = n > 0;
+                    self.live_weapons_named = named;
+                    self.rebuild_wep_filter();
+                    self.sync_default_ped_gear();
+                    if give_all_after && !give_items.is_empty() {
+                        if hook::enqueue_give_weapon_list(&give_items) {
+                            self.push_toast(
+                                "Armory",
+                                "Give All Weapons",
+                                &format!("Granting {n} discovered Sandbox Engine weapons smoothly!"),
+                                Duration::from_secs(4),
+                                true,
+                            );
+                        } else {
+                            self.push_toast(
+                                "Weapon Options",
+                                "Hook Off",
+                                "Enable Main-Thread Hook in RVA Inspector first.",
+                                Duration::from_secs(4),
+                                false,
+                            );
+                        }
+                    } else if !silent {
+                        self.push_toast(
+                            "Armory",
+                            "LIVE Weapon Catalog",
+                            &format!("Found {n} live weapons in background!"),
+                            Duration::from_secs(4),
+                            n > 0,
+                        );
+                    }
+                }
+                CatalogScanResult::Attachments { items, silent } => {
+                    let n = items.len();
+                    self.live_attachments = items;
+                    self.live_attachments_scanned = n > 0;
+                    if !silent {
+                        self.push_toast(
+                            "Armory",
+                            "LIVE Attachments",
+                            &format!("Found {n} weapon attachments in background!"),
+                            Duration::from_secs(4),
+                            n > 0,
+                        );
+                    }
+                }
+                CatalogScanResult::Outfits { items, silent } => {
+                    let n = items.len();
+                    self.live_outfits = items;
+                    self.live_outfits_scanned = n > 0;
+                    self.rebuild_outfit_filter();
+                    if !silent {
+                        self.push_toast(
+                            "Wardrobe",
+                            "MetaPed Outfits",
+                            &format!("Found {n} live Story Mode outfits in background!"),
+                            Duration::from_secs(4),
+                            n > 0,
+                        );
+                    }
+                }
+                CatalogScanResult::Weathers { items, silent } => {
+                    let n = items.len();
+                    self.live_weathers = items;
+                    self.live_weathers_scanned = n > 0;
+                    if !silent {
+                        self.push_toast(
+                            "Weather Options",
+                            "LIVE Weather Catalog",
+                            &format!("Found {n} live weather types in background!"),
+                            Duration::from_secs(4),
+                            n > 0,
+                        );
+                    }
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
     fn rescan_live_attachments(&mut self, silent: bool) {
         let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
         if base == 0 {
@@ -2527,33 +2977,11 @@ impl MenyooState {
             }
             return;
         }
-        static ATT_SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-        if ATT_SCAN_IN_FLIGHT.swap(true, Ordering::AcqRel) {
-            return;
-        }
         self.live_attachments_scanned = true;
-        let rvas = self.rvas.clone();
-        let _ = std::thread::Builder::new()
-            .name("menyoo-dx12-att-scan".into())
-            .spawn(move || {
-                let scanned = trainer::scan_live_weapon_attachments(base, &rvas);
-                let n = scanned.len();
-                ATT_SCAN_IN_FLIGHT.store(false, Ordering::Release);
-                super::with_state_mut(|s| {
-                    s.live_attachments = scanned;
-                    s.live_attachments_scanned = n > 0;
-                    if !silent {
-                        s.push_toast(
-                            "Armory",
-                            "LIVE Attachments",
-                            &format!("Discovered {n} weapon attachments & components from RAM!"),
-                            Duration::from_secs(4),
-                            n > 0,
-                        );
-                    }
-                    s.dirty = true;
-                });
-            });
+        enqueue_catalog_scan(CatalogScanKind::Attachments, base, &self.rvas, silent);
+        if !silent {
+            self.push_toast("Armory", "Background Scan", "Scanning weapon attachments in background...", Duration::from_secs(2), false);
+        }
     }
 
     fn rescan_live_outfits(&mut self, silent: bool) {
@@ -2564,34 +2992,11 @@ impl MenyooState {
             }
             return;
         }
-        static OUTFIT_SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-        if OUTFIT_SCAN_IN_FLIGHT.swap(true, Ordering::AcqRel) {
-            return;
-        }
         self.live_outfits_scanned = true;
-        let rvas = self.rvas.clone();
-        let _ = std::thread::Builder::new()
-            .name("menyoo-dx12-outfit-scan".into())
-            .spawn(move || {
-                let scanned = trainer::scan_live_player_outfits(base, &rvas);
-                let n = scanned.len();
-                OUTFIT_SCAN_IN_FLIGHT.store(false, Ordering::Release);
-                super::with_state_mut(|s| {
-                    s.live_outfits = scanned;
-                    s.live_outfits_scanned = n > 0;
-                    s.rebuild_outfit_filter();
-                    if !silent {
-                        s.push_toast(
-                            "Wardrobe",
-                            "MetaPed Outfits",
-                            &format!("Discovered {n} live Story Mode outfits from g_MetaPedOutfitStore!"),
-                            Duration::from_secs(4),
-                            n > 0,
-                        );
-                    }
-                    s.dirty = true;
-                });
-            });
+        enqueue_catalog_scan(CatalogScanKind::Outfits, base, &self.rvas, silent);
+        if !silent {
+            self.push_toast("Wardrobe", "Background Scan", "Scanning Story outfits in background...", Duration::from_secs(2), false);
+        }
     }
 
     /// Returns `(hash32, name)` for the currently selected firearm used to arm Defenders, Attackers & Gang Wars.
@@ -2690,6 +3095,61 @@ impl MenyooState {
         }
         self.rebuild_mission_filter();
         self.sync_chaos_catalogs();
+    }
+
+    pub fn refresh_wave6_catalogs(&mut self) {
+        self.body_morph_catalog = crate::names::body_morphs();
+        let mut regions = vec!["All".to_string()];
+        for m in &self.body_morph_catalog {
+            if !m.region.is_empty() && !regions.iter().any(|r| r == &m.region) {
+                regions.push(m.region.clone());
+            }
+        }
+        self.body_morph_regions = regions;
+        if self.body_morph_region_idx >= self.body_morph_regions.len() {
+            self.body_morph_region_idx = 0;
+        }
+        if self.body_morph_values.len() != self.body_morph_catalog.len() {
+            self.body_morph_values = vec![0.0; self.body_morph_catalog.len()];
+        }
+        self.rebuild_body_morph_filter();
+
+        self.tattoo_catalog = crate::names::tattoos();
+        let mut sorted_zones: Vec<String> = Vec::new();
+        for t in &self.tattoo_catalog {
+            if !t.zone.is_empty() && !sorted_zones.iter().any(|z| z == &t.zone) {
+                sorted_zones.push(t.zone.clone());
+            }
+        }
+        sorted_zones.sort();
+        let mut zones = Vec::with_capacity(sorted_zones.len() + 1);
+        zones.push("All".to_string());
+        zones.extend(sorted_zones);
+        self.tattoo_zones = zones;
+        if self.tattoo_zone_idx >= self.tattoo_zones.len() {
+            self.tattoo_zone_idx = 0;
+        }
+        self.rebuild_tattoo_filter();
+    }
+
+    pub fn rebuild_body_morph_filter(&mut self) {
+        let region = self
+            .body_morph_regions
+            .get(self.body_morph_region_idx)
+            .map(String::as_str)
+            .unwrap_or("All");
+        self.filtered_body_morph_indices =
+            filter_body_morph_indices(&self.body_morph_catalog, region);
+    }
+
+    pub fn rebuild_tattoo_filter(&mut self) {
+        let zone = self
+            .tattoo_zones
+            .get(self.tattoo_zone_idx)
+            .map(String::as_str)
+            .unwrap_or("All");
+        self.filtered_tattoo_indices =
+            filter_tattoo_indices(&self.tattoo_catalog, zone, &self.tattoo_search);
     }
 
     pub fn rebuild_mission_filter(&mut self) {
@@ -2906,20 +3366,11 @@ impl MenyooState {
             }
             return;
         }
-        let scanned = trainer::scan_live_weather_catalog(base, &self.rvas);
-        let n = scanned.len();
-        self.live_weathers = scanned;
-        self.live_weathers_scanned = n > 0;
+        self.live_weathers_scanned = true;
+        enqueue_catalog_scan(CatalogScanKind::Weathers, base, &self.rvas, silent);
         if !silent {
-            self.push_toast(
-                "Weather Options",
-                "LIVE Weather Catalog",
-                &format!("Discovered {n} real Sandbox Engine weather types from RAM!"),
-                Duration::from_secs(4),
-                n > 0,
-            );
+            self.push_toast("Weather Options", "Background Scan", "Scanning live weather catalog in background...", Duration::from_secs(2), false);
         }
-        self.dirty = true;
     }
 
     fn rescan_live_peds(&mut self, silent: bool) {
@@ -2930,36 +3381,11 @@ impl MenyooState {
             }
             return;
         }
-        static PED_SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-        if PED_SCAN_IN_FLIGHT.swap(true, Ordering::AcqRel) {
-            return;
-        }
         self.live_peds_scanned = true;
-        let rvas = self.rvas.clone();
-        let _ = std::thread::Builder::new()
-            .name("menyoo-dx12-ped-scan".into())
-            .spawn(move || {
-                let scanned = trainer::scan_live_ped_catalog(base, &rvas);
-                let n = scanned.len();
-                PED_SCAN_IN_FLIGHT.store(false, Ordering::Release);
-                super::with_state_mut(|s| {
-                    s.live_peds = scanned;
-                    s.live_peds_scanned = n > 0;
-                    s.rebuild_skin_filter();
-                    s.rebuild_ped_filter();
-                    s.sync_default_ped_gear();
-                    if !silent {
-                        s.push_toast(
-                            "Ped & Bodyguard Spawner",
-                            "LIVE Ped Catalog",
-                            &format!("Discovered {n} real Sandbox Engine ped models from RAM!"),
-                            Duration::from_secs(4),
-                            n > 0,
-                        );
-                    }
-                    s.dirty = true;
-                });
-            });
+        enqueue_catalog_scan(CatalogScanKind::Peds, base, &self.rvas, silent);
+        if !silent {
+            self.push_toast("Ped & Bodyguard Spawner", "Background Scan", "Scanning live ped skins in background...", Duration::from_secs(2), false);
+        }
     }
 
     fn rescan_live_props(&mut self, silent: bool) {
@@ -2970,33 +3396,11 @@ impl MenyooState {
             }
             return;
         }
-        static PROP_SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-        if PROP_SCAN_IN_FLIGHT.swap(true, Ordering::AcqRel) {
-            return;
-        }
         self.live_props_scanned = true;
-        let rvas = self.rvas.clone();
-        let _ = std::thread::Builder::new()
-            .name("menyoo-dx12-prop-scan".into())
-            .spawn(move || {
-                let scanned = trainer::scan_live_prop_catalog(base, &rvas);
-                let n = scanned.len();
-                PROP_SCAN_IN_FLIGHT.store(false, Ordering::Release);
-                super::with_state_mut(|s| {
-                    s.live_props = scanned;
-                    s.live_props_scanned = n > 0;
-                    if !silent {
-                        s.push_toast(
-                            "Object Spooner",
-                            "LIVE Prop Catalog",
-                            &format!("Discovered {n} real Sandbox Engine props directly from RAM!"),
-                            Duration::from_secs(4),
-                            n > 0,
-                        );
-                    }
-                    s.dirty = true;
-                });
-            });
+        enqueue_catalog_scan(CatalogScanKind::Props, base, &self.rvas, silent);
+        if !silent {
+            self.push_toast("Object Spooner", "Background Scan", "Scanning live props in background...", Duration::from_secs(2), false);
+        }
     }
 
     fn rescan_live_weapons(&mut self, silent: bool, give_all_after: bool) {
@@ -3007,63 +3411,16 @@ impl MenyooState {
             }
             return;
         }
-        static WEP_SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-        if WEP_SCAN_IN_FLIGHT.swap(true, Ordering::AcqRel) {
-            return;
-        }
         self.live_weapons_scanned = true;
-        let rvas = self.rvas.clone();
-        let _ = std::thread::Builder::new()
-            .name("menyoo-dx12-wep-scan".into())
-            .spawn(move || {
-                let scanned = trainer::scan_live_weapon_catalog(base, &rvas);
-                let n = scanned.len();
-                let direct_items: Vec<(u32, u32, u32)> = scanned
-                    .iter()
-                    .filter(|w| w.cat_direct_ok)
-                    .map(|w| (w.hash32, w.award_hash32, w.ammo_award_hash32))
-                    .collect();
-                let items: Vec<(u32, u32, u32)> = if !direct_items.is_empty() {
-                    direct_items
-                } else {
-                    scanned
-                        .iter()
-                        .filter(|w| w.in_inv_db)
-                        .map(|w| (w.hash32, w.award_hash32, w.ammo_award_hash32))
-                        .collect()
-                };
-                WEP_SCAN_IN_FLIGHT.store(false, Ordering::Release);
-                super::with_state_mut(|s| {
-                    let named = scanned.iter().any(|w| w.has_display_name);
-                    s.live_weapons = scanned;
-                    s.live_weapons_scanned = n > 0;
-                    s.live_weapons_named = named;
-                    s.rebuild_wep_filter();
-                    s.sync_default_ped_gear();
-                    if give_all_after && !items.is_empty() {
-                        if hook::enqueue_give_weapon_list(&items) {
-                            s.push_toast(
-                                "Armory",
-                                "Give All Weapons",
-                                &format!("Granting {n} discovered Sandbox Engine weapons smoothly!"),
-                                Duration::from_secs(4),
-                                true,
-                            );
-                        } else {
-                            s.push_toast("Weapon Options", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
-                        }
-                    } else if !silent {
-                        s.push_toast(
-                            "Armory",
-                            "LIVE Weapon Catalog",
-                            &format!("Discovered {n} Sandbox Engine weapons directly from RAM!"),
-                            Duration::from_secs(4),
-                            n > 0,
-                        );
-                    }
-                    s.dirty = true;
-                });
-            });
+        enqueue_catalog_scan(
+            CatalogScanKind::Weapons { give_all_after },
+            base,
+            &self.rvas,
+            silent,
+        );
+        if !silent && !give_all_after {
+            self.push_toast("Armory", "Background Scan", "Scanning live weapons in background...", Duration::from_secs(2), false);
+        }
     }
 
     fn filtered_live_stats(&self) -> Vec<(usize, trainer::LiveStatEntry)> {
@@ -3147,38 +3504,17 @@ impl MenyooState {
             }
             return;
         }
-        // Always spawn on a background worker thread so we NEVER block the D3D12 Present thread!
-        static SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-        if SCAN_IN_FLIGHT.swap(true, Ordering::AcqRel) {
-            return;
-        }
         self.live_vehicles_scanned = true;
-        let rvas = self.rvas.clone();
-        let _ = std::thread::Builder::new()
-            .name("menyoo-dx12-veh-scan".into())
-            .spawn(move || {
-                let scanned = trainer::scan_live_vehicle_catalog(base, &rvas);
-                let n = scanned.len();
-                SCAN_IN_FLIGHT.store(false, Ordering::Release);
-                super::with_state_mut(|s| {
-                    let named = scanned.iter().any(|v| v.has_display_name);
-                    s.live_vehicles = scanned;
-                    s.live_vehicles_scanned = n > 0;
-                    s.live_vehicles_named = named;
-                    s.sync_builtin_vehicle_names();
-                    s.rebuild_veh_filter();
-                    if !silent {
-                        s.push_toast(
-                            "Vehicle Spawner",
-                            "LIVE Catalog",
-                            &format!("Discovered {n} vehicles directly from Sandbox Engine RAM!"),
-                            Duration::from_secs(4),
-                            n > 0,
-                        );
-                    }
-                    s.dirty = true;
-                });
-            });
+        enqueue_catalog_scan(CatalogScanKind::Vehicles, base, &self.rvas, silent);
+        if !silent {
+            self.push_toast(
+                "Vehicle Spawner",
+                "Background Scan",
+                "Scanning vehicles in background...",
+                Duration::from_secs(2),
+                false,
+            );
+        }
     }
 
     pub fn open_text_prompt(&mut self, kind: TextPromptKind) {
@@ -3313,6 +3649,11 @@ impl MenyooState {
                 "Search Mission Launcher",
                 "Filter missions by title, chapter, description, or hex hash (e.g. 0x...)",
                 self.mission_search.clone(),
+            ),
+            TextPromptKind::TattooSearch => (
+                "Search Tattoo Studio",
+                "Filter tattoos by name, zone, slot, gender, or hex hash (e.g. skull, sleeve, 0x...)",
+                self.tattoo_search.clone(),
             ),
         };
         self.text_prompt = Some(TextPrompt {
@@ -3825,6 +4166,20 @@ impl MenyooState {
                     false,
                 );
             }
+            TextPromptKind::TattooSearch => {
+                self.tattoo_search = val.to_owned();
+                self.rebuild_tattoo_filter();
+                self.current_op = 0;
+                self.clamp_selection(true);
+                sound::play(MenuSound::Select);
+                self.push_toast(
+                    "Tattoo Studio",
+                    "Filter Updated",
+                    if val.is_empty() { "Showing all tattoos." } else { val },
+                    Duration::from_secs(3),
+                    false,
+                );
+            }
         }
     }
 
@@ -3982,13 +4337,16 @@ impl MenyooState {
 
     /// Periodic animation tick (rainbow fader, toast expiration, world poll, speedo/heading, auto-save).
     pub fn tick_animations(&mut self, now: Instant) {
+        if CATALOG_HAS_RESULTS.load(Ordering::Acquire) {
+            self.drain_catalog_scan_results();
+        }
         let before = self.toasts.len();
         self.toasts.retain(|t| t.alpha(now) > 0.005);
         if self.toasts.len() != before || !self.toasts.is_empty() {
             self.dirty = true;
         }
 
-        // Poll read-only live world telemetry (~8 Hz when speedo/compass/xyzh active, ~4 Hz otherwise).
+        // Poll read-only live world telemetry at 4 Hz (250 ms) strictly when menu or HUD widgets need world data.
         let need_world = self.is_open
             || self.cfg.display_telemetry
             || self.cfg.display_speedo
@@ -3996,12 +4354,7 @@ impl MenyooState {
             || self.cfg.display_xyzh
             || self.cfg.display_clock
             || self.cfg.display_analogue_clock;
-        let poll_ms = if self.cfg.display_speedo || self.cfg.display_compass || self.cfg.display_xyzh {
-            120
-        } else {
-            250
-        };
-        if need_world && now.duration_since(self.last_world_poll) >= Duration::from_millis(poll_ms) {
+        if need_world && now.duration_since(self.last_world_poll) >= Duration::from_millis(250) {
             self.last_world_poll = now;
             let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
             if base != 0 && self.rvas.loaded {
@@ -4108,13 +4461,7 @@ impl MenyooState {
             self.push_live_clock_time(h, m, s);
         }
 
-        if self.cfg.display_analogue_clock
-            || self.cfg.display_speedo
-            || self.cfg.display_compass
-            || self.cfg.display_xyzh
-            || self.spooner_mode
-            || self.text_prompt.is_some()
-        {
+        if self.spooner_mode || self.text_prompt.is_some() {
             self.dirty = true;
         }
 
@@ -4136,13 +4483,27 @@ impl MenyooState {
             self.dirty = true;
         }
 
-        // Glare sweep animation while open + globe enabled (~25 Hz refresh).
-        if self.is_open && self.cfg.titlebox_globe {
+        // Glare sweep animation while open + globe enabled (throttled to <= 6 Hz / 166 ms).
+        if self.is_open
+            && self.cfg.titlebox_globe
+            && now.duration_since(self.last_glare_tick) >= Duration::from_millis(166)
+        {
+            self.last_glare_tick = now;
             self.dirty = true;
         }
-        // Live FPS/Telemetry/Clock HUD updates.
-        if self.cfg.display_fps || self.cfg.display_telemetry || self.cfg.display_clock {
-            self.dirty = true;
+        // Live HUD widget redraw cadence: 8 Hz (125 ms) for motion widgets, 4 Hz (250 ms) for FPS/Telemetry/Clock.
+        let need_fast_hud = self.cfg.display_analogue_clock
+            || self.cfg.display_speedo
+            || self.cfg.display_compass
+            || self.cfg.display_xyzh;
+        let need_slow_hud =
+            self.cfg.display_fps || self.cfg.display_telemetry || self.cfg.display_clock;
+        if need_fast_hud || need_slow_hud {
+            let hud_ms = if need_fast_hud { 125 } else { 250 };
+            if now.duration_since(self.last_hud_tick) >= Duration::from_millis(hud_ms) {
+                self.last_hud_tick = now;
+                self.dirty = true;
+            }
         }
         // Periodic config sync every 30s (matching `TickMenyooConfig` in Routine.cpp).
         if self.cfg.sync_with_config
@@ -4194,6 +4555,9 @@ impl MenyooState {
     }
 
     pub fn nav_up(&mut self, via_controller: bool) {
+        if self.text_prompt.is_some() || self.pending_rebind.is_some() {
+            return;
+        }
         self.using_controller = via_controller;
         let items = self.build_items();
         if items.is_empty() {
@@ -4215,6 +4579,9 @@ impl MenyooState {
     }
 
     pub fn nav_down(&mut self, via_controller: bool) {
+        if self.text_prompt.is_some() || self.pending_rebind.is_some() {
+            return;
+        }
         self.using_controller = via_controller;
         let items = self.build_items();
         if items.is_empty() {
@@ -4232,6 +4599,17 @@ impl MenyooState {
     }
 
     pub fn nav_back(&mut self, via_controller: bool) {
+        if self.text_prompt.is_some() {
+            self.handle_text_input(None, false, false, true);
+            return;
+        }
+        if self.pending_rebind.is_some() {
+            self.pending_rebind = None;
+            BRIDGE.awaiting_rebind.store(false, Ordering::Relaxed);
+            sound::play(MenuSound::Back);
+            self.dirty = true;
+            return;
+        }
         self.using_controller = via_controller;
         if let Some((prev_sub, prev_op)) = self.stack.pop() {
             self.current_sub = prev_sub;
@@ -4245,6 +4623,9 @@ impl MenyooState {
     }
 
     pub fn nav_select(&mut self, via_controller: bool) {
+        if self.text_prompt.is_some() || self.pending_rebind.is_some() {
+            return;
+        }
         self.using_controller = via_controller;
         let items = self.build_items();
         let Some(item) = items.get(self.current_op) else {
@@ -4266,6 +4647,9 @@ impl MenyooState {
     }
 
     pub fn nav_left_right(&mut self, dir: i32, via_controller: bool) {
+        if self.text_prompt.is_some() || self.pending_rebind.is_some() {
+            return;
+        }
         self.using_controller = via_controller;
         let items = self.build_items();
         let Some(item) = items.get(self.current_op) else {
@@ -4287,17 +4671,30 @@ impl MenyooState {
         self.current_op = 0;
         if next == SubmenuId::CashEditor {
             let _ = hook::enqueue(MainThreadCmd::RefreshCashBalances);
-        } else if (next == SubmenuId::BodyProfiles || next == SubmenuId::LiveStatsBrowser)
-            && hook::wave4_status().stats_scanned == 0
-        {
+        } else if next == SubmenuId::BodyProfiles {
+            if hook::wave4_status().stats_scanned == 0 {
+                let _ = hook::enqueue(MainThreadCmd::ScanLiveStats);
+            }
+            let _ = hook::enqueue(MainThreadCmd::RefreshWave6Status);
+        } else if next == SubmenuId::LiveStatsBrowser && hook::wave4_status().stats_scanned == 0 {
             let _ = hook::enqueue(MainThreadCmd::ScanLiveStats);
+        } else if next == SubmenuId::BodyMorphs {
+            if self.body_morph_catalog.is_empty() && crate::names::wave6_stats().0 > 0 {
+                self.refresh_wave6_catalogs();
+            }
+        } else if next == SubmenuId::TattooStudio {
+            if self.tattoo_catalog.is_empty() && crate::names::wave6_stats().1 > 0 {
+                self.refresh_wave6_catalogs();
+            }
+        } else if next == SubmenuId::VehicleOptions {
+            let _ = hook::enqueue(MainThreadCmd::RefreshWave6Status);
         } else if next == SubmenuId::NpcWeaponAssign && self.live_weapons.is_empty() {
             self.rescan_live_weapons(true, false);
         } else if next == SubmenuId::MissionLauncher {
             if self.mission_catalog.is_empty() && crate::names::mission_count() > 0 {
                 self.refresh_wave5_catalogs();
             }
-            let _ = hook::enqueue(MainThreadCmd::PollMissionActiveStatus);
+            let _ = hook::enqueue(MainThreadCmd::RefreshWave6Status);
         } else if next == SubmenuId::ChaosRandomizer {
             if self.mission_catalog.is_empty() && crate::names::mission_count() > 0 {
                 self.refresh_wave5_catalogs();
@@ -4350,10 +4747,12 @@ impl MenyooState {
             SubmenuId::WardrobeOutfits => "Wardrobe & Outfits".into(),
             SubmenuId::WardrobePartTransfer => "Wardrobe Part Transfer".into(),
             SubmenuId::WardrobeItemsBrowser => "Hair, Beards & Shirts".into(),
+            SubmenuId::TattooStudio => "Tattoo Studio".into(),
             SubmenuId::PlayerModelChanger => "Skin / Model Changer".into(),
             SubmenuId::PlayAsAnimals => "Play As Animals".into(),
             SubmenuId::PlayerBodyPhysique => "Body, Fat & Muscle".into(),
             SubmenuId::BodyProfiles => "Body, Nutrition & Profiles".into(),
+            SubmenuId::BodyMorphs => "Granular Body Morphs".into(),
             SubmenuId::LiveStatsBrowser => "Live Engine Stats".into(),
             SubmenuId::PlayerAnimations => "Animations & Stances".into(),
             SubmenuId::AnimationPlayer => "Animation Player".into(),
@@ -4530,6 +4929,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Drunk Mode (Stagger Sway)", self.player_drunk_mode, Action::ToggleDrunkMode, "Classic Menyoo staggered walking weave while on foot!", true));
                 items.push(MenuItem::toggle("Super Swim + Inf Breath", self.player_super_swim, Action::ToggleSuperSwim, "Hold Shift + W in water for turbo torpedo swim & zero drowning!", true));
                 items.push(MenuItem::option("Clear Player Tasks (Unstick)", Action::ClearPlayerTasks, "Immediately clears all active AI/animation tasks on local player ped!", true));
+                items.push(MenuItem::option("Fix / Re-Enable World Prompts", Action::FixWorldPrompts, "Restores broken Greet/Taunt/Safe/Cashier prompts, clears stuck tasks & resets hidden Ignore/Freeze flags!", true));
             }
 
             SubmenuId::SurvivalCores => {
@@ -4620,6 +5020,12 @@ impl MenyooState {
                     "Browse & equip individual hairstyles, beards, mustaches, Hawaiian/floral shirts & jackets!",
                     true,
                 ));
+                items.push(MenuItem::submenu(
+                    &format!("Tattoo Studio ({} Tattoos)", self.tattoo_catalog.len()),
+                    SubmenuId::TattooStudio,
+                    "Apply any of 1,458 catalog tattoos across 13 zones or 1-click atomic Remove ALL Tattoos on Player or Nearby NPCs!",
+                    true,
+                ));
                 items.push(MenuItem::sep("---Quick Strip & Base Presets (LIVE)---"));
                 items.push(MenuItem::option(
                     "Strip All Clothes (Player)",
@@ -4708,6 +5114,7 @@ impl MenyooState {
                         "Left/Right steps exact numeric outfit ID (#0..#N-1) & applies immediately live!",
                         true,
                     ));
+                    const MAX_VISIBLE_OUTFIT_ROWS: usize = 300;
                     let matched = self.filtered_outfit_indices.len();
                     if matched != self.live_outfits.len() {
                         items.push(MenuItem::sep(&format!(
@@ -4715,7 +5122,7 @@ impl MenyooState {
                             self.live_outfits.len()
                         )));
                     }
-                    for &idx in &self.filtered_outfit_indices {
+                    for &idx in self.filtered_outfit_indices.iter().take(MAX_VISIBLE_OUTFIT_ROWS) {
                         let o = &self.live_outfits[idx];
                         let desc = if o.model_name.is_empty() {
                             format!(
@@ -4733,6 +5140,14 @@ impl MenyooState {
                             &row_label,
                             Action::ApplyLiveOutfit(idx),
                             &desc,
+                            true,
+                        ));
+                    }
+                    if matched > MAX_VISIBLE_OUTFIT_ROWS {
+                        items.push(MenuItem::tag(
+                            "More Outfits Available",
+                            format!("Showing {MAX_VISIBLE_OUTFIT_ROWS} of {matched} — use Search/Stepper"),
+                            "Use Search Outfits or the Numeric ID Stepper above for instant access",
                             true,
                         ));
                     }
@@ -4933,14 +5348,71 @@ impl MenyooState {
 
             SubmenuId::BodyProfiles => {
                 let w4 = hook::wave4_status();
+                let w6 = hook::wave6_status();
                 let cal_lbl = match self.calorie_balance_mode {
-                    -1 => "Lose Weight (-)",
-                    1 => "Gain Mass (+)",
-                    _ => "Maintain (0)",
+                    -1 => "Lean / Cut (-)",
+                    1 => "Bulk / Heavy (+)",
+                    _ => "Balanced (0)",
                 };
                 let shape_lbl = trainer::OFFICIAL_BODY_SHAPE_PRESETS
                     [self.official_body_shape_idx % trainer::OFFICIAL_BODY_SHAPE_PRESETS.len()]
                 .label;
+                let rel_mode_lbl = match self.relationship_tier {
+                    0 => "Frosty (Broken)",
+                    1 => "1/4 (Strained)",
+                    2 => "2/4 (Steady)",
+                    3 => "3/4 (Close)",
+                    _ => "4/4 (Inseparable)",
+                };
+                let rel_score_lbl = if self.relationship_score < 0 {
+                    "Auto (Tier Midpoint)".into()
+                } else {
+                    format!("{} / 100", self.relationship_score)
+                };
+                let live_rel_lbl = if !w6.rel_mgr_valid {
+                    "Pending Refresh".into()
+                } else if w6.rel_frosty {
+                    format!(
+                        "Frosty ({}){}",
+                        w6.rel_score,
+                        if w6.rel_frozen { " [LOCKED]" } else { "" }
+                    )
+                } else {
+                    format!(
+                        "{}/4 (Score {}){}",
+                        (w6.rel_tier + 1).clamp(1, 4),
+                        w6.rel_score,
+                        if w6.rel_frozen { " [LOCKED]" } else { "" }
+                    )
+                };
+                const TEMP_TARGETS: [&str; 4] = [
+                    "Active Protagonist",
+                    "Protagonist 1",
+                    "Protagonist 2",
+                    "Both Protagonists",
+                ];
+                const TEMP_PRESETS: [&str; 6] = [
+                    "0: Extreme / Psycho (HUD 0)",
+                    "1: Ruthless (HUD 1)",
+                    "2: Violent (HUD 2)",
+                    "3: Hardened (HUD 3)",
+                    "4: Professional / Neutral (HUD 4)",
+                    "Custom Raw Score",
+                ];
+                let temp_target_lbl = TEMP_TARGETS[(self.temp_target_idx as usize) % TEMP_TARGETS.len()];
+                let temp_preset_lbl = TEMP_PRESETS[(self.criminal_tier.clamp(0, 5) as usize) % TEMP_PRESETS.len()];
+                let live_temp_lbl = if w6.temp_active_char_key != 0 {
+                    format!(
+                        "Act HUD {} ({:.0}){} | P1 {:.0} | P2 {:.0}",
+                        w6.temp_active_hud,
+                        w6.temp_active_score,
+                        if w6.temp_active_lock == 3 { " [L]" } else { "" },
+                        w6.temp_p0_score,
+                        w6.temp_p1_score
+                    )
+                } else {
+                    "Pending Refresh".into()
+                };
                 items.push(MenuItem::sep("---Live Engine Stats & Phone Sync---"));
                 items.push(MenuItem::option(
                     &format!("Scan / Refresh Live Engine Stats ({} Found)", w4.stats_scanned),
@@ -4966,54 +5438,60 @@ impl MenyooState {
                     "Live runtime stats matched across Fitness, Relationship & Criminal categories",
                     true,
                 ));
-                items.push(MenuItem::sep("---Phone Body & Nutrition (LIVE)---"));
+                items.push(MenuItem::sep("---Phone Body, Morphs & Fitness (LIVE)---"));
+                items.push(MenuItem::submenu(
+                    &format!("Granular Body Morphs ({} Sliders)", self.body_morph_catalog.len()),
+                    SubmenuId::BodyMorphs,
+                    "Fine-tune all 27 official body proportion expressions (chest, waist, hips, arms, legs, posture) on Player or Nearby NPCs!",
+                    true,
+                ));
                 items.push(MenuItem::slider(
                     "Body Fat (Skinny..Heavy)",
                     format!("{:+.2}", self.body_fat),
                     Action::AdjustBodyFat,
-                    "Updates BOTH live character body mesh AND matching Body Fat/Weight engine stats!",
+                    "Updates BOTH live character body mesh AND active protagonist Body Weight stat!",
                     true,
                 ));
                 items.push(MenuItem::slider(
                     "Body Muscle (Lean..Jacked)",
                     format!("{:+.2}", self.body_muscle),
                     Action::AdjustBodyMuscle,
-                    "Updates BOTH live character muscle sculpt AND matching Muscle engine stats!",
+                    "Updates BOTH live character muscle sculpt AND active protagonist Muscle stat!",
                     true,
                 ));
                 items.push(MenuItem::slider(
-                    "Calorie Balance",
+                    "Metabolic Rate / Body Weight",
                     cal_lbl.into(),
                     Action::CycleCalorieBalance,
-                    "Cycles Phone Nutrition Calorie Balance: Lose Weight -> Maintain -> Gain Mass!",
+                    "Drives native ped metabolism component & active protagonist Current Level: Body Weight!",
                     true,
                 ));
                 items.push(MenuItem::slider(
                     "Strength Workout Level",
                     format!("{} / 4", self.strength_level),
                     Action::AdjustStrengthLevel,
-                    "Sets Strength workout tier (1 - 4) across live Fitness CStatMap stats!",
+                    "Sets active protagonist Current Level: Muscle (1-4) & Health Max (0-100 scale)!",
                     true,
                 ));
                 items.push(MenuItem::slider(
                     "Cardio Workout Level",
                     format!("{} / 4", self.cardio_level),
                     Action::AdjustCardioLevel,
-                    "Sets Cardio / Stamina workout tier (1 - 4) across live Fitness CStatMap stats!",
+                    "Sets active protagonist Current Level: Cardio (1-4) & Stamina Max (0-100 scale)!",
                     true,
                 ));
                 items.push(MenuItem::slider(
                     "Focus Level",
                     format!("{} / 4", self.focus_level),
                     Action::AdjustFocusLevel,
-                    "Sets Focus workout tier (1 - 4) across live Fitness CStatMap stats!",
+                    "Sets active protagonist Current Level: Focus (1-4), Focus Max & Special Ability Max (0-100 scale)!",
                     true,
                 ));
                 items.push(MenuItem::slider(
                     "Character Height (cm)",
                     format!("{} cm", self.body_height_cm),
                     Action::AdjustBodyHeightCm,
-                    "Native 16-byte aligned set_ped_height_cm (120 - 240 cm; 182 cm default male / 172 cm female)!",
+                    "Native 16-byte aligned set_ped_height_cm (120 - 240 cm)!",
                     true,
                 ));
                 items.push(MenuItem::slider(
@@ -5032,56 +5510,268 @@ impl MenyooState {
                 items.push(MenuItem::option(
                     "Sync All Body & Workout Stats Now",
                     Action::SyncBodyNutritionNow,
-                    "Commits Fat, Muscle, Height, Calories, Strength, Cardio & Focus to live engine & Phone UI!",
+                    "Commits Fat, Muscle, Height, Metabolism & exact active-protagonist Fitness stats cleanly!",
                     true,
                 ));
-                items.push(MenuItem::sep("---Relationship & Criminal Profiles (LIVE)---"));
+                items.push(MenuItem::sep("---Relationship Status (Save-Persisted LIVE)---"));
+                items.push(MenuItem::tag(
+                    "Live Relationship",
+                    live_rel_lbl,
+                    "Direct live readback from the save-persisted Relationship manager singleton",
+                    true,
+                ));
                 items.push(MenuItem::slider(
-                    "Relationship Status Tier",
-                    format!("Tier {} / 4", self.relationship_tier),
+                    "Relationship Status Mode",
+                    rel_mode_lbl.into(),
                     Action::AdjustRelationshipTier,
-                    "Edits discovered Relationship / Trust / Romance / Pragmatic tier stats (0 - 4)!",
+                    "Select Frosty (Broken) or 1/4, 2/4, 3/4, 4/4 — writes directly to the save-persisted Relationship manager!",
                     true,
                 ));
                 items.push(MenuItem::slider(
-                    "Relationship Affinity / Bond",
-                    format!("{}%", self.relationship_score),
+                    "Relationship Score Override",
+                    rel_score_lbl,
                     Action::AdjustRelationshipScore,
-                    "Edits discovered Relationship / Intimacy / Romance percentage stats (0% - 100%)!",
+                    "Auto (live threshold midpoint) or exact 0 - 100 score (fires live HUD/event bus notification!)",
                     true,
                 ));
                 items.push(MenuItem::option(
-                    "Apply Relationship Profile & Refresh",
+                    "Apply Relationship Status Now",
                     Action::ApplyRelationshipProfile,
-                    "Writes Relationship / Romance / Pragmatic / Bond stats & refreshes protagonist interactions!",
+                    "Commits exact Relationship tier/score (or Frosty) into the save-persisted manager with zero CStatMap side effects!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Lock Relationship Status (Native)",
+                    self.rel_locked,
+                    Action::ToggleRelationshipLock,
+                    "Engages native engine Relationship freeze flag + 60-tick drift guard so gameplay cannot alter it!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Criminal Profile / Temperament (Save-Persisted LIVE)---"));
+                items.push(MenuItem::tag(
+                    "Live Criminal Profile",
+                    live_temp_lbl,
+                    "Live Temperament HUD tier & score readback for Active, Protagonist 1 & Protagonist 2",
                     true,
                 ));
                 items.push(MenuItem::slider(
-                    "Criminal Profile / Reputation Tier",
-                    format!("Tier {} / 4", self.criminal_tier),
+                    "Profile Target",
+                    temp_target_lbl.into(),
+                    Action::CycleTemperamentTarget,
+                    "Choose Active Protagonist, Protagonist 1, Protagonist 2, or Both Protagonists (works even offscreen!)",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Temperament Preset",
+                    temp_preset_lbl.into(),
                     Action::AdjustCriminalTier,
-                    "Edits discovered Criminal / Reputation / Honor / Temperament tier stats (0 - 4)!",
+                    "Dynamically probes live engine thresholds to hit the exact HUD tier (0 - 4) or Custom Raw Score!",
                     true,
                 ));
                 items.push(MenuItem::slider(
-                    "Criminal Notoriety / Chaotic",
-                    format!("{}%", self.criminal_score),
+                    "Temperament Raw Score",
+                    format!("{:+.0}", self.temp_raw_score),
                     Action::AdjustCriminalScore,
-                    "Edits discovered Criminal / Chaotic / Heat / Profile percentage stats (0% - 100%)!",
+                    "Direct save-persisted Temperament float score (-250 extreme .. +50 neutral; picked up by HUD on next frame!)",
                     true,
                 ));
                 items.push(MenuItem::option(
-                    "Apply Criminal Profile & Refresh",
+                    "Apply Criminal Profile Now",
                     Action::ApplyCriminalProfile,
-                    "Writes Criminal / Reputation / Honor / Chaotic profile stats & refreshes bindings!",
+                    "Writes exact Temperament score directly to the save-persisted manager (NEVER touches lifetime crime/kill stats!)",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Lock Criminal Profile (Native)",
+                    self.temp_locked,
+                    Action::ToggleTemperamentLock,
+                    "Writes native engine Temperament lock mode (3) + 60-tick guard preventing gameplay profile shifts!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Refresh Live Relationship & Profile Readback",
+                    Action::RefreshWave6Status,
+                    "Re-polls live Relationship & Temperament values directly from engine memory",
                     true,
                 ));
                 items.push(MenuItem::tag(
-                    "Live Stat Writes",
-                    format!("{} Applied", w4.stat_writes_ok),
-                    "Total verified CStatMap writes accepted by the engine this session",
+                    "Session Ops",
+                    format!("Rel {} | Prof {} | Stats {}", w6.rel_ops_ok, w6.temp_ops_ok, w4.stat_writes_ok),
+                    "Verified live Relationship, Temperament & Fitness stat writes this session",
                     true,
                 ));
+            }
+
+            SubmenuId::BodyMorphs => {
+                let w6 = hook::wave6_status();
+                let reg_lbl = self
+                    .body_morph_regions
+                    .get(self.body_morph_region_idx)
+                    .map(String::as_str)
+                    .unwrap_or("All");
+                items.push(MenuItem::sep("---Granular Body Proportion Controls---"));
+                items.push(MenuItem::toggle(
+                    "Target: Nearest Human NPC",
+                    self.body_morph_target_npc,
+                    Action::ToggleBodyMorphTargetNpc,
+                    "OFF = Edit Player ped | ON = Edit closest safe human world NPC (strictly skips animals & dead peds!)",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Body Region Filter",
+                    reg_lbl.to_owned(),
+                    Action::CycleBodyMorphRegion,
+                    "Filter the 27 official body morph expressions by anatomical region",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Extended Overdrive Range (-1.5..+2.0)",
+                    self.body_morph_overdrive,
+                    Action::ToggleBodyMorphOverdrive,
+                    "OFF = Official safe bounds | ON = Extended creative exaggeration range (-1.50 to +2.00)!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Reset All Body Morphs (0.0)",
+                    Action::ResetAllBodyMorphs,
+                    "Resets all 27 body proportion expressions back to 0.0 and clears locked morph overrides!",
+                    true,
+                ));
+                items.push(MenuItem::tag(
+                    "Active Morph Overrides",
+                    format!("{} locked | {} applied", w6.active_body_morph_overrides, w6.body_morphs_applied),
+                    "Non-zero player morph overrides automatically re-apply across outfit swaps when Lock Physique is ON",
+                    true,
+                ));
+                items.push(MenuItem::sep(&format!(
+                    "---Body Morph Sliders ({} / {})---",
+                    self.filtered_body_morph_indices.len(),
+                    self.body_morph_catalog.len()
+                )));
+                if self.body_morph_catalog.is_empty() {
+                    items.push(MenuItem::tag(
+                        "No Body Morphs Loaded",
+                        "Schema v4 names.json".into(),
+                        "Deploy Schema v4 names.json to menyooStuff/ and press Ctrl+F7.",
+                        false,
+                    ));
+                } else {
+                    for &orig_idx in &self.filtered_body_morph_indices {
+                        if let Some(m) = self.body_morph_catalog.get(orig_idx) {
+                            let val = self.body_morph_values.get(orig_idx).copied().unwrap_or(0.0);
+                            items.push(MenuItem::slider(
+                                &format!("{} [{}]", m.name, m.region),
+                                format!("{val:+.2}"),
+                                Action::AdjustBodyMorph(orig_idx),
+                                &format!(
+                                    "Region: {} | Official [{:.2}..{:.2}] | Hash 0x{:08X} (Left/Right = Adjust Live!)",
+                                    m.region, m.min, m.max, m.expr_hash
+                                ),
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            SubmenuId::TattooStudio => {
+                let w6 = hook::wave6_status();
+                let zone_lbl = self
+                    .tattoo_zones
+                    .get(self.tattoo_zone_idx)
+                    .map(String::as_str)
+                    .unwrap_or("All");
+                items.push(MenuItem::sep("---Tattoo Target & Atomic Removal---"));
+                items.push(MenuItem::toggle(
+                    "Target: Nearest Human NPC",
+                    self.tattoo_target_npc,
+                    Action::ToggleTattooTargetNpc,
+                    "OFF = Apply/Remove tattoos on Player | ON = Apply/Remove tattoos on nearest safe human NPC!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Remove ALL Tattoos (1-Click Atomic)",
+                    Action::RemoveAllTattoos,
+                    "Removes EVERY tattoo across all 140 placement slots in ONE single ~0.05 ms native batch call!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    &format!("Remove Current Zone Tattoos ({zone_lbl})"),
+                    Action::RemoveCurrentZoneTattoos,
+                    "Removes all tattoos in the currently selected anatomical zone in one atomic call!",
+                    true,
+                ));
+                items.push(MenuItem::tag(
+                    "Tattoo Session Telemetry",
+                    format!(
+                        "{} applied | {} rem ({} slots)",
+                        w6.tattoos_applied, w6.tattoos_removed_ops, w6.last_tattoo_cats_removed
+                    ),
+                    "Live count of tattoos equipped and atomic batch slot removals performed",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Filter & Search---"));
+                items.push(MenuItem::slider(
+                    "Anatomical Zone Filter",
+                    zone_lbl.to_owned(),
+                    Action::CycleTattooZone,
+                    "Filter the 1,458 catalog tattoos by anatomical placement zone (13 zones)",
+                    true,
+                ));
+                let search_lbl = if self.tattoo_search.is_empty() {
+                    "Search Tattoos...".into()
+                } else {
+                    format!("Search: \"{}\"", self.tattoo_search)
+                };
+                items.push(MenuItem::option(
+                    &search_lbl,
+                    Action::OpenTextPrompt(TextPromptKind::TattooSearch),
+                    "Filter tattoos by name, zone, slot, gender, or 32-bit hex hash",
+                    true,
+                ));
+                if !self.tattoo_search.is_empty() {
+                    items.push(MenuItem::option(
+                        "Clear Tattoo Search",
+                        Action::ClearTattooSearch,
+                        "Clears active tattoo text search filter",
+                        true,
+                    ));
+                }
+                items.push(MenuItem::sep(&format!(
+                    "---Tattoo Catalog ({} / {})---",
+                    self.filtered_tattoo_indices.len(),
+                    self.tattoo_catalog.len()
+                )));
+                if self.tattoo_catalog.is_empty() {
+                    items.push(MenuItem::tag(
+                        "No Tattoos Loaded",
+                        "Schema v4 names.json".into(),
+                        "Deploy Schema v4 names.json to menyooStuff/ and press Ctrl+F7.",
+                        false,
+                    ));
+                } else {
+                    for &orig_idx in self.filtered_tattoo_indices.iter().take(240) {
+                        if let Some(t) = self.tattoo_catalog.get(orig_idx) {
+                            items.push(MenuItem::option(
+                                &format!("{} [{}]", t.name, t.zone),
+                                Action::ApplyCatalogTattoo(orig_idx),
+                                &format!(
+                                    "Zone: {} | Slot: {} | {} | Item 0x{:08X} | Cat 0x{:08X}",
+                                    t.zone, t.slot, t.gender, t.item_hash, t.cat_hash
+                                ),
+                                true,
+                            ));
+                        }
+                    }
+                    if self.filtered_tattoo_indices.len() > 240 {
+                        items.push(MenuItem::tag(
+                            "More Tattoos Available",
+                            format!("Showing 240 of {} — use Zone/Search", self.filtered_tattoo_indices.len()),
+                            "Use Zone Filter or Search Tattoos to narrow the 1,458-entry catalog instantaneously",
+                            true,
+                        ));
+                    }
+                }
             }
 
             SubmenuId::LiveStatsBrowser => {
@@ -5189,7 +5879,8 @@ impl MenyooState {
                 items.push(MenuItem::option("Play Dead / Ragdoll Drop", Action::PlayerEmoteAction(5), "Native GIVE_PED_NM_MESSAGE relaxed ragdoll collapse in place!", true));
                 items.push(MenuItem::option("Clear Tasks / Stand Up", Action::PlayerEmoteAction(6), "Resets stance to Standing & clears active tasks immediately!", true));
                 items.push(MenuItem::sep("---Tactical Ped Actions (LIVE)---"));
-                items.push(MenuItem::option("Restrain / Handcuff Nearest Ped", Action::RestrainNearestPed, "Hands up + native handcuffs + bound ankles on nearest NPC within 14m!", true));
+                items.push(MenuItem::option("Restrain / Handcuff Nearest Ped", Action::RestrainNearestPed, "Hands up + native handcuffs + bound ankles on nearest human NPC within 14m!", true));
+                items.push(MenuItem::option("Unrestrain / Free Nearest Ped", Action::UnrestrainNearestPed, "Removes handcuffs/ankle-binds, unfreezes & clears tasks on last restrained or nearest human NPC!", true));
                 items.push(MenuItem::toggle("Body Carry Nearest Ped", carry_on, Action::ToggleCarryNearestPed, "Picks up / drops nearest NPC onto your shoulder!", true));
             }
 
@@ -5478,7 +6169,7 @@ impl MenyooState {
                         true,
                     ));
                 }
-                const MAX_VISIBLE_WARDROBE_ROWS: usize = 600;
+                const MAX_VISIBLE_WARDROBE_ROWS: usize = 250;
                 let matched = self.filtered_wardrobe_item_indices.len();
                 let header = if matched > MAX_VISIBLE_WARDROBE_ROWS {
                     format!("---Items ({MAX_VISIBLE_WARDROBE_ROWS} of {matched} — Filter/Search)---")
@@ -5837,6 +6528,36 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Extras (1-13) & Per-Channel Neon", SubmenuId::VehicleExtras, "Toggle Vehicle Extras #1-#13, Subwoofer (bit 25) & L/R/F/B Neon Tubes!", true));
                 items.push(MenuItem::submenu("Vehicle Doors", SubmenuId::VehicleDoors, "Open All, Shut All, Pop Doors, Latch & per-door controls (LIVE)", true));
                 items.push(MenuItem::submenu("Saved Vehicles", SubmenuId::SavedVehicles, "Save & load custom tuned rides from menyooStuff/Vehicles/*.json", true));
+                items.push(MenuItem::sep("---Keyless / Immobilizer Bypass (LIVE)---"));
+                let w6 = hook::wave6_status();
+                items.push(MenuItem::toggle(
+                    "Disable Clone Key / Immobilizer Lock",
+                    self.disable_clone_key,
+                    Action::ToggleDisableCloneKey,
+                    "Globally disables keyless/immobilizer locks & auto-bypasses spawned, driven & nearby (14m) locked cars (persisted in INI)!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Unlock & Hotwire Current / Nearest Vehicle Now",
+                    Action::BypassCurrentOrNearestVehCloneKey,
+                    "Immediately sets hotwire/key-bypass flag, clears immobilizer bits & unlocks doors on current + nearby cars!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Grant Key Cloner & Lockpick (Player)",
+                    Action::GrantPedKeyCloner,
+                    "Grants permanent Key Cloner (bit 20) & Lockpick (bit 8) capabilities on the local player ped!",
+                    true,
+                ));
+                items.push(MenuItem::tag(
+                    "Immobilizer Telemetry",
+                    format!(
+                        "Global={} | Bypassed={} | Cloner={}",
+                        w6.disable_clone_key_global, w6.vehicles_bypassed, w6.key_cloner_grants
+                    ),
+                    "Live global keyless kill-switch byte, bypassed vehicles & ped key-cloner capability grants",
+                    true,
+                ));
                 items.push(MenuItem::sep("---Vehicle Tools (LIVE)---"));
                 items.push(MenuItem::option("Fix & Clean Vehicle", Action::VehicleRepair, "Instantly repairs body, engine & washes dirt on main thread", true));
                 items.push(MenuItem::option("Flip Vehicle Upright", Action::FlipVehicleUpright, "Levels vehicle right-side up & settles tires cleanly onto road", true));
@@ -5944,7 +6665,9 @@ impl MenyooState {
             }
 
             SubmenuId::VehicleSpawner => {
-                let scan_lbl = if self.live_vehicles.is_empty() {
+                let scan_lbl = if CATALOG_ACTIVE_KIND.load(Ordering::Relaxed) == 1 {
+                    "Scanning Vehicles (Background)...".into()
+                } else if self.live_vehicles.is_empty() {
                     "Scan Live Sandbox Engine Vehicle Table".into()
                 } else {
                     format!("Rescan Live Vehicles ({} Found)", self.live_vehicles.len())
@@ -6214,10 +6937,10 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::slider(
-                    "Wheel Type ID (0-12)",
+                    "Tire Compound / Grip Preset",
                     WHEEL_TYPES[(self.veh_wheel_type_id as usize) % WHEEL_TYPES.len()].into(),
                     Action::AdjustVehWheelTypeId,
-                    "Numeric wheel style preset (0 - 12; syncs wheel extra bit & grip profile on road vehicles)!",
+                    "Adjusts tire traction & handling grip compound preset (Sport/Track/Offroad/Drift) on road vehicles!",
                     true,
                 ));
                 items.push(MenuItem::sep("---Paint IDs, Tint, Smoke & Neon---"));
@@ -6225,28 +6948,28 @@ impl MenyooState {
                     "Primary Paint ID (0-159)",
                     format!("Paint #{}", self.veh_paint_ids[0]),
                     Action::AdjustVehPaintId(0),
-                    "Applies classic numeric Primary Paint ID (0 - 159) via native veh_set_primary_rgb_native!",
+                    "Applies classic numeric Primary Paint ID (0 - 159) via 3-Tier MetaVehicle Paint Shop pipeline!",
                     true,
                 ));
                 items.push(MenuItem::slider(
                     "Secondary Paint ID (0-159)",
                     format!("Paint #{}", self.veh_paint_ids[1]),
                     Action::AdjustVehPaintId(1),
-                    "Applies classic numeric Secondary Paint ID (0 - 159) to secondary shader slot!",
+                    "Applies classic numeric Secondary Paint ID (0 - 159) via MetaVehicle Secondary Paint Shop slot!",
                     true,
                 ));
                 items.push(MenuItem::slider(
                     "Pearl / Sheen Accent ID (0-159)",
                     format!("Pearl #{}", self.veh_paint_ids[2]),
                     Action::AdjustVehPaintId(2),
-                    "Applies clearcoat gloss & pearl accent tone (0 - 159) live!",
+                    "Applies MetaVehicle Tertiary / Pearlescent clearcoat tone (0 - 159) live!",
                     true,
                 ));
                 items.push(MenuItem::slider(
-                    "Wheel / Neon Accent ID (0-159)",
+                    "Trim / Accent Paint ID (0-159)",
                     format!("Accent #{}", self.veh_paint_ids[3]),
                     Action::AdjustVehPaintId(3),
-                    "Applies matching wheel/underglow accent colour (0 - 159) live!",
+                    "Applies MetaVehicle Trim / Wheel Accent Paint ID (0 - 159) live!",
                     true,
                 ));
                 items.push(MenuItem::slider(
@@ -6819,6 +7542,7 @@ impl MenyooState {
 
             SubmenuId::MissionLauncher => {
                 let st = hook::wave5_status();
+                let w6 = hook::wave6_status();
                 let status_tag = if st.pending_mission_hash != 0 {
                     format!(
                         "Streaming 0x{:08X} (slot {})",
@@ -6845,6 +7569,42 @@ impl MenyooState {
                     .map(String::as_str)
                     .unwrap_or("All");
 
+                items.push(MenuItem::sep("---Active Mission Controls (Live Pause Channel)---"));
+                items.push(MenuItem::option(
+                    "Skip Current Mission Stage / Checkpoint",
+                    Action::DispatchPauseMissionAction(0),
+                    "Dispatches the official Pause Menu Skip Stage event on the always-subscribed Pause channel!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Restart Current Mission Stage",
+                    Action::DispatchPauseMissionAction(1),
+                    "Dispatches the official Pause Menu Restart Stage / Retry Checkpoint event!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Restart Current Mission",
+                    Action::DispatchPauseMissionAction(2),
+                    "Dispatches the official Pause Menu Restart Mission event cleanly!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Quit Active Mission (Clean Exit)",
+                    Action::DispatchPauseMissionAction(3),
+                    "Dispatches the official Pause Menu Quit Mission event so the story controller exits cleanly!",
+                    true,
+                ));
+                items.push(MenuItem::tag(
+                    "UI Event Channels",
+                    format!(
+                        "Pause={} | Progress={} | Ops={}",
+                        if w6.pause_channel_subscribed { "LIVE" } else { "OFF" },
+                        if w6.progress_channel_subscribed { "LIVE" } else { "MenuOnly" },
+                        w6.pause_mission_actions_ok
+                    ),
+                    "Live SwissTable channel subscription status (Pause is always live; Progress requires Pause -> Progress -> Missions)",
+                    true,
+                ));
                 items.push(MenuItem::sep("---Live Mission Control (Async)---"));
                 items.push(MenuItem::tag(
                     "Mission Status",
@@ -6861,6 +7621,14 @@ impl MenyooState {
                     "Last launched script thread handle and cumulative session launch/abort counters",
                     true,
                 ));
+                if st.ui_replay_ret == 3 {
+                    items.push(MenuItem::tag(
+                        "Managed Story Replay Note",
+                        "Open Pause -> Progress -> Missions".into(),
+                        "Progress replay channel is only subscribed while Pause -> Progress -> Missions is open in free roam",
+                        true,
+                    ));
+                }
                 items.push(MenuItem::option(
                     &format!("Launch Next Shuffled Mission (Bag: {bag_rem}/{pool_len})"),
                     Action::LaunchNextShuffledMission,
@@ -7420,6 +8188,7 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Vision Hax", SubmenuId::VisionHax, "Night Vision, Thermal, Vice 80s Neon & Noir screen filters", true));
                 items.push(MenuItem::submenu("HUD Options", SubmenuId::HudOptions, "FPS counter, Speedometer, Analogue Clock, Compass & Bars", true));
                 items.push(MenuItem::submenu("Host Engine Tools", SubmenuId::EngineTools, "Frame Cap, Memory Scanner, RVA Inspector & Capture", true));
+                items.push(MenuItem::option("Fix / Re-Enable World Prompts", Action::FixWorldPrompts, "Restores broken Greet/Taunt/Safe/Cashier prompts, clears stuck tasks & disables hidden Ignore/Freeze flags!", true));
                 items.push(MenuItem::sep("---World Physics & Chaos (LIVE)---"));
                 items.push(MenuItem::submenu("Water & Sea Level (Flood World)", SubmenuId::WaterSeaLevel, "Raise or drain global sea level (-50m .. +120m) & override ocean storm waves!", true));
                 items.push(MenuItem::submenu("Zombie Apocalypse Mode", SubmenuId::ZombieApocalypse, "Turns nearby NPCs into bloodied bare-handed melee zombies & spawns hordes (no cops)!", true));
@@ -7547,6 +8316,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Cinematic Bars (2.39:1)", self.cfg.cinematic_bars, Action::ToggleCinematicBars, "Widescreen film letterbox bars", true));
                 items.push(MenuItem::slider("Custom Crosshair", CROSSHAIR_STYLES[self.cfg.crosshair_style].into(), Action::CycleCrosshair, "Centre-screen aiming reticle", true));
                 items.push(MenuItem::toggle("Feed Notifications", self.cfg.show_notifications, Action::ToggleShowNotifications, "Show classic bottom-left feed popups", true));
+                items.push(MenuItem::toggle("Startup Welcome Toast", self.cfg.startup_toast, Action::ToggleStartupToast, "Show 7s loaded toast on launch (OFF = zero frame-0 GPU submit for Frame Gen / Smooth Motion)", true));
                 items.push(MenuItem::toggle("Instructional Buttons", self.cfg.show_instructional, Action::ToggleShowInstructional, "Show bottom-right Select / Back / Exit legend", true));
                 items.push(MenuItem::toggle("Show Description Bar", self.cfg.show_description_bar, Action::ToggleShowDescriptionBar, "Optional tooltip box under menu footer (OFF = pure 1:1 Menyoo)", true));
             }
@@ -8080,7 +8850,7 @@ impl MenyooState {
                 self.player_never_wanted = !self.player_never_wanted;
                 if self.player_never_wanted {
                     self.player_wanted_level = 0;
-                    let _ = hook::enqueue(MainThreadCmd::SetWantedLevel(0));
+                    let _ = hook::enqueue(MainThreadCmd::ClearWantedIfActive);
                 }
                 self.sync_hook_loops();
                 self.push_toast(
@@ -9691,6 +10461,60 @@ impl MenyooState {
                 }
                 self.sync_bridge();
             }
+            Action::ToggleStartupToast => {
+                self.cfg.startup_toast = !self.cfg.startup_toast;
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "HUD Options",
+                    if self.cfg.startup_toast {
+                        "Startup Toast ON"
+                    } else {
+                        "Startup Toast OFF"
+                    },
+                    if self.cfg.startup_toast {
+                        "Will show the welcome load toast on next launch."
+                    } else {
+                        "Zero frame-0 overlay submit on next launch (ideal for Frame Gen / Smooth Motion)!"
+                    },
+                    Duration::from_secs(3),
+                    !self.cfg.startup_toast,
+                );
+            }
+            Action::FixWorldPrompts => {
+                self.player_ignored = false;
+                self.player_no_witnesses = false;
+                self.player_no_open_carry_panic = false;
+                self.disable_all_npcs = false;
+                self.freeze_world_photo = false;
+                if self.ped_density < 0.05 {
+                    self.ped_density = 1.0;
+                    self.decrease_peds = false;
+                    self.cfg.disable_all_npcs = false;
+                    self.cfg.ped_density = 1.0;
+                }
+                self.sync_hook_loops();
+                let _ = hook::enqueue(MainThreadCmd::FixWorldPrompts);
+                let active_m = hook::wave5_status().active_mission_hash;
+                if active_m != 0 {
+                    self.push_toast(
+                        "World Prompts",
+                        "Active Mission Lock!",
+                        &format!(
+                            "Prompts restored! Active mission (0x{active_m:08X}) blocks ambient store robberies — use Mission Launcher -> Quit Active Mission."
+                        ),
+                        Duration::from_secs(6),
+                        true,
+                    );
+                } else {
+                    self.push_toast(
+                        "World Prompts",
+                        "Prompts Restored",
+                        "Re-enabled Greet/Taunt/World prompts, cleared stuck tasks & disabled Ignore/Witness/Freeze flags!",
+                        Duration::from_secs(4),
+                        true,
+                    );
+                }
+            }
             Action::ToggleShowInstructional => self.cfg.show_instructional = !self.cfg.show_instructional,
             Action::ToggleShowDescriptionBar => self.cfg.show_description_bar = !self.cfg.show_description_bar,
 
@@ -10923,6 +11747,18 @@ impl MenyooState {
             }
             Action::BecomeAnimalSkin(idx) => {
                 if let Some(p) = self.live_peds.get(idx).cloned() {
+                    // Pause Permanent Skin watchdog cleanly so it never snaps the animal back in 0.25s!
+                    if self.permanent_skin_enabled {
+                        self.permanent_skin_enabled = false;
+                        self.cfg.permanent_skin_enabled = false;
+                        let _ = hook::enqueue(MainThreadCmd::SetPermanentSkin {
+                            enabled: false,
+                            hash64: 0,
+                            cutscene_hook: false,
+                        });
+                        self.sync_hook_loops();
+                        let _ = self.cfg.save(&self.stuff_dir);
+                    }
                     let aq = is_aquatic_animal_name(&p.display_name, &p.model_name);
                     if hook::enqueue(MainThreadCmd::BecomeAnimalSkin {
                         hash64: p.hash64,
@@ -11051,6 +11887,7 @@ impl MenyooState {
                 );
             }
             Action::InspectPedParts(nearest_npc) => {
+                self.wardrobe_inspect_nearest_npc = nearest_npc;
                 if hook::enqueue(MainThreadCmd::InspectEquippedMetaPedParts { nearest_npc }) {
                     self.push_toast(
                         "Wardrobe Part Saver",
@@ -11091,14 +11928,19 @@ impl MenyooState {
                 let (mp_type, inspected) = hook::inspected_metaped_parts();
                 if let Some(&part) = inspected.get(idx) {
                     if self.part_click_remove_mode {
+                        let target_npc = self.wardrobe_inspect_nearest_npc;
                         let _ = hook::enqueue(MainThreadCmd::RemoveMetaPedCategory {
                             cat_hash: part.category_hash,
-                            nearest_npc: false,
+                            nearest_npc: target_npc,
                         });
                         self.push_toast(
                             "Wardrobe Part Saver",
                             "Removed Category",
-                            &format!("Removed MetaPed category 0x{:08X} from player!", part.category_hash),
+                            &format!(
+                                "Removed MetaPed category 0x{:08X} from {}!",
+                                part.category_hash,
+                                if target_npc { "nearest NPC" } else { "player" }
+                            ),
                             Duration::from_secs(2),
                             false,
                         );
@@ -11416,73 +12258,81 @@ impl MenyooState {
             }
             Action::AdjustRelationshipTier => {
                 let d = if step_dir == 0 { 1 } else { step_dir };
-                self.relationship_tier = (self.relationship_tier + d).clamp(0, 4);
-                let _ = hook::enqueue(MainThreadCmd::SyncProfileStats {
-                    is_criminal: false,
-                    tier: self.relationship_tier,
-                    normalized: self.relationship_score as f32,
-                });
+                self.relationship_tier = (self.relationship_tier + d).rem_euclid(5);
             }
             Action::AdjustRelationshipScore => {
                 let d = if step_dir == 0 { 1 } else { step_dir };
-                self.relationship_score = (self.relationship_score + d * 5).clamp(0, 100);
-                let _ = hook::enqueue(MainThreadCmd::SyncProfileStats {
-                    is_criminal: false,
-                    tier: self.relationship_tier,
-                    normalized: self.relationship_score as f32,
-                });
+                if self.relationship_score < 0 {
+                    self.relationship_score = if d > 0 { 50 } else { 100 };
+                } else {
+                    let next = self.relationship_score + d * 5;
+                    self.relationship_score = if next < 0 { -1 } else { next.min(100) };
+                }
             }
             Action::ApplyRelationshipProfile => {
-                let _ = hook::enqueue(MainThreadCmd::SyncProfileStats {
-                    is_criminal: false,
-                    tier: self.relationship_tier,
-                    normalized: self.relationship_score as f32,
-                });
-                self.push_toast(
-                    "Relationship Profile",
-                    "Updated Live",
-                    &format!(
-                        "Applied Tier {}/4 ({}%) & refreshed protagonist relationship bindings!",
-                        self.relationship_tier, self.relationship_score
-                    ),
-                    Duration::from_secs(3),
-                    true,
-                );
+                let mode = self.relationship_tier.clamp(0, 4) as u8;
+                if hook::enqueue(MainThreadCmd::ApplyRelationshipStatus {
+                    mode,
+                    custom_score: self.relationship_score,
+                    locked: self.rel_locked,
+                }) {
+                    let lbl = match mode {
+                        0 => "Frosty (Broken)".to_string(),
+                        m => format!("{m}/4"),
+                    };
+                    self.push_toast(
+                        "Relationship Status",
+                        "Saved Live",
+                        &format!(
+                            "Applied {} ({}) directly to save-persisted Relationship manager!",
+                            lbl,
+                            if self.relationship_score < 0 {
+                                "Auto Midpoint".into()
+                            } else {
+                                format!("Score {}", self.relationship_score)
+                            }
+                        ),
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
             }
             Action::AdjustCriminalTier => {
                 let d = if step_dir == 0 { 1 } else { step_dir };
-                self.criminal_tier = (self.criminal_tier + d).clamp(0, 4);
-                let _ = hook::enqueue(MainThreadCmd::SyncProfileStats {
-                    is_criminal: true,
-                    tier: self.criminal_tier,
-                    normalized: self.criminal_score as f32,
-                });
+                self.criminal_tier = (self.criminal_tier + d).rem_euclid(6);
             }
             Action::AdjustCriminalScore => {
                 let d = if step_dir == 0 { 1 } else { step_dir };
-                self.criminal_score = (self.criminal_score + d * 5).clamp(0, 100);
-                let _ = hook::enqueue(MainThreadCmd::SyncProfileStats {
-                    is_criminal: true,
-                    tier: self.criminal_tier,
-                    normalized: self.criminal_score as f32,
-                });
+                self.temp_raw_score = (self.temp_raw_score + (d as f32) * 10.0).clamp(-250.0, 50.0);
+                self.criminal_tier = 5; // Switch to Custom Raw Score when manually dragged
             }
             Action::ApplyCriminalProfile => {
-                let _ = hook::enqueue(MainThreadCmd::SyncProfileStats {
-                    is_criminal: true,
-                    tier: self.criminal_tier,
-                    normalized: self.criminal_score as f32,
-                });
-                self.push_toast(
-                    "Criminal Profile",
-                    "Updated Live",
-                    &format!(
-                        "Applied Tier {}/4 ({}%) & refreshed protagonist profile bindings!",
-                        self.criminal_tier, self.criminal_score
-                    ),
-                    Duration::from_secs(3),
-                    true,
-                );
+                let preset_hud = if self.criminal_tier <= 4 {
+                    self.criminal_tier as i8
+                } else {
+                    -1
+                };
+                if hook::enqueue(MainThreadCmd::ApplyTemperamentProfile {
+                    target: self.temp_target_idx,
+                    preset_hud,
+                    raw_score: self.temp_raw_score,
+                    locked: self.temp_locked,
+                }) {
+                    self.push_toast(
+                        "Criminal Profile",
+                        "Saved Live",
+                        &format!(
+                            "Applied Temperament ({}) directly to save-persisted manager (zero lifetime stat clobber)!",
+                            if preset_hud >= 0 {
+                                format!("HUD Tier {preset_hud}")
+                            } else {
+                                format!("Raw {:+.0}", self.temp_raw_score)
+                            }
+                        ),
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
             }
             Action::CycleLiveStatFilter => {
                 let d = if step_dir == 0 { 1 } else { step_dir };
@@ -11509,9 +12359,9 @@ impl MenyooState {
                     let delta = if step_dir == 0 { step } else { step * step_dir };
                     match entry.base_type {
                         2 => {
-                            let _ = hook::enqueue(MainThreadCmd::StatSetFloat {
+                            let _ = hook::enqueue(MainThreadCmd::StatIncFloat {
                                 id: entry.id,
-                                val: entry.float_val + delta as f32,
+                                delta: delta as f32,
                             });
                         }
                         4 => {
@@ -11521,9 +12371,9 @@ impl MenyooState {
                             });
                         }
                         _ => {
-                            let _ = hook::enqueue(MainThreadCmd::StatSetInt {
+                            let _ = hook::enqueue(MainThreadCmd::StatIncInt {
                                 id: entry.id,
-                                val: entry.int_val.saturating_add(delta),
+                                delta,
                             });
                         }
                     }
@@ -11698,14 +12548,12 @@ impl MenyooState {
                     (self.mission_chapter_idx + 1) % n
                 };
                 self.rebuild_mission_filter();
-                sound::play(MenuSound::NavLeftRight);
             }
             Action::ClearMissionSearch => {
                 self.mission_search.clear();
                 self.rebuild_mission_filter();
                 self.current_op = 0;
                 self.clamp_selection(true);
-                sound::play(MenuSound::Select);
             }
             Action::LaunchCatalogMission(orig_idx) => {
                 if let Some(m) = self.mission_catalog.get(orig_idx).cloned() {
@@ -11892,7 +12740,6 @@ impl MenyooState {
                 };
                 let ticks = INTERVAL_TICKS[self.chaos_street_interval_idx];
                 let _ = hook::enqueue(MainThreadCmd::SetChaosStreetIntervalTicks(ticks));
-                sound::play(MenuSound::NavLeftRight);
             }
             Action::TriggerChaosStreetVehNow => {
                 if self.live_vehicles.is_empty() {
@@ -12005,9 +12852,261 @@ impl MenyooState {
                     false,
                 );
             }
+            // Wave 6 (`v2.6.0`): Clone Key Bypass, Granular Body Morphs, Tattoo Studio, Pause Mission Controls, Exact RelTempMgr
+            Action::ToggleDisableCloneKey => {
+                self.disable_clone_key = !self.disable_clone_key;
+                self.cfg.disable_clone_key = self.disable_clone_key;
+                if self.cfg.sync_with_config {
+                    let _ = self.cfg.save(&self.stuff_dir);
+                }
+                let _ = hook::enqueue(MainThreadCmd::SetDisableCloneKey(self.disable_clone_key));
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Keyless / Immobilizer",
+                    if self.disable_clone_key { "BYPASS ON" } else { "BYPASS OFF" },
+                    if self.disable_clone_key {
+                        "Global keyless/immobilizer bypass ACTIVE for spawned, driven & nearby (14m) vehicles!"
+                    } else {
+                        "Global keyless/immobilizer check restored cleanly."
+                    },
+                    Duration::from_secs(3),
+                    self.disable_clone_key,
+                );
+            }
+            Action::BypassCurrentOrNearestVehCloneKey => {
+                if hook::enqueue(MainThreadCmd::BypassCurrentOrNearestVehCloneKey) {
+                    self.push_toast(
+                        "Vehicle Immobilizer",
+                        "Hotwired & Unlocked",
+                        "Bypassed ignition immobilizer flags & unlocked doors on current + nearby vehicles!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::GrantPedKeyCloner => {
+                if hook::enqueue(MainThreadCmd::GrantPedKeyCloner) {
+                    self.push_toast(
+                        "Player Capabilities",
+                        "Key Cloner Granted",
+                        "Granted Key Cloner & Lockpick capabilities on local protagonist!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::CycleBodyMorphRegion => {
+                let n = self.body_morph_regions.len().max(1);
+                self.body_morph_region_idx = if dir < 0 {
+                    (self.body_morph_region_idx + n - 1) % n
+                } else {
+                    (self.body_morph_region_idx + 1) % n
+                };
+                self.rebuild_body_morph_filter();
+            }
+            Action::AdjustBodyMorph(orig_idx) => {
+                if let Some(m) = self.body_morph_catalog.get(orig_idx) {
+                    if self.body_morph_values.len() <= orig_idx {
+                        self.body_morph_values.resize(self.body_morph_catalog.len(), 0.0);
+                    }
+                    let (lo, hi) = if self.body_morph_overdrive {
+                        (-1.5f32, 2.0f32)
+                    } else {
+                        (m.min.min(-1.0), m.max.max(1.0))
+                    };
+                    let d = if step_dir == 0 { 1 } else { step_dir };
+                    let next = (self.body_morph_values[orig_idx] + (d as f32) * 0.05).clamp(lo, hi);
+                    let snapped = (next * 20.0).round() / 20.0;
+                    self.body_morph_values[orig_idx] = snapped;
+                    let _ = hook::enqueue(MainThreadCmd::SetGranularBodyMorph {
+                        expr_hash: m.expr_hash,
+                        value: snapped,
+                        nearest_npc: self.body_morph_target_npc,
+                    });
+                }
+            }
+            Action::ToggleBodyMorphOverdrive => {
+                self.body_morph_overdrive = !self.body_morph_overdrive;
+            }
+            Action::ToggleBodyMorphTargetNpc => {
+                self.body_morph_target_npc = !self.body_morph_target_npc;
+            }
+            Action::ResetAllBodyMorphs => {
+                for v in &mut self.body_morph_values {
+                    *v = 0.0;
+                }
+                if hook::enqueue(MainThreadCmd::ResetAllGranularBodyMorphs {
+                    nearest_npc: self.body_morph_target_npc,
+                }) {
+                    self.push_toast(
+                        "Body Morphs",
+                        "Reset Complete",
+                        if self.body_morph_target_npc {
+                            "Reset all 27 body proportion morphs on nearest human NPC!"
+                        } else {
+                            "Reset all 27 body proportion morphs to 0.0 on Player!"
+                        },
+                        Duration::from_secs(3),
+                        false,
+                    );
+                }
+            }
+            Action::CycleTattooZone => {
+                let n = self.tattoo_zones.len().max(1);
+                self.tattoo_zone_idx = if dir < 0 {
+                    (self.tattoo_zone_idx + n - 1) % n
+                } else {
+                    (self.tattoo_zone_idx + 1) % n
+                };
+                self.rebuild_tattoo_filter();
+            }
+            Action::ClearTattooSearch => {
+                self.tattoo_search.clear();
+                self.rebuild_tattoo_filter();
+                self.current_op = 0;
+                self.clamp_selection(true);
+            }
+            Action::ToggleTattooTargetNpc => {
+                self.tattoo_target_npc = !self.tattoo_target_npc;
+            }
+            Action::ApplyCatalogTattoo(orig_idx) => {
+                if let Some(t) = self.tattoo_catalog.get(orig_idx).cloned() {
+                    if hook::enqueue(MainThreadCmd::EquipMetaPedItem {
+                        item_hash: t.item_hash,
+                        var_hash: 0,
+                        nearest_npc: self.tattoo_target_npc,
+                    }) {
+                        self.push_toast(
+                            "Tattoo Studio",
+                            &t.zone,
+                            &format!(
+                                "Applying '{}' on {}!",
+                                t.name,
+                                if self.tattoo_target_npc { "Nearest NPC" } else { "Player" }
+                            ),
+                            Duration::from_secs(3),
+                            true,
+                        );
+                    }
+                }
+            }
+            Action::RemoveAllTattoos => {
+                if hook::enqueue(MainThreadCmd::RemoveAllTattoos {
+                    nearest_npc: self.tattoo_target_npc,
+                }) {
+                    self.push_toast(
+                        "Tattoo Studio",
+                        "Removed All Tattoos",
+                        if self.tattoo_target_npc {
+                            "Atomic 1-call removal across all 140 tattoo slots on Nearest NPC!"
+                        } else {
+                            "Atomic 1-call removal across all 140 tattoo slots on Player!"
+                        },
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::RemoveCurrentZoneTattoos => {
+                let cmd = if self.tattoo_zone_idx == 0 {
+                    MainThreadCmd::RemoveAllTattoos {
+                        nearest_npc: self.tattoo_target_npc,
+                    }
+                } else {
+                    MainThreadCmd::RemoveTattooZone {
+                        zone_idx: (self.tattoo_zone_idx - 1) as u16,
+                        nearest_npc: self.tattoo_target_npc,
+                    }
+                };
+                if hook::enqueue(cmd) {
+                    let zone = self
+                        .tattoo_zones
+                        .get(self.tattoo_zone_idx)
+                        .map(String::as_str)
+                        .unwrap_or("All");
+                    self.push_toast(
+                        "Tattoo Studio",
+                        "Zone Cleared",
+                        &format!("Removed {zone} tattoos cleanly!"),
+                        Duration::from_secs(3),
+                        false,
+                    );
+                }
+            }
+            Action::DispatchPauseMissionAction(action_code) => {
+                if hook::enqueue(MainThreadCmd::DispatchPauseMenuMissionAction(action_code)) {
+                    let name = match action_code {
+                        0 => "Skip Current Stage / Checkpoint",
+                        1 => "Restart Current Stage",
+                        2 => "Restart Current Mission",
+                        _ => "Quit Active Mission",
+                    };
+                    self.push_toast(
+                        "Active Mission Control",
+                        name,
+                        "Dispatched official Pause-Menu event on live Pause channel!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::ToggleRelationshipLock => {
+                self.rel_locked = !self.rel_locked;
+                let _ = hook::enqueue(MainThreadCmd::SetRelationshipLock(self.rel_locked));
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Relationship Lock",
+                    if self.rel_locked { "LOCKED" } else { "UNLOCKED" },
+                    if self.rel_locked {
+                        "Native Relationship freeze flag + drift guard ENGAGED!"
+                    } else {
+                        "Relationship unlocked for normal story progression."
+                    },
+                    Duration::from_secs(3),
+                    self.rel_locked,
+                );
+            }
+            Action::CycleTemperamentTarget => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.temp_target_idx = (self.temp_target_idx as i32 + d).rem_euclid(4) as u8;
+            }
+            Action::ToggleTemperamentLock => {
+                self.temp_locked = !self.temp_locked;
+                let _ = hook::enqueue(MainThreadCmd::SetTemperamentLock {
+                    target: self.temp_target_idx,
+                    locked: self.temp_locked,
+                });
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Criminal Profile Lock",
+                    if self.temp_locked { "LOCKED" } else { "UNLOCKED" },
+                    if self.temp_locked {
+                        "Native Temperament lock mode (3) + drift guard ENGAGED!"
+                    } else {
+                        "Temperament unlocked for normal gameplay shifts."
+                    },
+                    Duration::from_secs(3),
+                    self.temp_locked,
+                );
+            }
+            Action::RefreshWave6Status => {
+                let _ = hook::enqueue(MainThreadCmd::RefreshWave6Status);
+                self.push_toast(
+                    "Live Telemetry",
+                    "Refreshed",
+                    "Polled live Relationship, Temperament, Keyless & Pause channel status!",
+                    Duration::from_secs(2),
+                    false,
+                );
+            }
             Action::RestrainNearestPed => {
                 if hook::enqueue(MainThreadCmd::RestrainNearestPed) {
-                    self.push_toast("Tactical Actions", "Restrained NPC", "Forced nearest NPC into surrender & locked in place!", Duration::from_secs(3), true);
+                    self.push_toast("Tactical Actions", "Restrained NPC", "Forced nearest human NPC into surrender & locked in place!", Duration::from_secs(3), true);
+                }
+            }
+            Action::UnrestrainNearestPed => {
+                if hook::enqueue(MainThreadCmd::UnrestrainNearestPed) {
+                    self.push_toast("Tactical Actions", "Unrestrained NPC", "Removed handcuffs/ankle-binds & unfroze nearest restrained NPC!", Duration::from_secs(3), true);
                 }
             }
             Action::ToggleCarryNearestPed => {
@@ -12093,7 +13192,7 @@ impl MenyooState {
             Action::ToggleVehEnginePower => {
                 self.veh_engine_on = !self.veh_engine_on;
                 let _ = hook::enqueue(MainThreadCmd::SetVehicleEnginePower(self.veh_engine_on));
-                self.push_toast("Vehicle Engine", if self.veh_engine_on { "Engine ON" } else { "Engine OFF" }, "Called native veh_set_engine_flag_handle + bit 220!", Duration::from_secs(2), false);
+                self.push_toast("Vehicle Engine", if self.veh_engine_on { "Engine ON" } else { "Engine OFF" }, "Toggled native vehicle engine power state cleanly!", Duration::from_secs(2), false);
             }
             Action::ToggleVehAlarm => {
                 self.veh_alarm_on = !self.veh_alarm_on;
@@ -12274,16 +13373,19 @@ impl MenyooState {
             }
             Action::BecomePlayerSkin(idx) => {
                 if let Some(p) = self.live_peds.get(idx).cloned() {
-                    if self.permanent_skin_enabled {
+                    let queued = if self.permanent_skin_enabled {
                         self.permanent_skin_hash64 = p.hash64;
                         self.cfg.permanent_skin_hash64 = p.hash64;
-                        let _ = hook::enqueue(MainThreadCmd::SetPermanentSkin {
+                        let _ = self.cfg.save(&self.stuff_dir);
+                        hook::enqueue(MainThreadCmd::SetPermanentSkin {
                             enabled: true,
                             hash64: p.hash64,
                             cutscene_hook: true,
-                        });
-                    }
-                    if hook::enqueue(MainThreadCmd::SetPlayerSkinHash64(p.hash64)) {
+                        })
+                    } else {
+                        hook::enqueue(MainThreadCmd::SetPlayerSkinHash64(p.hash64))
+                    };
+                    if queued {
                         self.active_skin_label = p.name.clone();
                         self.push_toast(
                             "Skin Changer",
@@ -12332,12 +13434,18 @@ impl MenyooState {
             Action::AdjustBodyFat => {
                 self.body_fat = ((self.body_fat + step_dir as f32 * 0.10) * 20.0).round() / 20.0;
                 self.body_fat = self.body_fat.clamp(-1.50, 2.00);
-                self.sync_body_and_nutrition(true);
+                let _ = hook::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
+                    fat: self.body_fat,
+                    muscle: self.body_muscle,
+                });
             }
             Action::AdjustBodyMuscle => {
                 self.body_muscle = ((self.body_muscle + step_dir as f32 * 0.10) * 20.0).round() / 20.0;
                 self.body_muscle = self.body_muscle.clamp(-0.50, 2.00);
-                self.sync_body_and_nutrition(true);
+                let _ = hook::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
+                    fat: self.body_fat,
+                    muscle: self.body_muscle,
+                });
             }
             Action::AdjustBodyPhysiqueScale => {
                 self.body_physique_scale =
@@ -12400,8 +13508,12 @@ impl MenyooState {
                 self.body_fat = 0.0;
                 self.body_muscle = 0.0;
                 self.body_physique_scale = 1.0;
+                self.player_scale = 1.0;
+                for v in &mut self.body_morph_values {
+                    *v = 0.0;
+                }
                 let _ = hook::enqueue(MainThreadCmd::ResetBodyMorphs);
-                self.push_toast("Body Physique", "Reset Default", "Restored Fat (0.00), Muscle (0.00) & Scale (1.00x)!", Duration::from_secs(3), false);
+                self.push_toast("Body Physique", "Reset Default", "Restored Fat (0.00), Muscle (0.00), Scale (1.00x) & all Body Morphs!", Duration::from_secs(3), false);
             }
             Action::ToggleDisableAllNpcs => {
                 self.disable_all_npcs = !self.disable_all_npcs;
@@ -13177,10 +14289,100 @@ fn filter_mission_indices(
     out
 }
 
+pub fn filter_body_morph_indices(
+    morphs: &[crate::names::BodyMorphEntry],
+    region: &str,
+) -> Vec<usize> {
+    let mut out = Vec::with_capacity(morphs.len());
+    for (idx, m) in morphs.iter().enumerate() {
+        if region != "All" && m.region != region {
+            continue;
+        }
+        out.push(idx);
+    }
+    out
+}
+
+pub fn filter_tattoo_indices(
+    tattoos: &[crate::names::TattooEntry],
+    zone: &str,
+    search: &str,
+) -> Vec<usize> {
+    let needle = search.trim().to_ascii_lowercase();
+    let hex_needle = needle.strip_prefix("0x").unwrap_or(&needle);
+    let mut out = Vec::with_capacity(tattoos.len());
+    for (idx, t) in tattoos.iter().enumerate() {
+        if zone != "All" && t.zone != zone {
+            continue;
+        }
+        if !needle.is_empty() {
+            let matches = t.name.to_ascii_lowercase().contains(&needle)
+                || t.zone.to_ascii_lowercase().contains(&needle)
+                || t.slot.to_ascii_lowercase().contains(&needle)
+                || t.gender.to_ascii_lowercase().contains(&needle)
+                || (!hex_needle.is_empty()
+                    && (format!("{:08x}", t.item_hash).contains(hex_needle)
+                        || format!("{:08x}", t.cat_hash).contains(hex_needle)));
+            if !matches {
+                continue;
+            }
+        }
+        out.push(idx);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::names::PedCatalogCategory;
+
+    #[test]
+    fn wave6_body_morph_and_tattoo_filters() {
+        let morphs = vec![
+            crate::names::BodyMorphEntry {
+                region: "Torso".into(),
+                name: "Chest Width".into(),
+                expr_hash: 0x1111_0001,
+                min: -1.0,
+                max: 1.0,
+            },
+            crate::names::BodyMorphEntry {
+                region: "Arms".into(),
+                name: "Bicep Size".into(),
+                expr_hash: 0x2222_0002,
+                min: -0.5,
+                max: 1.5,
+            },
+        ];
+        assert_eq!(filter_body_morph_indices(&morphs, "All"), vec![0, 1]);
+        assert_eq!(filter_body_morph_indices(&morphs, "Torso"), vec![0]);
+        assert_eq!(filter_body_morph_indices(&morphs, "Arms"), vec![1]);
+
+        let tattoos = vec![
+            crate::names::TattooEntry {
+                zone: "Left Arm".into(),
+                slot: "Forearm".into(),
+                name: "Neon Serpent".into(),
+                item_hash: 0xABCD_0001,
+                cat_hash: 0x0010_0001,
+                gender: "Shared".into(),
+            },
+            crate::names::TattooEntry {
+                zone: "Back".into(),
+                slot: "Upper Back".into(),
+                name: "Solar Wings".into(),
+                item_hash: 0xDEAD_0002,
+                cat_hash: 0x0010_0002,
+                gender: "Male".into(),
+            },
+        ];
+        assert_eq!(filter_tattoo_indices(&tattoos, "All", ""), vec![0, 1]);
+        assert_eq!(filter_tattoo_indices(&tattoos, "Back", ""), vec![1]);
+        assert_eq!(filter_tattoo_indices(&tattoos, "All", "serpent"), vec![0]);
+        assert_eq!(filter_tattoo_indices(&tattoos, "All", "0xdead0002"), vec![1]);
+        assert_eq!(filter_tattoo_indices(&tattoos, "Left Arm", "wings"), Vec::<usize>::new());
+    }
 
     #[test]
     fn wave5_mission_filter_chapters_and_search() {
@@ -13211,6 +14413,26 @@ mod tests {
         assert_eq!(filter_mission_indices(&missions, "Chapter 2", "parachute"), vec![2]);
         assert_eq!(filter_mission_indices(&missions, "All", "0xcafebabe"), vec![2]);
         assert!(filter_mission_indices(&missions, "Chapter 1", "harbor").is_empty());
+    }
+
+    #[test]
+    fn qa_modal_blocks_menu_navigation_and_back_cancels_modal_only() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = MenyooState::new();
+        s.is_open = true;
+        s.current_op = 1;
+        s.open_text_prompt(TextPromptKind::MissionSearch);
+        s.nav_down(true);
+        s.nav_up(true);
+        s.nav_left_right(1, true);
+        s.nav_select(true);
+        assert_eq!(s.current_op, 1);
+        assert!(s.text_prompt.is_some());
+        assert!(s.is_open);
+        // Pressing Back cancels only the modal, keeping the menu open!
+        s.nav_back(true);
+        assert!(s.text_prompt.is_none());
+        assert!(s.is_open);
     }
 
     #[test]
@@ -13301,5 +14523,21 @@ mod tests {
         assert_eq!(filter_ped_indices(&peds, 0, "animal_shep"), vec![1]);
         assert_eq!(filter_ped_indices(&peds, 0, "0xdead0001"), vec![2]);
         assert_eq!(filter_ped_indices(&peds, 0, "HERO"), vec![0]);
+    }
+
+    #[test]
+    fn startup_toast_disabled_keeps_overlay_completely_idle_on_launch() {
+        let dir = std::env::temp_dir().join("menyoo_startup_toast_off_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp stuff dir");
+        let mut cfg = MenyooConfig::default();
+        cfg.startup_toast = false;
+        cfg.save(&dir).expect("save cfg");
+        let state = MenyooState::new_in_dir(dir.clone());
+        assert!(!state.cfg.startup_toast);
+        assert!(state.toasts.is_empty());
+        assert!(!state.has_visible_hud());
+        assert!(!BRIDGE.overlay_active.load(Ordering::Acquire));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
