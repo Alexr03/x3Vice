@@ -1,6 +1,6 @@
 {
-  "schema_version": 5,
-  "notes": "Cleanroom external catalog names template (Schema v5, backwards-compatible with v1/v2/v3/v4). All hashes are intentionally 0x0 — populate with your own target catalog hashes in <MENYOO_DIR>/names.json and press Ctrl+F7 to hot-reload live without restarting.",
+  "schema_version": 6,
+  "notes": "Cleanroom external catalog names template (Schema v6, backwards-compatible with v1-v5). All hashes and coordinates are intentionally 0 — populate with your own target catalog entries in <MENYOO_DIR>/names.json and press Ctrl+F7 to hot-reload live without restarting.",
   "peds": {
     "0x0": {
       "model": "example_ped_model",
@@ -80,6 +80,16 @@
       "desc": "Placeholder consumable description.",
       "hash": "0x0",
       "default_qty": 1
+    }
+  ],
+  "locations": [
+    {
+      "category": "Landmarks",
+      "name": "Example Landmark",
+      "x": 0.0,
+      "y": 0.0,
+      "z": 0.0,
+      "desc": "Placeholder world coordinate."
     }
   ]
 }

@@ -61,18 +61,28 @@ pub struct WeatherCatalogEntry {
 pub struct SavedCustomVehicle {
     pub name: String,
     pub hash64: u64,
+    pub model_name: String,
     pub primary_rgb: [u8; 3],
     pub secondary_rgb: [u8; 3],
+    pub paint_preset_idx: u16,
     pub mod_kit: u32,
+    pub mod_items: Vec<(u32, u32)>,
     pub dirt_level: f32,
     pub invincible: bool,
     pub power_mult: f32,
     pub plate_text: String,
+    pub window_tint: u8,
+    pub neon_enabled: bool,
+    pub neon_rgb: [u8; 3],
     pub neon_channels: u8,
     pub extras_mask: u32,
     pub gloss: f32,
     pub livery: u8,
     pub fuel_rate: f32,
+    pub driving_style: u8,
+    pub grip_mult: f32,
+    pub disable_clone_key: bool,
+    pub disable_tracker: bool,
 }
 
 /// Persistent Spooner entity entry inside `menyooStuff/Spooner/<name>.json`.
@@ -129,11 +139,30 @@ pub struct SavedSpoonerScene {
 }
 
 /// Persistent Wardrobe outfit saved to `menyooStuff/Outfits/<name>.json`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Captures base outfit handle, active MetaPed type, stacked clothing/accessory `(item_hash, var_hash)` pairs,
+/// body physique parameters, and granular body morphs with full backward compatibility.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SavedOutfit {
     pub name: String,
     pub seed: u32,
     pub outfit_handle: u32,
+    pub metaped_type: u8,
+    pub items: Vec<(u32, u32)>,
+    pub body_fat: f32,
+    pub body_muscle: f32,
+    pub body_height_cm: u16,
+    pub player_scale: f32,
+    pub granular_morphs: Vec<(u32, f32)>,
+}
+
+/// Persistent custom teleport bookmark stored in `menyooStuff/teleports.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TeleportBookmark {
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub heading_deg: f32,
 }
 
 /// Live weapon entry discovered from `g_ItemInfoTable` / `g_WeaponInfoTable`
@@ -1504,6 +1533,36 @@ pub struct RvaTable {
     pub fn_get_veh_mod_by_cat: u64,
     pub fn_get_veh_tracker_comp: u64,
     pub fn_set_entity_collision: u64,
+    // Schema v21 (Wave 9 Phase 2: TimeScale MaxMode, LSC Wash/Lights, WorldProbe Raycast,
+    // Script Fire/Explosion, Weapon Rapid-Fire Offsets, MetaPed Variations/HairColor, Entity Attach)
+    pub time_scale_max_mode: u64,
+    pub fw_timer_time_scale: u64,
+    pub metaped_cat_haircolor: u32,
+    pub wep_item_info_off: u64,
+    pub wep_holder_info_off: u64,
+    pub wep_info_tbs_min_off: u64,
+    pub wep_info_tbs_max_off: u64,
+    pub wep_info_tbs_cache_off: u64,
+    pub wep_info_spinup_off: u64,
+    pub mp_item_parent_hash_off: u64,
+    pub mp_item_var_count_off: u64,
+    pub mp_item_var_ptr_off: u64,
+    pub mp_item_var_stride: u64,
+    pub fn_veh_wash_native: u64,
+    pub fn_veh_set_headlights_native: u64,
+    pub fn_veh_set_highbeams_native: u64,
+    pub fn_add_explosion_native: u64,
+    pub fn_start_script_fire_handle: u64,
+    pub fn_start_script_fire_timed: u64,
+    pub fn_stop_entity_fire: u64,
+    pub fn_worldprobe_raycast_sync: u64,
+    pub fn_wep_refill_instant_native: u64,
+    pub fn_metaped_lookup_variation: u64,
+    pub fn_attach_entity_to_entity: u64,
+    pub fn_attach_to_physical_direct: u64,
+    pub fn_detach_entity: u64,
+    /// Dynamic MetaVehicle mod category label -> hash pairs loaded from `veh_mod_categories`.
+    pub veh_mod_categories: Vec<(String, u32)>,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
     pub builtin_vehicles: Vec<CheatVehicleEntry>,
     /// Generic `key -> u64` RVA map parsed from `rvas.json` for `RvaTable::lookup_by_name`.
@@ -2241,9 +2300,66 @@ impl RvaTable {
         t.fn_get_veh_mod_by_cat = parse_json_hex(&text, "get_veh_mod_by_cat").unwrap_or(0);
         t.fn_get_veh_tracker_comp = parse_json_hex(&text, "get_veh_tracker_comp").unwrap_or(0);
         t.fn_set_entity_collision = parse_json_hex(&text, "set_entity_collision").unwrap_or(0);
+        // Schema v21 (Wave 9 Phase 2 + W10 Entity Attach)
+        t.time_scale_max_mode = parse_json_hex(&text, "time_scale_max_mode").unwrap_or(0);
+        t.fw_timer_time_scale = parse_json_hex(&text, "fw_timer_time_scale").unwrap_or(0);
+        t.metaped_cat_haircolor =
+            parse_json_hex(&text, "metaped_cat_haircolor").unwrap_or(0) as u32;
+        t.wep_item_info_off = parse_json_hex(&text, "wep_item_info_off").unwrap_or(0);
+        t.wep_holder_info_off = parse_json_hex(&text, "wep_holder_info_off").unwrap_or(0);
+        t.wep_info_tbs_min_off = parse_json_hex(&text, "wep_info_tbs_min_off").unwrap_or(0);
+        t.wep_info_tbs_max_off = parse_json_hex(&text, "wep_info_tbs_max_off").unwrap_or(0);
+        t.wep_info_tbs_cache_off = parse_json_hex(&text, "wep_info_tbs_cache_off").unwrap_or(0);
+        t.wep_info_spinup_off = parse_json_hex(&text, "wep_info_spinup_off").unwrap_or(0);
+        t.mp_item_parent_hash_off = parse_json_hex(&text, "mp_item_parent_hash_off").unwrap_or(0);
+        t.mp_item_var_count_off = parse_json_hex(&text, "mp_item_var_count_off").unwrap_or(0);
+        t.mp_item_var_ptr_off = parse_json_hex(&text, "mp_item_var_ptr_off").unwrap_or(0);
+        t.mp_item_var_stride = parse_json_hex(&text, "mp_item_var_stride").unwrap_or(0);
+        t.fn_veh_wash_native = parse_json_hex(&text, "veh_wash_native").unwrap_or(0);
+        t.fn_veh_set_headlights_native =
+            parse_json_hex(&text, "veh_set_headlights_native").unwrap_or(0);
+        t.fn_veh_set_highbeams_native =
+            parse_json_hex(&text, "veh_set_highbeams_native").unwrap_or(0);
+        t.fn_add_explosion_native = parse_json_hex(&text, "add_explosion_native").unwrap_or(0);
+        t.fn_start_script_fire_handle =
+            parse_json_hex(&text, "start_script_fire_handle").unwrap_or(0);
+        t.fn_start_script_fire_timed =
+            parse_json_hex(&text, "start_script_fire_timed").unwrap_or(0);
+        t.fn_stop_entity_fire = parse_json_hex(&text, "stop_entity_fire").unwrap_or(0);
+        t.fn_worldprobe_raycast_sync =
+            parse_json_hex(&text, "worldprobe_raycast_sync").unwrap_or(0);
+        t.fn_wep_refill_instant_native =
+            parse_json_hex(&text, "wep_refill_instant_native").unwrap_or(0);
+        t.fn_metaped_lookup_variation =
+            parse_json_hex(&text, "metaped_lookup_variation").unwrap_or(0);
+        t.fn_attach_entity_to_entity =
+            parse_json_hex(&text, "attach_entity_to_entity").unwrap_or(0);
+        t.fn_attach_to_physical_direct =
+            parse_json_hex(&text, "attach_to_physical_direct").unwrap_or(0);
+        t.fn_detach_entity = parse_json_hex(&text, "detach_entity").unwrap_or(0);
+        t.veh_mod_categories = parse_veh_mod_categories(&text);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
         t
+    }
+
+    /// Resolves a human-readable vehicle mod category label from `veh_mod_categories` by hash.
+    pub fn veh_mod_category_label(&self, cat_hash: u32) -> Option<&str> {
+        if cat_hash == 0 {
+            return None;
+        }
+        self.veh_mod_categories
+            .iter()
+            .find(|(_, h)| *h == cat_hash)
+            .map(|(label, _)| label.as_str())
+    }
+
+    /// Resolves a vehicle mod category hash from `veh_mod_categories` by case-insensitive label.
+    pub fn veh_mod_category_hash(&self, label: &str) -> u32 {
+        self.veh_mod_categories
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(label))
+            .map_or(0, |(_, h)| *h)
     }
 
     /// Looks up any named RVA from `rvas.json` (with fallback to core struct fields so
@@ -2852,6 +2968,32 @@ impl RvaTable {
             self.fn_get_veh_mod_by_cat,
             self.fn_get_veh_tracker_comp,
             self.fn_set_entity_collision,
+            self.time_scale_max_mode,
+            self.fw_timer_time_scale,
+            u64::from(self.metaped_cat_haircolor),
+            self.wep_item_info_off,
+            self.wep_holder_info_off,
+            self.wep_info_tbs_min_off,
+            self.wep_info_tbs_max_off,
+            self.wep_info_tbs_cache_off,
+            self.wep_info_spinup_off,
+            self.mp_item_parent_hash_off,
+            self.mp_item_var_count_off,
+            self.mp_item_var_ptr_off,
+            self.mp_item_var_stride,
+            self.fn_veh_wash_native,
+            self.fn_veh_set_headlights_native,
+            self.fn_veh_set_highbeams_native,
+            self.fn_add_explosion_native,
+            self.fn_start_script_fire_handle,
+            self.fn_start_script_fire_timed,
+            self.fn_stop_entity_fire,
+            self.fn_worldprobe_raycast_sync,
+            self.fn_wep_refill_instant_native,
+            self.fn_metaped_lookup_variation,
+            self.fn_attach_entity_to_entity,
+            self.fn_attach_to_physical_direct,
+            self.fn_detach_entity,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -2957,6 +3099,51 @@ fn parse_json_hex(text: &str, key: &str) -> Option<u64> {
     } else {
         tok.parse::<u64>().ok()
     }
+}
+
+fn parse_veh_mod_categories(text: &str) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    let Some(start) = text.find("\"veh_mod_categories\"") else {
+        return out;
+    };
+    let rest = &text[start..];
+    let Some(open) = rest.find('{') else {
+        return out;
+    };
+    let Some(close) = rest[open..].find('}') else {
+        return out;
+    };
+    let slice = &rest[open + 1..open + close];
+    for line in slice.split(',') {
+        let Some(colon) = line.find(':') else {
+            continue;
+        };
+        let key_part = line[..colon].trim();
+        let val_part = line[colon + 1..].trim();
+        let Some(k) = key_part
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+        else {
+            continue;
+        };
+        let v_str = val_part
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(val_part);
+        let parsed = if let Some(hex) = v_str.strip_prefix("0x").or_else(|| v_str.strip_prefix("0X"))
+        {
+            u32::from_str_radix(hex.trim(), 16).ok()
+        } else {
+            v_str.trim().parse::<u32>().ok()
+        };
+        if let Some(h) = parsed
+            && h != 0
+            && !k.is_empty()
+        {
+            out.push((k.to_owned(), h));
+        }
+    }
+    out
 }
 
 fn parse_builtin_vehicles(text: &str) -> Vec<CheatVehicleEntry> {
@@ -7912,48 +8099,146 @@ pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::i
         .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-')
         .take(8)
         .collect();
+    let model_esc = escape_json_str(&veh.model_name);
+    let mut mods_json = String::from("[");
+    for (i, &(cat, item)) in veh.mod_items.iter().enumerate() {
+        if i > 0 {
+            mods_json.push_str(", ");
+        }
+        mods_json.push_str(&format!(
+            "{{\"cat\": \"0x{cat:08x}\", \"item\": \"0x{item:08x}\"}}"
+        ));
+    }
+    mods_json.push(']');
     let json = format!(
-        "{{\n  \"name\": \"{}\",\n  \"hash64\": \"0x{:016x}\",\n  \"primary_rgb\": [{}, {}, {}],\n  \"secondary_rgb\": [{}, {}, {}],\n  \"mod_kit\": {},\n  \"dirt_level\": {:.3},\n  \"invincible\": {},\n  \"power_mult\": {:.2},\n  \"plate_text\": \"{}\",\n  \"neon_channels\": {},\n  \"extras_mask\": \"0x{:08x}\",\n  \"gloss\": {:.2},\n  \"livery\": {},\n  \"fuel_rate\": {:.2}\n}}\n",
+        "{{\n  \"name\": \"{}\",\n  \"hash64\": \"0x{:016x}\",\n  \"model_name\": \"{}\",\n  \"primary_rgb\": [{}, {}, {}],\n  \"secondary_rgb\": [{}, {}, {}],\n  \"paint_preset_idx\": {},\n  \"mod_kit\": {},\n  \"mod_items\": {},\n  \"dirt_level\": {:.3},\n  \"invincible\": {},\n  \"power_mult\": {:.2},\n  \"plate_text\": \"{}\",\n  \"window_tint\": {},\n  \"neon_enabled\": {},\n  \"neon_rgb\": [{}, {}, {}],\n  \"neon_channels\": {},\n  \"extras_mask\": \"0x{:08x}\",\n  \"gloss\": {:.2},\n  \"livery\": {},\n  \"fuel_rate\": {:.2},\n  \"driving_style\": {},\n  \"grip_mult\": {:.2},\n  \"disable_clone_key\": {},\n  \"disable_tracker\": {}\n}}\n",
         stem,
         veh.hash64,
+        model_esc,
         veh.primary_rgb[0],
         veh.primary_rgb[1],
         veh.primary_rgb[2],
         veh.secondary_rgb[0],
         veh.secondary_rgb[1],
         veh.secondary_rgb[2],
+        veh.paint_preset_idx,
         veh.mod_kit,
+        mods_json,
         veh.dirt_level.clamp(0.0, 1.0),
         veh.invincible,
         veh.power_mult.clamp(0.5, 10.0),
         plate,
+        veh.window_tint,
+        veh.neon_enabled,
+        veh.neon_rgb[0],
+        veh.neon_rgb[1],
+        veh.neon_rgb[2],
         veh.neon_channels,
         veh.extras_mask,
         veh.gloss.clamp(0.0, 1.0),
         veh.livery,
         veh.fuel_rate.clamp(0.0, 5.0),
+        veh.driving_style,
+        veh.grip_mult.clamp(0.25, 2.50),
+        veh.disable_clone_key,
+        veh.disable_tracker,
     );
     std::fs::write(dir.join(format!("{stem}.json")), json)
+}
+
+/// Deletes a saved custom vehicle preset from `menyooStuff/Vehicles/<name>.json`.
+pub fn delete_custom_vehicle(stuff_dir: &Path, name: &str) -> bool {
+    let stem = sanitize_filename(name);
+    if stem.is_empty() {
+        return false;
+    }
+    let path = stuff_dir.join("Vehicles").join(format!("{stem}.json"));
+    std::fs::remove_file(path).is_ok()
+}
+
+fn parse_u32_pair_array(text: &str, key: &str, k1: &str, k2: &str) -> Vec<(u32, u32)> {
+    let needle = format!("\"{key}\"");
+    let Some(pos) = text.find(&needle) else {
+        return Vec::new();
+    };
+    let rest = &text[pos + needle.len()..];
+    let Some(open) = rest.find('[') else {
+        return Vec::new();
+    };
+    let Some(close) = rest[open..].find(']') else {
+        return Vec::new();
+    };
+    let slice = &rest[open + 1..open + close];
+    let mut out = Vec::new();
+    for entry in slice.split('{').skip(1) {
+        let Some(body) = entry.split('}').next() else {
+            continue;
+        };
+        let a = parse_json_hex(body, k1).unwrap_or(0) as u32;
+        let b = parse_json_hex(body, k2).unwrap_or(0) as u32;
+        if a != 0 || b != 0 {
+            out.push((a, b));
+        }
+    }
+    out
+}
+
+fn parse_u32_f32_pair_array(text: &str, key: &str, k1: &str, k2: &str) -> Vec<(u32, f32)> {
+    let needle = format!("\"{key}\"");
+    let Some(pos) = text.find(&needle) else {
+        return Vec::new();
+    };
+    let rest = &text[pos + needle.len()..];
+    let Some(open) = rest.find('[') else {
+        return Vec::new();
+    };
+    let Some(close) = rest[open..].find(']') else {
+        return Vec::new();
+    };
+    let slice = &rest[open + 1..open + close];
+    let mut out = Vec::new();
+    for entry in slice.split('{').skip(1) {
+        let Some(body) = entry.split('}').next() else {
+            continue;
+        };
+        let a = parse_json_hex(body, k1).unwrap_or(0) as u32;
+        let b = parse_json_f32(body, k2).unwrap_or(0.0);
+        if a != 0 && b.is_finite() {
+            out.push((a, b));
+        }
+    }
+    out
 }
 
 /// Loads a custom vehicle preset from `menyooStuff/Vehicles/<name>.json`.
 pub fn load_custom_vehicle(stuff_dir: &Path, name: &str) -> Option<SavedCustomVehicle> {
     let text = std::fs::read_to_string(stuff_dir.join("Vehicles").join(format!("{name}.json"))).ok()?;
+    let neon_channels = parse_json_hex(&text, "neon_channels").unwrap_or(0x0F) as u8;
     Some(SavedCustomVehicle {
         name: extract_json_str(&text, "name").unwrap_or_else(|| name.to_owned()),
         hash64: parse_json_hex(&text, "hash64").unwrap_or(0),
+        model_name: extract_json_str(&text, "model_name").unwrap_or_default(),
         primary_rgb: parse_json_rgb(&text, "primary_rgb").unwrap_or([0, 210, 255]),
         secondary_rgb: parse_json_rgb(&text, "secondary_rgb").unwrap_or([255, 68, 168]),
+        paint_preset_idx: parse_json_hex(&text, "paint_preset_idx").unwrap_or(0) as u16,
         mod_kit: parse_json_hex(&text, "mod_kit").unwrap_or(0) as u32,
+        mod_items: parse_u32_pair_array(&text, "mod_items", "cat", "item"),
         dirt_level: parse_json_f32(&text, "dirt_level").unwrap_or(0.0).clamp(0.0, 1.0),
         invincible: parse_json_bool(&text, "invincible").unwrap_or(false),
         power_mult: parse_json_f32(&text, "power_mult").unwrap_or(1.0).clamp(0.5, 10.0),
-        plate_text: extract_json_str(&text, "plate_text").unwrap_or_else(|| "MENYOO6".into()),
-        neon_channels: parse_json_hex(&text, "neon_channels").unwrap_or(0x0F) as u8,
+        plate_text: extract_json_str(&text, "plate_text").unwrap_or_else(|| "MENYOO".into()),
+        window_tint: parse_json_hex(&text, "window_tint").unwrap_or(0) as u8,
+        neon_enabled: parse_json_bool(&text, "neon_enabled").unwrap_or(neon_channels != 0),
+        neon_rgb: parse_json_rgb(&text, "neon_rgb").unwrap_or([0, 210, 255]),
+        neon_channels,
         extras_mask: parse_json_hex(&text, "extras_mask").unwrap_or(0) as u32,
         gloss: parse_json_f32(&text, "gloss").unwrap_or(0.5).clamp(0.0, 1.0),
         livery: parse_json_hex(&text, "livery").unwrap_or(0) as u8,
         fuel_rate: parse_json_f32(&text, "fuel_rate").unwrap_or(1.0).clamp(0.0, 5.0),
+        driving_style: parse_json_hex(&text, "driving_style").unwrap_or(0) as u8,
+        grip_mult: parse_json_f32(&text, "grip_mult").unwrap_or(1.0).clamp(0.25, 2.50),
+        disable_clone_key: parse_json_bool(&text, "disable_clone_key").unwrap_or(false),
+        disable_tracker: parse_json_bool(&text, "disable_tracker").unwrap_or(false),
     })
 }
 
@@ -8047,7 +8332,8 @@ pub fn list_saved_outfits(stuff_dir: &Path) -> Vec<String> {
     list_json_stems(&stuff_dir.join("Outfits"))
 }
 
-/// Saves a Wardrobe outfit preset (seed + optional `MetaPed` handle) to `menyooStuff/Outfits/<name>.json`.
+/// Saves a full Wardrobe outfit preset (base outfit handle, stacked MetaPed items, physique & morphs)
+/// cleanly to `menyooStuff/Outfits/<name>.json`.
 pub fn save_outfit(stuff_dir: &Path, outfit: &SavedOutfit) -> std::io::Result<()> {
     let stem = sanitize_filename(&outfit.name);
     if stem.is_empty() {
@@ -8058,21 +8344,167 @@ pub fn save_outfit(stuff_dir: &Path, outfit: &SavedOutfit) -> std::io::Result<()
     }
     let dir = stuff_dir.join("Outfits");
     std::fs::create_dir_all(&dir)?;
+    let mut items_json = String::from("[");
+    for (i, &(item_h, var_h)) in outfit.items.iter().enumerate() {
+        if i > 0 {
+            items_json.push_str(", ");
+        }
+        items_json.push_str(&format!(
+            "{{\"item\": \"0x{item_h:08x}\", \"var\": \"0x{var_h:08x}\"}}"
+        ));
+    }
+    items_json.push(']');
+    let mut morphs_json = String::from("[");
+    for (i, &(expr_h, val)) in outfit.granular_morphs.iter().enumerate() {
+        if i > 0 {
+            morphs_json.push_str(", ");
+        }
+        morphs_json.push_str(&format!(
+            "{{\"expr\": \"0x{expr_h:08x}\", \"val\": {:.3}}}",
+            val.clamp(-2.0, 2.5)
+        ));
+    }
+    morphs_json.push(']');
     let json = format!(
-        "{{\n  \"name\": \"{stem}\",\n  \"seed\": {},\n  \"outfit_handle\": \"0x{:08x}\"\n}}\n",
-        outfit.seed, outfit.outfit_handle
+        "{{\n  \"name\": \"{stem}\",\n  \"seed\": {},\n  \"outfit_handle\": \"0x{:08x}\",\n  \"base_outfit_hash\": \"0x{:08x}\",\n  \"metaped_type\": {},\n  \"items\": {},\n  \"body_fat\": {:.3},\n  \"body_muscle\": {:.3},\n  \"body_height_cm\": {},\n  \"player_scale\": {:.3},\n  \"granular_morphs\": {}\n}}\n",
+        outfit.seed,
+        outfit.outfit_handle,
+        outfit.outfit_handle,
+        outfit.metaped_type,
+        items_json,
+        outfit.body_fat.clamp(0.0, 1.0),
+        outfit.body_muscle.clamp(0.0, 1.0),
+        outfit.body_height_cm.clamp(120, 240),
+        outfit.player_scale.clamp(0.45, 2.00),
+        morphs_json,
     );
     std::fs::write(dir.join(format!("{stem}.json")), json)
+}
+
+/// Deletes a saved Wardrobe outfit preset from `menyooStuff/Outfits/<name>.json`.
+pub fn delete_outfit(stuff_dir: &Path, name: &str) -> bool {
+    let stem = sanitize_filename(name);
+    if stem.is_empty() {
+        return false;
+    }
+    let path = stuff_dir.join("Outfits").join(format!("{stem}.json"));
+    std::fs::remove_file(path).is_ok()
 }
 
 /// Loads a saved Wardrobe outfit preset from `menyooStuff/Outfits/<name>.json`.
 pub fn load_outfit(stuff_dir: &Path, name: &str) -> Option<SavedOutfit> {
     let text = std::fs::read_to_string(stuff_dir.join("Outfits").join(format!("{name}.json"))).ok()?;
+    let handle = parse_json_hex(&text, "base_outfit_hash")
+        .or_else(|| parse_json_hex(&text, "outfit_handle"))
+        .unwrap_or(0) as u32;
     Some(SavedOutfit {
         name: extract_json_str(&text, "name").unwrap_or_else(|| name.to_owned()),
         seed: parse_json_hex(&text, "seed").unwrap_or(0) as u32,
-        outfit_handle: parse_json_hex(&text, "outfit_handle").unwrap_or(0) as u32,
+        outfit_handle: handle,
+        metaped_type: parse_json_hex(&text, "metaped_type").unwrap_or(0xFF) as u8,
+        items: parse_u32_pair_array(&text, "items", "item", "var"),
+        body_fat: parse_json_f32(&text, "body_fat").unwrap_or(0.0).clamp(0.0, 1.0),
+        body_muscle: parse_json_f32(&text, "body_muscle").unwrap_or(0.0).clamp(0.0, 1.0),
+        body_height_cm: parse_json_hex(&text, "body_height_cm").unwrap_or(180).clamp(120, 240) as u16,
+        player_scale: parse_json_f32(&text, "player_scale").unwrap_or(1.0).clamp(0.45, 2.00),
+        granular_morphs: parse_u32_f32_pair_array(&text, "granular_morphs", "expr", "val"),
     })
+}
+
+/// Loads custom teleport bookmarks from `menyooStuff/teleports.json`.
+pub fn load_teleport_bookmarks(stuff_dir: &Path) -> Vec<TeleportBookmark> {
+    let path = stuff_dir.join("teleports.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Some(arr_pos) = text.find("\"bookmarks\"") else {
+        return Vec::new();
+    };
+    let rest = &text[arr_pos..];
+    let Some(open) = rest.find('[') else {
+        return Vec::new();
+    };
+    let Some(close) = rest.rfind(']') else {
+        return Vec::new();
+    };
+    let slice = &rest[open + 1..close];
+    let mut out = Vec::new();
+    for entry in slice.split('{').skip(1) {
+        let Some(body) = entry.split('}').next() else {
+            continue;
+        };
+        let name = extract_json_str(body, "name").unwrap_or_default();
+        if name.trim().is_empty() {
+            continue;
+        }
+        let x = parse_json_f32(body, "x").unwrap_or(0.0);
+        let y = parse_json_f32(body, "y").unwrap_or(0.0);
+        let z = parse_json_f32(body, "z").unwrap_or(0.0);
+        let heading_deg = parse_json_f32(body, "heading_deg").unwrap_or(0.0);
+        if x.is_finite() && y.is_finite() && z.is_finite() {
+            out.push(TeleportBookmark {
+                name,
+                x,
+                y,
+                z,
+                heading_deg: heading_deg.rem_euclid(360.0),
+            });
+        }
+    }
+    out
+}
+
+/// Persists custom teleport bookmarks cleanly to `menyooStuff/teleports.json`.
+pub fn save_teleport_bookmarks(
+    stuff_dir: &Path,
+    bookmarks: &[TeleportBookmark],
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(stuff_dir)?;
+    let mut json = String::from("{\n  \"bookmarks\": [\n");
+    for (i, bm) in bookmarks.iter().enumerate() {
+        let comma = if i + 1 < bookmarks.len() { "," } else { "" };
+        let name_esc = escape_json_str(bm.name.trim());
+        json.push_str(&format!(
+            "    {{\"name\": \"{name_esc}\", \"x\": {:.3}, \"y\": {:.3}, \"z\": {:.3}, \"heading_deg\": {:.1}}}{comma}\n",
+            bm.x,
+            bm.y,
+            bm.z,
+            bm.heading_deg.rem_euclid(360.0),
+        ));
+    }
+    json.push_str("  ]\n}\n");
+    std::fs::write(stuff_dir.join("teleports.json"), json)
+}
+
+/// Appends or updates a custom teleport bookmark in `menyooStuff/teleports.json`.
+pub fn add_teleport_bookmark(
+    stuff_dir: &Path,
+    bm: TeleportBookmark,
+) -> std::io::Result<Vec<TeleportBookmark>> {
+    let mut list = load_teleport_bookmarks(stuff_dir);
+    if let Some(slot) = list
+        .iter_mut()
+        .find(|existing| existing.name.eq_ignore_ascii_case(&bm.name))
+    {
+        *slot = bm;
+    } else {
+        list.push(bm);
+    }
+    save_teleport_bookmarks(stuff_dir, &list)?;
+    Ok(list)
+}
+
+/// Deletes a custom teleport bookmark by index from `menyooStuff/teleports.json`.
+pub fn delete_teleport_bookmark(
+    stuff_dir: &Path,
+    idx: usize,
+) -> std::io::Result<Vec<TeleportBookmark>> {
+    let mut list = load_teleport_bookmarks(stuff_dir);
+    if idx < list.len() {
+        list.remove(idx);
+        save_teleport_bookmarks(stuff_dir, &list)?;
+    }
+    Ok(list)
 }
 
 /// One live equipped MetaPed clothing/hair/accessory part read from `mp_data` (`+0x50`/`+0x54`).
@@ -8289,34 +8721,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         let veh = SavedCustomVehicle {
-            name: "Vice Neon Banshee".into(),
+            name: "Neon Coupe Build".into(),
             hash64: 0x1122_3344_5566_7788,
+            model_name: "coupe_turbo".into(),
             primary_rgb: [0, 240, 255],
             secondary_rgb: [255, 64, 180],
+            paint_preset_idx: 4,
             mod_kit: 3,
+            mod_items: vec![(0x1111_0001, 0x2222_0002), (0x3333_0003, 0x4444_0004)],
             dirt_level: 0.125,
             invincible: true,
             power_mult: 2.25,
-            plate_text: "VICE666".into(),
+            plate_text: "MENYOO9".into(),
+            window_tint: 2,
+            neon_enabled: true,
+            neon_rgb: [12, 220, 255],
             neon_channels: 0x0F,
             extras_mask: 0x05,
             gloss: 0.9,
             livery: 2,
             fuel_rate: 0.0,
+            driving_style: 7,
+            grip_mult: 1.65,
+            disable_clone_key: true,
+            disable_tracker: true,
         };
         save_custom_vehicle(&dir, &veh).expect("save custom vehicle");
-        assert_eq!(list_saved_vehicles(&dir), vec!["Vice Neon Banshee"]);
-        let loaded_v = load_custom_vehicle(&dir, "Vice Neon Banshee").expect("load custom vehicle");
+        assert_eq!(list_saved_vehicles(&dir), vec!["Neon Coupe Build"]);
+        let loaded_v = load_custom_vehicle(&dir, "Neon Coupe Build").expect("load custom vehicle");
         assert_eq!(loaded_v.hash64, veh.hash64);
+        assert_eq!(loaded_v.model_name, "coupe_turbo");
         assert_eq!(loaded_v.primary_rgb, veh.primary_rgb);
         assert_eq!(loaded_v.secondary_rgb, veh.secondary_rgb);
+        assert_eq!(loaded_v.paint_preset_idx, 4);
         assert_eq!(loaded_v.mod_kit, 3);
+        assert_eq!(loaded_v.mod_items, veh.mod_items);
         assert!((loaded_v.dirt_level - 0.125).abs() < 0.005);
         assert!(loaded_v.invincible);
         assert!((loaded_v.power_mult - 2.25).abs() < 0.01);
-        assert_eq!(loaded_v.plate_text, "VICE666");
+        assert_eq!(loaded_v.plate_text, "MENYOO9");
+        assert_eq!(loaded_v.window_tint, 2);
+        assert!(loaded_v.neon_enabled);
+        assert_eq!(loaded_v.neon_rgb, [12, 220, 255]);
         assert_eq!(loaded_v.neon_channels, 0x0F);
         assert_eq!(loaded_v.extras_mask, 0x05);
+        assert_eq!(loaded_v.driving_style, 7);
+        assert!((loaded_v.grip_mult - 1.65).abs() < 0.01);
+        assert!(loaded_v.disable_clone_key);
+        assert!(loaded_v.disable_tracker);
+        assert!(delete_custom_vehicle(&dir, "Neon Coupe Build"));
+        assert!(list_saved_vehicles(&dir).is_empty());
 
         let scene = SavedSpoonerScene {
             name: "Metro Stunt Park".into(),
@@ -8373,11 +8827,54 @@ mod tests {
             name: "Oceanfront Beach Linen".into(),
             seed: 42,
             outfit_handle: 0x0008_0003,
+            metaped_type: 0,
+            items: vec![(0x1111_AAAA, 0x2222_BBBB), (0x3333_CCCC, 0)],
+            body_fat: 0.25,
+            body_muscle: 0.75,
+            body_height_cm: 185,
+            player_scale: 1.05,
+            granular_morphs: vec![(0x5555_0001, 0.4), (0x5555_0002, -0.3)],
         };
         save_outfit(&dir, &outfit).expect("save outfit");
         assert_eq!(list_saved_outfits(&dir), vec!["Oceanfront Beach Linen"]);
         let loaded_o = load_outfit(&dir, "Oceanfront Beach Linen").expect("load outfit");
-        assert_eq!(loaded_o, outfit);
+        assert_eq!(loaded_o.outfit_handle, 0x0008_0003);
+        assert_eq!(loaded_o.metaped_type, 0);
+        assert_eq!(loaded_o.items, outfit.items);
+        assert!((loaded_o.body_fat - 0.25).abs() < 0.01);
+        assert!((loaded_o.body_muscle - 0.75).abs() < 0.01);
+        assert_eq!(loaded_o.body_height_cm, 185);
+        assert!((loaded_o.player_scale - 1.05).abs() < 0.01);
+        assert_eq!(loaded_o.granular_morphs.len(), 2);
+        assert!(delete_outfit(&dir, "Oceanfront Beach Linen"));
+        assert!(list_saved_outfits(&dir).is_empty());
+
+        // W9D: Teleport Bookmarks roundtrip & delete
+        let bm1 = TeleportBookmark {
+            name: "Pier Overlook".into(),
+            x: 120.5,
+            y: -450.25,
+            z: 18.75,
+            heading_deg: 215.0,
+        };
+        let bm2 = TeleportBookmark {
+            name: "Downtown Heliport".into(),
+            x: -880.0,
+            y: 310.5,
+            z: 92.0,
+            heading_deg: 45.0,
+        };
+        let after1 = add_teleport_bookmark(&dir, bm1.clone()).expect("add bm1");
+        assert_eq!(after1.len(), 1);
+        let after2 = add_teleport_bookmark(&dir, bm2.clone()).expect("add bm2");
+        assert_eq!(after2.len(), 2);
+        let reloaded = load_teleport_bookmarks(&dir);
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded[0].name, "Pier Overlook");
+        assert!((reloaded[1].z - 92.0).abs() < 0.01);
+        let after_del = delete_teleport_bookmark(&dir, 0).expect("delete bm0");
+        assert_eq!(after_del.len(), 1);
+        assert_eq!(after_del[0].name, "Downtown Heliport");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8573,6 +9070,53 @@ mod tests {
         assert_eq!(parsed.fn_get_veh_tracker_comp, 0x0020_0000);
         assert_eq!(parsed.fn_set_entity_collision, 0x0030_0000);
         assert_eq!(parsed.populated_count(), base_count + 6);
+
+        // Schema v21 (Wave 9 Phase 2 + W10 Entity Attach + veh_mod_categories)
+        let v21_json = r#"{
+            "schema_version": 21,
+            "globals": {
+                "time_scale_max_mode": "0x00400010",
+                "fw_timer_time_scale": "0x00400020",
+                "metaped_cat_haircolor": "0x12345678"
+            },
+            "offsets": {
+                "wep_item_info_off": "0x28",
+                "wep_holder_info_off": "0x10",
+                "wep_info_tbs_min_off": "0x160",
+                "wep_info_tbs_max_off": "0x164",
+                "wep_info_tbs_cache_off": "0x168",
+                "wep_info_spinup_off": "0x16c",
+                "mp_item_parent_hash_off": "0x04",
+                "mp_item_var_count_off": "0x0c",
+                "mp_item_var_ptr_off": "0x10",
+                "mp_item_var_stride": "0xb8"
+            },
+            "functions": {
+                "veh_wash_native": "0x00500001",
+                "worldprobe_raycast_sync": "0x00500002",
+                "start_script_fire_timed": "0x00500003",
+                "attach_entity_to_entity": "0x00500004",
+                "detach_entity": "0x00500005"
+            },
+            "veh_mod_categories": {
+                "Spoiler": "0xAABBCC01",
+                "Engine": "0xAABBCC02",
+                "EmptyZero": "0x0"
+            }
+        }"#;
+        std::fs::write(dir.join("rvas.json"), v21_json).expect("write v21 rvas");
+        let parsed21 = RvaTable::load(&dir);
+        assert_eq!(parsed21.time_scale_max_mode, 0x0040_0010);
+        assert_eq!(parsed21.fw_timer_time_scale, 0x0040_0020);
+        assert_eq!(parsed21.metaped_cat_haircolor, 0x1234_5678);
+        assert_eq!(parsed21.wep_info_tbs_min_off, 0x160);
+        assert_eq!(parsed21.mp_item_var_stride, 0xb8);
+        assert_eq!(parsed21.fn_worldprobe_raycast_sync, 0x0050_0002);
+        assert_eq!(parsed21.fn_attach_entity_to_entity, 0x0050_0004);
+        assert_eq!(parsed21.fn_detach_entity, 0x0050_0005);
+        assert_eq!(parsed21.veh_mod_categories.len(), 2);
+        assert_eq!(parsed21.veh_mod_category_label(0xAABB_CC01), Some("Spoiler"));
+        assert_eq!(parsed21.veh_mod_category_hash("engine"), 0xAABB_CC02);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

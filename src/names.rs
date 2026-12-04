@@ -93,6 +93,17 @@ pub struct InventoryItemEntry {
     pub default_qty: u32,
 }
 
+/// Verified world atlas / landmark / interior coordinate entry loaded from external `names.json` (`"locations"`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocationEntry {
+    pub category: String,
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub desc: String,
+}
+
 /// Verified mission script entry loaded from external `names.json` (`"missions"`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissionCatalogEntry {
@@ -140,6 +151,7 @@ struct NameTable {
     tattoo_cat_hashes: Vec<u32>,
     items: Vec<InventoryItemEntry>,
     items_by_hash: HashMap<u32, usize>,
+    locations: Vec<LocationEntry>,
 }
 
 impl NameTable {
@@ -155,6 +167,7 @@ impl NameTable {
             + self.body_morphs.len()
             + self.tattoos.len()
             + self.items.len()
+            + self.locations.len()
     }
 
     fn parse_json(raw: &str) -> Self {
@@ -190,6 +203,7 @@ impl NameTable {
                     &mut table.items,
                     &mut table.items_by_hash,
                 ),
+                "locations" => parse_locations_section(value, &mut table.locations),
                 _ => {}
             }
         }
@@ -416,11 +430,11 @@ pub fn gender_label(raw: &str) -> &'static str {
     }
 }
 
-/// Returns `true` when `slot` is a hairstyle or facial-hair grooming category.
+/// Returns `true` when `slot` is a hairstyle, hair color, or facial-hair grooming category.
 pub fn is_grooming_slot(slot: &str) -> bool {
     matches!(
         slot.trim().to_ascii_lowercase().as_str(),
-        "hair" | "beard" | "mustache" | "stubble"
+        "hair" | "haircolor" | "beard" | "mustache" | "stubble"
     )
 }
 
@@ -492,6 +506,33 @@ pub fn lookup_inventory_item(item_hash: u32) -> Option<InventoryItemEntry> {
 pub fn inventory_item_count() -> usize {
     let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
     guard.items.len()
+}
+
+/// Returns all loaded world atlas / secret location entries from external `names.json` (`"locations"`).
+pub fn locations() -> Vec<LocationEntry> {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.locations.clone()
+}
+
+/// Returns world atlas locations filtered by category (case-insensitive; `"all"` or `""` returns every location).
+pub fn locations_by_category(category: &str) -> Vec<LocationEntry> {
+    let cat = category.trim();
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    if cat.is_empty() || cat.eq_ignore_ascii_case("all") {
+        return guard.locations.clone();
+    }
+    guard
+        .locations
+        .iter()
+        .filter(|loc| loc.category.eq_ignore_ascii_case(cat))
+        .cloned()
+        .collect()
+}
+
+/// Returns the number of loaded world atlas location entries from external `names.json` (`"locations"`).
+pub fn location_count() -> usize {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.locations.len()
 }
 
 /// Returns `true` when `name` is an unhelpful generic placeholder (such as `"Player"`,
@@ -1496,6 +1537,65 @@ fn parse_inventory_items_section(
             default_qty,
         });
         by_hash.insert(item_hash, idx);
+    }
+}
+
+fn parse_locations_section(val: JsonValue, out: &mut Vec<LocationEntry>) {
+    let JsonValue::Array(items) = val else {
+        return;
+    };
+    out.reserve(items.len());
+    for item in items {
+        let JsonValue::Object(fields) = item else {
+            continue;
+        };
+        let mut category = String::new();
+        let mut name = String::new();
+        let mut desc = String::new();
+        let mut x: Option<f32> = None;
+        let mut y: Option<f32> = None;
+        let mut z: Option<f32> = None;
+
+        for (k, v) in fields {
+            match k.as_str() {
+                "category" | "group" => {
+                    if let JsonValue::String(s) = v {
+                        category = s.trim().to_owned();
+                    }
+                }
+                "name" | "display_name" | "title" => {
+                    if let JsonValue::String(s) = v {
+                        name = s.trim().to_owned();
+                    }
+                }
+                "desc" | "description" => {
+                    if let JsonValue::String(s) = v {
+                        desc = s.trim().to_owned();
+                    }
+                }
+                "x" => x = parse_f32_json(&v),
+                "y" => y = parse_f32_json(&v),
+                "z" => z = parse_f32_json(&v),
+                _ => {}
+            }
+        }
+        let (Some(x), Some(y), Some(z)) = (x, y, z) else {
+            continue;
+        };
+        if name.is_empty() || (x == 0.0 && y == 0.0 && z == 0.0) {
+            continue;
+        }
+        if category.is_empty() {
+            category = "Landmarks".to_owned();
+        }
+        out.push(LocationEntry {
+            category,
+            name,
+            x,
+            y,
+            z,
+            desc,
+        });
     }
 }
 
@@ -2552,5 +2652,44 @@ mod tests {
         assert_eq!(inventory_items_by_category("Tools & Gear").len(), 1);
         assert_eq!(inventory_items_by_category("All").len(), 2);
         assert_eq!(lookup_inventory_item(0), None);
+    }
+
+    #[test]
+    fn schema_v6_locations_atlas_roundtrip_and_zero_filter() {
+        let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_names_v6_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let payload = r#"{
+            "schema_version": 6,
+            "locations": [
+                { "category": "Landmarks", "name": "Ignored Origin", "x": 0.0, "y": 0.0, "z": 0.0, "desc": "Template placeholder" },
+                { "category": "Gyms", "name": "Downtown Fitness", "x": 125.5, "y": -430.25, "z": 12.0, "desc": "Outdoor training spot." },
+                { "category": "Meditation", "name": "Coastal Overlook", "x": -910.0, "y": 240.0, "z": 48.5, "desc": "Scenic ridge vista." }
+            ]
+        }"#;
+        std::fs::write(dir.join("names.json"), payload).expect("write names.json");
+
+        let count = reload(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(count, 2);
+        assert_eq!(location_count(), 2);
+
+        let all = locations();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].category, "Gyms");
+        assert_eq!(all[0].name, "Downtown Fitness");
+        assert!((all[0].x - 125.5).abs() < 1e-5);
+        assert!((all[0].y - (-430.25)).abs() < 1e-5);
+        assert!((all[0].z - 12.0).abs() < 1e-5);
+        assert_eq!(locations_by_category("meditation").len(), 1);
+        assert_eq!(locations_by_category("all").len(), 2);
+        assert_eq!(locations_by_category("missing").len(), 0);
     }
 }

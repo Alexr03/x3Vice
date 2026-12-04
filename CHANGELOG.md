@@ -2,6 +2,32 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v2.9.0 — Saved Outfits & Garage, Dynamic LSC Mods, Fun Guns & Rapid Fire, 152-Location Atlas, Slow-Mo/Dolly Cam, Hair Colors & Texture Variants
+
+### New Features
+- **Saved Custom Outfits & Saved Vehicle Garage (`menyooStuff/Outfits/*.json` & `menyooStuff/Vehicles/*.json`):**
+  - Added **`SubmenuId::SavedOutfits`** (under `Wardrobe`) saving & reloading full live outfits (base outfit handle, ped type, stacked MetaPed `(item_hash, var_hash)` pairs, body fat/muscle/height/scale, and all granular body morphs) with 1-click Save, Load, and Delete Mode.
+  - Upgraded **`SubmenuId::SavedVehicles`** (under `Vehicle Options`, with new cleanroom SDF `MenuIcon::Garage`) to persist & replay custom vehicle builds including applied LSC `mod_items`, paint preset/RGB, window tint, neon channels/RGB, driving style, grip multiplier, clone-key bypass, and tracker-disable state.
+- **Dynamic LSC Visual Vehicle Mods, Window Tint, Neon & Native Wash (`Vehicle Options → Dynamic LSC Vehicle Mods`):**
+  - Added **`SubmenuId::VehicleLscMods`** dynamically enumerating live available MetaVehicle mod categories and items on any current vehicle (`34` decoded mod categories including Spoilers, Bumpers, Hoods, Exhausts, Skirts, Roofs, Grilles, Rims, Wheels, Tyres, Windows, Liveries, Plate Frames, Engine, Brakes, Suspension, Transmission) with 1-click **`Max Out Vehicle (LSC Full Upgrade)`**, calibrated **Window Tint** presets (`0% / 30% / 55% / 90% / 100%`), **Neon Underglow** channels & RGB tint, **Headlights / Highbeams**, and **Native Vehicle Wash**.
+- **22 Fun Gun Mods, Sync 3D WorldProbe Raycast, Engine Rapid Fire & One-Hit Kill (`Weapon Options → Fun Gun Mods`):**
+  - Added **`SubmenuId::WeaponFunMods`** powered by synchronous 3D `WorldProbe` raycasting for exact bullet-impact coordinates, upgrading Teleport, Explosive, Airstrike, and Delete Guns and adding **4 new Fun Guns** (`22` total: World Fire Impact, Lightning Strike, Water Hydrant, Firework) plus a 69-tag explosion selector and instant entity extinguish.
+  - Added **Engine Rapid Fire** (live `CWeaponInfo` fire-rate override with exact original-value save & clean restore on toggle-OFF and unload), **One-Hit Kill (`1000.0x` damage multiplier)** with clean restore on OFF, and instant weapon refill.
+- **Custom Teleport Bookmarks & 152-Location World Atlas (`Teleport & Waypoints → Bookmarks & World Atlas`):**
+  - Added **`SubmenuId::TeleportBookmarks`** (with new cleanroom SDF `MenuIcon::Bookmark`) supporting persistent user bookmarks in `menyooStuff/teleports.json` (Save Current Spot, Teleport, Delete Mode) alongside a **152-location verified World Atlas** loaded dynamically from external Schema v6 `names.json` across `11` categories (Gyms & Fitness, Vehicle Fences & Chop Shops, Customs & Mod Shops, Nightlife, Safehouses & Motels, Scenic Views & Rooftops, Airports, Military & Law Enforcement, Islands & Yachts, Gun Stores & Ranges, and Landmarks & Secrets).
+- **True `SET_TIME_SCALE` (`0.10x–2.00x`), Cinema FreeCam Roll, Keyframe Dolly Cam & Wave Survival Arena (`Time Options`, `Camera / Photo Studio`, `Misc`):**
+  - Implemented true engine **Slow-Mo (`0.10x–1.00x`) & Fast-Mo (`1.00x–2.00x`)** time-scale control (`world_set_wind_or_scale` + min/max combiner mode, verified live readback, clean `1.00x` restore on unload) and fixed a latent bug where weather intensity adjustments touched time scale.
+  - Added **Cinema FreeCam Roll** (`-45°..+45°` via slider or live `Q`/`E`, `LB`/`RB`, `L1`/`R1` with `0.00 ms` closed-menu overhead and toggle-chord protection), widened **Vertical FOV (`20°–115°`)**, **Multi-Point Keyframe Dolly Cam** (cubic ease-in-out path playback, duration, loop, clear; new SDF `MenuIcon::Cinema`), and **Wave Survival Arena** (strictly bounded `<= 6` simultaneous hostiles, escalating wave counter, clean Stop & Despawn).
+- **322 Native Hair Colors & Clothing Texture Variant Cycling (`Wardrobe`):**
+  - Added **`322` unisex native `haircolor` items** (`slot = "haircolor"`, `grooming = true`, organized across 8 color families: Black, Brunette, Blonde, Fair, Redhead, Grey, Bleached, Dyed) equippable through the native MetaPed pipeline.
+  - Added live MetaPed variation enumeration (`metaped_lookup_item` + parent walk) with a **Last Equipped Texture/Color Variant (`#i / N`)** selector and 1-click **Cycle / Randomize Equipped Outfit Textures** — fixing dark default fallbacks on equipped clothing and outfits.
+- **Object Spooner Native Entity Attach & Detach (`Object Spooner`):**
+  - Added native `ATTACH_ENTITY_TO_ENTITY` (attach props to Player or Vehicle) and `DETACH_ENTITY` controls directly in `Object Spooner`.
+- **Schema v21 (`625` Keys), Schema v6 `names.json` (`14,185` Entries) & 23 SDF Icons:**
+  - Upgraded `config/rvas.example.json` to Schema v21 (`142` globals, `85` offsets, `17` hooks, `347` functions + `34` `veh_mod_categories` = `625` keys; `0` non-zero in git) and `config/names.example.json` to Schema v6 (backwards-compatible with v1–v5, adding `locations`; `14,185` verified entries bundled in Release ZIP), plus 3 new analytical cleanroom SDF vector icons (`Garage`, `Cinema`, `Bookmark` -> `23` total).
+
+---
+
 ## v2.8.0 — Native PS5 DualSense & Glyphs, Multi-Fork Proxy, Startup Presets, Tracker Removal, 241 Inventory Items, Gender Wardrobe Stacking & 3D Ghost Preview
 
 ### New Features

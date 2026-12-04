@@ -2048,12 +2048,15 @@ enum MenuIcon {
     Missions,
     Plugins,
     Inventory,
+    Garage,
+    Cinema,
+    Bookmark,
     Misc,
 }
 
 impl MenuIcon {
     #[cfg(test)]
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 23] = [
         Self::Player,
         Self::Players,
         Self::Vehicle,
@@ -2073,6 +2076,9 @@ impl MenuIcon {
         Self::Missions,
         Self::Plugins,
         Self::Inventory,
+        Self::Garage,
+        Self::Cinema,
+        Self::Bookmark,
         Self::Misc,
     ];
 
@@ -2097,6 +2103,9 @@ impl MenuIcon {
             Self::Missions => "missions",
             Self::Plugins => "plugins",
             Self::Inventory => "inventory",
+            Self::Garage => "garage",
+            Self::Cinema => "cinema",
+            Self::Bookmark => "bookmark",
             Self::Misc => "misc",
         }
     }
@@ -2119,6 +2128,7 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
             | SubmenuId::BodyMorphs
             | SubmenuId::PlayerProofs => MenuIcon::Player,
             SubmenuId::WardrobeOutfits
+            | SubmenuId::SavedOutfits
             | SubmenuId::WardrobePartTransfer
             | SubmenuId::WardrobeItemsBrowser
             | SubmenuId::TattooStudio => MenuIcon::Wardrobe,
@@ -2130,26 +2140,26 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
             | SubmenuId::HudOptions
             | SubmenuId::MemoryScanner
             | SubmenuId::RvaInspector => MenuIcon::Stats,
-            SubmenuId::PlayerControls | SubmenuId::VisionHax | SubmenuId::StudioPresets => {
-                MenuIcon::Vision
-            }
+            SubmenuId::PlayerControls => MenuIcon::Cinema,
+            SubmenuId::VisionHax | SubmenuId::StudioPresets => MenuIcon::Vision,
             SubmenuId::VehicleOptions
             | SubmenuId::VehicleTechSystems
             | SubmenuId::VehicleSpawner
             | SubmenuId::VehicleCustoms
             | SubmenuId::VehicleTuningIds
             | SubmenuId::VehicleExtras
-            | SubmenuId::VehicleDoors
-            | SubmenuId::SavedVehicles => MenuIcon::Vehicle,
+            | SubmenuId::VehicleDoors => MenuIcon::Vehicle,
+            SubmenuId::SavedVehicles | SubmenuId::VehicleLscMods => MenuIcon::Garage,
             SubmenuId::TeleportOptions
             | SubmenuId::WaypointManager
             | SubmenuId::WaypointLandmarks
             | SubmenuId::WaypointFavourites
             | SubmenuId::TeleportMetro
-            | SubmenuId::TeleportCustomCoords
-            | SubmenuId::TeleportFavourites => MenuIcon::Teleport,
+            | SubmenuId::TeleportCustomCoords => MenuIcon::Teleport,
+            SubmenuId::TeleportFavourites | SubmenuId::TeleportBookmarks => MenuIcon::Bookmark,
             SubmenuId::WeaponOptions
             | SubmenuId::WeaponAttachments
+            | SubmenuId::WeaponFunMods
             | SubmenuId::NpcWeaponAssign
             | SubmenuId::GravityGun
             | SubmenuId::VehicleLaunchGun => MenuIcon::Weapon,
@@ -2196,6 +2206,12 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
                 Some(MenuIcon::Search)
             } else if low.contains("inventory") || low.contains("consumable") || low.contains("tonic") {
                 Some(MenuIcon::Inventory)
+            } else if low.contains("garage") || low.contains("saved vehicle") {
+                Some(MenuIcon::Garage)
+            } else if low.contains("cinema") || low.contains("dolly") || low.contains("photo studio") {
+                Some(MenuIcon::Cinema)
+            } else if low.contains("bookmark") || low.contains("atlas") {
+                Some(MenuIcon::Bookmark)
             } else if low.contains("mission") {
                 Some(MenuIcon::Missions)
             } else if current_sub == SubmenuId::MainMenu {
@@ -2469,6 +2485,36 @@ fn eval_icon_sdf(icon: MenuIcon, x: f32, y: f32) -> f32 {
             let seam = sd_seg(x, y, -4.6, -0.35, 4.6, -0.35, 0.42);
             let buckle = sd_round_box(x, y, 0.0, -0.15, 1.15, 1.05, 0.35);
             body.min(handle).max(-seam).min(buckle)
+        }
+        MenuIcon::Garage => {
+            // Clean gable roofline + garage frame + horizontal roller door slats.
+            let roof_l = sd_seg(x, y, -6.1, -1.1, 0.0, -5.6, 0.92);
+            let roof_r = sd_seg(x, y, 0.0, -5.6, 6.1, -1.1, 0.92);
+            let walls = sd_round_box(x, y, 0.0, 2.15, 4.75, 3.45, 0.65);
+            let bay = sd_round_box(x, y, 0.0, 2.65, 3.25, 2.75, 0.35);
+            let slat1 = sd_seg(x, y, -2.75, 1.35, 2.75, 1.35, 0.46);
+            let slat2 = sd_seg(x, y, -2.75, 3.15, 2.75, 3.15, 0.46);
+            let slat3 = sd_seg(x, y, -2.75, 4.85, 2.75, 4.85, 0.46);
+            roof_l
+                .min(roof_r)
+                .min(walls.max(-bay))
+                .min(slat1)
+                .min(slat2)
+                .min(slat3)
+        }
+        MenuIcon::Cinema => {
+            // Classic twin-reel cinema camera body + forward lens cone.
+            let reel_l = sd_ring(x, y, -2.7, -3.3, 1.85, 0.68);
+            let reel_r = sd_ring(x, y, 1.3, -3.3, 1.85, 0.68);
+            let body = sd_round_box(x, y, -0.8, 1.65, 3.95, 2.85, 0.85);
+            let lens = sd_tri(x, y, (2.6, 1.65), (6.1, -0.7), (6.1, 4.0));
+            reel_l.min(reel_r).min(body).min(lens)
+        }
+        MenuIcon::Bookmark => {
+            // Crisp vertical ribbon bookmark with clean bottom chevron cutout.
+            let body = sd_round_box(x, y, 0.0, -0.2, 3.85, 5.45, 0.95);
+            let notch = sd_tri(x, y, (0.0, 1.75), (-4.1, 6.1), (4.1, 6.1));
+            body.max(-notch)
         }
         MenuIcon::Misc => {
             let l0 = sd_seg(x, y, -5.6, -4.0, 5.6, -4.0, 0.58);
@@ -2855,8 +2901,9 @@ impl MenyooRenderer {
         // draw one clean 90px `Gradient_Nav` titlebox flush against the options list!
         let shop_banner = if cfg.category_banners && !cfg.rainbow_mode {
             match state.current_sub {
-                SubmenuId::WeaponOptions | SubmenuId::WeaponAttachments => Some(1u8), // shopui_title_gunclub (AMMU-NATION)
+                SubmenuId::WeaponOptions | SubmenuId::WeaponAttachments | SubmenuId::WeaponFunMods => Some(1u8), // shopui_title_gunclub (AMMU-NATION)
                 SubmenuId::VehicleCustoms
+                | SubmenuId::VehicleLscMods
                 | SubmenuId::VehicleExtras
                 | SubmenuId::VehicleDoors
                 | SubmenuId::SavedVehicles
@@ -3478,8 +3525,9 @@ impl MenyooRenderer {
         // 3b. Shop subtitle badge & optional animated header glare.
         let shop_sub_badge: Option<&str> = if cfg.category_banners && !cfg.rainbow_mode {
             match state.current_sub {
-                SubmenuId::WeaponOptions | SubmenuId::WeaponAttachments => Some("ARMORY  •  LOADOUTS"),
+                SubmenuId::WeaponOptions | SubmenuId::WeaponAttachments | SubmenuId::WeaponFunMods => Some("ARMORY  •  LOADOUTS"),
                 SubmenuId::VehicleCustoms
+                | SubmenuId::VehicleLscMods
                 | SubmenuId::VehicleExtras
                 | SubmenuId::VehicleDoors
                 | SubmenuId::SavedVehicles

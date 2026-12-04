@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::config::{
@@ -142,6 +142,8 @@ pub struct LiveBridge {
     pub proxy_log_enabled: AtomicBool,
     /// Mirrors `menyooConfig.ini` `[hud] display_telemetry` lock-free for OS VRAM/RAM query gating.
     pub display_telemetry: AtomicBool,
+    /// Cinema FreeCam Roll input (`-1` = roll left Q/LB/L1, `0` = neutral, `+1` = roll right E/RB/R1).
+    pub freecam_roll_input: AtomicI8,
 }
 
 impl LiveBridge {
@@ -204,6 +206,7 @@ impl LiveBridge {
             text_prompt_active: AtomicBool::new(false),
             proxy_log_enabled: AtomicBool::new(true),
             display_telemetry: AtomicBool::new(false),
+            freecam_roll_input: AtomicI8::new(0),
         }
     }
 }
@@ -421,6 +424,7 @@ pub enum SubmenuId {
     SurvivalCores,
     CashEditor,
     WardrobeOutfits,
+    SavedOutfits,
     WardrobePartTransfer,
     WardrobeItemsBrowser,
     TattooStudio,
@@ -440,6 +444,7 @@ pub enum SubmenuId {
     VehicleTechSystems,
     VehicleSpawner,
     VehicleCustoms,
+    VehicleLscMods,
     VehicleTuningIds,
     VehicleExtras,
     VehicleDoors,
@@ -451,7 +456,9 @@ pub enum SubmenuId {
     TeleportMetro,
     TeleportCustomCoords,
     TeleportFavourites,
+    TeleportBookmarks,
     WeaponOptions,
+    WeaponFunMods,
     WeaponAttachments,
     GravityGun,
     VehicleLaunchGun,
@@ -579,6 +586,7 @@ pub enum TextPromptKind {
     MissionSearch,
     TattooSearch,
     InventorySearch,
+    SaveBookmarkName,
 }
 
 #[derive(Clone, Debug)]
@@ -1207,6 +1215,49 @@ pub enum Action {
     ToggleWardrobeGroomingOnly,
     ToggleWardrobeStackMode,
     ToggleVehGhostPreview,
+    // Wave 9 (`v2.9.0`): Full Outfit/Vehicle Garage Delete, Teleport Bookmarks & World Atlas,
+    // Cinema FreeCam Roll, Keyframe Dolly Cam & Wave Survival Arena
+    ToggleSavedOutfitDeleteMode,
+    DeleteSavedOutfit(usize),
+    ToggleSavedVehicleDeleteMode,
+    DeleteSavedVehicle(usize),
+    ToggleBookmarkDeleteMode,
+    TeleportToBookmark(usize),
+    DeleteTeleportBookmark(usize),
+    CycleAtlasCategory,
+    TeleportToAtlasLocation(usize),
+    AdjustCamRollDeg,
+    ResetCamRollDeg,
+    DollyAddKeyframe,
+    ToggleDollyPlay,
+    ToggleDollyLoop,
+    AdjustDollySegSecs,
+    DollyClearKeyframes,
+    StartWaveSurvival,
+    AdvanceWaveSurvival,
+    StopWaveSurvival,
+    // Wave 9 Phase 2 (`v2.9.0`): World TimeScale, Dynamic LSC Vehicle Mods, WorldProbe Fun Guns,
+    // CWeaponInfo Rapid Fire, MetaPed HairColor/Texture Variants, and W10 Bonus Native Attach/Detach
+    AdjustWorldTimeScale,
+    ApplyWorldTimeScalePreset(u16),
+    ScanVehicleLscMods,
+    MaxOutVehicleLscMods,
+    CycleVehicleLscCatItem(usize),
+    ApplyWindowTintPreset(u8),
+    WashVehicleNative,
+    ToggleVehHeadlightsNative,
+    ToggleVehHighbeamsNative,
+    ToggleEngineRapidFire,
+    AdjustEngineRapidFireMult,
+    InstantRefillWeaponAmmo,
+    ExtinguishNearbyFire,
+    StartWorldFireCrosshair,
+    CycleLastWardrobeItemVariant,
+    CycleEquippedOutfitTextures,
+    RandomizeEquippedOutfitTextures,
+    SpoonerNativeAttachPlayer,
+    SpoonerNativeAttachVehicle,
+    SpoonerNativeDetach,
 }
 
 #[derive(Clone, Debug)]
@@ -1477,6 +1528,10 @@ pub const FUN_GUN_MODES: &[&str] = &[
     "Revive / Heal Gun",
     "Rope / Tow Tether Gun",
     "Paintball Recolor Gun",
+    "World Fire Impact Gun",
+    "Lightning Strike Gun",
+    "Water Hydrant Blast Gun",
+    "Firework Bullet Gun",
 ];
 
 pub const EXPLOSION_TAGS: &[(i32, &str)] = &[
@@ -2055,6 +2110,24 @@ pub struct MenyooState {
     /// Wave 8G opt-in live 3D ghost vehicle preview (default OFF!).
     pub veh_ghost_preview: bool,
     pub last_ghost_preview_hash64: u64,
+    /// Wave 9A/9D/9E state: Saved Outfit/Vehicle delete modes, Teleport Bookmarks + Atlas, Cinema Roll & Dolly Cam.
+    pub saved_outfit_delete_mode: bool,
+    pub saved_vehicle_delete_mode: bool,
+    pub teleport_bookmarks: Vec<trainer::TeleportBookmark>,
+    pub bookmark_delete_mode: bool,
+    pub atlas_locations: Vec<crate::names::LocationEntry>,
+    pub atlas_categories: Vec<String>,
+    pub atlas_category_idx: usize,
+    pub cam_roll_deg: f32,
+    pub dolly_looped: bool,
+    pub dolly_seg_secs: f32,
+    // Wave 9 Phase 2 (`v2.9.0`) state: World TimeScale, Dynamic LSC Mods, Native Lights & Engine Rapid Fire
+    pub world_time_scale: f32,
+    pub lsc_cat_item_indices: Vec<usize>,
+    pub veh_headlights_on: bool,
+    pub veh_highbeams_on: bool,
+    pub wep_engine_rapid_fire: bool,
+    pub wep_engine_rapid_fire_mult: f32,
 }
 
 impl MenyooState {
@@ -2070,6 +2143,7 @@ impl MenyooState {
         let saved_vehicles = trainer::list_saved_vehicles(&stuff_dir);
         let spooner_scenes = trainer::list_spooner_scenes(&stuff_dir);
         let saved_outfits = trainer::list_saved_outfits(&stuff_dir);
+        let teleport_bookmarks = trainer::load_teleport_bookmarks(&stuff_dir);
         sound::set_enabled(cfg.sound_enabled);
         sound::set_volume(cfg.sound_volume);
         sound::load_custom_bank(&stuff_dir.join("Sounds"));
@@ -2505,6 +2579,22 @@ impl MenyooState {
             last_observed_metaped_type: 0xFF,
             veh_ghost_preview: false,
             last_ghost_preview_hash64: 0,
+            saved_outfit_delete_mode: false,
+            saved_vehicle_delete_mode: false,
+            teleport_bookmarks,
+            bookmark_delete_mode: false,
+            atlas_locations: Vec::new(),
+            atlas_categories: vec!["All".to_string()],
+            atlas_category_idx: 0,
+            cam_roll_deg: 0.0,
+            dolly_looped: true,
+            dolly_seg_secs: 3.0,
+            world_time_scale: 1.0,
+            lsc_cat_item_indices: Vec::new(),
+            veh_headlights_on: false,
+            veh_highbeams_on: false,
+            wep_engine_rapid_fire: false,
+            wep_engine_rapid_fire_mult: 4.0,
         };
         hook::set_metaped_stack_mode(state.wardrobe_stack_mode);
         hook::set_initial_population(state.ped_density, state.veh_density);
@@ -2742,6 +2832,7 @@ impl MenyooState {
         self.saved_vehicles = trainer::list_saved_vehicles(&self.stuff_dir);
         self.spooner_scenes = trainer::list_spooner_scenes(&self.stuff_dir);
         self.saved_outfits = trainer::list_saved_outfits(&self.stuff_dir);
+        self.teleport_bookmarks = trainer::load_teleport_bookmarks(&self.stuff_dir);
         sound::set_enabled(self.cfg.sound_enabled);
         sound::set_volume(self.cfg.sound_volume);
         sound::load_custom_bank(&self.stuff_dir.join("Sounds"));
@@ -3223,6 +3314,21 @@ impl MenyooState {
         self.rebuild_inventory_filter();
         self.rebuild_wardrobe_item_filter();
         self.rebuild_outfit_filter();
+        self.refresh_wave9_catalogs();
+    }
+
+    pub fn refresh_wave9_catalogs(&mut self) {
+        self.atlas_locations = crate::names::locations();
+        let mut cats = vec!["All".to_string()];
+        for loc in &self.atlas_locations {
+            if !loc.category.is_empty() && !cats.iter().any(|c| c == &loc.category) {
+                cats.push(loc.category.clone());
+            }
+        }
+        self.atlas_categories = cats;
+        if self.atlas_category_idx >= self.atlas_categories.len() {
+            self.atlas_category_idx = 0;
+        }
     }
 
     pub fn rebuild_inventory_filter(&mut self) {
@@ -3765,6 +3871,11 @@ impl MenyooState {
                 "Filter consumables, buffs, drugs, food, drinks, tools & valuables by name, category, or hex hash",
                 self.inventory_search.clone(),
             ),
+            TextPromptKind::SaveBookmarkName => (
+                "Save Custom Teleport Bookmark",
+                "Saves current XYZ & heading into menyooStuff/teleports.json",
+                format!("Spot #{}", self.teleport_bookmarks.len() + 1),
+            ),
         };
         self.text_prompt = Some(TextPrompt {
             kind,
@@ -3966,21 +4077,37 @@ impl MenyooState {
                     | (u8::from(self.veh_neon_channels[1]) << 1)
                     | (u8::from(self.veh_neon_channels[2]) << 2)
                     | (u8::from(self.veh_neon_channels[3]) << 3);
+                let model_name = self
+                    .live_vehicles
+                    .iter()
+                    .find(|v| live_hash != 0 && v.hash64 == live_hash)
+                    .map(|v| v.name.clone())
+                    .unwrap_or_default();
                 let preset = trainer::SavedCustomVehicle {
                     name: val.to_owned(),
                     hash64: live_hash,
+                    model_name,
                     primary_rgb: self.veh_custom_rgb,
                     secondary_rgb: self.veh_sec_rgb,
+                    paint_preset_idx: self.veh_paint_ids[0] as u16,
                     mod_kit: self.veh_mod_kit,
+                    mod_items: hook::active_veh_lsc_mods(),
                     dirt_level: self.veh_dirt_level,
                     invincible: self.veh_invincible,
                     power_mult: self.veh_power_mult,
                     plate_text: self.veh_plate_text.clone(),
+                    window_tint: self.veh_tint_id,
+                    neon_enabled: self.veh_neon_enabled || neon_mask != 0,
+                    neon_rgb: self.veh_neon_rgb,
                     neon_channels: if neon_mask != 0 { neon_mask } else if self.veh_neon_enabled { 0x0F } else { 0 },
                     extras_mask: self.veh_extras_mask,
                     gloss: self.veh_gloss,
                     livery: self.veh_livery,
                     fuel_rate: self.veh_fuel_rate,
+                    driving_style: self.veh_mod_kit.min(255) as u8,
+                    grip_mult: self.veh_grip_mult,
+                    disable_clone_key: self.disable_clone_key,
+                    disable_tracker: self.disable_veh_tracker,
                 };
                 match trainer::save_custom_vehicle(&self.stuff_dir, &preset) {
                     Ok(()) => {
@@ -4010,15 +4137,45 @@ impl MenyooState {
                 }
             }
             TextPromptKind::SaveOutfit => {
-                let outfit_handle = self
-                    .live_outfits
-                    .get(self.active_outfit_idx)
-                    .map_or(0, |o| o.handle);
+                let active_h = hook::active_outfit_handle();
+                let outfit_handle = if active_h != 0 {
+                    active_h
+                } else {
+                    self.live_outfits
+                        .get(self.active_outfit_idx)
+                        .map_or(0, |o| o.handle)
+                };
+                let (insp_mp, insp_parts) = hook::inspected_metaped_parts();
+                let metaped_type = {
+                    let live_mp = hook::active_player_metaped_type();
+                    if live_mp <= 1 {
+                        live_mp
+                    } else if insp_mp <= 1 {
+                        insp_mp
+                    } else {
+                        0xFF
+                    }
+                };
+                let items: Vec<(u32, u32)> = insp_parts
+                    .into_iter()
+                    .filter(|p| p.item_hash != 0)
+                    .map(|p| (p.item_hash, p.var_hash))
+                    .collect();
+                let granular_morphs = hook::active_custom_body_morphs();
                 let outfit = trainer::SavedOutfit {
                     name: val.to_owned(),
                     seed: self.wardrobe_seed,
                     outfit_handle,
+                    metaped_type,
+                    items,
+                    body_fat: self.body_fat,
+                    body_muscle: self.body_muscle,
+                    body_height_cm: self.body_height_cm.clamp(120, 240) as u16,
+                    player_scale: self.player_scale,
+                    granular_morphs,
                 };
+                let item_cnt = outfit.items.len();
+                let morph_cnt = outfit.granular_morphs.len();
                 match trainer::save_outfit(&self.stuff_dir, &outfit) {
                     Ok(()) => {
                         self.saved_outfits = trainer::list_saved_outfits(&self.stuff_dir);
@@ -4026,7 +4183,9 @@ impl MenyooState {
                         self.push_toast(
                             "Wardrobe",
                             "Outfit Saved",
-                            &format!("Saved \"{val}\" (Seed #{}) to menyooStuff/Outfits/", self.wardrobe_seed),
+                            &format!(
+                                "Saved \"{val}\" ({item_cnt} parts, {morph_cnt} morphs) to menyooStuff/Outfits/!"
+                            ),
                             Duration::from_secs(4),
                             true,
                         );
@@ -4304,6 +4463,30 @@ impl MenyooState {
                     false,
                 );
             }
+            TextPromptKind::SaveBookmarkName => {
+                let pos = self.world.player_xyz.unwrap_or(self.custom_coords);
+                let bm = trainer::TeleportBookmark {
+                    name: val.to_owned(),
+                    x: pos[0],
+                    y: pos[1],
+                    z: pos[2],
+                    heading_deg: self.world.heading_deg,
+                };
+                match trainer::add_teleport_bookmark(&self.stuff_dir, bm) {
+                    Ok(updated) => {
+                        self.teleport_bookmarks = updated;
+                        sound::play(MenuSound::Select);
+                        self.push_toast(
+                            "Teleport Bookmarks",
+                            "Spot Bookmarked",
+                            &format!("Saved \"{val}\" ({:.1}, {:.1}, {:.1}) to teleports.json!", pos[0], pos[1], pos[2]),
+                            Duration::from_secs(4),
+                            true,
+                        );
+                    }
+                    Err(_) => sound::play(MenuSound::Error),
+                }
+            }
         }
     }
 
@@ -4451,7 +4634,7 @@ impl MenyooState {
         self.cam_fov_deg = if p.cam_fov_deg < 10.0 {
             0.0
         } else {
-            p.cam_fov_deg.clamp(35.0, 115.0)
+            p.cam_fov_deg.clamp(20.0, 115.0)
         };
         let _ = hook::enqueue(MainThreadCmd::SetCameraFov(self.cam_fov_deg));
         self.cfg.vision_preset = p.vision_preset.min(VISION_PRESETS.len().saturating_sub(1));
@@ -5060,6 +5243,21 @@ impl MenyooState {
             let _ = hook::enqueue(MainThreadCmd::RefreshVehicleTrackerStatus);
         } else if next == SubmenuId::WardrobeOutfits || next == SubmenuId::WardrobeItemsBrowser {
             let _ = hook::enqueue(MainThreadCmd::RefreshActivePedMetaType);
+        } else if next == SubmenuId::SavedOutfits {
+            let _ = hook::enqueue(MainThreadCmd::RefreshActivePedMetaType);
+            let _ = hook::enqueue(MainThreadCmd::InspectEquippedMetaPedParts {
+                nearest_npc: false,
+            });
+            self.saved_outfits = trainer::list_saved_outfits(&self.stuff_dir);
+        } else if next == SubmenuId::SavedVehicles {
+            self.saved_vehicles = trainer::list_saved_vehicles(&self.stuff_dir);
+        } else if next == SubmenuId::VehicleLscMods {
+            let _ = hook::enqueue(MainThreadCmd::ScanVehicleLscMods);
+        } else if next == SubmenuId::TeleportBookmarks {
+            self.teleport_bookmarks = trainer::load_teleport_bookmarks(&self.stuff_dir);
+            if self.atlas_locations.is_empty() && crate::names::location_count() > 0 {
+                self.refresh_wave9_catalogs();
+            }
         } else if next == SubmenuId::InventoryItems {
             if self.inventory_catalog.is_empty() && crate::names::inventory_item_count() > 0 {
                 self.refresh_wave8_catalogs();
@@ -5123,6 +5321,7 @@ impl MenyooState {
             SubmenuId::SurvivalCores => "Survival & Cores".into(),
             SubmenuId::CashEditor => "Cash & Bank".into(),
             SubmenuId::WardrobeOutfits => "Wardrobe & Outfits".into(),
+            SubmenuId::SavedOutfits => "Saved Outfits".into(),
             SubmenuId::WardrobePartTransfer => "Wardrobe Part Transfer".into(),
             SubmenuId::WardrobeItemsBrowser => "Clothing, Hair & Accessories".into(),
             SubmenuId::TattooStudio => "Tattoo Studio".into(),
@@ -5142,6 +5341,7 @@ impl MenyooState {
             SubmenuId::VehicleTechSystems => "Vehicle Tech Systems".into(),
             SubmenuId::VehicleSpawner => "Vehicle Spawner".into(),
             SubmenuId::VehicleCustoms => "Menyoo Customs".into(),
+            SubmenuId::VehicleLscMods => "Dynamic LSC Vehicle Mods".into(),
             SubmenuId::VehicleTuningIds => "Tuning & Mod IDs".into(),
             SubmenuId::VehicleExtras => "Extras (1-13) & Neon".into(),
             SubmenuId::VehicleDoors => "Vehicle Doors".into(),
@@ -5153,7 +5353,9 @@ impl MenyooState {
             SubmenuId::TeleportMetro => "Metro Landmarks".into(),
             SubmenuId::TeleportCustomCoords => "Custom Coordinates".into(),
             SubmenuId::TeleportFavourites => "Favourites".into(),
+            SubmenuId::TeleportBookmarks => "Bookmarks & World Atlas".into(),
             SubmenuId::WeaponOptions => "Weapon Options".into(),
+            SubmenuId::WeaponFunMods => "Fun Gun Mods & Bullet FX".into(),
             SubmenuId::WeaponAttachments => "Weapon Attachments".into(),
             SubmenuId::GravityGun => "Gravity Gun".into(),
             SubmenuId::VehicleLaunchGun => "Vehicle Launch Gun".into(),
@@ -5677,21 +5879,29 @@ impl MenyooState {
                         ));
                     }
                 }
-                items.push(MenuItem::sep("---Variation Randomizer---"));
+                items.push(MenuItem::sep("---Variation Randomizer & Texture Variants (W9F+)---"));
+                items.push(MenuItem::option("Cycle Equipped Outfit Textures (Fix Dark Look)", Action::CycleEquippedOutfitTextures, "Steps every equipped MetaPed clothing item to its next real engine texture/color variation!", true));
+                items.push(MenuItem::option("Randomize Equipped Outfit Textures (Bright/Alt)", Action::RandomizeEquippedOutfitTextures, "Randomizes live non-default texture/color variations across all currently worn clothing pieces!", true));
                 items.push(MenuItem::option("Randomize Outfit (Full Reroll)", Action::RandomizeWardrobe, "Streams & applies a random valid Story Mode MetaPed outfit live on your character!", true).with_preview_spec(ped_spec.clone()));
                 items.push(MenuItem::slider("Wardrobe Preset Index", format!("Preset #{}", self.wardrobe_seed), Action::AdjustWardrobeSeed, "Steps deterministically across live Story Mode MetaPed outfit presets!", true).with_preview_spec(ped_spec.clone()));
                 items.push(MenuItem::option("Re-Apply Outfit Variation", Action::ApplyWardrobeSeed, "Applies the selected deterministic Story Mode MetaPed outfit preset live!", true).with_preview_spec(ped_spec));
-                items.push(MenuItem::sep("---Quick Actions & Saved---"));
-                items.push(MenuItem::option("Save Outfit Entry... (.json)", Action::OpenTextPrompt(TextPromptKind::SaveOutfit), "Saves current wardrobe mode entry to menyooStuff/Outfits/<name>.json", true));
+                items.push(MenuItem::sep("---Quick Actions & Saved Outfits---"));
+                items.push(MenuItem::submenu(
+                    &format!("Saved Outfits & Body ({})", self.saved_outfits.len()),
+                    SubmenuId::SavedOutfits,
+                    "Save, load & delete complete outfits (MetaPed stack, outfit handle, height, fat/muscle & granular morphs)!",
+                    true,
+                ));
+                items.push(MenuItem::option("Save Current Outfit + Body... (.json)", Action::OpenTextPrompt(TextPromptKind::SaveOutfit), "Saves base outfit, live stacked MetaPed items, height, fat/muscle & body morphs to menyooStuff/Outfits/<name>.json", true));
                 items.push(MenuItem::sep(&format!("---Saved Outfits ({})---", self.saved_outfits.len())));
                 if self.saved_outfits.is_empty() {
-                    items.push(MenuItem::tag("No Saved Outfits Yet", "Empty".into(), "Choose 'Save Outfit Entry...' above to build your wardrobe!", true));
+                    items.push(MenuItem::tag("No Saved Outfits Yet", "Empty".into(), "Choose 'Save Current Outfit + Body...' above to build your wardrobe!", true));
                 } else {
                     for (idx, name) in self.saved_outfits.iter().enumerate() {
                         items.push(MenuItem::option(
                             name,
                             Action::LoadSavedOutfit(idx),
-                            "Loads & applies saved deterministic outfit from menyooStuff/Outfits/",
+                            "Loads & applies saved full outfit (base + stacked items + body morphs) from menyooStuff/Outfits/",
                             true,
                         ).with_preview_spec(PreviewSpec {
                             kind: PreviewKind::Ped,
@@ -5702,6 +5912,68 @@ impl MenyooState {
                             hash_hex: String::new(),
                             category_slug: "metro_npc".into(),
                         }));
+                    }
+                }
+            }
+
+            SubmenuId::SavedOutfits => {
+                items.push(MenuItem::option(
+                    "Save Current Outfit + Body... (.json)",
+                    Action::OpenTextPrompt(TextPromptKind::SaveOutfit),
+                    "Saves active MetaPed outfit handle, live stacked accessories, fat/muscle/height/scale & granular morphs to menyooStuff/Outfits/<name>.json!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Delete Mode (Select To Remove)",
+                    self.saved_outfit_delete_mode,
+                    Action::ToggleSavedOutfitDeleteMode,
+                    "When ON, pressing Enter on a saved outfit below permanently deletes its .json file from menyooStuff/Outfits/!",
+                    true,
+                ));
+                items.push(MenuItem::sep(&format!("---Saved Outfits ({})---", self.saved_outfits.len())));
+                if self.saved_outfits.is_empty() {
+                    items.push(MenuItem::tag(
+                        "No Saved Outfits Yet",
+                        "Empty".into(),
+                        "Select 'Save Current Outfit + Body...' above to save your current look!",
+                        true,
+                    ));
+                } else {
+                    for (idx, name) in self.saved_outfits.iter().enumerate() {
+                        let (label, action, desc) = if self.saved_outfit_delete_mode {
+                            (
+                                format!("[DELETE] {name}"),
+                                Action::DeleteSavedOutfit(idx),
+                                "Permanently deletes this saved outfit .json from menyooStuff/Outfits/!",
+                            )
+                        } else {
+                            (
+                                name.clone(),
+                                Action::LoadSavedOutfit(idx),
+                                "Loads base outfit, stacked MetaPed items, physique & granular body morphs from menyooStuff/Outfits/!",
+                            )
+                        };
+                        items.push(
+                            MenuItem::option(&label, action, desc, true).with_preview_spec(
+                                PreviewSpec {
+                                    kind: PreviewKind::Ped,
+                                    title: name.clone(),
+                                    subtitle: if self.saved_outfit_delete_mode {
+                                        "Click To Delete Outfit".into()
+                                    } else {
+                                        "Saved Full Wardrobe Outfit".into()
+                                    },
+                                    badge: if self.saved_outfit_delete_mode {
+                                        "DEL".into()
+                                    } else {
+                                        "OUTFIT".into()
+                                    },
+                                    exact_slug: slugify(name),
+                                    hash_hex: String::new(),
+                                    category_slug: "metro_npc".into(),
+                                },
+                            ),
+                        );
                     }
                 }
             }
@@ -6668,7 +6940,32 @@ impl MenyooState {
                     "Clothing Slot Filter",
                     slot_lbl.into(),
                     Action::CycleWardrobeItemSlot,
-                    "Filter across all 21 MetaPed slots: Hair, Beard, Shirts, Shades, Dresses, Sweatshirts, Bags, Hats & more!",
+                    "Filter across all 22 MetaPed slots: Hair, Hair Color (322), Beard, Shirts, Shades, Dresses, Bags, Hats & more!",
+                    true,
+                ));
+                let w9v = hook::wave9_status();
+                let var_lbl = if w9v.last_item_var_count > 0 {
+                    format!("#{} / {}", w9v.last_item_var_idx + 1, w9v.last_item_var_count)
+                } else {
+                    "Equip Item First".into()
+                };
+                items.push(MenuItem::slider(
+                    "Last Equipped Texture / Color Variant",
+                    var_lbl,
+                    Action::CycleLastWardrobeItemVariant,
+                    "Live-cycles ALL real engine var_hash texture/color variants of the item you just equipped (fixes dark clothes!)",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Cycle All Equipped Outfit Textures",
+                    Action::CycleEquippedOutfitTextures,
+                    "Brightens & cycles real texture/color variations across every MetaPed piece you are wearing!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Randomize All Outfit Textures",
+                    Action::RandomizeEquippedOutfitTextures,
+                    "Picks fresh non-dark color/texture variations across all currently equipped clothing!",
                     true,
                 ));
                 items.push(MenuItem::slider(
@@ -6860,6 +7157,43 @@ impl MenyooState {
                 items.push(MenuItem::option("Summon Armed Bodyguard", Action::SpawnArmedDefender, "Spawns an armed Companion bodyguard in your player group who defends you!", true));
                 items.push(MenuItem::option("Summon Armed Attacking Hitman", Action::SpawnArmedAttacker, "Spawns an armed HATES_PLAYER enemy with live TASK_COMBAT_PED targeting you!", true));
                 items.push(MenuItem::option("Spawn Bodyguard Escort Car", Action::SpawnEscortConvoy, "Spawns an armored escort car + 2 armed Defenders who drive & escort you!", true));
+                let w9 = hook::wave9_status();
+                let wave_status = if w9.wave_active {
+                    format!("Wave #{} | {}/{} Alive | {} Kills", w9.wave_number, w9.wave_alive, w9.wave_target_total, w9.wave_kills)
+                } else {
+                    "Idle".into()
+                };
+                items.push(MenuItem::sep("---Wave Survival Arena (LIVE)---"));
+                items.push(MenuItem::tag(
+                    "Wave Survival Status",
+                    wave_status,
+                    "Escalating combat waves strictly capped at <= 6 simultaneous hostile peds for zero streaming lag!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    if w9.wave_active {
+                        "Restart Wave Survival (Wave 1)"
+                    } else {
+                        "Start Wave Survival Arena"
+                    },
+                    Action::StartWaveSurvival,
+                    "Starts escalating hostile NPC waves armed with your selected Squad Firearm (<= 6 active at once)!",
+                    true,
+                ));
+                if w9.wave_active {
+                    items.push(MenuItem::option(
+                        "Escalate To Next Wave Now",
+                        Action::AdvanceWaveSurvival,
+                        "Immediately advances the Wave Survival counter and spawns the next tougher wave!",
+                        true,
+                    ));
+                    items.push(MenuItem::option(
+                        "Stop & Despawn Wave Arena",
+                        Action::StopWaveSurvival,
+                        "Ends Wave Survival cleanly and removes all spawned wave hostiles!",
+                        true,
+                    ));
+                }
                 let ride_on = (hook::active_loop_mask_ex() & hook::LOOP_EX_ANIMAL_RIDE) != 0;
                 items.push(MenuItem::option("Summon Tamed Pet Companion", Action::SummonPetCompanion, "Spawns an invincible friendly pet/companion ped that follows you!", true));
                 items.push(MenuItem::toggle("Ride Nearest Ped (Mount)", ride_on, Action::ToggleRideNearestPed, "Classic Menyoo AnimalRiding: mount nearest ped & steer with WASD + Space!", true));
@@ -7022,9 +7356,41 @@ impl MenyooState {
                 items.push(MenuItem::slider("Camera Fly Speed", format!("{:.2}x", self.noclip_speed), Action::AdjustNoclipSpeed, "Adjust Detached Photo Cam & No-Clip flight speed (0.25x - 5.00x)", true));
                 items.push(MenuItem::option("Teleport Player To Photo Cam", Action::TeleportPlayerToPhotoCam, "Warps your character/vehicle directly to the current Photo Cam position!", true));
                 items.push(MenuItem::submenu("FreeCam Keybinds", SubmenuId::SettingsFreeCamBinds, "Rebind Forward/Back/Left/Right/Up/Down/Turbo/Toggle & AZERTY presets", true));
-                items.push(MenuItem::sep("---Live Camera Vertical FOV---"));
-                items.push(MenuItem::slider("Camera Vertical FOV", fov_lbl, Action::AdjustCameraFov, "Live cam_fov_deg override (35 deg Zoom - 115 deg Ultra-Wide, 0 = Default)!", true));
+                let w9 = hook::wave9_status();
+                let live_roll = if w9.cam_roll_deg.abs() > 0.05 {
+                    w9.cam_roll_deg
+                } else {
+                    self.cam_roll_deg
+                };
+                items.push(MenuItem::sep("---Cinema FreeCam Roll & FOV (LIVE)---"));
+                items.push(MenuItem::slider("Camera Roll (Dutch Tilt)", format!("{live_roll:+.0} deg"), Action::AdjustCamRollDeg, "Live camera horizon roll (-45 to +45 deg). While Detached/FreeCam is active, hold Q/E or LB/RB (L1/R1) to roll live!", true));
+                items.push(MenuItem::option("Reset Camera Roll (0 deg)", Action::ResetCamRollDeg, "Levels camera horizon back to 0 degrees!", true));
+                items.push(MenuItem::slider("Camera Vertical FOV", fov_lbl, Action::AdjustCameraFov, "Live cam_fov_deg override (20 deg Telephoto - 115 deg Ultra-Wide, 0 = Default)!", true));
                 items.push(MenuItem::option("Reset Default Camera FOV", Action::ResetCameraFov, "Unlocks camera FOV back to native Sandbox Engine gameplay default!", true));
+                items.push(MenuItem::sep("---Multi-Point Keyframe Dolly Cam (LIVE)---"));
+                let dolly_status = format!(
+                    "{} Keyframes | {}",
+                    w9.dolly_keyframes,
+                    if w9.dolly_playing { "PLAYING" } else { "Ready" }
+                );
+                items.push(MenuItem::tag("Dolly Path Status", dolly_status, "Record 2+ camera keyframes in Photo/FreeCam then play a smooth cubic-eased cinematic dolly glide!", true));
+                items.push(MenuItem::option("Add Camera Keyframe (Current View)", Action::DollyAddKeyframe, "Captures current live camera position, rotation, roll & FOV as the next Dolly Path waypoint!", true));
+                items.push(MenuItem::toggle("Play Smooth Dolly Path", w9.dolly_playing, Action::ToggleDollyPlay, "Smoothly glides the camera through all recorded keyframes with cubic ease-in-out!", true));
+                items.push(MenuItem::slider("Dolly Segment Duration", format!("{:.1} s", self.dolly_seg_secs), Action::AdjustDollySegSecs, "Seconds per keyframe-to-keyframe camera glide segment (1.0s - 15.0s)", true));
+                items.push(MenuItem::toggle("Loop Dolly Path", self.dolly_looped, Action::ToggleDollyLoop, "Continuously loops smoothly from the final keyframe back to keyframe #1!", true));
+                items.push(MenuItem::option("Stop & Clear All Keyframes", Action::DollyClearKeyframes, "Stops Dolly playback and clears all recorded camera keyframes!", true));
+                items.push(MenuItem::sep("---Native World Time Scale (Slow-Mo / Fast-Mo)---"));
+                items.push(MenuItem::slider(
+                    "World Time Scale",
+                    format!("{:.2}x (Live {:.2}x)", self.world_time_scale, w9.time_scale),
+                    Action::AdjustWorldTimeScale,
+                    "True native SET_TIME_SCALE (0.10x Bullet Time -> 1.00x Normal -> 2.00x Fast-Mo, zero engine fight!)",
+                    true,
+                ));
+                items.push(MenuItem::option("0.25x Bullet Time", Action::ApplyWorldTimeScalePreset(25), "Cinematic quarter-speed slow motion via native SET_TIME_SCALE!", true));
+                items.push(MenuItem::option("0.50x Cinematic Slow-Mo", Action::ApplyWorldTimeScalePreset(50), "Half-speed cinematic slow motion!", true));
+                items.push(MenuItem::option("1.00x Normal Speed (Reset)", Action::ApplyWorldTimeScalePreset(100), "Restores normal 1.00x real-time game speed cleanly!", true));
+                items.push(MenuItem::option("2.00x Fast-Mo Turbo", Action::ApplyWorldTimeScalePreset(200), "Double-speed Fast-Mo via native time_scale_max_mode combiner!", true));
                 if !proxy {
                     items.push(MenuItem::sep("---PC Keyboard & Mouse---"));
                     items.push(MenuItem::toggle("PC Mouse-Look Mode", look, Action::ToggleMouseLookLive, "Toggle cursor-locked gameplay Mouse-Look (F9 / Mid-Click)", true));
@@ -7043,6 +7409,7 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Vehicle Spawner", SubmenuId::VehicleSpawner, "Auto-streaming All-Vehicles Sandbox Engine spawner + Spawn Inside & search", true));
                 items.push(MenuItem::submenu("Tuning & Mod IDs", SubmenuId::VehicleTuningIds, "Numeric ID steppers: Livery, Bitfield 1 & 2 Mod/Extra Slots (0-31), Paint IDs, Tint, Smoke, Neon, Grip & Driving Style (0-32)!", true));
                 items.push(MenuItem::submenu("Menyoo Customs", SubmenuId::VehicleCustoms, "LIVE Primary & Secondary RGB, Driving Style, Tint, Alpha, Plate, Power & Saved Rides", true));
+                items.push(MenuItem::submenu("Dynamic LSC Vehicle Mods (LIVE)", SubmenuId::VehicleLscMods, "Auto-scans all live MetaVehicle visual & performance categories (Spoilers, Bumpers, Hoods, Exhausts, Rims, Tint, Plate Frames, Engine/Brakes/Suspension) + 1-Click Max Out!", true));
                 items.push(MenuItem::submenu("Extras (1-13) & Per-Channel Neon", SubmenuId::VehicleExtras, "Toggle Vehicle Extras #1-#13, Subwoofer (bit 25) & L/R/F/B Neon Tubes!", true));
                 items.push(MenuItem::submenu("Vehicle Doors", SubmenuId::VehicleDoors, "Open All, Shut All, Pop Doors, Latch & per-door controls (LIVE)", true));
                 items.push(MenuItem::submenu("Saved Vehicles", SubmenuId::SavedVehicles, "Save & load custom tuned rides from menyooStuff/Vehicles/*.json", true));
@@ -7401,6 +7768,95 @@ impl MenyooState {
                 }
             }
 
+            SubmenuId::VehicleLscMods => {
+                let w9 = hook::wave9_status();
+                let (_veh_ptr, cats) = hook::lsc_categories_snapshot();
+                items.push(MenuItem::sep("---Dynamic LSC Quick Actions (LIVE)---"));
+                items.push(MenuItem::option(
+                    &format!("Scan Current Vehicle Mod Slots ({} Found)", cats.len()),
+                    Action::ScanVehicleLscMods,
+                    "Queries live MetaVehicle available categories & items for the vehicle you are driving!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "1-Click Max Out Vehicle (LSC Full Upgrade)",
+                    Action::MaxOutVehicleLscMods,
+                    "Auto-equips top Engine, Brakes, Transmission, Suspension, Spoiler, Exhaust, Bumpers, Hood & Skirts + washes car!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Instant Wash Vehicle (Native)",
+                    Action::WashVehicleNative,
+                    "Cleans all dirt/mud via verified veh_wash_native + dirt comp reset!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Headlights (Native)",
+                    self.veh_headlights_on,
+                    Action::ToggleVehHeadlightsNative,
+                    "Direct native veh_set_headlights_native toggle on active vehicle!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "High Beams (Native)",
+                    self.veh_highbeams_on,
+                    Action::ToggleVehHighbeamsNative,
+                    "Direct native veh_set_highbeams_native toggle on active vehicle!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Window Tint Presets (Shader Opacity)---"));
+                items.push(MenuItem::option("Window Tint: None (0%)", Action::ApplyWindowTintPreset(0), "Clears window shader opacity back to crystal clear (0.00)", true));
+                items.push(MenuItem::option("Window Tint: Light Smoke (30%)", Action::ApplyWindowTintPreset(1), "Applies 30% Light Smoke shader tint via veh_set_shader_tint_param", true));
+                items.push(MenuItem::option("Window Tint: Dark Smoke (55%)", Action::ApplyWindowTintPreset(2), "Applies 55% Dark Smoke shader tint via veh_set_shader_tint_param", true));
+                items.push(MenuItem::option("Window Tint: Limo (90%)", Action::ApplyWindowTintPreset(3), "Applies 90% Limo shader tint via veh_set_shader_tint_param", true));
+                items.push(MenuItem::option("Window Tint: Pure Black (100%)", Action::ApplyWindowTintPreset(4), "Applies 100% Pure Black shader tint via veh_set_shader_tint_param", true));
+                items.push(MenuItem::sep(&format!(
+                    "---Live Vehicle Mod Categories ({} Slots | {} Applied)---",
+                    cats.len(),
+                    w9.lsc_mods_applied
+                )));
+                if cats.is_empty() {
+                    items.push(MenuItem::tag(
+                        "No Vehicle Mod Slots Scanned",
+                        "Enter Car & Scan".into(),
+                        "Get into any road vehicle and click 'Scan Current Vehicle Mod Slots' above!",
+                        true,
+                    ));
+                } else {
+                    for (idx, cat) in cats.iter().enumerate() {
+                        let cur_pos = cat
+                            .items
+                            .iter()
+                            .position(|&h| h == cat.current_item)
+                            .map(|p| p + 1)
+                            .unwrap_or_else(|| {
+                                self.lsc_cat_item_indices
+                                    .get(idx)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    % (cat.items.len() + 1)
+                            });
+                        let val_lbl = if cur_pos == 0 {
+                            format!("Stock / None (0/{})", cat.items.len())
+                        } else {
+                            format!("#{cur_pos} / {}", cat.items.len())
+                        };
+                        items.push(MenuItem::slider(
+                            &truncate_menu_label(&cat.label, 30),
+                            val_lbl,
+                            Action::CycleVehicleLscCatItem(idx),
+                            &format!(
+                                "Left/Right or Enter to equip/remove {} mod items live (0x{:08X}, {} options — incl. Plate Frames & Tint items when supported!)",
+                                cat.label,
+                                cat.cat_hash,
+                                cat.items.len()
+                            ),
+                            true,
+                        ));
+                    }
+                }
+            }
+
             SubmenuId::VehicleTuningIds => {
                 const TINT_NAMES: [&str; 6] = [
                     "0: Stock / Clear",
@@ -7600,23 +8056,51 @@ impl MenyooState {
             }
 
             SubmenuId::SavedVehicles => {
-                items.push(MenuItem::option("Save Current Vehicle Build...", Action::OpenTextPrompt(TextPromptKind::SaveCustomVehicle), "Saves hash64, Primary/Secondary RGB, Mod Kit, Dirt & Power to menyooStuff/Vehicles/", true));
+                items.push(MenuItem::option("Save Current Vehicle Build... (.json)", Action::OpenTextPrompt(TextPromptKind::SaveCustomVehicle), "Saves model, RGB paint, LSC mods, window tint, neon RGB/channels, extras, driving style, grip & bypass flags to menyooStuff/Vehicles/!", true));
+                items.push(MenuItem::toggle(
+                    "Delete Mode (Select To Remove)",
+                    self.saved_vehicle_delete_mode,
+                    Action::ToggleSavedVehicleDeleteMode,
+                    "When ON, pressing Enter on a saved ride below permanently deletes its .json file from menyooStuff/Vehicles/!",
+                    true,
+                ));
                 items.push(MenuItem::sep(&format!("---Saved Rides ({})---", self.saved_vehicles.len())));
                 if self.saved_vehicles.is_empty() {
                     items.push(MenuItem::tag("No Saved Rides Yet", "Empty".into(), "Use 'Save Current Vehicle Build...' above to persist your ride!", true));
                 } else {
                     for (idx, name) in self.saved_vehicles.iter().enumerate() {
                         let cat_slug = vehicle_category_slug("Cars", name);
+                        let (label, action, desc) = if self.saved_vehicle_delete_mode {
+                            (
+                                format!("[DELETE] {name}"),
+                                Action::DeleteSavedVehicle(idx),
+                                "Permanently deletes this saved custom ride .json from menyooStuff/Vehicles/!",
+                            )
+                        } else {
+                            (
+                                name.clone(),
+                                Action::LoadSavedVehicle(idx),
+                                "Spawns saved custom vehicle & restores paint, mods, tint, neon RGB, grip & tuning!",
+                            )
+                        };
                         items.push(MenuItem::option(
-                            name,
-                            Action::LoadSavedVehicle(idx),
-                            "Loads & spawns saved custom vehicle with paint, mods & tuning!",
+                            &label,
+                            action,
+                            desc,
                             true,
                         ).with_preview_spec(PreviewSpec {
                             kind: PreviewKind::Vehicle,
                             title: name.clone(),
-                            subtitle: "Saved Apex Customs Build".into(),
-                            badge: "SAVED".into(),
+                            subtitle: if self.saved_vehicle_delete_mode {
+                                "Click To Delete Ride".into()
+                            } else {
+                                "Saved Apex Customs Build".into()
+                            },
+                            badge: if self.saved_vehicle_delete_mode {
+                                "DEL".into()
+                            } else {
+                                "SAVED".into()
+                            },
                             exact_slug: slugify(name),
                             hash_hex: String::new(),
                             category_slug: cat_slug.into(),
@@ -7645,11 +8129,21 @@ impl MenyooState {
                 items.push(MenuItem::option("Forward (+5m)", Action::TeleportForward, "Warp 5 metres ahead along your live 3D heading (+ vehicle!)", true));
                 items.push(MenuItem::option("Into Nearest Vehicle", Action::TeleportNearestVehicle, "Finds closest live CVehicle* and warps you straight into the driver's seat!", true));
                 items.push(MenuItem::toggle("Display Coords (XYZH)", self.cfg.display_xyzh, Action::ToggleDisplayXyzh, "Show live X / Y / Z / Heading HUD in top-right", true));
-                items.push(MenuItem::sep("---Ready To Go---"));
+                items.push(MenuItem::sep("---Ready To Go & World Atlas---"));
+                items.push(MenuItem::submenu(
+                    &format!(
+                        "Custom Bookmarks & World Atlas ({} + {})",
+                        self.teleport_bookmarks.len(),
+                        self.atlas_locations.len()
+                    ),
+                    SubmenuId::TeleportBookmarks,
+                    "Save & delete custom XYZ bookmarks in menyooStuff/teleports.json + browse verified World Atlas locations!",
+                    true,
+                ));
                 items.push(MenuItem::submenu(&format!("Metro Landmarks ({} Spots)", METRO_LOCATIONS.len()), SubmenuId::TeleportMetro, "Metro landmarks, beaches, harbor, clubs, nightlife districts, airstrips & skydive launches!", true));
                 items.push(MenuItem::sep("---Custom---"));
                 items.push(MenuItem::submenu("Custom Coordinates", SubmenuId::TeleportCustomCoords, "Dial exact X / Y / Z world coordinates", true));
-                items.push(MenuItem::submenu("Favourites", SubmenuId::TeleportFavourites, "Save and recall custom locations", true));
+                items.push(MenuItem::submenu("Favourites (.ini Legacy)", SubmenuId::TeleportFavourites, "Legacy Favourites.ini bookmarks", true));
             }
 
             SubmenuId::WaypointManager => {
@@ -7804,6 +8298,117 @@ impl MenyooState {
                 }
             }
 
+            SubmenuId::TeleportBookmarks => {
+                items.push(MenuItem::option(
+                    "Save Current Spot... (teleports.json)",
+                    Action::OpenTextPrompt(TextPromptKind::SaveBookmarkName),
+                    "Saves your current player X, Y, Z & heading into menyooStuff/teleports.json!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Delete Bookmark Mode",
+                    self.bookmark_delete_mode,
+                    Action::ToggleBookmarkDeleteMode,
+                    "When ON, pressing Enter on a custom bookmark below removes it from menyooStuff/teleports.json!",
+                    true,
+                ));
+                items.push(MenuItem::sep(&format!(
+                    "---Custom Bookmarks ({})---",
+                    self.teleport_bookmarks.len()
+                )));
+                if self.teleport_bookmarks.is_empty() {
+                    items.push(MenuItem::tag(
+                        "No Custom Bookmarks Yet",
+                        "Empty".into(),
+                        "Select 'Save Current Spot...' above to bookmark your exact XYZ & heading!",
+                        true,
+                    ));
+                } else {
+                    for (idx, bm) in self.teleport_bookmarks.iter().enumerate() {
+                        let (label, action, desc) = if self.bookmark_delete_mode {
+                            (
+                                format!("[DELETE] {}", bm.name),
+                                Action::DeleteTeleportBookmark(idx),
+                                format!(
+                                    "Remove bookmark '{}' ({:.1}, {:.1}, {:.1}) from teleports.json",
+                                    bm.name, bm.x, bm.y, bm.z
+                                ),
+                            )
+                        } else {
+                            (
+                                bm.name.clone(),
+                                Action::TeleportToBookmark(idx),
+                                format!(
+                                    "LIVE Warp -> {:.1}, {:.1}, {:.1} (Hdg {:.0} deg)",
+                                    bm.x, bm.y, bm.z, bm.heading_deg
+                                ),
+                            )
+                        };
+                        items.push(MenuItem::option(&label, action, &desc, true));
+                    }
+                }
+                let cat_lbl = self
+                    .atlas_categories
+                    .get(self.atlas_category_idx)
+                    .map(String::as_str)
+                    .unwrap_or("All");
+                let matching: Vec<usize> = self
+                    .atlas_locations
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, loc)| cat_lbl == "All" || loc.category.eq_ignore_ascii_case(cat_lbl))
+                    .map(|(i, _)| i)
+                    .collect();
+                items.push(MenuItem::sep(&format!(
+                    "---World Atlas ({} / {})---",
+                    matching.len(),
+                    self.atlas_locations.len()
+                )));
+                items.push(MenuItem::slider(
+                    "Atlas Category",
+                    cat_lbl.into(),
+                    Action::CycleAtlasCategory,
+                    "Filter verified World Atlas landmarks, interiors, beaches, clubs, airports & rooftops by category!",
+                    true,
+                ));
+                if self.atlas_locations.is_empty() {
+                    items.push(MenuItem::tag(
+                        "World Atlas",
+                        "No locations in names.json".into(),
+                        "Populate locations[] in menyooStuff/names.json (Schema v6) & press Ctrl+F7 to hot-reload!",
+                        true,
+                    ));
+                } else if matching.is_empty() {
+                    items.push(MenuItem::tag(
+                        "No Matching Locations",
+                        "0 Found".into(),
+                        "Switch Atlas Category above to browse other spots.",
+                        true,
+                    ));
+                } else {
+                    for idx in matching {
+                        let loc = &self.atlas_locations[idx];
+                        let desc = if loc.desc.is_empty() {
+                            format!(
+                                "[{}] LIVE Warp -> {:.1}, {:.1}, {:.1}",
+                                loc.category, loc.x, loc.y, loc.z
+                            )
+                        } else {
+                            format!(
+                                "[{}] {} ({:.1}, {:.1}, {:.1})",
+                                loc.category, loc.desc, loc.x, loc.y, loc.z
+                            )
+                        };
+                        items.push(MenuItem::option(
+                            &truncate_menu_label(&loc.name, 38),
+                            Action::TeleportToAtlasLocation(idx),
+                            &desc,
+                            true,
+                        ));
+                    }
+                }
+            }
+
             SubmenuId::WeaponOptions => {
                 items.push(MenuItem::sep("---Trigger & Reticle---"));
                 if !proxy {
@@ -7815,7 +8420,8 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Explosive Ammo", self.wep_explosive, Action::ToggleExplosiveBullets, "LIVE native PLAYER_RESET_FLAG_EXPLOSIVE_AMMO_ON every frame!", true));
                 items.push(MenuItem::toggle("Fire Ammo", self.wep_fire, Action::ToggleFireAmmo, "LIVE native PLAYER_RESET_FLAG_FIRE_AMMO_ON every frame!", true));
                 items.push(MenuItem::toggle("Explosive Melee", self.wep_explosive_melee, Action::ToggleExplosiveMelee, "LIVE native PLAYER_RESET_FLAG_EXPLOSIVE_MELEE_ON every frame!", true));
-                items.push(MenuItem::sep("---Special Physics & Launcher Guns---"));
+                items.push(MenuItem::sep("---Special Physics, Fun Guns & Launcher Guns---"));
+                items.push(MenuItem::submenu("Fun Gun Mods & Bullet FX (22 Guns)", SubmenuId::WeaponFunMods, "WorldProbe 3D Raycast Fun Guns (Fire/Lightning/Hydrant/Firework/Teleport/Explosive/Delete), Engine Rapid Fire, One-Hit Kill (1000x) & Instant Refill!", true));
                 items.push(MenuItem::submenu("Gravity Gun (Aim & Launch)", SubmenuId::GravityGun, "Aim (RMB/LT) to levitate cars, NPCs & props smoothly; Fire (LMB/RT) to launch!", true));
                 items.push(MenuItem::submenu("Vehicle Launch Gun", SubmenuId::VehicleLaunchGun, "Fires live cars nose-first along your crosshair with a safe 10-car cleanup ring!", true));
                 items.push(MenuItem::sep("---Arsenal (Physical Inventory Slots)---"));
@@ -7862,10 +8468,13 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Soft-Lock Aimbot (RMB+LMB / LT+RT)", self.wep_aimbot, Action::ToggleAimbot, "Crosshair aim assist: hold Aim + Fire (KB+M or Controller) for lethal strike on aimed ped!", true));
                 items.push(MenuItem::toggle("Triggerbot (Auto-Fire on RMB / LT)", self.wep_triggerbot, Action::ToggleTriggerbot, "Automatically fires lethal hit when aiming crosshair (RMB or LT) over any hostile NPC!", true));
                 items.push(MenuItem::toggle("Tranquilizer / Knockout Rounds", self.wep_tranq_rounds, Action::ToggleTranqRounds, "Non-lethal LMB / RT rounds knock down & surrender aimed NPCs without killing!", true));
-                items.push(MenuItem::slider("Fun Gun Mode (18 Guns)", FUN_GUN_MODES[self.fun_gun_mode % FUN_GUN_MODES.len()].into(), Action::CycleFunGunMode, "18 Fun Guns (LMB or Gamepad RT): Teleport, Gravity, Airstrike, Soul-Switch, Revive, Rope & Paintball!", true));
+                items.push(MenuItem::slider("Fun Gun Mode (22 Guns)", FUN_GUN_MODES[self.fun_gun_mode % FUN_GUN_MODES.len()].into(), Action::CycleFunGunMode, "22 WorldProbe 3D Raycast Fun Guns (LMB or RT): Teleport, Explosive, Fire, Lightning, Hydrant, Firework, Delete & more!", true));
+                items.push(MenuItem::toggle("Engine Rapid Fire (CWeaponInfo)", self.wep_engine_rapid_fire, Action::ToggleEngineRapidFire, "Live CWeaponInfo TimeBetweenShots scaling (saves & restores original weapon fire rates cleanly!)", true));
+                items.push(MenuItem::slider("Rapid Fire Multiplier", format!("{:.1}x", self.wep_engine_rapid_fire_mult), Action::AdjustEngineRapidFireMult, "Fire-rate speedup for Engine Rapid Fire (1.5x - 10.0x, floored safely at 0.03s/shot)", true));
                 items.push(MenuItem::toggle("Infinite Ammo", self.wep_inf_ammo, Action::ToggleInfAmmo, "LIVE native SetWeaponInfiniteAmmo on active & carried weapons!", true));
                 items.push(MenuItem::toggle("No Reload", self.wep_no_reload, Action::ToggleNoReload, "LIVE native SetPedInfiniteAmmoClip + real SetAmmoInClip (clean normal reload when OFF)!", true));
-                items.push(MenuItem::toggle("One-Hit Kill", self.wep_one_hit, Action::ToggleOneHitKill, "LIVE 100.0x player weapon damage multiplier on CPed combat comp!", true));
+                items.push(MenuItem::option("Instant Refill Weapon Ammo (Native)", Action::InstantRefillWeaponAmmo, "Direct verified wep_refill_instant_native + clip top-up!", true));
+                items.push(MenuItem::toggle("One-Hit Kill", self.wep_one_hit, Action::ToggleOneHitKill, "LIVE 1000.0x player weapon damage multiplier on CPed combat comp!", true));
                 items.push(MenuItem::slider("Damage Multiplier", format!("{:.1}x", self.wep_damage_mult), Action::AdjustWeaponDamage, "LIVE scale player weapon damage output (1.0x - 10.0x)", true));
                 let scan_w_lbl = if self.live_weapons.is_empty() {
                     "Scan Live Sandbox Engine Weapon Table".into()
@@ -8384,6 +8993,75 @@ impl MenyooState {
                 ));
             }
 
+            SubmenuId::WeaponFunMods => {
+                let w9 = hook::wave9_status();
+                items.push(MenuItem::sep("---WorldProbe 3D Raycast Fun Guns (LIVE)---"));
+                items.push(MenuItem::tag(
+                    "WorldProbe 3D Raycast Hits",
+                    format!("{}", w9.raycast_hits),
+                    "Exact synchronous 3D physics bullet impact coordinates resolved via worldprobe_raycast_sync!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Fun Gun Mode (22 Guns)",
+                    FUN_GUN_MODES[self.fun_gun_mode % FUN_GUN_MODES.len()].into(),
+                    Action::CycleFunGunMode,
+                    "22 Fun Guns using exact 3D WorldProbe impact raycast: Teleport, Explosive, Fire, Lightning, Water Hydrant, Firework, Delete & more!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Explosion Tag (69-Tag Engine)",
+                    EXPLOSION_TAGS[self.explosion_tag_idx % EXPLOSION_TAGS.len()].1.into(),
+                    Action::CycleExplosionTag,
+                    "Select explosion tag for Explosive Impact & Airstrike Guns (Lightning, Firework, Hydrant, Molotov, Tanker & more!)",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Fire Rate, Damage & Ammo (LIVE)---"));
+                items.push(MenuItem::toggle(
+                    "Engine Rapid Fire (CWeaponInfo)",
+                    self.wep_engine_rapid_fire,
+                    Action::ToggleEngineRapidFire,
+                    "Scales live CWeaponInfo TimeBetweenShots & SpinUpTime (restores exact originals when OFF!)",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Rapid Fire Multiplier",
+                    format!("{:.1}x", self.wep_engine_rapid_fire_mult),
+                    Action::AdjustEngineRapidFireMult,
+                    "Fire-rate multiplier for Engine Rapid Fire (1.5x - 10.0x)",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "One-Hit Kill (1000x Native)",
+                    self.wep_one_hit,
+                    Action::ToggleOneHitKill,
+                    "Forces ped_damage_mult_off & ped_veh_damage_mult_off to 1000.0x (restores slider when OFF!)",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Instant Refill Ammo (Native)",
+                    Action::InstantRefillWeaponAmmo,
+                    "Instant ammo refill via verified wep_refill_instant_native + clip top-up!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Native Bullet & Fire FX (LIVE)---"));
+                items.push(MenuItem::toggle("Explosive Ammo (Native Flag)", self.wep_explosive, Action::ToggleExplosiveBullets, "LIVE PLAYER_RESET_FLAG_EXPLOSIVE_AMMO_ON every frame!", true));
+                items.push(MenuItem::toggle("Fire Ammo (Native Flag)", self.wep_fire, Action::ToggleFireAmmo, "LIVE PLAYER_RESET_FLAG_FIRE_AMMO_ON every frame!", true));
+                items.push(MenuItem::toggle("Explosive Melee (Native Flag)", self.wep_explosive_melee, Action::ToggleExplosiveMelee, "LIVE PLAYER_RESET_FLAG_EXPLOSIVE_MELEE_ON every frame!", true));
+                items.push(MenuItem::option(
+                    "Start World Fire At Crosshair (20s)",
+                    Action::StartWorldFireCrosshair,
+                    "WorldProbe 3D raycast -> start_script_fire_timed at exact aimed surface!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Extinguish Self & Nearby Fire",
+                    Action::ExtinguishNearbyFire,
+                    "Calls verified stop_entity_fire on player, vehicle & nearby burning peds/cars within 16m!",
+                    true,
+                ));
+            }
+
             SubmenuId::WeaponAttachments => {
                 items.push(MenuItem::toggle("Weapon Flashlight / Laser", self.wep_flashlight, Action::ToggleWeaponFlashlight, "Native CWeaponComponentFlashlight toggle on active firearm!", true));
                 let scan_lbl = if self.live_attachments.is_empty() {
@@ -8530,6 +9208,20 @@ impl MenyooState {
                 items.push(MenuItem::option("Noon (12:00)", Action::ApplyTimePreset(12, 0), "Set world clock to high noon", true));
                 items.push(MenuItem::option("Vice Sunset (18:45)", Action::ApplyTimePreset(18, 45), "Set world clock to golden Metro City sunset", true));
                 items.push(MenuItem::option("Midnight (00:00)", Action::ApplyTimePreset(0, 0), "Set world clock to neon midnight", true));
+                let w9t = hook::wave9_status();
+                items.push(MenuItem::sep("---Native Engine Time Scale (Slow-Mo / Fast-Mo)---"));
+                items.push(MenuItem::slider(
+                    "World Time Scale",
+                    format!("{:.2}x (Live {:.2}x)", self.world_time_scale, w9t.time_scale),
+                    Action::AdjustWorldTimeScale,
+                    "True native SET_TIME_SCALE (0.10x Slow-Mo .. 1.00x Normal .. 2.00x Fast-Mo, works in Proxy & Standalone!)",
+                    true,
+                ));
+                items.push(MenuItem::option("0.25x Bullet Time", Action::ApplyWorldTimeScalePreset(25), "Quarter-speed Bullet Time via native SET_TIME_SCALE!", true));
+                items.push(MenuItem::option("0.50x Cinematic Slow-Mo", Action::ApplyWorldTimeScalePreset(50), "Half-speed slow motion!", true));
+                items.push(MenuItem::option("1.00x Normal Speed (Reset)", Action::ApplyWorldTimeScalePreset(100), "Restores 1.00x normal time scale!", true));
+                items.push(MenuItem::option("1.50x Fast-Mo", Action::ApplyWorldTimeScalePreset(150), "1.50x sped-up world time via time_scale_max_mode!", true));
+                items.push(MenuItem::option("2.00x Turbo Speed", Action::ApplyWorldTimeScalePreset(200), "2.00x maximum Fast-Mo world time!", true));
                 if !proxy {
                     items.push(MenuItem::sep("---Game Speed---"));
                     items.push(MenuItem::slider("Game Speed", format!("{:.2}x", self.timescale), Action::AdjustGameSpeed, "Monotonic QueryPerformanceCounter timescale (0.15x - 3.00x)", true));
@@ -8595,6 +9287,9 @@ impl MenyooState {
                 items.push(MenuItem::slider("Attach Target (Menya-Car)", SPOONER_ATTACH_TARGETS[att_tgt % SPOONER_ATTACH_TARGETS.len()].into(), Action::SpoonerCycleAttachTarget, "Attach selected Prop/Veh/Ped to Player, Current Vehicle, or Prev Entity!", true));
                 items.push(MenuItem::slider("Attach Bone Preset", SPOONER_ATTACH_BONES[bone_idx].into(), Action::SpoonerCycleAttachBone, "Snap attachment anchor to Ped Head/Hands/Spine or Veh Roof/Hood/Bumper/Trunk!", true));
                 items.push(MenuItem::toggle("Attach Lock Active", hud.attached, Action::SpoonerToggleAttach, "Locks selected entity to chosen Attach Target with 6-DOF offsets below!", true));
+                items.push(MenuItem::option("Native Engine Attach -> Player", Action::SpoonerNativeAttachPlayer, "Hard-attaches selected entity onto player ped via verified ATTACH_ENTITY_TO_ENTITY (zero jitter!)", true));
+                items.push(MenuItem::option("Native Engine Attach -> Vehicle", Action::SpoonerNativeAttachVehicle, "Hard-attaches selected entity onto active vehicle via verified ATTACH_ENTITY_TO_ENTITY (zero jitter!)", true));
+                items.push(MenuItem::option("Native Engine Detach Selected", Action::SpoonerNativeDetach, "Detaches selected entity cleanly via verified DETACH_ENTITY & restores dynamic physics!", true));
                 items.push(MenuItem::slider("Attach Offset X (Side)", format!("{:+.1} m", att[0]), Action::SpoonerAdjustAttachX, "Adjust lateral attachment offset (+/- 0.2m)", true));
                 items.push(MenuItem::slider("Attach Offset Y (Ahead)", format!("{:+.1} m", att[1]), Action::SpoonerAdjustAttachY, "Adjust forward attachment offset (+/- 0.2m)", true));
                 items.push(MenuItem::slider("Attach Offset Z (Height)", format!("{:+.1} m", att[2]), Action::SpoonerAdjustAttachZ, "Adjust vertical attachment offset (+/- 0.2m)", true));
@@ -8823,7 +9518,7 @@ impl MenyooState {
                     };
                     items.push(MenuItem::toggle("Native Sandbox Engine Night Vision FX", self.native_nightvision, Action::ToggleNativeNightVision, "Engine-native gfx_set_nightvision_fx hardware night vision!", true));
                     items.push(MenuItem::toggle("Native Sandbox Engine Thermal FX", self.native_thermalvision, Action::ToggleNativeThermalVision, "Engine-native gfx_set_thermal_fx hardware FLIR heat vision!", true));
-                    items.push(MenuItem::slider("Live Camera FOV", fov_lbl, Action::AdjustCameraFov, "Live cam_fov_deg vertical FOV override (35-115 deg, 0 = Default)!", true));
+                    items.push(MenuItem::slider("Live Camera FOV", fov_lbl, Action::AdjustCameraFov, "Live cam_fov_deg vertical FOV override (20-115 deg, 0 = Default)!", true));
                     items.push(MenuItem::slider("World LOD Scale", format!("{:.2}x", self.lod_scale), Action::AdjustLodScale, "LIVE native OverrideLodscaleThisFrame (0.10x Low/FPS - 1.00x Default - 3.00x Ultra)!", true));
                 }
                 items.push(MenuItem::sep("---D3D12 HLSL Color Grading---"));
@@ -9651,14 +10346,50 @@ impl MenyooState {
                     self.wardrobe_seed = o.seed;
                     if o.outfit_handle != 0 {
                         let _ = hook::enqueue(MainThreadCmd::ApplyPedOutfitHandle(o.outfit_handle));
-                    } else {
+                    } else if o.items.is_empty() {
                         let _ = hook::enqueue(MainThreadCmd::SetPedWardrobeSeed(o.seed));
+                    }
+                    if !o.items.is_empty() {
+                        self.wardrobe_stack_mode = true;
+                        let _ = hook::enqueue(MainThreadCmd::SetMetaPedStackMode(true));
+                        for &(item_hash, var_hash) in &o.items {
+                            if item_hash != 0 {
+                                let _ = hook::enqueue(MainThreadCmd::EquipMetaPedItem {
+                                    item_hash,
+                                    var_hash,
+                                    nearest_npc: false,
+                                });
+                            }
+                        }
+                    }
+                    self.body_fat = o.body_fat.clamp(-1.0, 1.0);
+                    self.body_muscle = o.body_muscle.clamp(-1.0, 1.0);
+                    self.body_height_cm = u32::from(o.body_height_cm).clamp(120, 240);
+                    self.player_scale = o.player_scale.clamp(0.45, 2.0);
+                    self.sync_body_and_nutrition(true);
+                    if (self.player_scale - 1.0).abs() > 0.01 {
+                        let _ = hook::enqueue(MainThreadCmd::SetPlayerScale(self.player_scale));
+                    }
+                    for &(expr_hash, value) in &o.granular_morphs {
+                        if expr_hash != 0 {
+                            let _ = hook::enqueue(MainThreadCmd::SetGranularBodyMorph {
+                                expr_hash,
+                                value: value.clamp(-1.0, 1.0),
+                                nearest_npc: false,
+                            });
+                        }
                     }
                     self.push_toast(
                         "Wardrobe",
                         "Loaded Outfit",
-                        &format!("Applied \"{}\"!", o.name),
-                        Duration::from_secs(3),
+                        &format!(
+                            "Applied \"{}\" ({} parts, {} morphs, {} cm)!",
+                            o.name,
+                            o.items.len(),
+                            o.granular_morphs.len(),
+                            self.body_height_cm
+                        ),
+                        Duration::from_secs(4),
                         true,
                     );
                 }
@@ -10045,22 +10776,32 @@ impl MenyooState {
                 {
                     self.veh_custom_rgb = v.primary_rgb;
                     self.veh_sec_rgb = v.secondary_rgb;
-                    self.veh_mod_kit = v.mod_kit;
+                    self.veh_paint_ids[0] = v.paint_preset_idx.min(255) as u8;
+                    self.veh_mod_kit = if v.driving_style != 0 {
+                        u32::from(v.driving_style)
+                    } else {
+                        v.mod_kit
+                    };
                     self.veh_dirt_level = v.dirt_level;
                     self.veh_invincible = v.invincible;
                     self.veh_power_mult = v.power_mult;
                     self.veh_plate_text = v.plate_text.clone();
+                    self.veh_tint_id = v.window_tint;
+                    self.veh_neon_rgb = v.neon_rgb;
                     self.veh_neon_channels = [
                         (v.neon_channels & 1) != 0,
                         (v.neon_channels & 2) != 0,
                         (v.neon_channels & 4) != 0,
                         (v.neon_channels & 8) != 0,
                     ];
-                    self.veh_neon_enabled = v.neon_channels != 0;
+                    self.veh_neon_enabled = v.neon_enabled || v.neon_channels != 0;
                     self.veh_extras_mask = v.extras_mask;
                     self.veh_gloss = v.gloss;
                     self.veh_livery = v.livery;
                     self.veh_fuel_rate = v.fuel_rate;
+                    self.veh_grip_mult = v.grip_mult.clamp(0.25, 2.50);
+                    self.disable_clone_key = v.disable_clone_key;
+                    self.disable_veh_tracker = v.disable_tracker;
                     self.veh_rainbow = false;
                     self.sync_hook_loops();
                     if v.hash64 != 0 {
@@ -10072,19 +10813,63 @@ impl MenyooState {
                     }
                     let _ = hook::enqueue(MainThreadCmd::SetVehicleCustomRgb(v.primary_rgb));
                     let _ = hook::enqueue(MainThreadCmd::SetVehicleSecondaryRgb(v.secondary_rgb));
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleModKit(v.mod_kit));
+                    if v.paint_preset_idx > 0 {
+                        let _ = hook::enqueue(MainThreadCmd::VehicleSetPaintPresetId {
+                            slot: 0,
+                            id: v.paint_preset_idx.min(255) as u8,
+                        });
+                    }
+                    let _ = hook::enqueue(MainThreadCmd::SetVehicleModKit(self.veh_mod_kit));
+                    if v.driving_style != 0 {
+                        let _ = hook::enqueue(MainThreadCmd::VehicleSetDrivingStyleId(u32::from(
+                            v.driving_style,
+                        )));
+                    }
                     let _ = hook::enqueue(MainThreadCmd::SetVehicleDirtLevel(v.dirt_level));
                     let _ = hook::enqueue(MainThreadCmd::SetVehicleGodMode(v.invincible));
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleNeonChannels(self.veh_neon_channels));
+                    let _ = hook::enqueue(MainThreadCmd::SetVehicleNeonRgb(v.neon_rgb));
+                    let _ = hook::enqueue(MainThreadCmd::SetVehicleNeonChannels(
+                        self.veh_neon_channels,
+                    ));
+                    if v.window_tint > 0 {
+                        let tint_param = (f32::from(v.window_tint) / 6.0).clamp(0.0, 1.0);
+                        self.veh_tint_param = tint_param;
+                        let _ = hook::enqueue(MainThreadCmd::SetVehicleTintParam(tint_param));
+                    }
                     let _ = hook::enqueue(MainThreadCmd::SetVehicleGloss(v.gloss));
                     let _ = hook::enqueue(MainThreadCmd::SetVehicleLivery(v.livery));
                     let _ = hook::enqueue(MainThreadCmd::SetVehicleFuelRate(v.fuel_rate));
+                    let _ = hook::enqueue(MainThreadCmd::SetVehicleGripMult(self.veh_grip_mult));
+                    let _ = hook::enqueue(MainThreadCmd::SetDisableCloneKey(self.disable_clone_key));
+                    let _ = hook::enqueue(MainThreadCmd::SetDisableVehicleTracker(
+                        self.disable_veh_tracker,
+                    ));
                     for extra_id in 1..=13u32 {
                         if (v.extras_mask & (1u32 << extra_id)) != 0 {
-                            let _ = hook::enqueue(MainThreadCmd::SetVehicleExtra { extra_id, enable: true });
+                            let _ = hook::enqueue(MainThreadCmd::SetVehicleExtra {
+                                extra_id,
+                                enable: true,
+                            });
                         }
                     }
-                    self.push_toast("Apex Customs", "Loaded Ride", &format!("Loaded custom build: {} [{}]", v.name, v.plate_text), Duration::from_secs(4), true);
+                    for &(cat_hash, item_hash) in &v.mod_items {
+                        if item_hash != 0 {
+                            let _ = hook::enqueue(MainThreadCmd::ApplyVehicleLscItem {
+                                cat_hash,
+                                item_hash,
+                            });
+                        }
+                    }
+                    self.push_toast(
+                        "Apex Customs",
+                        "Loaded Ride",
+                        &format!(
+                            "Loaded {} [{}] (Grip {:.2}x, Tint #{})",
+                            v.name, v.plate_text, self.veh_grip_mult, v.window_tint
+                        ),
+                        Duration::from_secs(4),
+                        true,
+                    );
                 }
             }
             Action::ToggleVehInvincible => {
@@ -10521,13 +11306,14 @@ impl MenyooState {
             Action::ToggleOneHitKill => {
                 self.wep_one_hit = !self.wep_one_hit;
                 self.sync_hook_loops();
-                let target_mult = if self.wep_one_hit { 100.0 } else { self.wep_damage_mult };
+                let _ = hook::enqueue(MainThreadCmd::SetOneHitKill(self.wep_one_hit));
+                let target_mult = if self.wep_one_hit { 1000.0 } else { self.wep_damage_mult };
                 let _ = hook::enqueue(MainThreadCmd::SetDamageMult(target_mult));
                 self.push_toast(
                     "",
                     "",
                     if self.wep_one_hit {
-                        "One-Hit Kill ON — 100.0x player weapon damage multiplier engaged!"
+                        "One-Hit Kill ON — 1000.0x player weapon damage multiplier engaged!"
                     } else {
                         "One-Hit Kill OFF — Restored normal damage multiplier."
                     },
@@ -10539,7 +11325,7 @@ impl MenyooState {
                 self.wep_damage_mult = ((self.wep_damage_mult + step_dir as f32 * 0.5) * 2.0).round() / 2.0;
                 self.wep_damage_mult = self.wep_damage_mult.clamp(1.0, 10.0);
                 self.sync_hook_loops();
-                let target_mult = if self.wep_one_hit { 100.0 } else { self.wep_damage_mult };
+                let target_mult = if self.wep_one_hit { 1000.0 } else { self.wep_damage_mult };
                 let _ = hook::enqueue(MainThreadCmd::SetDamageMult(target_mult));
             }
             Action::ToggleRapidFire => {
@@ -14627,7 +15413,7 @@ impl MenyooState {
             }
             Action::AdjustCameraFov => {
                 let base_fov = if self.cam_fov_deg <= 1.0 { 55.0 } else { self.cam_fov_deg };
-                self.cam_fov_deg = (base_fov + step_dir as f32 * 5.0).clamp(35.0, 115.0);
+                self.cam_fov_deg = (base_fov + step_dir as f32 * 5.0).clamp(20.0, 115.0);
                 self.sync_hook_loops();
                 let _ = hook::enqueue(MainThreadCmd::SetCameraFov(self.cam_fov_deg));
             }
@@ -14672,6 +15458,542 @@ impl MenyooState {
                 let _ = hook::enqueue(MainThreadCmd::SpoonerStartPedTaskSequence(self.spooner_task_seq_idx as u8));
                 let lbl = SPOONER_TASK_SEQS[self.spooner_task_seq_idx];
                 self.push_toast("Spooner Ped AI", "Task Sequence", lbl, Duration::from_secs(3), self.spooner_task_seq_idx != 0);
+            }
+
+            // --- Wave 9 (`v2.9.0`): Saved Garage/Outfit Delete, Teleport Bookmarks & World Atlas,
+            // Cinema FreeCam Roll, Multi-Point Keyframe Dolly Cam & Wave Survival Arena ---
+            Action::ToggleSavedOutfitDeleteMode => {
+                self.saved_outfit_delete_mode = !self.saved_outfit_delete_mode;
+            }
+            Action::DeleteSavedOutfit(idx) => {
+                if let Some(name) = self.saved_outfits.get(idx).cloned() {
+                    if trainer::delete_outfit(&self.stuff_dir, &name) {
+                        self.saved_outfits = trainer::list_saved_outfits(&self.stuff_dir);
+                        if self.saved_outfits.is_empty() {
+                            self.saved_outfit_delete_mode = false;
+                        }
+                        self.clamp_selection(true);
+                        self.push_toast(
+                            "Wardrobe",
+                            "Deleted Outfit",
+                            &format!("Removed \"{name}\" from menyooStuff/Outfits/."),
+                            Duration::from_secs(3),
+                            false,
+                        );
+                    }
+                }
+            }
+            Action::ToggleSavedVehicleDeleteMode => {
+                self.saved_vehicle_delete_mode = !self.saved_vehicle_delete_mode;
+            }
+            Action::DeleteSavedVehicle(idx) => {
+                if let Some(name) = self.saved_vehicles.get(idx).cloned() {
+                    if trainer::delete_custom_vehicle(&self.stuff_dir, &name) {
+                        self.saved_vehicles = trainer::list_saved_vehicles(&self.stuff_dir);
+                        if self.saved_vehicles.is_empty() {
+                            self.saved_vehicle_delete_mode = false;
+                        }
+                        self.clamp_selection(true);
+                        self.push_toast(
+                            "Apex Customs",
+                            "Deleted Ride",
+                            &format!("Removed \"{name}\" from menyooStuff/Vehicles/."),
+                            Duration::from_secs(3),
+                            false,
+                        );
+                    }
+                }
+            }
+            Action::ToggleBookmarkDeleteMode => {
+                self.bookmark_delete_mode = !self.bookmark_delete_mode;
+            }
+            Action::TeleportToBookmark(idx) => {
+                if let Some(bm) = self.teleport_bookmarks.get(idx).cloned() {
+                    let coords = [bm.x, bm.y, bm.z];
+                    self.custom_coords = coords;
+                    let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
+                    let res = if hook::enqueue(MainThreadCmd::Teleport(coords)) {
+                        Ok(())
+                    } else {
+                        trainer::direct_teleport(base, &self.rvas, coords)
+                    };
+                    match res {
+                        Ok(()) => self.push_toast(
+                            "Teleport Bookmarks",
+                            "LIVE Warp",
+                            &format!("Warped -> {} ({:.0}, {:.0}, {:.0})", bm.name, bm.x, bm.y, bm.z),
+                            Duration::from_secs(3),
+                            true,
+                        ),
+                        Err(e) => self.push_toast(
+                            "Teleport Bookmarks",
+                            &bm.name,
+                            e,
+                            Duration::from_secs(3),
+                            false,
+                        ),
+                    }
+                }
+            }
+            Action::DeleteTeleportBookmark(idx) => {
+                if let Some(bm) = self.teleport_bookmarks.get(idx).cloned() {
+                    if let Ok(updated) = trainer::delete_teleport_bookmark(&self.stuff_dir, idx) {
+                        self.teleport_bookmarks = updated;
+                        if self.teleport_bookmarks.is_empty() {
+                            self.bookmark_delete_mode = false;
+                        }
+                        self.clamp_selection(true);
+                        self.push_toast(
+                            "Teleport Bookmarks",
+                            "Removed",
+                            &format!("Deleted bookmark \"{}\".", bm.name),
+                            Duration::from_secs(3),
+                            false,
+                        );
+                    }
+                }
+            }
+            Action::CycleAtlasCategory => {
+                if !self.atlas_categories.is_empty() {
+                    self.atlas_category_idx = ((self.atlas_category_idx as i32 + step_dir)
+                        .rem_euclid(self.atlas_categories.len() as i32))
+                        as usize;
+                    self.clamp_selection(true);
+                }
+            }
+            Action::TeleportToAtlasLocation(idx) => {
+                if let Some(loc) = self.atlas_locations.get(idx).cloned() {
+                    let coords = [loc.x, loc.y, loc.z];
+                    self.custom_coords = coords;
+                    let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
+                    let res = if hook::enqueue(MainThreadCmd::Teleport(coords)) {
+                        Ok(())
+                    } else {
+                        trainer::direct_teleport(base, &self.rvas, coords)
+                    };
+                    match res {
+                        Ok(()) => self.push_toast(
+                            "World Atlas",
+                            &loc.category,
+                            &format!("Warped -> {} ({:.0}, {:.0}, {:.0})", loc.name, loc.x, loc.y, loc.z),
+                            Duration::from_secs(3),
+                            true,
+                        ),
+                        Err(e) => self.push_toast(
+                            "World Atlas",
+                            &loc.name,
+                            e,
+                            Duration::from_secs(3),
+                            false,
+                        ),
+                    }
+                }
+            }
+            Action::AdjustCamRollDeg => {
+                let w9 = hook::wave9_status();
+                let base_roll = if (w9.cam_roll_deg - self.cam_roll_deg).abs() > 0.5 {
+                    w9.cam_roll_deg
+                } else {
+                    self.cam_roll_deg
+                };
+                self.cam_roll_deg = (base_roll + step_dir as f32 * 5.0).clamp(-45.0, 45.0);
+                hook::set_cam_roll_deg(self.cam_roll_deg);
+                let _ = hook::enqueue(MainThreadCmd::SetCamRollDeg(self.cam_roll_deg));
+            }
+            Action::ResetCamRollDeg => {
+                self.cam_roll_deg = 0.0;
+                hook::set_cam_roll_deg(0.0);
+                let _ = hook::enqueue(MainThreadCmd::SetCamRollDeg(0.0));
+                self.push_toast(
+                    "Cinema Camera",
+                    "Horizon Level",
+                    "Reset camera roll back to 0 degrees.",
+                    Duration::from_secs(2),
+                    false,
+                );
+            }
+            Action::DollyAddKeyframe => {
+                if hook::enqueue(MainThreadCmd::DollyAddKeyframe) {
+                    let next_cnt = hook::wave9_status().dolly_keyframes.saturating_add(1);
+                    self.push_toast(
+                        "Keyframe Dolly Cam",
+                        "Keyframe Added",
+                        &format!("Recorded camera keyframe #{next_cnt}! Add 2+ then toggle Play."),
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::ToggleDollyPlay => {
+                let w9 = hook::wave9_status();
+                let next_play = !w9.dolly_playing;
+                if next_play && w9.dolly_keyframes < 2 {
+                    self.push_toast(
+                        "Keyframe Dolly Cam",
+                        "Need 2+ Keyframes",
+                        "Move Photo/FreeCam & press 'Add Camera Keyframe' at least twice first!",
+                        Duration::from_secs(3),
+                        false,
+                    );
+                } else if hook::enqueue(MainThreadCmd::DollySetPlaying {
+                    playing: next_play,
+                    looped: self.dolly_looped,
+                    seg_secs: self.dolly_seg_secs,
+                }) {
+                    self.push_toast(
+                        "Keyframe Dolly Cam",
+                        if next_play { "Playing Path" } else { "Stopped" },
+                        if next_play {
+                            "Smooth cubic-eased camera glide active!"
+                        } else {
+                            "Paused Dolly Path playback."
+                        },
+                        Duration::from_secs(3),
+                        next_play,
+                    );
+                }
+            }
+            Action::ToggleDollyLoop => {
+                self.dolly_looped = !self.dolly_looped;
+                let w9 = hook::wave9_status();
+                if w9.dolly_playing {
+                    let _ = hook::enqueue(MainThreadCmd::DollySetPlaying {
+                        playing: true,
+                        looped: self.dolly_looped,
+                        seg_secs: self.dolly_seg_secs,
+                    });
+                }
+            }
+            Action::AdjustDollySegSecs => {
+                self.dolly_seg_secs =
+                    ((self.dolly_seg_secs + step_dir as f32 * 0.5) * 10.0).round() / 10.0;
+                self.dolly_seg_secs = self.dolly_seg_secs.clamp(1.0, 15.0);
+                let w9 = hook::wave9_status();
+                if w9.dolly_playing {
+                    let _ = hook::enqueue(MainThreadCmd::DollySetPlaying {
+                        playing: true,
+                        looped: self.dolly_looped,
+                        seg_secs: self.dolly_seg_secs,
+                    });
+                }
+            }
+            Action::DollyClearKeyframes => {
+                let _ = hook::enqueue(MainThreadCmd::DollyClearKeyframes);
+                self.push_toast(
+                    "Keyframe Dolly Cam",
+                    "Cleared",
+                    "Stopped playback & cleared all recorded Dolly keyframes.",
+                    Duration::from_secs(3),
+                    false,
+                );
+            }
+            Action::StartWaveSurvival => {
+                let (wep_hash, wep_name) = self.selected_ped_weapon();
+                if hook::enqueue(MainThreadCmd::StartWaveSurvival {
+                    weapon_hash32: wep_hash,
+                }) {
+                    self.push_toast(
+                        "Wave Survival Arena",
+                        "WAVE 1 STARTED!",
+                        &format!("Incoming hostiles armed with {wep_name} (capped <= 6 active)!"),
+                        Duration::from_secs(4),
+                        true,
+                    );
+                }
+            }
+            Action::AdvanceWaveSurvival => {
+                if hook::enqueue(MainThreadCmd::AdvanceWaveSurvivalNow) {
+                    let next_w = hook::wave9_status().wave_number.saturating_add(1);
+                    self.push_toast(
+                        "Wave Survival Arena",
+                        "Escalating!",
+                        &format!("Launching Wave #{next_w} now!"),
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::StopWaveSurvival => {
+                let _ = hook::enqueue(MainThreadCmd::StopWaveSurvival);
+                self.push_toast(
+                    "Wave Survival Arena",
+                    "Ended",
+                    "Stopped Wave Survival & despawned active wave hostiles.",
+                    Duration::from_secs(3),
+                    false,
+                );
+            }
+            Action::AdjustWorldTimeScale => {
+                let step = if step_dir == 0 { 1 } else { step_dir };
+                let next = ((self.world_time_scale + step as f32 * 0.10) * 100.0).round() / 100.0;
+                self.world_time_scale = next.clamp(0.10, 2.00);
+                let _ = hook::enqueue(MainThreadCmd::SetTimeScale(self.world_time_scale));
+            }
+            Action::ApplyWorldTimeScalePreset(pct) => {
+                self.world_time_scale = (f32::from(pct) / 100.0).clamp(0.10, 2.00);
+                let _ = hook::enqueue(MainThreadCmd::SetTimeScale(self.world_time_scale));
+                self.push_toast(
+                    "World Time Scale",
+                    &format!("{:.2}x", self.world_time_scale),
+                    if self.world_time_scale < 0.99 {
+                        "Slow-Mo active via native SET_TIME_SCALE!"
+                    } else if self.world_time_scale > 1.01 {
+                        "Fast-Mo active via native time_scale_max_mode!"
+                    } else {
+                        "Restored normal 1.00x real-time game speed."
+                    },
+                    Duration::from_secs(3),
+                    (self.world_time_scale - 1.0).abs() > 0.01,
+                );
+            }
+            Action::ScanVehicleLscMods => {
+                self.lsc_cat_item_indices.clear();
+                let _ = hook::enqueue(MainThreadCmd::ScanVehicleLscMods);
+                self.push_toast(
+                    "Dynamic LSC Mods",
+                    "Scanning Vehicle...",
+                    "Enumerating all live MetaVehicle mod categories & items!",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::MaxOutVehicleLscMods => {
+                let _ = hook::enqueue(MainThreadCmd::MaxOutVehicleLscMods);
+                self.push_toast(
+                    "Dynamic LSC Mods",
+                    "MAX OUT VEHICLE!",
+                    "Equipping top Engine/Brakes/Trans/Susp/Aero mods & washing car!",
+                    Duration::from_secs(4),
+                    true,
+                );
+            }
+            Action::CycleVehicleLscCatItem(cat_idx) => {
+                let (_, cats) = hook::lsc_categories_snapshot();
+                if let Some(cat) = cats.get(cat_idx)
+                    && !cat.items.is_empty()
+                {
+                    if self.lsc_cat_item_indices.len() <= cat_idx {
+                        self.lsc_cat_item_indices.resize(cat_idx + 1, 0);
+                    }
+                    let cur = cat
+                        .items
+                        .iter()
+                        .position(|&h| h == cat.current_item)
+                        .map(|p| p + 1)
+                        .unwrap_or(self.lsc_cat_item_indices[cat_idx]);
+                    let total = (cat.items.len() + 1) as i32;
+                    let delta = if step_dir == 0 { 1 } else { step_dir };
+                    let next = ((cur as i32 + delta).rem_euclid(total)) as usize;
+                    self.lsc_cat_item_indices[cat_idx] = next;
+                    if next == 0 {
+                        let rem_h = if cat.current_item != 0 {
+                            cat.current_item
+                        } else {
+                            cat.items[0]
+                        };
+                        let _ = hook::enqueue(MainThreadCmd::RemoveVehicleLscItem {
+                            cat_hash: cat.cat_hash,
+                            item_hash: rem_h,
+                        });
+                    } else if let Some(&item_hash) = cat.items.get(next - 1) {
+                        let _ = hook::enqueue(MainThreadCmd::ApplyVehicleLscItem {
+                            cat_hash: cat.cat_hash,
+                            item_hash,
+                        });
+                    }
+                }
+            }
+            Action::ApplyWindowTintPreset(preset) => {
+                let (val, name) = match preset {
+                    0 => (0.00f32, "None (0%)"),
+                    1 => (0.30f32, "Light Smoke (30%)"),
+                    2 => (0.55f32, "Dark Smoke (55%)"),
+                    3 => (0.90f32, "Limo (90%)"),
+                    _ => (1.00f32, "Pure Black (100%)"),
+                };
+                self.veh_tint_id = preset;
+                self.veh_tint_param = val;
+                let _ = hook::enqueue(MainThreadCmd::SetVehicleTintParam(val));
+                self.push_toast(
+                    "Window Tint",
+                    name,
+                    "Applied via native veh_set_shader_tint_param!",
+                    Duration::from_secs(3),
+                    preset > 0,
+                );
+            }
+            Action::WashVehicleNative => {
+                let _ = hook::enqueue(MainThreadCmd::WashVehicleNative);
+                self.veh_dirt_level = 0.0;
+                self.push_toast(
+                    "Vehicle Wash",
+                    "Spotless!",
+                    "Washed vehicle via verified veh_wash_native!",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::ToggleVehHeadlightsNative => {
+                self.veh_headlights_on = !self.veh_headlights_on;
+                let _ = hook::enqueue(MainThreadCmd::SetVehicleHeadlightsNative(
+                    self.veh_headlights_on,
+                ));
+            }
+            Action::ToggleVehHighbeamsNative => {
+                self.veh_highbeams_on = !self.veh_highbeams_on;
+                let _ = hook::enqueue(MainThreadCmd::SetVehicleHighbeamsNative(
+                    self.veh_highbeams_on,
+                ));
+            }
+            Action::ToggleEngineRapidFire => {
+                self.wep_engine_rapid_fire = !self.wep_engine_rapid_fire;
+                let _ = hook::enqueue(MainThreadCmd::SetRapidFire {
+                    enabled: self.wep_engine_rapid_fire,
+                    mult: self.wep_engine_rapid_fire_mult,
+                });
+                self.push_toast(
+                    "Engine Rapid Fire",
+                    if self.wep_engine_rapid_fire { "ON" } else { "OFF" },
+                    if self.wep_engine_rapid_fire {
+                        "CWeaponInfo TimeBetweenShots scaled — originals saved for clean restore!"
+                    } else {
+                        "Restored original CWeaponInfo fire-rate timings."
+                    },
+                    Duration::from_secs(3),
+                    self.wep_engine_rapid_fire,
+                );
+            }
+            Action::AdjustEngineRapidFireMult => {
+                let delta = if step_dir == 0 { 1 } else { step_dir };
+                self.wep_engine_rapid_fire_mult =
+                    ((self.wep_engine_rapid_fire_mult + delta as f32 * 0.5) * 2.0).round() / 2.0;
+                self.wep_engine_rapid_fire_mult =
+                    self.wep_engine_rapid_fire_mult.clamp(1.5, 10.0);
+                if self.wep_engine_rapid_fire {
+                    let _ = hook::enqueue(MainThreadCmd::SetRapidFire {
+                        enabled: true,
+                        mult: self.wep_engine_rapid_fire_mult,
+                    });
+                }
+            }
+            Action::InstantRefillWeaponAmmo => {
+                let _ = hook::enqueue(MainThreadCmd::InstantRefillWeaponAmmo);
+                self.push_toast(
+                    "Arsenal",
+                    "Ammo Refilled",
+                    "Instant weapon refill via verified wep_refill_instant_native!",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::ExtinguishNearbyFire => {
+                let _ = hook::enqueue(MainThreadCmd::ExtinguishPlayerAndNearbyFire);
+                self.push_toast(
+                    "Fire Extinguish",
+                    "Cleared",
+                    "Extinguished player, vehicle & nearby burning entities via stop_entity_fire!",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::StartWorldFireCrosshair => {
+                let _ = hook::enqueue(MainThreadCmd::StartWorldFireAtCrosshair {
+                    duration_sec: 20.0,
+                });
+                self.push_toast(
+                    "World Fire",
+                    "Ignited!",
+                    "Started 20s timed world fire at exact 3D WorldProbe crosshair hit!",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::CycleLastWardrobeItemVariant => {
+                let (item_hash, vars, cur_idx) = hook::last_metaped_item_variations();
+                if item_hash != 0 && !vars.is_empty() {
+                    let delta = if step_dir == 0 { 1 } else { step_dir };
+                    let next_idx = ((cur_idx as i32 + delta).rem_euclid(vars.len() as i32)) as u32;
+                    let _ = hook::enqueue(MainThreadCmd::EquipMetaPedItemVariant {
+                        item_hash,
+                        var_idx: next_idx,
+                        nearest_npc: self.wardrobe_target_npc,
+                    });
+                    self.push_toast(
+                        "Texture Variant",
+                        &format!("#{} / {}", next_idx + 1, vars.len()),
+                        &format!("Applying live var_hash 0x{:08X}!", vars[next_idx as usize]),
+                        Duration::from_secs(2),
+                        true,
+                    );
+                } else {
+                    self.push_toast(
+                        "Texture Variant",
+                        "No Alternates",
+                        "Equip a clothing or haircolor item below first to cycle its variations!",
+                        Duration::from_secs(3),
+                        false,
+                    );
+                }
+            }
+            Action::CycleEquippedOutfitTextures => {
+                let _ = hook::enqueue(MainThreadCmd::CycleEquippedOutfitVariations {
+                    step_or_random: if step_dir < 0 { -1 } else { 1 },
+                    nearest_npc: self.wardrobe_target_npc,
+                });
+                self.push_toast(
+                    "Wardrobe Textures",
+                    "Cycling Variants",
+                    "Advancing all equipped MetaPed pieces to their next real texture variation!",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::RandomizeEquippedOutfitTextures => {
+                let _ = hook::enqueue(MainThreadCmd::CycleEquippedOutfitVariations {
+                    step_or_random: 0,
+                    nearest_npc: self.wardrobe_target_npc,
+                });
+                self.push_toast(
+                    "Wardrobe Textures",
+                    "Randomized!",
+                    "Applied fresh non-dark color/texture variations across all worn items!",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::SpoonerNativeAttachPlayer => {
+                let _ = hook::enqueue(MainThreadCmd::SpoonerNativeAttachSelected {
+                    to_vehicle: false,
+                });
+                self.push_toast(
+                    "Object Spooner",
+                    "Native Attach",
+                    "Attached selected entity to Player Ped via ATTACH_ENTITY_TO_ENTITY!",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::SpoonerNativeAttachVehicle => {
+                let _ = hook::enqueue(MainThreadCmd::SpoonerNativeAttachSelected {
+                    to_vehicle: true,
+                });
+                self.push_toast(
+                    "Object Spooner",
+                    "Native Attach",
+                    "Attached selected entity to Vehicle via ATTACH_ENTITY_TO_ENTITY!",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::SpoonerNativeDetach => {
+                let _ = hook::enqueue(MainThreadCmd::SpoonerNativeDetachSelected);
+                self.push_toast(
+                    "Object Spooner",
+                    "Native Detach",
+                    "Detached selected entity via DETACH_ENTITY & restored dynamic physics!",
+                    Duration::from_secs(3),
+                    false,
+                );
             }
 
             // --- Settings ---
@@ -14771,7 +16093,10 @@ impl MenyooState {
             }
             Action::SnapLivePreview => {
                 let (folder, slug) = match self.current_sub {
-                    SubmenuId::VehicleSpawner | SubmenuId::VehicleCustoms | SubmenuId::SavedVehicles => {
+                    SubmenuId::VehicleSpawner
+                    | SubmenuId::VehicleCustoms
+                    | SubmenuId::VehicleLscMods
+                    | SubmenuId::SavedVehicles => {
                         let cur_veh = self.world.current_veh_ptr;
                         let hash = if cur_veh > 0x10000
                             && let Some(mi) = trainer::safe_read::<u64>((cur_veh + 0x20) as usize)
@@ -14796,8 +16121,12 @@ impl MenyooState {
                             });
                         ("vehicles", name_slug)
                     }
-                    SubmenuId::WeaponOptions => ("weapons", "live_weapon_snap".into()),
-                    SubmenuId::PedSpawner | SubmenuId::WardrobeOutfits => {
+                    SubmenuId::WeaponOptions | SubmenuId::WeaponFunMods => {
+                        ("weapons", "live_weapon_snap".into())
+                    }
+                    SubmenuId::PedSpawner
+                    | SubmenuId::WardrobeOutfits
+                    | SubmenuId::SavedOutfits => {
                         ("peds", format!("outfit_seed_{}", self.wardrobe_seed))
                     }
                     SubmenuId::ObjectSpooner | SubmenuId::SpoonerDatabase => ("props", "live_prop_snap".into()),
@@ -15228,9 +16557,10 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
 
 const INVENTORY_QTY_PRESETS: [u32; 5] = [1, 5, 10, 25, 50];
 
-const WARDROBE_SLOT_DEFS: [(&str, &str); 22] = [
+const WARDROBE_SLOT_DEFS: [(&str, &str); 23] = [
     ("All Slots", "all"),
     ("Hair", "hair"),
+    ("Hair Color (322)", "haircolor"),
     ("Beard", "beard"),
     ("Mustache", "mustache"),
     ("Stubble", "stubble"),
@@ -15804,6 +17134,91 @@ mod tests {
         assert!(!s.veh_ghost_preview);
         assert!(s.wardrobe_stack_mode);
         assert_eq!(s.wardrobe_gender_filter_idx, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave9_saved_outfits_bookmarks_and_cinema_dolly_ui_actions() {
+        let dir = std::env::temp_dir().join("menyoo_wave9_ui_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let mut s = MenyooState::new_in_dir(dir.clone());
+
+        // W9A: SavedOutfits & SavedVehicles delete modes default safely OFF
+        assert!(!s.saved_outfit_delete_mode);
+        assert!(!s.saved_vehicle_delete_mode);
+        assert!(!s.bookmark_delete_mode);
+
+        // W9D: Save, load & delete custom teleport bookmark through UI state
+        let bm = trainer::TeleportBookmark {
+            name: "Roof Helipad".into(),
+            x: 120.5,
+            y: -440.25,
+            z: 88.0,
+            heading_deg: 270.0,
+        };
+        s.teleport_bookmarks =
+            trainer::add_teleport_bookmark(&dir, bm.clone()).expect("add bookmark");
+        assert_eq!(s.teleport_bookmarks.len(), 1);
+        s.enter_sub(SubmenuId::TeleportBookmarks);
+        let items = s.build_items();
+        assert!(items.iter().any(|it| it.label.contains("Roof Helipad")));
+        s.execute(Action::ToggleBookmarkDeleteMode, 1);
+        assert!(s.bookmark_delete_mode);
+        let del_items = s.build_items();
+        assert!(del_items.iter().any(|it| it.label == "[DELETE] Roof Helipad"));
+        s.execute(Action::DeleteTeleportBookmark(0), 1);
+        assert!(s.teleport_bookmarks.is_empty());
+        assert!(!s.bookmark_delete_mode);
+
+        // W9E: Cinema Camera Roll clamp (-45..+45), widened FOV (20..115), Dolly duration (1.0..15.0)
+        s.execute(Action::AdjustCamRollDeg, 1);
+        assert!((s.cam_roll_deg - 5.0).abs() < 1e-3);
+        for _ in 0..20 {
+            s.execute(Action::AdjustCamRollDeg, 1);
+        }
+        assert!((s.cam_roll_deg - 45.0).abs() < 1e-3);
+        s.execute(Action::ResetCamRollDeg, 1);
+        assert!((s.cam_roll_deg - 0.0).abs() < 1e-3);
+
+        s.cam_fov_deg = 25.0;
+        s.execute(Action::AdjustCameraFov, -1);
+        assert!((s.cam_fov_deg - 20.0).abs() < 1e-3);
+        s.execute(Action::AdjustCameraFov, -1);
+        assert!((s.cam_fov_deg - 20.0).abs() < 1e-3);
+
+        s.execute(Action::AdjustDollySegSecs, 1);
+        assert!((s.dolly_seg_secs - 3.5).abs() < 1e-3);
+        assert!(s.dolly_looped);
+        s.execute(Action::ToggleDollyLoop, 1);
+        assert!(!s.dolly_looped);
+        s.execute(Action::ToggleDollyLoop, 1);
+        assert!(s.dolly_looped);
+
+        // Wave 9 Phase 2: TimeScale (0.10..=2.00), RapidFire mult (1.5..=10.0), FunGun count & HairColor slot
+        assert_eq!(FUN_GUN_MODES.len(), 22);
+        assert!(WARDROBE_SLOT_DEFS.iter().any(|&(_, key)| key == "haircolor"));
+        s.execute(Action::ApplyWorldTimeScalePreset(25), 1);
+        assert!((s.world_time_scale - 0.25).abs() < 1e-3);
+        s.execute(Action::ApplyWorldTimeScalePreset(250), 1);
+        assert!((s.world_time_scale - 2.00).abs() < 1e-3);
+        s.execute(Action::AdjustWorldTimeScale, -1);
+        assert!((s.world_time_scale - 1.90).abs() < 1e-3);
+        s.execute(Action::ApplyWorldTimeScalePreset(100), 1);
+        assert!((s.world_time_scale - 1.00).abs() < 1e-3);
+
+        s.execute(Action::ToggleEngineRapidFire, 1);
+        assert!(s.wep_engine_rapid_fire);
+        s.execute(Action::AdjustEngineRapidFireMult, 1);
+        assert!((s.wep_engine_rapid_fire_mult - 4.5).abs() < 1e-3);
+        s.execute(Action::ToggleEngineRapidFire, 1);
+        assert!(!s.wep_engine_rapid_fire);
+
+        s.enter_sub(SubmenuId::VehicleLscMods);
+        assert!(s.build_items().iter().any(|it| it.label.contains("Max Out Vehicle")));
+        s.enter_sub(SubmenuId::WeaponFunMods);
+        assert!(s.build_items().iter().any(|it| it.label.contains("Engine Rapid Fire")));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

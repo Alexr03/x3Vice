@@ -4,7 +4,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "v2.8.0",
+    [string]$Version = "v2.9.0",
     [string]$OutDir = "",
     [string]$RvasPath = "",
     [string]$NamesPath = "",
@@ -105,11 +105,17 @@ if ($NamesPath) {
     $namesCount = 0
     try {
         $namesJson = $namesRaw | ConvertFrom-Json
-        foreach ($sec in @("peds", "vehicles", "weapons", "outfits", "animations", "wardrobe_items", "missions", "stats", "body_morphs", "tattoos", "items")) {
+        foreach ($sec in @("peds", "vehicles", "weapons", "outfits", "animations", "wardrobe_items", "missions", "stats", "body_morphs", "tattoos", "items", "locations")) {
             $obj = $namesJson.$sec
             if ($obj) {
                 if ($obj -is [System.Array]) {
                     foreach ($entry in $obj) {
+                        if ($sec -eq "locations") {
+                            if ($entry.name -and (([double]$entry.x -ne 0.0) -or ([double]$entry.y -ne 0.0) -or ([double]$entry.z -ne 0.0))) {
+                                $namesCount++
+                            }
+                            continue
+                        }
                         $h = $entry.item_hash
                         if (-not $h) { $h = $entry.expr_hash }
                         if (-not $h) { $h = $entry.dict_hash }

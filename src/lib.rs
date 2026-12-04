@@ -1260,6 +1260,32 @@ fn ensure_input_thread() {
     });
 }
 
+/// Computes the normalized Cinema FreeCam roll axis (`-1` = Q / LB / L1 left, `0` = neutral,
+/// `+1` = E / RB / R1 right), suppressing `RB`/`R1` whenever `D-Pad Left` is held for the toggle chord.
+#[inline]
+fn compute_freecam_roll_input(q_down: bool, e_down: bool, pad_buttons: u32) -> i8 {
+    const PAD_LEFT: u32 = 0x0100;
+    const PAD_LB: u32 = 0x0400;
+    const PAD_RB: u32 = 0x0800;
+    let lb = (pad_buttons & PAD_LB) != 0;
+    let rb = (pad_buttons & PAD_RB) != 0 && (pad_buttons & PAD_LEFT) == 0;
+    let left = q_down || lb;
+    let right = e_down || rb;
+    if left && !right {
+        -1
+    } else if right && !left {
+        1
+    } else {
+        0
+    }
+}
+
+/// Returns the live Cinema FreeCam / Photo Cam roll input (`-1` = Q/LB/L1 CCW, `0` = neutral, `+1` = E/RB/R1 CW).
+#[inline]
+pub fn freecam_roll_input() -> i8 {
+    BRIDGE.freecam_roll_input.load(Ordering::Relaxed)
+}
+
 /// Polls keyboard & mouse controls when our window is focused.
 fn poll_keyboard_now() {
     if !enabled() {
@@ -1269,6 +1295,9 @@ fn poll_keyboard_now() {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if pid != std::process::id() {
+        if BRIDGE.freecam_roll_input.load(Ordering::Relaxed) != 0 {
+            BRIDGE.freecam_roll_input.store(0, Ordering::Relaxed);
+        }
         poll_xinput_analog(false);
         return;
     }
@@ -1300,6 +1329,19 @@ fn poll_keyboard_now() {
     // Closed-menu fast path: skip all 12 nav-key syscalls AND never lock `RUNTIME` at 125 Hz
     // unless the open key (press/release), hot-reload, or a closed-menu hotkey actually fired!
     if !menu_open && !capture_active {
+        let cam_roll_active = (hook::active_loop_mask_ex() & hook::LOOP_EX_DETACHED_CAM) != 0
+            || (hook::active_loop_mask() & hook::LOOP_FREECAM_NOCLIP) != 0;
+        if cam_roll_active {
+            let roll = compute_freecam_roll_input(
+                key_down(0x51), // VK 'Q'
+                key_down(0x45), // VK 'E'
+                BRIDGE.pad_buttons.load(Ordering::Relaxed),
+            );
+            BRIDGE.freecam_roll_input.store(roll, Ordering::Relaxed);
+        } else if BRIDGE.freecam_roll_input.load(Ordering::Relaxed) != 0 {
+            BRIDGE.freecam_roll_input.store(0, Ordering::Relaxed);
+        }
+
         let fc_tog_vk = BRIDGE.fc_toggle_vk.load(Ordering::Relaxed) as i32;
         static PREV_FC_TOG: AtomicBool = AtomicBool::new(false);
         let fc_down = fc_tog_vk != 0 && key_down(fc_tog_vk);
@@ -1368,6 +1410,10 @@ fn poll_keyboard_now() {
         }
         sync_capture_flags(&rt.state);
         return;
+    }
+
+    if BRIDGE.freecam_roll_input.load(Ordering::Relaxed) != 0 {
+        BRIDGE.freecam_roll_input.store(0, Ordering::Relaxed);
     }
 
     let up = key_down(0x26) || key_down(0x68); // Up Arrow / Numpad 8
@@ -2958,5 +3004,39 @@ mod tests {
         assert!(mouse_hover_should_dispatch(300, 300, 302, 300, false, false, 0));
         assert!(mouse_hover_should_dispatch(300, 300, 300, 300, true, false, 0));
         assert!(mouse_hover_should_dispatch(300, 300, 300, 300, false, false, 120));
+    }
+
+    #[test]
+    fn freecam_roll_input_supports_qe_xbox_ps5_and_guards_toggle_chord() {
+        // Keyboard Q (-1), E (+1), and simultaneous Q+E cancel (0).
+        assert_eq!(compute_freecam_roll_input(false, false, 0), 0);
+        assert_eq!(compute_freecam_roll_input(true, false, 0), -1);
+        assert_eq!(compute_freecam_roll_input(false, true, 0), 1);
+        assert_eq!(compute_freecam_roll_input(true, true, 0), 0);
+
+        // Xbox LB (0x0400) / RB (0x0800) and opposing cancel.
+        assert_eq!(compute_freecam_roll_input(false, false, 0x0400), -1);
+        assert_eq!(compute_freecam_roll_input(false, false, 0x0800), 1);
+        assert_eq!(compute_freecam_roll_input(false, false, 0x0400 | 0x0800), 0);
+        assert_eq!(compute_freecam_roll_input(true, false, 0x0800), 0);
+
+        // RB + D-Pad Left (0x0800 | 0x0100) is the menu toggle chord -> never triggers roll right!
+        assert_eq!(compute_freecam_roll_input(false, false, 0x0800 | 0x0100), 0);
+
+        // PlayStation DualSense L1 (bit 4) / R1 (bit 5) map cleanly via `translate_joy_to_bridge`.
+        let mut l1 = JoyInfoEx::default();
+        l1.dw_buttons = 1 << 4;
+        let (l1_mask, ..) = translate_joy_to_bridge(&l1, PAD_KIND_PLAYSTATION);
+        assert_eq!(compute_freecam_roll_input(false, false, l1_mask), -1);
+
+        let mut r1 = JoyInfoEx::default();
+        r1.dw_buttons = 1 << 5;
+        let (r1_mask, ..) = translate_joy_to_bridge(&r1, PAD_KIND_PLAYSTATION);
+        assert_eq!(compute_freecam_roll_input(false, false, r1_mask), 1);
+
+        // PlayStation R1 + D-Pad Left toggle chord also stays neutral.
+        r1.dw_pov = 27000;
+        let (r1_left_mask, ..) = translate_joy_to_bridge(&r1, PAD_KIND_PLAYSTATION);
+        assert_eq!(compute_freecam_roll_input(false, false, r1_left_mask), 0);
     }
 }

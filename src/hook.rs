@@ -599,6 +599,62 @@ pub enum MainThreadCmd {
         hash64: u64,
     },
     ClearGhostVehiclePreview,
+    // Wave 9 (`v2.9.0`): Cinema FreeCam Roll, Multi-Point Keyframe Dolly Cam & Wave Survival Arena
+    SetCamRollDeg(f32),
+    DollyAddKeyframe,
+    DollySetPlaying {
+        playing: bool,
+        looped: bool,
+        seg_secs: f32,
+    },
+    DollyClearKeyframes,
+    StartWaveSurvival {
+        weapon_hash32: u32,
+    },
+    StopWaveSurvival,
+    AdvanceWaveSurvivalNow,
+    // Wave 9 Phase 2 (`v2.9.0`): TimeScale, Dynamic LSC Mods, WorldProbe Fun Guns, Rapid Fire,
+    // One-Hit Kill, MetaPed HairColor/Texture Variations, and W10 Bonus Native Entity Attach/Detach
+    SetTimeScale(f32),
+    ScanVehicleLscMods,
+    ApplyVehicleLscItem {
+        cat_hash: u32,
+        item_hash: u32,
+    },
+    RemoveVehicleLscItem {
+        cat_hash: u32,
+        item_hash: u32,
+    },
+    MaxOutVehicleLscMods,
+    WashVehicleNative,
+    SetVehicleHeadlightsNative(bool),
+    SetVehicleHighbeamsNative(bool),
+    SetRapidFire {
+        enabled: bool,
+        mult: f32,
+    },
+    SetOneHitKill(bool),
+    InstantRefillWeaponAmmo,
+    ExtinguishPlayerAndNearbyFire,
+    StartWorldFireAtCrosshair {
+        duration_sec: f32,
+    },
+    InspectMetaPedItemVariations {
+        item_hash: u32,
+    },
+    EquipMetaPedItemVariant {
+        item_hash: u32,
+        var_idx: u32,
+        nearest_npc: bool,
+    },
+    CycleEquippedOutfitVariations {
+        step_or_random: i32,
+        nearest_npc: bool,
+    },
+    SpoonerNativeAttachSelected {
+        to_vehicle: bool,
+    },
+    SpoonerNativeDetachSelected,
 }
 
 /// Live telemetry snapshot for Wave 6 features (Immobilizer/Keyless Bypass, Granular Body Morphs,
@@ -1596,6 +1652,292 @@ pub fn metaped_stack_mode() -> bool {
 /// Sets whether MetaPed individual item/accessory stacking (`mode = 1`) is enabled.
 pub fn set_metaped_stack_mode(on: bool) {
     METAPED_STACK_MODE.store(on, Ordering::Relaxed);
+}
+
+/// Returns a snapshot of currently applied custom granular body morph `(expr_hash, value)` overrides.
+pub fn active_custom_body_morphs() -> Vec<(u32, f32)> {
+    CUSTOM_BODY_MORPHS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Live MetaVehicle LSC category snapshot returned by `ScanVehicleLscMods`.
+#[derive(Clone, Debug, Default)]
+pub struct LscCategorySnapshot {
+    pub cat_hash: u32,
+    pub label: String,
+    pub items: Vec<u32>,
+    pub current_item: u32,
+}
+
+/// Lock-free telemetry snapshot for Wave 9 (`v2.9.0`) Cinema Cam, Dolly Path, Wave Survival Arena,
+/// TimeScale, Dynamic LSC Mods, Fun Gun Raycast/Rapid-Fire & MetaPed Variations.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wave9Status {
+    pub cam_roll_deg: f32,
+    pub dolly_keyframes: u32,
+    pub dolly_playing: bool,
+    pub dolly_looped: bool,
+    pub wave_active: bool,
+    pub wave_number: u32,
+    pub wave_alive: u32,
+    pub wave_kills: u32,
+    pub wave_target_total: u32,
+    pub time_scale: f32,
+    pub lsc_cat_count: u32,
+    pub lsc_mods_applied: u32,
+    pub rapid_fire_active: bool,
+    pub rapid_fire_mult: f32,
+    pub one_hit_kill: bool,
+    pub raycast_hits: u32,
+    pub last_item_hash: u32,
+    pub last_item_var_count: u32,
+    pub last_item_var_idx: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DollyKeyframe {
+    pub pos: [f32; 3],
+    pub right: [f32; 3],
+    pub forward: [f32; 3],
+    pub up: [f32; 3],
+    pub fov_deg: f32,
+    pub roll_deg: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DollySample {
+    pub pos: [f32; 3],
+    pub right: [f32; 3],
+    pub forward: [f32; 3],
+    pub up: [f32; 3],
+    pub fov_deg: f32,
+    pub finished: bool,
+}
+
+static CAM_ROLL_DEG_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static DOLLY_KEYFRAMES: Mutex<Vec<DollyKeyframe>> = Mutex::new(Vec::new());
+static DOLLY_KEYFRAME_COUNT: AtomicU32 = AtomicU32::new(0);
+static DOLLY_PLAYING: AtomicBool = AtomicBool::new(false);
+static DOLLY_LOOP: AtomicBool = AtomicBool::new(true);
+static DOLLY_SEG_SECS_BITS: AtomicU32 = AtomicU32::new(3.0f32.to_bits());
+static DOLLY_PLAY_START: Mutex<Option<Instant>> = Mutex::new(None);
+static DOLLY_OUT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DOLLY_OUT_POS_X: AtomicU32 = AtomicU32::new(0);
+static DOLLY_OUT_POS_Y: AtomicU32 = AtomicU32::new(0);
+static DOLLY_OUT_POS_Z: AtomicU32 = AtomicU32::new(0);
+static DOLLY_OUT_RX: AtomicU32 = AtomicU32::new(0);
+static DOLLY_OUT_RY: AtomicU32 = AtomicU32::new(0);
+static DOLLY_OUT_RZ: AtomicU32 = AtomicU32::new(0);
+static DOLLY_OUT_FX: AtomicU32 = AtomicU32::new(0);
+static DOLLY_OUT_FY: AtomicU32 = AtomicU32::new(0);
+static DOLLY_OUT_FZ: AtomicU32 = AtomicU32::new(0);
+static DOLLY_OUT_UX: AtomicU32 = AtomicU32::new(0);
+static DOLLY_OUT_UY: AtomicU32 = AtomicU32::new(0);
+static DOLLY_OUT_UZ: AtomicU32 = AtomicU32::new(0);
+static DOLLY_OUT_FOV: AtomicU32 = AtomicU32::new(0);
+
+static WAVE_SURVIVAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WAVE_SURVIVAL_WAVE: AtomicU32 = AtomicU32::new(0);
+static WAVE_SURVIVAL_KILLS: AtomicU32 = AtomicU32::new(0);
+static WAVE_SURVIVAL_ALIVE: AtomicU32 = AtomicU32::new(0);
+static WAVE_SURVIVAL_SPAWNED_IN_WAVE: AtomicU32 = AtomicU32::new(0);
+static WAVE_SURVIVAL_TARGET_TOTAL: AtomicU32 = AtomicU32::new(0);
+static WAVE_SURVIVAL_WEAPON_HASH: AtomicU32 = AtomicU32::new(0);
+static WAVE_SURVIVAL_NEXT_TICK: AtomicU64 = AtomicU64::new(0);
+static WAVE_SURVIVAL_PEDS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+// Wave 9 Phase 2 (`v2.9.0`) state: TimeScale, Dynamic LSC Mods, Rapid Fire, One-Hit Kill,
+// WorldProbe Raycast telemetry & MetaPed Item Variations
+static TIME_SCALE_TARGET_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static TIME_SCALE_LIVE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static LSC_SCAN_SNAPSHOT: Mutex<(u64, Vec<LscCategorySnapshot>)> = Mutex::new((0, Vec::new()));
+static ACTIVE_VEH_LSC_MODS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+static LSC_CAT_COUNT: AtomicU32 = AtomicU32::new(0);
+static LSC_MODS_APPLIED: AtomicU32 = AtomicU32::new(0);
+static RAPID_FIRE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RAPID_FIRE_MULT_BITS: AtomicU32 = AtomicU32::new(4.0f32.to_bits());
+static RAPID_FIRE_SAVED_ORIG: OnceLock<Mutex<HashMap<usize, [f32; 4]>>> = OnceLock::new();
+static ONE_HIT_KILL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WORLDPROBE_RAYCAST_HITS: AtomicU32 = AtomicU32::new(0);
+static PREV_WEP_CLIP_AMMO: AtomicU32 = AtomicU32::new(u32::MAX);
+static LAST_ITEM_VARS: Mutex<(u32, Vec<u32>, u32)> = Mutex::new((0, Vec::new(), 0));
+static LAST_ITEM_HASH: AtomicU32 = AtomicU32::new(0);
+static LAST_ITEM_VAR_COUNT: AtomicU32 = AtomicU32::new(0);
+static LAST_ITEM_VAR_IDX: AtomicU32 = AtomicU32::new(0);
+
+/// Returns lock-free Wave 9 (`v2.9.0`) status for Cinema Roll, Dolly Cam, Wave Survival,
+/// TimeScale, Dynamic LSC Mods, Rapid Fire/One-Hit Kill & MetaPed Variations.
+pub fn wave9_status() -> Wave9Status {
+    Wave9Status {
+        cam_roll_deg: f32::from_bits(CAM_ROLL_DEG_BITS.load(Ordering::Relaxed)),
+        dolly_keyframes: DOLLY_KEYFRAME_COUNT.load(Ordering::Relaxed),
+        dolly_playing: DOLLY_PLAYING.load(Ordering::Relaxed),
+        dolly_looped: DOLLY_LOOP.load(Ordering::Relaxed),
+        wave_active: WAVE_SURVIVAL_ACTIVE.load(Ordering::Relaxed),
+        wave_number: WAVE_SURVIVAL_WAVE.load(Ordering::Relaxed),
+        wave_alive: WAVE_SURVIVAL_ALIVE.load(Ordering::Relaxed),
+        wave_kills: WAVE_SURVIVAL_KILLS.load(Ordering::Relaxed),
+        wave_target_total: WAVE_SURVIVAL_TARGET_TOTAL.load(Ordering::Relaxed),
+        time_scale: f32::from_bits(TIME_SCALE_LIVE_BITS.load(Ordering::Relaxed)),
+        lsc_cat_count: LSC_CAT_COUNT.load(Ordering::Relaxed),
+        lsc_mods_applied: LSC_MODS_APPLIED.load(Ordering::Relaxed),
+        rapid_fire_active: RAPID_FIRE_ACTIVE.load(Ordering::Relaxed),
+        rapid_fire_mult: f32::from_bits(RAPID_FIRE_MULT_BITS.load(Ordering::Relaxed)),
+        one_hit_kill: ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed),
+        raycast_hits: WORLDPROBE_RAYCAST_HITS.load(Ordering::Relaxed),
+        last_item_hash: LAST_ITEM_HASH.load(Ordering::Relaxed),
+        last_item_var_count: LAST_ITEM_VAR_COUNT.load(Ordering::Relaxed),
+        last_item_var_idx: LAST_ITEM_VAR_IDX.load(Ordering::Relaxed),
+    }
+}
+
+/// Returns the most recently scanned Dynamic LSC vehicle mod categories (`(veh_ptr, cats)`).
+pub fn lsc_categories_snapshot() -> (u64, Vec<LscCategorySnapshot>) {
+    LSC_SCAN_SNAPSHOT
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Returns currently applied Dynamic LSC `(cat_hash, item_hash)` mods for W9A garage persistence.
+pub fn active_veh_lsc_mods() -> Vec<(u32, u32)> {
+    ACTIVE_VEH_LSC_MODS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Returns `(item_hash, var_hashes, active_var_idx)` for the most recently inspected/equipped MetaPed item.
+pub fn last_metaped_item_variations() -> (u32, Vec<u32>, u32) {
+    LAST_ITEM_VARS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Sets live Cinema FreeCam Roll angle (`-45.0..=45.0` degrees).
+pub fn set_cam_roll_deg(deg: f32) {
+    let clamped = if deg.is_finite() {
+        deg.clamp(-45.0, 45.0)
+    } else {
+        0.0
+    };
+    CAM_ROLL_DEG_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Returns current live Cinema FreeCam Roll angle in degrees (`-45.0..=45.0`).
+pub fn cam_roll_deg() -> f32 {
+    f32::from_bits(CAM_ROLL_DEG_BITS.load(Ordering::Relaxed))
+}
+
+/// Rotates orthonormal `(right, up)` around the camera forward axis by `roll_deg` degrees.
+pub(crate) fn apply_camera_roll(right: [f32; 3], up: [f32; 3], roll_deg: f32) -> ([f32; 3], [f32; 3]) {
+    let rad = roll_deg.clamp(-45.0, 45.0).to_radians();
+    let (s, c) = rad.sin_cos();
+    let nr = [
+        right[0] * c + up[0] * s,
+        right[1] * c + up[1] * s,
+        right[2] * c + up[2] * s,
+    ];
+    let nu = [
+        up[0] * c - right[0] * s,
+        up[1] * c - right[1] * s,
+        up[2] * c - right[2] * s,
+    ];
+    (nr, nu)
+}
+
+fn norm3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1e-4 && len.is_finite() {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        fallback
+    }
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Evaluates a smooth cubic-eased multi-point Dolly camera path across `kfs` (`len >= 2`).
+pub(crate) fn interpolate_dolly_keyframes(
+    kfs: &[DollyKeyframe],
+    elapsed_s: f32,
+    seg_secs: f32,
+    looped: bool,
+) -> Option<DollySample> {
+    if kfs.len() < 2 {
+        return None;
+    }
+    let seg = seg_secs.clamp(0.5, 15.0);
+    let num_segs = if looped { kfs.len() } else { kfs.len() - 1 };
+    let total_s = seg * num_segs as f32;
+    let t_global = elapsed_s.max(0.0);
+    let (seg_idx, local_t, finished) = if looped {
+        let wrapped = t_global % total_s;
+        let idx = ((wrapped / seg).floor() as usize).min(num_segs - 1);
+        (idx, ((wrapped - idx as f32 * seg) / seg).clamp(0.0, 1.0), false)
+    } else if t_global >= total_s {
+        (num_segs - 1, 1.0, true)
+    } else {
+        let idx = ((t_global / seg).floor() as usize).min(num_segs - 1);
+        (idx, ((t_global - idx as f32 * seg) / seg).clamp(0.0, 1.0), false)
+    };
+    let a = kfs[seg_idx];
+    let b = kfs[(seg_idx + 1) % kfs.len()];
+    // Cubic smoothstep ease-in-out
+    let s = local_t * local_t * (3.0 - 2.0 * local_t);
+    let lerp = |u: f32, v: f32| u + (v - u) * s;
+    let pos = [lerp(a.pos[0], b.pos[0]), lerp(a.pos[1], b.pos[1]), lerp(a.pos[2], b.pos[2])];
+    let fwd = norm3(
+        [
+            lerp(a.forward[0], b.forward[0]),
+            lerp(a.forward[1], b.forward[1]),
+            lerp(a.forward[2], b.forward[2]),
+        ],
+        a.forward,
+    );
+    let raw_up = norm3(
+        [
+            lerp(a.up[0], b.up[0]),
+            lerp(a.up[1], b.up[1]),
+            lerp(a.up[2], b.up[2]),
+        ],
+        [0.0, 0.0, 1.0],
+    );
+    let right_base = norm3(cross3(fwd, raw_up), a.right);
+    let up_base = norm3(cross3(right_base, fwd), raw_up);
+    let roll = lerp(a.roll_deg, b.roll_deg);
+    let (right, up) = if roll.abs() >= 0.05 {
+        apply_camera_roll(right_base, up_base, roll)
+    } else {
+        (right_base, up_base)
+    };
+    let fov_deg = lerp(a.fov_deg, b.fov_deg).clamp(20.0, 115.0);
+    Some(DollySample {
+        pos,
+        right,
+        forward: fwd,
+        up,
+        fov_deg,
+        finished,
+    })
+}
+
+/// Computes `(total_wave_enemies, max_simultaneous_alive)` for Wave Survival Arena,
+/// strictly capping simultaneous hostile peds at `<= 6` for zero AI/RAM hitching!
+pub(crate) fn wave_survival_target_for_wave(wave: u32) -> (u32, usize) {
+    let w = wave.max(1);
+    let total = (2 + w * 2).min(18);
+    let max_simul = ((w as usize) + 2).clamp(3, 6);
+    (total, max_simul)
 }
 
 /// W8D: Computes the jammed/disabled tracker flags byte (`[CVehicleTrackerComponent + veh_tracker_flags_off]`):
@@ -2712,13 +3054,49 @@ extern "system" fn menyoo_cam_fov_post_update() {
     let want_fov = (mask & LOOP_EX_CAM_FOV_LOCK) != 0;
     let want_fp = (mask & LOOP_EX_FIRST_PERSON) != 0;
     let want_detached = (mask & LOOP_EX_DETACHED_CAM) != 0;
-    if !want_fov && !want_fp && !want_detached {
+    let want_dolly = DOLLY_OUT_ACTIVE.load(Ordering::Acquire);
+    let roll_deg = f32::from_bits(CAM_ROLL_DEG_BITS.load(Ordering::Relaxed));
+    let want_roll = roll_deg.is_finite() && roll_deg.abs() >= 0.05;
+    if !want_fov && !want_fp && !want_detached && !want_dolly && !want_roll {
         return;
     }
 
     let cam_mat = CAM_MAT_ADDR.load(Ordering::Relaxed) as usize;
     if cam_mat > 0x10000 {
-        if want_detached && DETACHED_CAM_SEEDED.load(Ordering::Acquire) {
+        if want_dolly {
+            let pos = [
+                f32::from_bits(DOLLY_OUT_POS_X.load(Ordering::Relaxed)),
+                f32::from_bits(DOLLY_OUT_POS_Y.load(Ordering::Relaxed)),
+                f32::from_bits(DOLLY_OUT_POS_Z.load(Ordering::Relaxed)),
+            ];
+            let r = [
+                f32::from_bits(DOLLY_OUT_RX.load(Ordering::Relaxed)),
+                f32::from_bits(DOLLY_OUT_RY.load(Ordering::Relaxed)),
+                f32::from_bits(DOLLY_OUT_RZ.load(Ordering::Relaxed)),
+                0.0f32,
+            ];
+            let f = [
+                f32::from_bits(DOLLY_OUT_FX.load(Ordering::Relaxed)),
+                f32::from_bits(DOLLY_OUT_FY.load(Ordering::Relaxed)),
+                f32::from_bits(DOLLY_OUT_FZ.load(Ordering::Relaxed)),
+                0.0f32,
+            ];
+            let u = [
+                f32::from_bits(DOLLY_OUT_UX.load(Ordering::Relaxed)),
+                f32::from_bits(DOLLY_OUT_UY.load(Ordering::Relaxed)),
+                f32::from_bits(DOLLY_OUT_UZ.load(Ordering::Relaxed)),
+                0.0f32,
+            ];
+            if pos.iter().all(|v| v.is_finite() && v.abs() < 80_000.0) {
+                let packed = trainer::pack_sector_pos(pos);
+                unsafe {
+                    std::ptr::write_volatile(cam_mat as *mut [f32; 4], r);
+                    std::ptr::write_volatile((cam_mat + 0x10) as *mut [f32; 4], f);
+                    std::ptr::write_volatile((cam_mat + 0x20) as *mut [f32; 4], u);
+                    std::ptr::write_volatile((cam_mat + 0x30) as *mut [u32; 4], packed);
+                }
+            }
+        } else if want_detached && DETACHED_CAM_SEEDED.load(Ordering::Acquire) {
             let pos = [
                 f32::from_bits(DETACHED_CAM_X_BITS.load(Ordering::Relaxed)),
                 f32::from_bits(DETACHED_CAM_Y_BITS.load(Ordering::Relaxed)),
@@ -2849,10 +3227,26 @@ extern "system" fn menyoo_cam_fov_post_update() {
                 }
             }
         }
+        // Apply Cinema FreeCam Roll (`-45..+45 deg`) around the active camera forward axis.
+        if !want_dolly
+            && want_roll
+            && let (Some(cr), Some(cu)) = (
+                trainer::safe_read::<[f32; 4]>(cam_mat),
+                trainer::safe_read::<[f32; 4]>(cam_mat + 0x20),
+            )
+        {
+            let (nr, nu) = apply_camera_roll([cr[0], cr[1], cr[2]], [cu[0], cu[1], cu[2]], roll_deg);
+            unsafe {
+                std::ptr::write_volatile(cam_mat as *mut [f32; 4], [nr[0], nr[1], nr[2], cr[3]]);
+                std::ptr::write_volatile((cam_mat + 0x20) as *mut [f32; 4], [nu[0], nu[1], nu[2], cu[3]]);
+            }
+        }
     }
 
-    // Apply live Vertical FOV (manual override wins; otherwise First-Person uses configurable FP FOV!).
-    let fov = if want_fov {
+    // Apply live Vertical FOV (Dolly path wins; then manual override; then First-Person FOV!).
+    let fov = if want_dolly {
+        f32::from_bits(DOLLY_OUT_FOV.load(Ordering::Relaxed))
+    } else if want_fov {
         f32::from_bits(CAM_FOV_OVERRIDE_BITS.load(Ordering::Relaxed))
     } else if want_fp {
         f32::from_bits(FP_FOV_BITS.load(Ordering::Relaxed))
@@ -3429,6 +3823,18 @@ pub fn uninstall() -> Result<(), &'static str> {
     if let Ok(mut g) = GHOST_PREVIEW_CTRL.lock() {
         g.clear();
     }
+    CAM_ROLL_DEG_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    DOLLY_PLAYING.store(false, Ordering::Relaxed);
+    DOLLY_OUT_ACTIVE.store(false, Ordering::Release);
+    if let Ok(mut kf) = DOLLY_KEYFRAMES.lock() {
+        kf.clear();
+    }
+    DOLLY_KEYFRAME_COUNT.store(0, Ordering::Relaxed);
+    WAVE_SURVIVAL_ACTIVE.store(false, Ordering::Relaxed);
+    WAVE_SURVIVAL_ALIVE.store(0, Ordering::Relaxed);
+    if let Ok(mut wp) = WAVE_SURVIVAL_PEDS.lock() {
+        wp.clear();
+    }
     DIAG_W6_ACTIVE_MORPH_OVERRIDES.store(0, Ordering::Relaxed);
     REL_LOCK_TARGET_MODE.store(0xFF, Ordering::Relaxed);
     REL_LOCK_TARGET_SCORE.store(-1, Ordering::Relaxed);
@@ -3456,6 +3862,25 @@ pub fn uninstall() -> Result<(), &'static str> {
     }
     POST_SWAP_SETTLE_TICKS.store(0, Ordering::Relaxed);
     VEH_PAINT_REAPPLY_TICKS.store(0, Ordering::Relaxed);
+    if (f32::from_bits(TIME_SCALE_TARGET_BITS.load(Ordering::Relaxed)) - 1.0).abs() > 0.001 {
+        apply_time_scale(h.base, &h.rvas, 1.0);
+    }
+    RAPID_FIRE_ACTIVE.store(false, Ordering::Relaxed);
+    ONE_HIT_KILL_ACTIVE.store(false, Ordering::Relaxed);
+    restore_all_rapid_fire_weapons(&h.rvas);
+    if let Ok(mut s) = LSC_SCAN_SNAPSHOT.lock() {
+        *s = (0, Vec::new());
+    }
+    if let Ok(mut m) = ACTIVE_VEH_LSC_MODS.lock() {
+        m.clear();
+    }
+    if let Ok(mut lv) = LAST_ITEM_VARS.lock() {
+        *lv = (0, Vec::new(), 0);
+    }
+    LSC_CAT_COUNT.store(0, Ordering::Relaxed);
+    LAST_ITEM_HASH.store(0, Ordering::Relaxed);
+    LAST_ITEM_VAR_COUNT.store(0, Ordering::Relaxed);
+    LAST_ITEM_VAR_IDX.store(0, Ordering::Relaxed);
     if let Ok(mut p) = CACHED_VEH_EQUIPPED_PAINT.lock() {
         *p = (0, [0; 4]);
     }
@@ -3822,7 +4247,11 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || NO_WITNESSES_WAS_ACTIVE.load(Ordering::Relaxed)
         || NO_OPEN_CARRY_WAS_ACTIVE.load(Ordering::Relaxed)
         || HAS_GHOST_PREVIEW_WORK.load(Ordering::Relaxed)
-        || GHOST_PREVIEW_ACTIVE_VEH.load(Ordering::Relaxed) != 0;
+        || GHOST_PREVIEW_ACTIVE_VEH.load(Ordering::Relaxed) != 0
+        || DOLLY_PLAYING.load(Ordering::Relaxed)
+        || WAVE_SURVIVAL_ACTIVE.load(Ordering::Relaxed)
+        || RAPID_FIRE_ACTIVE.load(Ordering::Relaxed)
+        || ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed);
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
 
@@ -4162,8 +4591,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
         if (loops & LOOP_INF_AMMO) != 0 {
             apply_weapon_inf_ammo(base, &rvas, true);
         }
-        if (loops & LOOP_ONE_HIT_KILL) != 0 {
-            apply_weapon_damage_mult(base, &rvas, 100.0);
+        if (loops & LOOP_ONE_HIT_KILL) != 0 || ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed) {
+            apply_weapon_damage_mult(base, &rvas, 1000.0);
         } else if (loops & LOOP_DAMAGE_MULT) != 0 {
             let m = f32::from_bits(WEP_DAMAGE_MULT_BITS.load(Ordering::Relaxed));
             apply_weapon_damage_mult(base, &rvas, m);
@@ -4771,10 +5200,16 @@ fn step_first_person_and_detached_cam(
             let dx = fwd[0] * (fwd_in * speed) + right[0] * (right_in * speed);
             let dy = fwd[1] * (fwd_in * speed) + right[1] * (right_in * speed);
             let mut dz = fwd[2] * (fwd_in * speed);
-            if (vk_up != 0 && key_down(vk_up)) || pad_btn(PAD_RB) || pad_rt() {
+            let roll_in = BRIDGE.freecam_roll_input.load(Ordering::Relaxed);
+            if roll_in != 0 {
+                let cur_roll = f32::from_bits(CAM_ROLL_DEG_BITS.load(Ordering::Relaxed));
+                let next_roll = (cur_roll + f32::from(roll_in) * 0.85).clamp(-45.0, 45.0);
+                CAM_ROLL_DEG_BITS.store(next_roll.to_bits(), Ordering::Relaxed);
+            }
+            if (vk_up != 0 && key_down(vk_up)) || pad_rt() || (roll_in == 0 && pad_btn(PAD_RB)) {
                 dz += speed * 0.75;
             }
-            if (vk_down != 0 && key_down(vk_down)) || pad_btn(PAD_LB) || pad_lt() {
+            if (vk_down != 0 && key_down(vk_down)) || pad_lt() || (roll_in == 0 && pad_btn(PAD_LB)) {
                 dz -= speed * 0.75;
             }
             if dx.abs() > 1e-4 || dy.abs() > 1e-4 || dz.abs() > 1e-4 {
@@ -4918,6 +5353,10 @@ fn step_extra_powers_and_photo_freeze(
     step_disable_clone_key(base, rvas, (loops_ex & LOOP_EX_DISABLE_CLONE_KEY) != 0, tick);
     step_disable_vehicle_tracker(base, rvas, (loops_ex & LOOP_EX_DISABLE_TRACKER) != 0, tick);
     step_ghost_vehicle_preview(base, rvas, menu_open);
+    step_dolly_camera();
+    if WAVE_SURVIVAL_ACTIVE.load(Ordering::Relaxed) && tick % 25 == 0 {
+        step_wave_survival(base, rvas, tick);
+    }
     if (loops_ex & LOOP_EX_LOCK_RELATIONSHIP) != 0 && tick % 60 == 0 {
         step_lock_relationship(base, rvas);
     }
@@ -4950,6 +5389,14 @@ fn step_extra_powers_and_photo_freeze(
                 }
             }
         }
+    }
+
+    if RAPID_FIRE_ACTIVE.load(Ordering::Relaxed) && tick % 4 == 0 {
+        let mult = f32::from_bits(RAPID_FIRE_MULT_BITS.load(Ordering::Relaxed));
+        step_rapid_fire_weapon_info(base, rvas, mult);
+    }
+    if ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed) && tick % 10 == 0 {
+        apply_weapon_damage_mult(base, rvas, 1000.0);
     }
 
     if menu_open {
@@ -6525,6 +6972,98 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::ClearGhostVehiclePreview => {
             clear_ghost_vehicle_preview(base, rvas);
+        }
+        MainThreadCmd::SetCamRollDeg(deg) => {
+            set_cam_roll_deg(deg);
+        }
+        MainThreadCmd::DollyAddKeyframe => {
+            apply_dolly_add_keyframe(base, rvas);
+        }
+        MainThreadCmd::DollySetPlaying {
+            playing,
+            looped,
+            seg_secs,
+        } => {
+            apply_dolly_set_playing(playing, looped, seg_secs);
+        }
+        MainThreadCmd::DollyClearKeyframes => {
+            apply_dolly_clear_keyframes();
+        }
+        MainThreadCmd::StartWaveSurvival { weapon_hash32 } => {
+            apply_start_wave_survival(base, rvas, weapon_hash32, MAIN_TICKS_SEQ.load(Ordering::Relaxed));
+        }
+        MainThreadCmd::StopWaveSurvival => {
+            apply_stop_wave_survival(base, rvas);
+        }
+        MainThreadCmd::AdvanceWaveSurvivalNow => {
+            apply_advance_wave_survival_now(base, rvas, MAIN_TICKS_SEQ.load(Ordering::Relaxed));
+        }
+        MainThreadCmd::SetTimeScale(scale) => {
+            apply_time_scale(base, rvas, scale);
+        }
+        MainThreadCmd::ScanVehicleLscMods => {
+            scan_vehicle_lsc_mods(base, rvas);
+        }
+        MainThreadCmd::ApplyVehicleLscItem { cat_hash, item_hash } => {
+            apply_vehicle_lsc_item(base, rvas, cat_hash, item_hash);
+        }
+        MainThreadCmd::RemoveVehicleLscItem { cat_hash, item_hash } => {
+            remove_vehicle_lsc_item(base, rvas, cat_hash, item_hash);
+        }
+        MainThreadCmd::MaxOutVehicleLscMods => {
+            max_out_vehicle_lsc_mods(base, rvas);
+        }
+        MainThreadCmd::WashVehicleNative => {
+            apply_super_wash_vehicle(base, rvas);
+        }
+        MainThreadCmd::SetVehicleHeadlightsNative(on) => {
+            apply_vehicle_light_channel(base, rvas, 0, on);
+        }
+        MainThreadCmd::SetVehicleHighbeamsNative(on) => {
+            apply_vehicle_light_channel(base, rvas, 1, on);
+        }
+        MainThreadCmd::SetRapidFire { enabled, mult } => {
+            apply_set_rapid_fire(base, rvas, enabled, mult);
+        }
+        MainThreadCmd::SetOneHitKill(enabled) => {
+            ONE_HIT_KILL_ACTIVE.store(enabled, Ordering::Relaxed);
+            if enabled {
+                apply_weapon_damage_mult(base, rvas, 1000.0);
+            } else {
+                let m = f32::from_bits(WEP_DAMAGE_MULT_BITS.load(Ordering::Relaxed));
+                apply_weapon_damage_mult(base, rvas, m);
+            }
+        }
+        MainThreadCmd::InstantRefillWeaponAmmo => {
+            apply_instant_refill_weapon_ammo(base, rvas);
+        }
+        MainThreadCmd::ExtinguishPlayerAndNearbyFire => {
+            apply_extinguish_nearby_fire(base, rvas);
+        }
+        MainThreadCmd::StartWorldFireAtCrosshair { duration_sec } => {
+            apply_start_world_fire_at_crosshair(base, rvas, duration_sec);
+        }
+        MainThreadCmd::InspectMetaPedItemVariations { item_hash } => {
+            apply_inspect_metaped_item_variations(base, rvas, item_hash);
+        }
+        MainThreadCmd::EquipMetaPedItemVariant {
+            item_hash,
+            var_idx,
+            nearest_npc,
+        } => {
+            apply_equip_metaped_item_variant(base, rvas, item_hash, var_idx, nearest_npc);
+        }
+        MainThreadCmd::CycleEquippedOutfitVariations {
+            step_or_random,
+            nearest_npc,
+        } => {
+            apply_cycle_equipped_outfit_variations(base, rvas, step_or_random, nearest_npc);
+        }
+        MainThreadCmd::SpoonerNativeAttachSelected { to_vehicle } => {
+            apply_spooner_native_attach(base, rvas, to_vehicle);
+        }
+        MainThreadCmd::SpoonerNativeDetachSelected => {
+            apply_spooner_native_detach(base, rvas);
         }
     }
 }
@@ -8346,12 +8885,23 @@ fn apply_weapon_damage_mult(base: u64, rvas: &RvaTable, mult: f32) {
         return;
     }
     DIAG_DAMAGE_COMP.store(comp, Ordering::Relaxed);
-    let v = mult.clamp(0.1, 100.0);
+    let v = mult.clamp(0.1, 1000.0);
     let _ = trainer::safe_write::<f32>((comp + rvas.ped_damage_mult_off) as usize, v);
     let _ = trainer::safe_write::<f32>((comp + rvas.ped_veh_damage_mult_off) as usize, v);
 }
 
 fn spawn_explosion_at(base: u64, rvas: &RvaTable, tag: i32, pos: [f32; 3]) {
+    if rvas.fn_add_explosion_native != 0 {
+        #[repr(C, align(16))]
+        struct AlignedVec4([f32; 4]);
+        let p = AlignedVec4([pos[0], pos[1], pos[2], 0.0]);
+        // SAFETY: verified 7-arg `ADD_EXPLOSION` script native wrapper (main-thread safe).
+        let f: extern "system" fn(*const [f32; 4], i32, u32, f32, u8, u8, f32) =
+            unsafe { std::mem::transmute((base + rvas.fn_add_explosion_native) as usize) };
+        f(&p.0, tag, 0, 1.0, 1, 0, 0.5);
+        METEORS_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     if rvas.fn_add_explosion == 0 {
         return;
     }
@@ -10117,45 +10667,87 @@ fn step_fun_gun(base: u64, rvas: &RvaTable) {
         return;
     }
 
+    // Detect live weapon shot edge via `CWeapon` clip decrement OR fire trigger press!
+    let mut shot_edge = false;
+    if let Some((_mgr, cur_wep)) = get_active_weapon_mgr_and_cur(base, rvas)
+        && cur_wep > 0x10000
+    {
+        let (clip_now, _max_clip) = read_weapon_clip_counts(cur_wep, rvas);
+        if clip_now >= 0 {
+            let clip_u = clip_now as u32;
+            let prev_clip = PREV_WEP_CLIP_AMMO.swap(clip_u, Ordering::Relaxed);
+            if prev_clip != u32::MAX && clip_u < prev_clip && fire {
+                shot_edge = true;
+            }
+        }
+    } else {
+        PREV_WEP_CLIP_AMMO.store(u32::MAX, Ordering::Relaxed);
+    }
+
     if !fire {
         PREV_FIRE_KEY.store(false, Ordering::Relaxed);
         return;
     }
-    if PREV_FIRE_KEY.swap(true, Ordering::Relaxed) {
+    let key_edge = !PREV_FIRE_KEY.swap(true, Ordering::Relaxed);
+    if !key_edge && !shot_edge {
         return;
     }
-    let aim_pt = [
-        ray_origin[0] + ray_dir[0] * 24.0,
-        ray_origin[1] + ray_dir[1] * 24.0,
-        (ray_origin[2] + ray_dir[2] * 24.0).max(ppos[2] - 1.5),
-    ];
+    let ray_hit = worldprobe_raycast_camera(base, rvas, ped, ray_origin, ray_dir, 300.0);
+    let (aim_pt, aim_normal) = if let Some((hp, hn)) = ray_hit {
+        (hp, hn)
+    } else {
+        (
+            [
+                ray_origin[0] + ray_dir[0] * 24.0,
+                ray_origin[1] + ray_dir[1] * 24.0,
+                (ray_origin[2] + ray_dir[2] * 24.0).max(ppos[2] - 1.5),
+            ],
+            [0.0, 0.0, 1.0],
+        )
+    };
     match mode {
         1 => {
-            // Teleport Gun: warp cleanly along 3D camera ray!
-            let tp_z = if ray_dir[2].abs() < 0.25 {
-                trainer::probe_ground_z_near_xy(base, rvas, aim_pt[0], aim_pt[1], ppos[2] + 0.5)
+            // Teleport Gun: exact 3D WorldProbe raycast warp (falls back cleanly to HeightMap Z)!
+            let target = if ray_hit.is_some() {
+                [
+                    aim_pt[0] + aim_normal[0] * 0.5,
+                    aim_pt[1] + aim_normal[1] * 0.5,
+                    aim_pt[2] + aim_normal[2].max(0.0) * 0.5 + 0.85,
+                ]
             } else {
-                aim_pt[2].max(ppos[2] - 2.0)
+                let tp_z = if ray_dir[2].abs() < 0.25 {
+                    trainer::probe_ground_z_near_xy(base, rvas, aim_pt[0], aim_pt[1], ppos[2] + 0.5)
+                } else {
+                    aim_pt[2].max(ppos[2] - 2.0)
+                };
+                [aim_pt[0], aim_pt[1], tp_z]
             };
-            let _ = teleport_entity_native(base, rvas, ped, [aim_pt[0], aim_pt[1], tp_z], None, true);
+            let _ = teleport_entity_native(base, rvas, ped, target, None, true);
         }
         2 => {
-            // Explosive Impact Gun: uses live selectable 69-tag `eExplosionTag` along 3D crosshair ray!
+            // Explosive Impact Gun: exact 3D WorldProbe hit coordinate with selectable 69-tag `eExplosionTag`!
             let tag = EXPLOSION_TAG.load(Ordering::Relaxed) as i32;
             spawn_explosion_at(base, rvas, tag, aim_pt);
         }
         3 => {
-            // Delete Gun: true camera-ray entity picker deletes exact entity under crosshair!
+            // Delete Gun: checks free-aim / target entity first (never deletes player!), then ray scan!
             if rvas.fn_destroy_entity != 0 {
                 let destroy: extern "system" fn(u64, u8) =
                     unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-                for pool_rva in [rvas.vehicle_pool, rvas.object_pool, rvas.ped_pool] {
-                    if let Some((_, ent)) = trainer::find_entity_along_ray(
-                        base, rvas, pool_rva, ray_origin, ray_dir, 90.0, 2.0, &[ped],
-                    ) {
-                        destroy(ent, 0);
-                        break;
+                let mut target_ent = find_free_aim_entity_ptr(base, rvas, ped).unwrap_or(0);
+                if target_ent <= 0x10000 || target_ent == ped {
+                    target_ent = 0;
+                    for pool_rva in [rvas.vehicle_pool, rvas.object_pool, rvas.ped_pool] {
+                        if let Some((_, ent)) = trainer::find_entity_along_ray(
+                            base, rvas, pool_rva, ray_origin, ray_dir, 90.0, 2.0, &[ped],
+                        ) {
+                            target_ent = ent;
+                            break;
+                        }
                     }
+                }
+                if target_ent > 0x10000 && target_ent != ped {
+                    destroy(target_ent, 0);
                 }
             }
         }
@@ -10166,14 +10758,14 @@ fn step_fun_gun(base: u64, rvas: &RvaTable) {
             }
         }
         6 => {
-            // Airstrike Gun: 4-bomb barrage along the live 3D camera crosshair ray using selected explosion tag!
+            // Airstrike Gun: 4-bomb barrage centered right on exact 3D WorldProbe impact point!
             let tag = EXPLOSION_TAG.load(Ordering::Relaxed) as i32;
             for i in 0..4 {
-                let d = 18.0 + (i as f32) * 8.5;
+                let off = (i as f32 - 1.5) * 5.0;
                 let pt = [
-                    ray_origin[0] + ray_dir[0] * d,
-                    ray_origin[1] + ray_dir[1] * d,
-                    (ray_origin[2] + ray_dir[2] * d).max(ppos[2] - 0.5),
+                    aim_pt[0] + ray_dir[0] * off,
+                    aim_pt[1] + ray_dir[1] * off,
+                    aim_pt[2] + 0.5,
                 ];
                 spawn_explosion_at(base, rvas, tag, pt);
             }
@@ -10375,6 +10967,24 @@ fn step_fun_gun(base: u64, rvas: &RvaTable) {
                     }
                 }
             }
+        }
+        18 => {
+            // World Fire Impact Gun: starts live timed world fire right at exact 3D WorldProbe hit!
+            if !start_script_fire_at(base, rvas, aim_pt, aim_normal, 20.0) {
+                spawn_explosion_at(base, rvas, 3, aim_pt);
+            }
+        }
+        19 => {
+            // Lightning Strike Gun: calls down EXP_TAG_LIGHTNING_STRIKE (33) right on exact 3D hit!
+            spawn_explosion_at(base, rvas, 33, aim_pt);
+        }
+        20 => {
+            // Water Hydrant Blast Gun: erupts EXP_TAG_DIR_WATER_HYDRANT (10) right on exact 3D hit!
+            spawn_explosion_at(base, rvas, 10, aim_pt);
+        }
+        21 => {
+            // Firework Bullet Gun: bursts EXP_TAG_FIREWORK (21) right on exact 3D hit!
+            spawn_explosion_at(base, rvas, 21, aim_pt);
         }
         _ => {}
     }
@@ -11250,8 +11860,8 @@ fn configure_ped_role(
             let side = if bg_idx % 2 == 0 { 1.6 } else { -1.6 } * (1.0 + (bg_idx / 2) as f32 * 0.5);
             let _ = issue_task_follow_offset(base, rvas, npc, player, [side, 1.8, 0.0]);
         }
-    } else if role == 2 {
-        // ARMED HOSTILE ATTACKER
+    } else if role == 2 || role == 8 {
+        // ARMED HOSTILE ATTACKER (or Wave Survival Hostile `role == 8`)
         call_damage_proof(base, rvas, npc, invincible);
         set_ped_config_flag(base, rvas, npc, 183, true); // PCF_PedIsEnemyToPlayer
         set_ped_config_flag(base, rvas, npc, 77, true); // PCF_CanAttackNonWantedPlayerAsLaw
@@ -11281,6 +11891,14 @@ fn configure_ped_role(
             && atks.len() < 16
         {
             atks.push(npc);
+        }
+        if role == 8
+            && let Ok(mut wp) = WAVE_SURVIVAL_PEDS.try_lock()
+            && !wp.contains(&npc)
+            && wp.len() < 8
+        {
+            wp.push(npc);
+            WAVE_SURVIVAL_ALIVE.store(wp.len() as u32, Ordering::Relaxed);
         }
         DIAG_LAST_ATTACKER_PTR.store(npc, Ordering::Relaxed);
         let _ = issue_task_combat_ped(base, rvas, npc, player);
@@ -11525,7 +12143,7 @@ fn finish_ped_spawn_now(
     } else if role == 5 || role == 7 {
         // Player Skin / Animal Changer: materialize cleanly at player's exact spot!
         [pos[0], pos[1], pos[2] + 0.04]
-    } else if role == 2 {
+    } else if role == 2 || role == 8 {
         // Spawn hostile Attackers 11m ahead in view for instant dramatic gunfight!
         [pos[0] + fx * 11.0 + rx * 1.5, pos[1] + fy * 11.0 + ry * 1.5, pos[2] + 0.15]
     } else {
@@ -13095,12 +13713,20 @@ fn apply_refill_vehicle_fuel(base: u64, rvas: &RvaTable) {
 
 /// 4-Layer Super Wash: wipes dirt, mud, blood, and snow channels on `CVehicleDirtComp`!
 fn apply_super_wash_vehicle(base: u64, rvas: &RvaTable) {
-    if rvas.fn_get_veh_dirt_comp == 0 {
-        return;
-    }
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    if rvas.fn_veh_wash_native != 0
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+    {
+        // SAFETY: verified 1-arg `veh_wash_native(*const ScriptHandle)` (main-thread safe).
+        let wash: extern "system" fn(*const trainer::ScriptHandle) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_wash_native) as usize) };
+        wash(&h);
+    }
+    if rvas.fn_get_veh_dirt_comp == 0 {
+        return;
+    }
     let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
         return;
     };
@@ -13123,12 +13749,25 @@ fn apply_super_wash_vehicle(base: u64, rvas: &RvaTable) {
 /// Toggles Headlights (`byte_idx = 0`) or High Beams (`byte_idx = 1`) via the 36-byte
 /// `CVehicleEngineComp + 0x278` lighting state buffer + `veh_set_neon_flags`.
 fn apply_vehicle_light_channel(base: u64, rvas: &RvaTable, byte_idx: usize, enable: bool) {
-    if byte_idx >= 32 || rvas.fn_get_veh_engine_comp == 0 || rvas.fn_veh_set_neon_flags == 0 {
-        return;
-    }
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+        let native_rva = match byte_idx {
+            0 => rvas.fn_veh_set_headlights_native,
+            1 => rvas.fn_veh_set_highbeams_native,
+            _ => 0,
+        };
+        if native_rva != 0 {
+            // SAFETY: verified 2-arg `veh_set_headlights/highbeams_native(*const ScriptHandle, u8)` (main-thread safe).
+            let set_light: extern "system" fn(*const trainer::ScriptHandle, u8) =
+                unsafe { std::mem::transmute((base + native_rva) as usize) };
+            set_light(&h, u8::from(enable));
+        }
+    }
+    if byte_idx >= 32 || rvas.fn_get_veh_engine_comp == 0 || rvas.fn_veh_set_neon_flags == 0 {
+        return;
+    }
     let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
         return;
     };
@@ -16337,18 +16976,14 @@ fn apply_weapon_wear_channels(base: u64, rvas: &RvaTable, soot: f32, dirt: f32, 
     }
 }
 
-/// Native Engine Weather / Wind / Rain Intensity (`weather_set_intensity` + `world_set_wind_or_scale`)!
+/// Native Engine Weather / Rain Intensity (`weather_set_intensity`).
+/// Note: `world_set_wind_or_scale` (`SET_TIME_SCALE`) is strictly handled by `apply_time_scale`!
 fn apply_weather_intensity(base: u64, rvas: &RvaTable, val: f32) {
     let clamped = val.clamp(0.0, 2.0);
     DIAG_WEATHER_INTENSITY_BITS.store(clamped.to_bits(), Ordering::Relaxed);
     if rvas.fn_weather_set_intensity != 0 {
         let f: extern "system" fn(f32) =
             unsafe { std::mem::transmute((base + rvas.fn_weather_set_intensity) as usize) };
-        f(clamped);
-    }
-    if rvas.fn_world_set_wind_or_scale != 0 {
-        let f: extern "system" fn(f32) =
-            unsafe { std::mem::transmute((base + rvas.fn_world_set_wind_or_scale) as usize) };
         f(clamped);
     }
 }
@@ -16455,7 +17090,7 @@ fn apply_camera_fov(base: u64, rvas: &RvaTable, fov: f32) {
         DIAG_CAM_FOV_READBACK_BITS.store(rb.to_bits(), Ordering::Relaxed);
         return;
     }
-    let clamped = fov.clamp(35.0, 115.0);
+    let clamped = fov.clamp(20.0, 115.0);
     CAM_FOV_OVERRIDE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
     let cur = LOOP_MASK_EX.load(Ordering::Relaxed) | LOOP_EX_CAM_FOV_LOCK;
     LOOP_MASK_EX.store(cur, Ordering::Release);
@@ -19046,6 +19681,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
         if invoke_apply_metaped_item_ped(base, rvas, ped, &handle12b) {
             METAPED_APPLIED_COUNT.fetch_add(1, Ordering::Relaxed);
             METAPED_APPLY_COOLDOWN_UNTIL.store(tick.saturating_add(4), Ordering::Relaxed);
+            record_last_metaped_item_variations(base, rvas, mp_type, item.item_hash, var_hash);
             if crate::names::lookup_tattoo(item.item_hash).is_some() {
                 DIAG_W6_TATTOOS_APPLIED.fetch_add(1, Ordering::Relaxed);
             }
@@ -23487,6 +24123,1056 @@ fn step_ghost_vehicle_preview(base: u64, rvas: &RvaTable, menu_open: bool) {
     }
 }
 
+// =========================================================================
+// Wave 9 (`v2.9.0`): Multi-Point Keyframe Dolly Cam & Wave Survival Arena
+// =========================================================================
+
+fn apply_dolly_add_keyframe(base: u64, rvas: &RvaTable) {
+    let Some((right, forward, up, pos)) = trainer::read_camera_mat34(base, rvas) else {
+        return;
+    };
+    let fov_override = f32::from_bits(CAM_FOV_OVERRIDE_BITS.load(Ordering::Relaxed));
+    let fov_deg = if (20.0..=115.0).contains(&fov_override) {
+        fov_override
+    } else if rvas.cam_fov_deg != 0 {
+        trainer::safe_read::<f32>((base + rvas.cam_fov_deg) as usize)
+            .filter(|v| v.is_finite() && (20.0..=115.0).contains(v))
+            .unwrap_or(50.0)
+    } else {
+        50.0
+    };
+    let roll_deg = f32::from_bits(CAM_ROLL_DEG_BITS.load(Ordering::Relaxed)).clamp(-45.0, 45.0);
+    if let Ok(mut kfs) = DOLLY_KEYFRAMES.lock()
+        && kfs.len() < 32
+    {
+        kfs.push(DollyKeyframe {
+            pos,
+            right,
+            forward,
+            up,
+            fov_deg,
+            roll_deg,
+        });
+        DOLLY_KEYFRAME_COUNT.store(kfs.len() as u32, Ordering::Relaxed);
+    }
+}
+
+fn apply_dolly_set_playing(playing: bool, looped: bool, seg_secs: f32) {
+    DOLLY_LOOP.store(looped, Ordering::Relaxed);
+    DOLLY_SEG_SECS_BITS.store(seg_secs.clamp(0.5, 15.0).to_bits(), Ordering::Relaxed);
+    if !playing {
+        DOLLY_PLAYING.store(false, Ordering::Relaxed);
+        DOLLY_OUT_ACTIVE.store(false, Ordering::Release);
+        return;
+    }
+    let has_enough = DOLLY_KEYFRAMES.try_lock().is_ok_and(|k| k.len() >= 2);
+    if !has_enough {
+        DOLLY_PLAYING.store(false, Ordering::Relaxed);
+        DOLLY_OUT_ACTIVE.store(false, Ordering::Release);
+        return;
+    }
+    if let Ok(mut start) = DOLLY_PLAY_START.lock() {
+        *start = Some(Instant::now());
+    }
+    DOLLY_PLAYING.store(true, Ordering::Release);
+}
+
+fn apply_dolly_clear_keyframes() {
+    DOLLY_PLAYING.store(false, Ordering::Relaxed);
+    DOLLY_OUT_ACTIVE.store(false, Ordering::Release);
+    if let Ok(mut kfs) = DOLLY_KEYFRAMES.lock() {
+        kfs.clear();
+    }
+    DOLLY_KEYFRAME_COUNT.store(0, Ordering::Relaxed);
+}
+
+fn step_dolly_camera() {
+    if !DOLLY_PLAYING.load(Ordering::Acquire) {
+        if DOLLY_OUT_ACTIVE.load(Ordering::Relaxed) {
+            DOLLY_OUT_ACTIVE.store(false, Ordering::Release);
+        }
+        return;
+    }
+    let elapsed_s = DOLLY_PLAY_START
+        .try_lock()
+        .ok()
+        .and_then(|g| g.map(|t| t.elapsed().as_secs_f32()))
+        .unwrap_or(0.0);
+    let seg_secs = f32::from_bits(DOLLY_SEG_SECS_BITS.load(Ordering::Relaxed));
+    let looped = DOLLY_LOOP.load(Ordering::Relaxed);
+    let sample = match DOLLY_KEYFRAMES.try_lock() {
+        Ok(kfs) => interpolate_dolly_keyframes(&kfs, elapsed_s, seg_secs, looped),
+        Err(_) => return,
+    };
+    let Some(s) = sample else {
+        DOLLY_PLAYING.store(false, Ordering::Relaxed);
+        DOLLY_OUT_ACTIVE.store(false, Ordering::Release);
+        return;
+    };
+    DOLLY_OUT_POS_X.store(s.pos[0].to_bits(), Ordering::Relaxed);
+    DOLLY_OUT_POS_Y.store(s.pos[1].to_bits(), Ordering::Relaxed);
+    DOLLY_OUT_POS_Z.store(s.pos[2].to_bits(), Ordering::Relaxed);
+    DOLLY_OUT_RX.store(s.right[0].to_bits(), Ordering::Relaxed);
+    DOLLY_OUT_RY.store(s.right[1].to_bits(), Ordering::Relaxed);
+    DOLLY_OUT_RZ.store(s.right[2].to_bits(), Ordering::Relaxed);
+    DOLLY_OUT_FX.store(s.forward[0].to_bits(), Ordering::Relaxed);
+    DOLLY_OUT_FY.store(s.forward[1].to_bits(), Ordering::Relaxed);
+    DOLLY_OUT_FZ.store(s.forward[2].to_bits(), Ordering::Relaxed);
+    DOLLY_OUT_UX.store(s.up[0].to_bits(), Ordering::Relaxed);
+    DOLLY_OUT_UY.store(s.up[1].to_bits(), Ordering::Relaxed);
+    DOLLY_OUT_UZ.store(s.up[2].to_bits(), Ordering::Relaxed);
+    DOLLY_OUT_FOV.store(s.fov_deg.to_bits(), Ordering::Relaxed);
+    DOLLY_OUT_ACTIVE.store(true, Ordering::Release);
+    if s.finished {
+        DOLLY_PLAYING.store(false, Ordering::Relaxed);
+        DOLLY_OUT_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+fn pick_wave_survival_ped_hash(base: u64, rvas: &RvaTable, slot_idx: usize) -> Option<u64> {
+    if let Ok(pool) = HUMANOID_PED_POOL.try_lock()
+        && !pool.is_empty()
+    {
+        let pick = ((next_wave2_rng() as usize).wrapping_add(slot_idx)) % pool.len();
+        return Some(pool[pick]);
+    }
+    let fallback = DEFAULT_PED_MODEL_HASH.load(Ordering::Relaxed);
+    if fallback != 0 {
+        return Some(fallback);
+    }
+    read_local_ped(base, rvas).and_then(read_ped_model_hash64)
+}
+
+fn is_ped_dead_safe(base: u64, rvas: &RvaTable, ped: u64) -> bool {
+    if ped <= 0x10000 || rvas.fn_is_ped_dead == 0 {
+        return false;
+    }
+    let is_dead: extern "system" fn(u64) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_is_ped_dead) as usize) };
+    is_dead(ped) != 0
+}
+
+fn apply_start_wave_survival(base: u64, rvas: &RvaTable, weapon_hash32: u32, tick: u64) {
+    apply_stop_wave_survival(base, rvas);
+    let wep = if weapon_hash32 != 0 {
+        weapon_hash32
+    } else {
+        DEFAULT_PED_WEAPON_HASH.load(Ordering::Relaxed)
+    };
+    WAVE_SURVIVAL_WEAPON_HASH.store(wep, Ordering::Relaxed);
+    WAVE_SURVIVAL_WAVE.store(1, Ordering::Relaxed);
+    WAVE_SURVIVAL_KILLS.store(0, Ordering::Relaxed);
+    WAVE_SURVIVAL_ALIVE.store(0, Ordering::Relaxed);
+    WAVE_SURVIVAL_SPAWNED_IN_WAVE.store(0, Ordering::Relaxed);
+    let (total, _) = wave_survival_target_for_wave(1);
+    WAVE_SURVIVAL_TARGET_TOTAL.store(total, Ordering::Relaxed);
+    WAVE_SURVIVAL_NEXT_TICK.store(tick, Ordering::Relaxed);
+    WAVE_SURVIVAL_ACTIVE.store(true, Ordering::Release);
+    step_wave_survival(base, rvas, tick);
+}
+
+fn apply_stop_wave_survival(base: u64, rvas: &RvaTable) {
+    WAVE_SURVIVAL_ACTIVE.store(false, Ordering::Release);
+    if let Ok(mut q) = PED_SPAWN_QUEUE.try_lock() {
+        q.retain(|item| item.role != 8);
+    }
+    let local_ped = read_local_ped(base, rvas);
+    let doomed: Vec<u64> = WAVE_SURVIVAL_PEDS
+        .try_lock()
+        .map(|mut v| v.drain(..).collect())
+        .unwrap_or_default();
+    WAVE_SURVIVAL_ALIVE.store(0, Ordering::Relaxed);
+    if rvas.fn_destroy_entity != 0 {
+        let destroy: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+        for p in doomed {
+            if Some(p) != local_ped && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p) {
+                destroy(p, 0);
+            }
+        }
+    }
+    if let Ok(mut atks) = ATTACKERS.try_lock() {
+        atks.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
+    }
+}
+
+fn apply_advance_wave_survival_now(base: u64, rvas: &RvaTable, tick: u64) {
+    if !WAVE_SURVIVAL_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let next_w = WAVE_SURVIVAL_WAVE.load(Ordering::Relaxed).saturating_add(1).max(1);
+    let (total, _) = wave_survival_target_for_wave(next_w);
+    WAVE_SURVIVAL_WAVE.store(next_w, Ordering::Relaxed);
+    WAVE_SURVIVAL_SPAWNED_IN_WAVE.store(0, Ordering::Relaxed);
+    WAVE_SURVIVAL_TARGET_TOTAL.store(total, Ordering::Relaxed);
+    WAVE_SURVIVAL_NEXT_TICK.store(tick, Ordering::Relaxed);
+    step_wave_survival(base, rvas, tick);
+}
+
+fn step_wave_survival(base: u64, rvas: &RvaTable, tick: u64) {
+    if !WAVE_SURVIVAL_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(player) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_r, _f, _u, _ppos)) = trainer::read_entity_basis_and_pos(player, rvas) else {
+        return;
+    };
+
+    // 1. Prune dead or despawned Wave Survival enemies & count kills.
+    let (alive_now, newly_dead): (usize, u32) = match WAVE_SURVIVAL_PEDS.try_lock() {
+        Ok(mut v) => {
+            let before = v.len();
+            v.retain(|&p| {
+                trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p)
+                    && !is_ped_dead_safe(base, rvas, p)
+            });
+            let dead = (before.saturating_sub(v.len())) as u32;
+            (v.len(), dead)
+        }
+        Err(_) => return,
+    };
+    if newly_dead > 0 {
+        WAVE_SURVIVAL_KILLS.fetch_add(newly_dead, Ordering::Relaxed);
+    }
+    WAVE_SURVIVAL_ALIVE.store(alive_now as u32, Ordering::Relaxed);
+
+    if tick < WAVE_SURVIVAL_NEXT_TICK.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let wave = WAVE_SURVIVAL_WAVE.load(Ordering::Relaxed).max(1);
+    let (total_for_wave, max_simul) = wave_survival_target_for_wave(wave);
+    WAVE_SURVIVAL_TARGET_TOTAL.store(total_for_wave, Ordering::Relaxed);
+    let spawned_so_far = WAVE_SURVIVAL_SPAWNED_IN_WAVE.load(Ordering::Relaxed);
+    let queued_wave = PED_SPAWN_QUEUE
+        .try_lock()
+        .map(|q| q.iter().filter(|it| it.role == 8).count())
+        .unwrap_or(0);
+
+    // 2. If the wave's entire budget has spawned and all enemies are down, escalate cleanly after a short breather!
+    if spawned_so_far >= total_for_wave && alive_now == 0 && queued_wave == 0 {
+        let next_w = wave.saturating_add(1);
+        let (next_total, _) = wave_survival_target_for_wave(next_w);
+        WAVE_SURVIVAL_WAVE.store(next_w, Ordering::Relaxed);
+        WAVE_SURVIVAL_SPAWNED_IN_WAVE.store(0, Ordering::Relaxed);
+        WAVE_SURVIVAL_TARGET_TOTAL.store(next_total, Ordering::Relaxed);
+        WAVE_SURVIVAL_NEXT_TICK.store(tick.saturating_add(150), Ordering::Relaxed);
+        return;
+    }
+
+    // 3. Enforce strict `<= 6` simultaneous enemy cap (`alive_now + queued_wave < max_simul`).
+    let in_play = alive_now + queued_wave;
+    if in_play >= max_simul || spawned_so_far >= total_for_wave {
+        return;
+    }
+    let slots = (max_simul - in_play)
+        .min((total_for_wave - spawned_so_far) as usize)
+        .min(2);
+    let wep = WAVE_SURVIVAL_WEAPON_HASH.load(Ordering::Relaxed);
+    if let Ok(mut q) = PED_SPAWN_QUEUE.try_lock() {
+        for i in 0..slots {
+            let Some(hash64) = pick_wave_survival_ped_hash(base, rvas, (spawned_so_far as usize) + i) else {
+                break;
+            };
+            let angle = (next_wave2_rng() as f32 / u64::MAX as f32) * std::f32::consts::TAU;
+            let radius = 18.0 + ((next_wave2_rng() % 14) as f32);
+            let (s, c) = angle.sin_cos();
+            q.push_back(QueuedPedSpawn {
+                hash64,
+                role: 8,
+                weapon_hash32: wep,
+                invincible: false,
+                add_to_spooner: false,
+                offset_override: Some([c * radius, s * radius, 0.2]),
+                escort_seat: None,
+            });
+            WAVE_SURVIVAL_SPAWNED_IN_WAVE.fetch_add(1, Ordering::Relaxed);
+        }
+        if !q.is_empty() {
+            HAS_PED_SPAWN_QUEUE.store(true, Ordering::Release);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 9 Phase 2 (`v2.9.0`) & W10 Bonus Engine Subsystems
+// ---------------------------------------------------------------------------
+
+/// Pure helper computing `(clamped_scale, max_mode_flag)` for `SET_TIME_SCALE`.
+/// `max_mode_flag == 0` uses min-combiner (Slow-Mo `0.10..=1.00`); `1` uses max-combiner (Fast-Mo `> 1.00..=2.00`).
+pub(crate) fn compute_time_scale_params(scale: f32) -> (f32, u32) {
+    let clamped = if scale.is_finite() {
+        scale.clamp(0.10, 2.00)
+    } else {
+        1.0
+    };
+    let max_mode = if clamped > 1.001 { 1 } else { 0 };
+    (clamped, max_mode)
+}
+
+/// W9E: True native `SET_TIME_SCALE` (`0.10x..=2.00x`, Slow-Mo & Fast-Mo!) via pure leaf `world_set_wind_or_scale`
+/// paired with `time_scale_max_mode` (`0` = min-combiner, `1` = max-combiner -> `fw_timer_time_scale`).
+fn apply_time_scale(base: u64, rvas: &RvaTable, scale: f32) {
+    let (clamped, max_mode) = compute_time_scale_params(scale);
+    TIME_SCALE_TARGET_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    if rvas.time_scale_max_mode != 0 {
+        let _ = trainer::safe_write::<u32>((base + rvas.time_scale_max_mode) as usize, max_mode);
+    }
+    if rvas.fn_world_set_wind_or_scale != 0 {
+        // SAFETY: verified pure leaf `SET_TIME_SCALE(f32)` (main-thread safe).
+        let f: extern "system" fn(f32) =
+            unsafe { std::mem::transmute((base + rvas.fn_world_set_wind_or_scale) as usize) };
+        f(clamped);
+    }
+    let live = if rvas.fw_timer_time_scale != 0 {
+        trainer::safe_read::<f32>((base + rvas.fw_timer_time_scale) as usize)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(clamped)
+    } else {
+        clamped
+    };
+    TIME_SCALE_LIVE_BITS.store(live.to_bits(), Ordering::Relaxed);
+}
+
+/// Resolves a live vehicle category label from `rvas.veh_mod_categories`, falling back to `get_text_by_hash`.
+fn resolve_lsc_category_label(base: u64, rvas: &RvaTable, cat_hash: u32) -> String {
+    if let Some(lbl) = rvas.veh_mod_category_label(cat_hash) {
+        return lbl.to_owned();
+    }
+    if rvas.fn_get_text_by_hash != 0 {
+        let get_text: extern "system" fn(u32, u8) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_text_by_hash) as usize) };
+        let ptr = get_text(cat_hash, 0);
+        if ptr > 0x10000 {
+            let mut reader = trainer::FastSafeReader::new();
+            if let Some(clean) = trainer::read_clean_cstr_name_fast(&mut reader, ptr)
+                && !clean.is_empty()
+            {
+                return clean;
+            }
+        }
+    }
+    format!("Mod Slot 0x{cat_hash:08X}")
+}
+
+/// W9B: Dynamically scans all `MetaVehicle` visual & performance mod categories available on the
+/// player's current (or last) vehicle using `veh_get_available_categories` + `veh_get_items_for_category`
+/// + `get_veh_mod_by_cat`, freeing every `EngineAtArrayU32` cleanly via `game_heap_free`.
+fn scan_vehicle_lsc_mods(base: u64, rvas: &RvaTable) {
+    if rvas.fn_veh_get_available_categories == 0 || rvas.fn_veh_get_items_for_category == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    if ent_id == 0 {
+        return;
+    }
+    let get_cats: extern "system" fn(u32, *mut EngineAtArrayU32) =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_get_available_categories) as usize) };
+    let get_items: extern "system" fn(u32, u32, *mut EngineAtArrayU32) =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_get_items_for_category) as usize) };
+    let mut cat_arr = EngineAtArrayU32::default();
+    get_cats(ent_id, &mut cat_arr);
+    let cat_hashes = copy_and_free_engine_u32_array(base, rvas, &mut cat_arr);
+
+    let mut out = Vec::with_capacity(cat_hashes.len());
+    for cat_hash in cat_hashes {
+        if cat_hash == 0 {
+            continue;
+        }
+        let mut item_arr = EngineAtArrayU32::default();
+        get_items(ent_id, cat_hash, &mut item_arr);
+        let items = copy_and_free_engine_u32_array(base, rvas, &mut item_arr);
+        if items.is_empty() {
+            continue;
+        }
+        let mut current_item = 0u32;
+        if rvas.fn_get_veh_mod_by_cat != 0 {
+            let get_cur: extern "system" fn(*mut u32, u32, u32) -> *mut u32 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_veh_mod_by_cat) as usize) };
+            let _ = get_cur(&mut current_item, ent_id, cat_hash);
+        }
+        let label = resolve_lsc_category_label(base, rvas, cat_hash);
+        out.push(LscCategorySnapshot {
+            cat_hash,
+            label,
+            items,
+            current_item,
+        });
+    }
+    // Sort human-named categories first alphabetically, keeping hex-fallback slots at the end.
+    out.sort_by(|a, b| {
+        let a_hex = a.label.starts_with("Mod Slot 0x");
+        let b_hex = b.label.starts_with("Mod Slot 0x");
+        a_hex.cmp(&b_hex).then_with(|| a.label.cmp(&b.label))
+    });
+    LSC_CAT_COUNT.store(out.len() as u32, Ordering::Relaxed);
+    if let Ok(mut snap) = LSC_SCAN_SNAPSHOT.lock() {
+        *snap = (veh, out);
+    }
+}
+
+fn apply_vehicle_lsc_item(base: u64, rvas: &RvaTable, cat_hash: u32, item_hash: u32) {
+    if item_hash == 0 || rvas.fn_veh_add_mod_item_native == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some(h) = get_entity_script_handle(base, rvas, veh) else {
+        return;
+    };
+    let add_mod: extern "system" fn(*const trainer::ScriptHandle, u32) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_add_mod_item_native) as usize) };
+    let _ = add_mod(&h, item_hash);
+    LSC_MODS_APPLIED.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut snap) = LSC_SCAN_SNAPSHOT.lock() {
+        for cat in &mut snap.1 {
+            if cat.cat_hash == cat_hash {
+                cat.current_item = item_hash;
+            }
+        }
+    }
+    if let Ok(mut active) = ACTIVE_VEH_LSC_MODS.lock() {
+        if let Some(slot) = active.iter_mut().find(|(c, _)| *c == cat_hash) {
+            slot.1 = item_hash;
+        } else {
+            active.push((cat_hash, item_hash));
+        }
+    }
+}
+
+fn remove_vehicle_lsc_item(base: u64, rvas: &RvaTable, cat_hash: u32, item_hash: u32) {
+    if item_hash == 0 || rvas.fn_veh_remove_mod_item_native == 0 {
+        return;
+    }
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    let Some(h) = get_entity_script_handle(base, rvas, veh) else {
+        return;
+    };
+    let rem_mod: extern "system" fn(*const trainer::ScriptHandle, u32) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_remove_mod_item_native) as usize) };
+    let _ = rem_mod(&h, item_hash);
+    if let Ok(mut snap) = LSC_SCAN_SNAPSHOT.lock() {
+        for cat in &mut snap.1 {
+            if cat.cat_hash == cat_hash && cat.current_item == item_hash {
+                cat.current_item = 0;
+            }
+        }
+    }
+    if let Ok(mut active) = ACTIVE_VEH_LSC_MODS.lock() {
+        active.retain(|(c, _)| *c != cat_hash);
+    }
+}
+
+/// W9B 1-Click "Max Out Vehicle (LSC Full Upgrade)": scans available categories on the active vehicle
+/// and equips the highest-index item across Engine, Brakes, Transmission, Suspension, Spoiler, Exhaust,
+/// Front/Rear Bumper, Hood & Skirts, then washes the vehicle cleanly!
+fn max_out_vehicle_lsc_mods(base: u64, rvas: &RvaTable) {
+    const MAX_OUT_LABELS: [&str; 10] = [
+        "Engine",
+        "Brakes",
+        "Transmission",
+        "Suspension",
+        "Spoiler",
+        "Exhaust",
+        "Front Bumper",
+        "Rear Bumper",
+        "Hood / Bonnet",
+        "Skirts",
+    ];
+    scan_vehicle_lsc_mods(base, rvas);
+    let target_hashes: Vec<u32> = MAX_OUT_LABELS
+        .iter()
+        .map(|lbl| rvas.veh_mod_category_hash(lbl))
+        .filter(|&h| h != 0)
+        .collect();
+    let (_, cats) = lsc_categories_snapshot();
+    for cat in cats {
+        let wanted = target_hashes.contains(&cat.cat_hash)
+            || MAX_OUT_LABELS
+                .iter()
+                .any(|lbl| cat.label.eq_ignore_ascii_case(lbl));
+        if wanted && let Some(&top_item) = cat.items.last() {
+            apply_vehicle_lsc_item(base, rvas, cat.cat_hash, top_item);
+        }
+    }
+    apply_super_wash_vehicle(base, rvas);
+}
+
+#[repr(C, align(16))]
+struct WorldProbeRaySegment {
+    start: [f32; 4],
+    end: [f32; 4],
+}
+
+#[repr(C, align(16))]
+struct WorldProbeRaycastResult {
+    hit_pos: [f32; 4],
+    hit_normal: [f32; 4],
+    hit_inst: u64,
+    flags_u16: u16,
+    _pad: [u8; 22],
+}
+
+const _: () = assert!(std::mem::size_of::<WorldProbeRaySegment>() == 32);
+const _: () = assert!(std::mem::size_of::<WorldProbeRaycastResult>() == 64);
+
+/// W9C: Exact synchronous 3D physics raycast (`worldprobe_raycast_sync`, main-thread safe) from camera
+/// origin along `ray_dir` up to `max_dist` metres, excluding `exclude_ent` (typically player ped).
+fn worldprobe_raycast_camera(
+    base: u64,
+    rvas: &RvaTable,
+    exclude_ent: u64,
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_dist: f32,
+) -> Option<([f32; 3], [f32; 3])> {
+    if rvas.fn_worldprobe_raycast_sync == 0 {
+        return None;
+    }
+    let seg = WorldProbeRaySegment {
+        start: [origin[0], origin[1], origin[2], 0.0],
+        end: [
+            origin[0] + dir[0] * max_dist,
+            origin[1] + dir[1] * max_dist,
+            origin[2] + dir[2] * max_dist,
+            0.0,
+        ],
+    };
+    let mut out = WorldProbeRaycastResult {
+        hit_pos: [0.0; 4],
+        hit_normal: [0.0, 0.0, 1.0, 0.0],
+        hit_inst: 0xFFFF_FFFF_0000_0000u64,
+        flags_u16: 0xFFFFu16,
+        _pad: [0u8; 22],
+    };
+    // SAFETY: verified 5-arg synchronous `WorldProbe` raycast (main-thread safe), 16B-aligned structs.
+    let cast: extern "system" fn(
+        *const WorldProbeRaySegment,
+        *mut WorldProbeRaycastResult,
+        *const u8,
+        u32,
+        u64,
+    ) -> i32 = unsafe { std::mem::transmute((base + rvas.fn_worldprobe_raycast_sync) as usize) };
+    let hit = cast(&seg, &mut out, exclude_ent as *const u8, 0x1FF, 0);
+    if hit != 0
+        && out.hit_pos[0].is_finite()
+        && out.hit_pos[1].is_finite()
+        && out.hit_pos[2].is_finite()
+    {
+        WORLDPROBE_RAYCAST_HITS.fetch_add(1, Ordering::Relaxed);
+        let nx = if out.hit_normal[0].is_finite() { out.hit_normal[0] } else { 0.0 };
+        let ny = if out.hit_normal[1].is_finite() { out.hit_normal[1] } else { 0.0 };
+        let nz = if out.hit_normal[2].is_finite() { out.hit_normal[2] } else { 1.0 };
+        Some(([out.hit_pos[0], out.hit_pos[1], out.hit_pos[2]], [nx, ny, nz]))
+    } else {
+        None
+    }
+}
+
+/// Resolves the live entity pointer the player is free-aiming at (for Delete Gun), strictly rejecting
+/// null handles and `local_player_ped`.
+fn find_free_aim_entity_ptr(base: u64, rvas: &RvaTable, player_ped: u64) -> Option<u64> {
+    if rvas.fn_get_entity_from_handle == 0 {
+        return None;
+    }
+    let resolve_h: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_entity_from_handle) as usize) };
+    for fn_rva in [
+        rvas.fn_get_entity_player_is_free_aiming_at,
+        rvas.fn_get_player_target_entity,
+    ] {
+        if fn_rva == 0 {
+            continue;
+        }
+        let query: extern "system" fn(i32, *mut u32) -> u8 =
+            unsafe { std::mem::transmute((base + fn_rva) as usize) };
+        let mut handle = 0u32;
+        if query(0, &mut handle) != 0 && handle != 0 {
+            let ptr = resolve_h(handle);
+            if ptr > 0x10000
+                && ptr != player_ped
+                && trainer::is_entity_live_any(base, rvas, ptr)
+            {
+                return Some(ptr);
+            }
+        }
+    }
+    None
+}
+
+/// W9C: Starts a live timed world fire (`start_script_fire_timed`, main-thread safe) at `pos`.
+fn start_script_fire_at(
+    base: u64,
+    rvas: &RvaTable,
+    pos: [f32; 3],
+    normal: [f32; 3],
+    duration_sec: f32,
+) -> bool {
+    if rvas.fn_start_script_fire_timed == 0 {
+        return false;
+    }
+    #[repr(C, align(16))]
+    struct AlignedVec4([f32; 4]);
+    let p = AlignedVec4([pos[0], pos[1], pos[2], 0.0]);
+    let n = AlignedVec4([normal[0], normal[1], normal[2], 0.0]);
+    let dur = duration_sec.clamp(1.0, 60.0);
+    // SAFETY: verified 6-arg `start_script_fire_timed` (main-thread safe).
+    let f: extern "system" fn(*const [f32; 4], *const [f32; 4], f32, f32, f32, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_start_script_fire_timed) as usize) };
+    f(&p.0, &n.0, 1.0, 1.0, 1.0, dur);
+    true
+}
+
+fn apply_start_world_fire_at_crosshair(base: u64, rvas: &RvaTable, duration_sec: f32) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_pr, pfwd, _pu, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let (origin, dir) = if let Some((_cr, cf, _cu, cp)) = trainer::read_camera_mat34(base, rvas) {
+        (cp, cf)
+    } else {
+        let len = pfwd[0].hypot(pfwd[1]).max(0.001);
+        ([ppos[0], ppos[1], ppos[2] + 0.65], [pfwd[0] / len, pfwd[1] / len, 0.0])
+    };
+    let (pt, nrm) = worldprobe_raycast_camera(base, rvas, ped, origin, dir, 200.0).unwrap_or((
+        [
+            origin[0] + dir[0] * 14.0,
+            origin[1] + dir[1] * 14.0,
+            (origin[2] + dir[2] * 14.0).max(ppos[2] - 0.5),
+        ],
+        [0.0, 0.0, 1.0],
+    ));
+    if !start_script_fire_at(base, rvas, pt, nrm, duration_sec) {
+        spawn_explosion_at(base, rvas, 3, pt);
+    }
+}
+
+/// Pure helper computing scaled `[tbs_min, tbs_max, tbs_cache, spinup]` for Rapid Fire (`mult >= 1.0`).
+pub(crate) fn compute_rapid_fire_timings(orig: [f32; 4], mult: f32) -> [f32; 4] {
+    let m = mult.clamp(1.0, 10.0);
+    [
+        (orig[0] / m).max(0.03),
+        (orig[1] / m).max(0.03),
+        (orig[2] / m).max(0.03),
+        (orig[3] / m).max(0.0),
+    ]
+}
+
+fn rapid_fire_saved_map() -> &'static Mutex<HashMap<usize, [f32; 4]>> {
+    RAPID_FIRE_SAVED_ORIG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn read_active_weapon_info_ptr(base: u64, rvas: &RvaTable) -> Option<usize> {
+    if rvas.wep_item_info_off == 0
+        || rvas.item_info_wep_ptr == 0
+        || rvas.wep_holder_info_off == 0
+        || rvas.wep_info_tbs_min_off == 0
+    {
+        return None;
+    }
+    let (_mgr, cur_wep) = get_active_weapon_mgr_and_cur(base, rvas)?;
+    if cur_wep <= 0x10000 {
+        return None;
+    }
+    let item_info = trainer::safe_read::<u64>((cur_wep + rvas.wep_item_info_off) as usize)?;
+    if item_info <= 0x10000 {
+        return None;
+    }
+    let wep_holder = trainer::safe_read::<u64>((item_info + rvas.item_info_wep_ptr) as usize)?;
+    if wep_holder <= 0x10000 {
+        return None;
+    }
+    let wep_info = trainer::safe_read::<u64>((wep_holder + rvas.wep_holder_info_off) as usize)?;
+    (wep_info > 0x10000).then_some(wep_info as usize)
+}
+
+fn step_rapid_fire_weapon_info(base: u64, rvas: &RvaTable, mult: f32) {
+    let Some(wep_info) = read_active_weapon_info_ptr(base, rvas) else {
+        return;
+    };
+    let Ok(mut saved) = rapid_fire_saved_map().try_lock() else {
+        return;
+    };
+    let orig = *saved.entry(wep_info).or_insert_with(|| {
+        [
+            trainer::safe_read::<f32>(wep_info + rvas.wep_info_tbs_min_off as usize).unwrap_or(0.12),
+            trainer::safe_read::<f32>(wep_info + rvas.wep_info_tbs_max_off as usize).unwrap_or(0.12),
+            trainer::safe_read::<f32>(wep_info + rvas.wep_info_tbs_cache_off as usize).unwrap_or(0.12),
+            trainer::safe_read::<f32>(wep_info + rvas.wep_info_spinup_off as usize).unwrap_or(0.0),
+        ]
+    });
+    let scaled = compute_rapid_fire_timings(orig, mult);
+    let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_tbs_min_off as usize, scaled[0]);
+    if rvas.wep_info_tbs_max_off != 0 {
+        let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_tbs_max_off as usize, scaled[1]);
+    }
+    if rvas.wep_info_tbs_cache_off != 0 {
+        let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_tbs_cache_off as usize, scaled[2]);
+    }
+    if rvas.wep_info_spinup_off != 0 {
+        let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_spinup_off as usize, scaled[3]);
+    }
+}
+
+fn restore_all_rapid_fire_weapons(rvas: &RvaTable) {
+    if rvas.wep_info_tbs_min_off == 0 {
+        return;
+    }
+    let Ok(mut saved) = rapid_fire_saved_map().lock() else {
+        return;
+    };
+    for (wep_info, orig) in saved.drain() {
+        let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_tbs_min_off as usize, orig[0]);
+        if rvas.wep_info_tbs_max_off != 0 {
+            let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_tbs_max_off as usize, orig[1]);
+        }
+        if rvas.wep_info_tbs_cache_off != 0 {
+            let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_tbs_cache_off as usize, orig[2]);
+        }
+        if rvas.wep_info_spinup_off != 0 {
+            let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_spinup_off as usize, orig[3]);
+        }
+    }
+}
+
+fn apply_set_rapid_fire(base: u64, rvas: &RvaTable, enabled: bool, mult: f32) {
+    let clamped = mult.clamp(1.0, 10.0);
+    RAPID_FIRE_MULT_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    RAPID_FIRE_ACTIVE.store(enabled, Ordering::Relaxed);
+    if enabled {
+        step_rapid_fire_weapon_info(base, rvas, clamped);
+    } else {
+        restore_all_rapid_fire_weapons(rvas);
+    }
+}
+
+/// W9C: Instant weapon ammo refill (`wep_refill_instant_native`, main-thread safe) + clip top-up.
+fn apply_instant_refill_weapon_ammo(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if rvas.fn_wep_refill_instant_native != 0 {
+        // SAFETY: verified 1-arg `wep_refill_instant_native(ped_ptr: *mut u8) -> u8` (main-thread safe).
+        let f: extern "system" fn(*mut u8) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_wep_refill_instant_native) as usize) };
+        let _ = f(ped as *mut u8);
+    }
+    apply_weapon_inf_ammo(base, rvas, false);
+}
+
+/// W9C: Extinguishes fire on player ped, current vehicle, and nearby peds/vehicles within 16m
+/// via verified `stop_entity_fire(entity_ptr)` (main-thread safe).
+fn apply_extinguish_nearby_fire(base: u64, rvas: &RvaTable) {
+    if rvas.fn_stop_entity_fire == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    // SAFETY: verified 1-arg `stop_entity_fire(entity_ptr: *mut u8)` (main-thread safe).
+    let stop_fire: extern "system" fn(*mut u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_stop_entity_fire) as usize) };
+    stop_fire(ped as *mut u8);
+    if let Some(veh) = read_current_vehicle(base, rvas) {
+        stop_fire(veh as *mut u8);
+    }
+    if let Some((_r, _f, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) {
+        for pool in [rvas.ped_pool, rvas.vehicle_pool] {
+            for (_d, ent) in trainer::find_nearby_entities_in_pool(base, rvas, pool, pos, 16.0, &[ped], 24) {
+                stop_fire(ent as *mut u8);
+            }
+        }
+    }
+}
+
+/// W9F-Plus: Enumerates all live `var_hash` texture/color/material variations for `(mp_type, item_hash)`
+/// using `metaped_lookup_item` (main-thread safe) + parent fallback walk (depth < 8, capped <= 512).
+fn enumerate_metaped_item_variations(
+    base: u64,
+    rvas: &RvaTable,
+    mp_type: u8,
+    item_hash: u32,
+) -> Vec<u32> {
+    let mut vars = Vec::new();
+    if item_hash == 0
+        || rvas.fn_metaped_lookup_item == 0
+        || rvas.mp_item_var_count_off == 0
+        || rvas.mp_item_var_ptr_off == 0
+        || rvas.mp_item_var_stride == 0
+    {
+        return vars;
+    }
+    let lookup: extern "system" fn(u8, u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_metaped_lookup_item) as usize) };
+    let mut reader = trainer::FastSafeReader::new();
+    let mut cur = lookup(mp_type, item_hash);
+    let mut depth = 0u32;
+    while cur > 0x10000 && depth < 8 {
+        let count = reader
+            .read::<i32>((cur + rvas.mp_item_var_count_off) as usize)
+            .unwrap_or(0);
+        let ptr = reader
+            .read::<u64>((cur + rvas.mp_item_var_ptr_off) as usize)
+            .unwrap_or(0);
+        if count > 0 && count <= 512 && ptr > 0x10000 {
+            let stride = rvas.mp_item_var_stride as usize;
+            vars.reserve(count as usize);
+            for i in 0..(count as usize) {
+                if let Some(vh) = reader.read::<u32>(ptr as usize + i * stride)
+                    && vh != 0
+                    && !vars.contains(&vh)
+                {
+                    vars.push(vh);
+                }
+            }
+            break;
+        }
+        if rvas.mp_item_parent_hash_off == 0 {
+            break;
+        }
+        let parent = reader
+            .read::<u32>((cur + rvas.mp_item_parent_hash_off) as usize)
+            .unwrap_or(0);
+        if parent == 0 || parent == item_hash {
+            break;
+        }
+        cur = lookup(mp_type, parent);
+        depth += 1;
+    }
+    vars
+}
+
+/// Pure selector choosing the next/prev/random variation hash from a variation list, skipping
+/// `default_var` when cycling forward from a dark default if multiple variations exist!
+pub(crate) fn pick_metaped_variation(
+    vars: &[u32],
+    current_var: u32,
+    default_var: u32,
+    step_or_random: i32,
+    rng_seed: u64,
+) -> Option<(usize, u32)> {
+    if vars.is_empty() {
+        return None;
+    }
+    let n = vars.len();
+    if n == 1 {
+        return Some((0, vars[0]));
+    }
+    if step_or_random == 0 {
+        // Random non-default variation when > 1 variations exist.
+        let candidates: Vec<(usize, u32)> = vars
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, vh)| vh != default_var && vh != current_var)
+            .collect();
+        if !candidates.is_empty() {
+            return Some(candidates[(rng_seed as usize) % candidates.len()]);
+        }
+        let idx = (rng_seed as usize) % n;
+        return Some((idx, vars[idx]));
+    }
+    let cur_idx = vars.iter().position(|&vh| vh == current_var).unwrap_or(0);
+    let mut next_idx = ((cur_idx as i32 + step_or_random).rem_euclid(n as i32)) as usize;
+    if vars[next_idx] == default_var && n > 1 && current_var == default_var {
+        next_idx = ((next_idx as i32 + step_or_random.signum()).rem_euclid(n as i32)) as usize;
+    }
+    Some((next_idx, vars[next_idx]))
+}
+
+fn record_last_metaped_item_variations(
+    base: u64,
+    rvas: &RvaTable,
+    mp_type: u8,
+    item_hash: u32,
+    active_var_hash: u32,
+) {
+    let vars = enumerate_metaped_item_variations(base, rvas, mp_type, item_hash);
+    let active_idx = vars
+        .iter()
+        .position(|&vh| vh == active_var_hash)
+        .unwrap_or(0) as u32;
+    LAST_ITEM_HASH.store(item_hash, Ordering::Relaxed);
+    LAST_ITEM_VAR_COUNT.store(vars.len() as u32, Ordering::Relaxed);
+    LAST_ITEM_VAR_IDX.store(active_idx, Ordering::Relaxed);
+    if let Ok(mut g) = LAST_ITEM_VARS.lock() {
+        *g = (item_hash, vars, active_idx);
+    }
+}
+
+fn apply_inspect_metaped_item_variations(base: u64, rvas: &RvaTable, item_hash: u32) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if !ped_has_metaped(base, rvas, ped) {
+        return;
+    }
+    let mp_type = read_ped_metaped_type(base, rvas, ped);
+    record_last_metaped_item_variations(base, rvas, mp_type, item_hash, 0);
+}
+
+fn apply_equip_metaped_item_variant(
+    base: u64,
+    rvas: &RvaTable,
+    item_hash: u32,
+    var_idx: u32,
+    nearest_npc: bool,
+) {
+    let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
+        return;
+    };
+    if !ped_has_metaped(base, rvas, ped) {
+        return;
+    }
+    let mp_type = read_ped_metaped_type(base, rvas, ped);
+    let vars = enumerate_metaped_item_variations(base, rvas, mp_type, item_hash);
+    let chosen_var = if !vars.is_empty() {
+        let idx = (var_idx as usize) % vars.len();
+        LAST_ITEM_HASH.store(item_hash, Ordering::Relaxed);
+        LAST_ITEM_VAR_COUNT.store(vars.len() as u32, Ordering::Relaxed);
+        LAST_ITEM_VAR_IDX.store(idx as u32, Ordering::Relaxed);
+        if let Ok(mut g) = LAST_ITEM_VARS.lock() {
+            *g = (item_hash, vars.clone(), idx as u32);
+        }
+        vars[idx]
+    } else {
+        rvas.metaped_default_var_hash
+    };
+    enqueue_metaped_item_on_main(base, rvas, item_hash, chosen_var, nearest_npc);
+}
+
+/// W9F-Plus: Cycles or randomizes live texture/color variations across ALL currently equipped
+/// MetaPed clothing pieces (skipping dark fallback defaults when alternates exist!).
+fn apply_cycle_equipped_outfit_variations(
+    base: u64,
+    rvas: &RvaTable,
+    step_or_random: i32,
+    nearest_npc: bool,
+) {
+    apply_inspect_equipped_metaped_parts(base, rvas, nearest_npc);
+    let (mp_type, parts) = inspected_metaped_parts();
+    if parts.is_empty() {
+        return;
+    }
+    METAPED_STACK_MODE.store(true, Ordering::Relaxed);
+    let mut seed = METEOR_SEED.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    for p in parts {
+        if p.item_hash == 0 {
+            continue;
+        }
+        let vars = enumerate_metaped_item_variations(base, rvas, mp_type, p.item_hash);
+        if vars.len() <= 1 {
+            continue;
+        }
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        if let Some((_, next_vh)) = pick_metaped_variation(
+            &vars,
+            p.var_hash,
+            rvas.metaped_default_var_hash,
+            step_or_random,
+            seed >> 16,
+        ) {
+            enqueue_metaped_item_on_main(base, rvas, p.item_hash, next_vh, nearest_npc);
+        }
+    }
+}
+
+/// W10 Bonus: Attaches the currently selected Spooner entity directly onto the local player ped
+/// or active vehicle via verified `attach_entity_to_entity` (main-thread safe).
+fn apply_spooner_native_attach(base: u64, rvas: &RvaTable, to_vehicle: bool) {
+    if rvas.fn_attach_entity_to_entity == 0 {
+        return;
+    }
+    let child_ptr = {
+        let Ok(s) = SPOONER_STATE.try_lock() else {
+            return;
+        };
+        s.entities.get(s.selected).map(|e| e.ptr).unwrap_or(0)
+    };
+    if child_ptr <= 0x10000 || !trainer::is_entity_live_any(base, rvas, child_ptr) {
+        return;
+    }
+    let parent_ptr = if to_vehicle {
+        active_or_last_vehicle(base, rvas)
+    } else {
+        read_local_ped(base, rvas)
+    };
+    let Some(parent_ptr) = parent_ptr else {
+        return;
+    };
+    if parent_ptr == child_ptr {
+        return;
+    }
+    let (Some(child_h), Some(parent_h)) = (
+        get_entity_script_handle(base, rvas, child_ptr),
+        get_entity_script_handle(base, rvas, parent_ptr),
+    ) else {
+        return;
+    };
+    let bone_off = bone_preset_offset(spooner_attach_bone());
+    let usr_off = spooner_attach_offset();
+    let rot = spooner_attach_rot();
+    #[repr(C, align(16))]
+    struct AlignedVec4([f32; 4]);
+    let pos4 = AlignedVec4([
+        bone_off[0] + usr_off[0],
+        bone_off[1] + usr_off[1],
+        bone_off[2] + usr_off[2],
+        0.0,
+    ]);
+    let rot4 = AlignedVec4([rot[0], rot[1], rot[2], 0.0]);
+    // SAFETY: verified 10-arg `ATTACH_ENTITY_TO_ENTITY` (main-thread safe).
+    let attach: extern "system" fn(
+        *const trainer::ScriptHandle,
+        *const trainer::ScriptHandle,
+        i32,
+        *const [f32; 4],
+        *const [f32; 4],
+        u8,
+        u8,
+        u8,
+        u8,
+        i32,
+    ) = unsafe { std::mem::transmute((base + rvas.fn_attach_entity_to_entity) as usize) };
+    attach(&child_h, &parent_h, 0, &pos4.0, &rot4.0, 0, 0, 0, 1, 2);
+}
+
+/// W10 Bonus: Detaches the currently selected Spooner entity cleanly via verified `detach_entity`
+/// (main-thread safe), re-enabling dynamic physics & collision.
+fn apply_spooner_native_detach(base: u64, rvas: &RvaTable) {
+    if rvas.fn_detach_entity == 0 {
+        return;
+    }
+    let child_ptr = {
+        let Ok(s) = SPOONER_STATE.try_lock() else {
+            return;
+        };
+        s.entities.get(s.selected).map(|e| e.ptr).unwrap_or(0)
+    };
+    if child_ptr <= 0x10000 || !trainer::is_entity_live_any(base, rvas, child_ptr) {
+        return;
+    }
+    let Some(child_h) = get_entity_script_handle(base, rvas, child_ptr) else {
+        return;
+    };
+    // SAFETY: verified 3-arg `DETACH_ENTITY(ent, dynamic=1, collision=1)` (main-thread safe).
+    let detach: extern "system" fn(*const trainer::ScriptHandle, u8, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_detach_entity) as usize) };
+    detach(&child_h, 1, 1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -23910,5 +25596,84 @@ mod tests {
         // Clearing target while menu stays open -> immediate Despawn!
         ctrl.set_target(0, 1800);
         assert_eq!(ctrl.poll_action(true, 1800, true), GhostPreviewAction::Despawn);
+    }
+
+    #[test]
+    fn wave9_cinema_roll_dolly_interpolation_and_wave_survival_cap() {
+        // W9E: Orthonormal Cinema Roll (`-45..+45 deg`) preserves unit length and orthogonality.
+        let (r0, u0) = apply_camera_roll([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0);
+        assert!((r0[0] - 1.0).abs() < 1e-5 && (u0[2] - 1.0).abs() < 1e-5);
+        let (r45, u45) = apply_camera_roll([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 45.0);
+        let dot = r45[0] * u45[0] + r45[1] * u45[1] + r45[2] * u45[2];
+        assert!(dot.abs() < 1e-5, "rolled basis not orthogonal: {dot}");
+        assert!((r45[0].hypot(r45[2]) - 1.0).abs() < 1e-5);
+        // Clamp guard beyond +/-45 deg
+        let (r90, _) = apply_camera_roll([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 90.0);
+        assert!((r90[0] - r45[0]).abs() < 1e-5 && (r90[2] - r45[2]).abs() < 1e-5);
+
+        // W9E: Multi-Point Keyframe Dolly Cam smoothstep interpolation & loop/finish behavior.
+        let kfs = vec![
+            DollyKeyframe {
+                pos: [0.0, 0.0, 10.0],
+                right: [1.0, 0.0, 0.0],
+                forward: [0.0, 1.0, 0.0],
+                up: [0.0, 0.0, 1.0],
+                fov_deg: 50.0,
+                roll_deg: 0.0,
+            },
+            DollyKeyframe {
+                pos: [100.0, 0.0, 20.0],
+                right: [1.0, 0.0, 0.0],
+                forward: [0.0, 1.0, 0.0],
+                up: [0.0, 0.0, 1.0],
+                fov_deg: 90.0,
+                roll_deg: 20.0,
+            },
+        ];
+        assert!(interpolate_dolly_keyframes(&kfs[..1], 0.5, 2.0, false).is_none());
+        let mid = interpolate_dolly_keyframes(&kfs, 1.0, 2.0, false).expect("mid sample");
+        assert!((mid.pos[0] - 50.0).abs() < 0.01);
+        assert!((mid.pos[2] - 15.0).abs() < 0.01);
+        assert!((mid.fov_deg - 70.0).abs() < 0.01);
+        assert!(!mid.finished);
+        let end = interpolate_dolly_keyframes(&kfs, 2.5, 2.0, false).expect("end sample");
+        assert!((end.pos[0] - 100.0).abs() < 0.01);
+        assert!(end.finished);
+        let looped = interpolate_dolly_keyframes(&kfs, 3.0, 2.0, true).expect("looped return sample");
+        assert!((looped.pos[0] - 50.0).abs() < 0.01);
+        assert!(!looped.finished);
+
+        // W9E: Wave Survival Arena strictly enforces `<= 6` simultaneous hostile peds across all waves!
+        for w in 1..=20 {
+            let (total, max_simul) = wave_survival_target_for_wave(w);
+            assert!((3..=6).contains(&max_simul), "wave {w} max_simul={max_simul}");
+            assert!(total >= max_simul as u32 && total <= 18);
+        }
+
+        // W9E: SET_TIME_SCALE combiner selector (`0` = Slow-Mo min, `1` = Fast-Mo max, clamp 0.10..=2.00)
+        assert_eq!(compute_time_scale_params(0.01), (0.10, 0));
+        assert_eq!(compute_time_scale_params(0.50), (0.50, 0));
+        assert_eq!(compute_time_scale_params(1.00), (1.00, 0));
+        assert_eq!(compute_time_scale_params(1.50), (1.50, 1));
+        assert_eq!(compute_time_scale_params(9.00), (2.00, 1));
+        assert_eq!(compute_time_scale_params(f32::NAN), (1.00, 0));
+
+        // W9C: Rapid Fire CWeaponInfo timing scaler enforces safe floor >= 0.03s for shots, >= 0.0s spinup
+        let rf = compute_rapid_fire_timings([0.20, 0.24, 0.16, 0.40], 4.0);
+        assert!((rf[0] - 0.05).abs() < 1e-4);
+        assert!((rf[1] - 0.06).abs() < 1e-4);
+        assert!((rf[2] - 0.04).abs() < 1e-4);
+        assert!((rf[3] - 0.10).abs() < 1e-4);
+        let rf_max = compute_rapid_fire_timings([0.05, 0.05, 0.05, 0.0], 10.0);
+        assert!((rf_max[0] - 0.03).abs() < 1e-4 && (rf_max[3] - 0.0).abs() < 1e-4);
+
+        // W9F-Plus: MetaPed variation picker skips dark default when alternates exist
+        let vars = vec![0x1111, 0x2222, 0x3333];
+        assert_eq!(pick_metaped_variation(&vars, 0x1111, 0x1111, 1, 0), Some((1, 0x2222)));
+        assert_eq!(pick_metaped_variation(&vars, 0x2222, 0x1111, 1, 0), Some((2, 0x3333)));
+        assert_eq!(pick_metaped_variation(&vars, 0x1111, 0x1111, -1, 0), Some((2, 0x3333)));
+        let rand_pick = pick_metaped_variation(&vars, 0x1111, 0x1111, 0, 7).expect("rand");
+        assert_ne!(rand_pick.1, 0x1111);
+        assert_eq!(pick_metaped_variation(&[], 0, 0, 1, 0), None);
     }
 }
