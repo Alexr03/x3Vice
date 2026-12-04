@@ -371,6 +371,197 @@ const _: () = assert!(std::mem::size_of::<CStatId>() == 12);
 const _: () = assert!(std::mem::size_of::<CStatMapSlot>() == 0x18);
 const _: () = assert!(std::mem::align_of::<ScriptHandle>() == 16);
 
+/// 12-byte chained hash-table node inside `g_ScriptStore` (`fwAssetStore`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ScriptStoreEntry {
+    pub hash: u32,
+    pub raw_slot: u32,
+    pub next: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<ScriptStoreEntry>() == 12);
+
+/// 24-byte payload dispatched to `dispatch_ui_script_event` for official Pause Menu mission replay.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct UiScriptEventPayload {
+    pub event_type_hash: u32,
+    pub int_param: u32,
+    pub hash_param: u32,
+    pub pad_0c: u32,
+    pub data_hash: u32,
+    pub pad_14: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<UiScriptEventPayload>() == 24);
+
+/// 12-byte entrypoint descriptor inside a loaded script program's entrypoint table.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ScriptProgramEntrypoint {
+    pub hash: u32,
+    pub pc: u32,
+    pub expected_arg_qwords: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ScriptProgramEntrypoint>() == 12);
+
+/// 32-byte launch parameter struct passed to `start_script_by_hash`.
+/// On successful launch, the engine takes ownership of `arg_buf_ptr` and zeroes it.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct ScriptThreadStartParams {
+    pub mode: u32,
+    pub pad_04: u32,
+    pub entrypoint_hash: u32,
+    pub pad_0c: u32,
+    pub arg_buf_ptr: *mut u8,
+    pub arg_qwords: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<ScriptThreadStartParams>() == 32);
+
+/// Generates deduplicated lowercase JOAAT32 candidate script hashes from a primary hash and
+/// optional external mission identifier (`{id}`, `{id_flat}`, common prefixes/suffixes, and `{id_tail}`).
+pub fn candidate_script_hashes(primary_hash32: u32, mission_id: Option<&str>) -> Vec<u32> {
+    let mut out = Vec::with_capacity(38);
+    let mut push_unique = |h: u32| {
+        if h != 0 && !out.contains(&h) {
+            out.push(h);
+        }
+    };
+    push_unique(primary_hash32);
+    if let Some(raw) = mission_id {
+        let id = raw.trim().to_ascii_lowercase();
+        if !id.is_empty() {
+            let id_flat: String = id.chars().filter(|&c| c != '_').collect();
+            let id_tail = id.split_once('_').map(|(_, t)| t).unwrap_or("");
+            push_unique(joaat32_lower(&id));
+            if !id_flat.is_empty() {
+                push_unique(joaat32_lower(&id_flat));
+            }
+            const PREFIXES: &[&str] = &[
+                "m_", "s_", "sc_", "sp_", "sm_", "st_", "ms_",
+                "story_", "mission_",
+                "ch1_", "ch2_", "ch3_", "ch4_", "ch5_",
+                "rc_", "amb_",
+            ];
+            for pfx in PREFIXES {
+                push_unique(joaat32_lower(&format!("{pfx}{id}")));
+            }
+            const SUFFIXES: &[&str] = &[
+                "_m", "_sp", "_sc", "_main", "_01", "_1",
+                "_story", "_mission", "_script", "_flow",
+            ];
+            for sfx in SUFFIXES {
+                push_unique(joaat32_lower(&format!("{id}{sfx}")));
+            }
+            if !id_flat.is_empty() {
+                for pfx in &["m_", "sc_", "sp_", "mission_"] {
+                    push_unique(joaat32_lower(&format!("{pfx}{id_flat}")));
+                }
+            }
+            if id_tail.len() >= 4 {
+                push_unique(joaat32_lower(id_tail));
+            }
+        }
+    }
+    out
+}
+
+/// Loads optional `script_hash32 -> mission_id` hints from external `names.json` or
+/// `missions_catalog.json` inside `stuff_dir` (zero hardcoded mission strings in binary).
+pub fn load_mission_id_hints(stuff_dir: &Path) -> std::collections::HashMap<u32, String> {
+    let mut out = std::collections::HashMap::new();
+    let files = [
+        stuff_dir.join("names.json"),
+        stuff_dir.join("missions_catalog.json"),
+    ];
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut cursor = 0usize;
+        while let Some(rel) = text[cursor..].find("\"mission_id\"") {
+            let abs = cursor + rel;
+            let obj_start = text[..abs].rfind('{').unwrap_or(abs);
+            let obj_end = text[abs..].find('}').map(|o| abs + o).unwrap_or(text.len());
+            let slice = &text[obj_start..obj_end];
+            if let Some(mid) = extract_json_str_field(slice, "mission_id") {
+                let hash_opt = parse_json_hex(slice, "script_hash32")
+                    .or_else(|| parse_json_hex(slice, "script_hash"));
+                if let Some(h) = hash_opt
+                    && h != 0
+                    && !mid.is_empty()
+                {
+                    out.entry(h as u32).or_insert(mid);
+                }
+            }
+            cursor = obj_end.saturating_add(1).min(text.len());
+        }
+    }
+    out
+}
+
+fn extract_json_str_field(slice: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = slice.find(&needle)?;
+    let rest = &slice[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let after_q = after.strip_prefix('"')?;
+    let end_q = after_q.find('"')?;
+    Some(after_q[..end_q].trim().to_owned())
+}
+
+/// Deterministic Fisher-Yates shuffle bag ensuring every mission runs once before repeating.
+#[derive(Clone, Debug, Default)]
+pub struct MissionShuffleBag {
+    order: Vec<usize>,
+    cursor: usize,
+    seed: u64,
+}
+
+impl MissionShuffleBag {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            order: Vec::new(),
+            cursor: 0,
+            seed: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed },
+        }
+    }
+
+    pub fn next_index(&mut self, len: usize) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        if self.order.len() != len || self.cursor >= len {
+            self.order = (0..len).collect();
+            for i in (1..len).rev() {
+                self.seed = self
+                    .seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let j = ((self.seed >> 33) as usize) % (i + 1);
+                self.order.swap(i, j);
+            }
+            self.cursor = 0;
+        }
+        let idx = self.order[self.cursor];
+        self.cursor += 1;
+        Some(idx)
+    }
+
+    pub fn remaining(&self, len: usize) -> usize {
+        if self.order.len() != len {
+            len
+        } else {
+            len.saturating_sub(self.cursor)
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LiveStatCategory {
     Fitness,
@@ -1193,6 +1384,46 @@ pub struct RvaTable {
     pub fn_game_heap_free: u64,
     pub fn_veh_set_color_combo: u64,
     pub fn_veh_get_color_combo_count: u64,
+    // Schema v18 (Wave 5: Async Mission Launcher & RAM-Safe Chaos Randomizer)
+    pub g_script_store: u64,
+    pub g_script_store_mod_id: u64,
+    pub g_script_store_gen: u64,
+    pub g_script_store_slots: u64,
+    pub g_script_store_slot_stride: u64,
+    pub g_script_store_alloc_bitset: u64,
+    pub g_script_store_entries: u64,
+    pub g_script_store_entry_count: u64,
+    pub g_script_store_buckets: u64,
+    pub g_script_store_bucket_count: u64,
+    pub g_scr_threads: u64,
+    pub g_mission_mgr: u64,
+    pub g_ui_script_event_mgr: u64,
+    pub ui_event_channel_progress: u32,
+    pub ui_event_type_item_select: u32,
+    pub script_hash_main: u32,
+    pub veh_model_info_flags0: u64,
+    pub veh_model_info_flags3: u64,
+    pub veh_model_info_flags4: u64,
+    pub veh_siren_flags: u64,
+    pub scr_thread_program_ptr: u64,
+    pub scr_thread_script_hash: u64,
+    pub scr_thread_state: u64,
+    pub scr_thread_id: u64,
+    pub scr_prog_ep_count: u64,
+    pub scr_prog_ep_array: u64,
+    pub fn_str_request_set: u64,
+    pub fn_str_request_release: u64,
+    pub fn_stream_has_object_loaded: u64,
+    pub fn_start_script_by_hash: u64,
+    pub fn_game_heap_alloc_16: u64,
+    pub fn_scr_gc_register_buf: u64,
+    pub fn_scr_gc_unregister_buf: u64,
+    pub fn_scr_gc_scope_enter: u64,
+    pub fn_scr_gc_scope_exit: u64,
+    pub fn_release_script_by_hash: u64,
+    pub fn_terminate_script_thread: u64,
+    pub fn_get_active_mission_hash: u64,
+    pub fn_dispatch_ui_script_event: u64,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
     pub builtin_vehicles: Vec<CheatVehicleEntry>,
 }
@@ -1799,6 +2030,55 @@ impl RvaTable {
         t.fn_veh_set_color_combo = parse_json_hex(&text, "veh_set_color_combo").unwrap_or(0);
         t.fn_veh_get_color_combo_count =
             parse_json_hex(&text, "veh_get_color_combo_count").unwrap_or(0);
+        t.g_script_store = parse_json_hex(&text, "g_script_store").unwrap_or(0);
+        t.g_script_store_mod_id = parse_json_hex(&text, "g_script_store_mod_id").unwrap_or(0);
+        t.g_script_store_gen = parse_json_hex(&text, "g_script_store_gen").unwrap_or(0);
+        t.g_script_store_slots = parse_json_hex(&text, "g_script_store_slots").unwrap_or(0);
+        t.g_script_store_slot_stride =
+            parse_json_hex(&text, "g_script_store_slot_stride").unwrap_or(0);
+        t.g_script_store_alloc_bitset =
+            parse_json_hex(&text, "g_script_store_alloc_bitset").unwrap_or(0);
+        t.g_script_store_entries = parse_json_hex(&text, "g_script_store_entries").unwrap_or(0);
+        t.g_script_store_entry_count =
+            parse_json_hex(&text, "g_script_store_entry_count").unwrap_or(0);
+        t.g_script_store_buckets = parse_json_hex(&text, "g_script_store_buckets").unwrap_or(0);
+        t.g_script_store_bucket_count =
+            parse_json_hex(&text, "g_script_store_bucket_count").unwrap_or(0);
+        t.g_scr_threads = parse_json_hex(&text, "g_scr_threads").unwrap_or(0);
+        t.g_mission_mgr = parse_json_hex(&text, "g_mission_mgr").unwrap_or(0);
+        t.g_ui_script_event_mgr = parse_json_hex(&text, "g_ui_script_event_mgr").unwrap_or(0);
+        t.ui_event_channel_progress =
+            parse_json_hex(&text, "ui_event_channel_progress").unwrap_or(0) as u32;
+        t.ui_event_type_item_select =
+            parse_json_hex(&text, "ui_event_type_item_select").unwrap_or(0) as u32;
+        t.script_hash_main = parse_json_hex(&text, "script_hash_main").unwrap_or(0) as u32;
+        t.veh_model_info_flags0 = parse_json_hex(&text, "veh_model_info_flags0").unwrap_or(0);
+        t.veh_model_info_flags3 = parse_json_hex(&text, "veh_model_info_flags3").unwrap_or(0);
+        t.veh_model_info_flags4 = parse_json_hex(&text, "veh_model_info_flags4").unwrap_or(0);
+        t.veh_siren_flags = parse_json_hex(&text, "veh_siren_flags").unwrap_or(0);
+        t.scr_thread_program_ptr = parse_json_hex(&text, "scr_thread_program_ptr").unwrap_or(0);
+        t.scr_thread_script_hash = parse_json_hex(&text, "scr_thread_script_hash").unwrap_or(0);
+        t.scr_thread_state = parse_json_hex(&text, "scr_thread_state").unwrap_or(0);
+        t.scr_thread_id = parse_json_hex(&text, "scr_thread_id").unwrap_or(0);
+        t.scr_prog_ep_count = parse_json_hex(&text, "scr_prog_ep_count").unwrap_or(0);
+        t.scr_prog_ep_array = parse_json_hex(&text, "scr_prog_ep_array").unwrap_or(0);
+        t.fn_str_request_set = parse_json_hex(&text, "str_request_set").unwrap_or(0);
+        t.fn_str_request_release = parse_json_hex(&text, "str_request_release").unwrap_or(0);
+        t.fn_stream_has_object_loaded =
+            parse_json_hex(&text, "stream_has_object_loaded").unwrap_or(0);
+        t.fn_start_script_by_hash = parse_json_hex(&text, "start_script_by_hash").unwrap_or(0);
+        t.fn_game_heap_alloc_16 = parse_json_hex(&text, "game_heap_alloc_16").unwrap_or(0);
+        t.fn_scr_gc_register_buf = parse_json_hex(&text, "scr_gc_register_buf").unwrap_or(0);
+        t.fn_scr_gc_unregister_buf = parse_json_hex(&text, "scr_gc_unregister_buf").unwrap_or(0);
+        t.fn_scr_gc_scope_enter = parse_json_hex(&text, "scr_gc_scope_enter").unwrap_or(0);
+        t.fn_scr_gc_scope_exit = parse_json_hex(&text, "scr_gc_scope_exit").unwrap_or(0);
+        t.fn_release_script_by_hash = parse_json_hex(&text, "release_script_by_hash").unwrap_or(0);
+        t.fn_terminate_script_thread =
+            parse_json_hex(&text, "terminate_script_thread").unwrap_or(0);
+        t.fn_get_active_mission_hash =
+            parse_json_hex(&text, "get_active_mission_hash").unwrap_or(0);
+        t.fn_dispatch_ui_script_event =
+            parse_json_hex(&text, "dispatch_ui_script_event").unwrap_or(0);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
         t
@@ -2168,6 +2448,45 @@ impl RvaTable {
             self.fn_game_heap_free,
             self.fn_veh_set_color_combo,
             self.fn_veh_get_color_combo_count,
+            self.g_script_store,
+            self.g_script_store_mod_id,
+            self.g_script_store_gen,
+            self.g_script_store_slots,
+            self.g_script_store_slot_stride,
+            self.g_script_store_alloc_bitset,
+            self.g_script_store_entries,
+            self.g_script_store_entry_count,
+            self.g_script_store_buckets,
+            self.g_script_store_bucket_count,
+            self.g_scr_threads,
+            self.g_mission_mgr,
+            self.g_ui_script_event_mgr,
+            u64::from(self.ui_event_channel_progress),
+            u64::from(self.ui_event_type_item_select),
+            u64::from(self.script_hash_main),
+            self.veh_model_info_flags0,
+            self.veh_model_info_flags3,
+            self.veh_model_info_flags4,
+            self.veh_siren_flags,
+            self.scr_thread_program_ptr,
+            self.scr_thread_script_hash,
+            self.scr_thread_state,
+            self.scr_thread_id,
+            self.scr_prog_ep_count,
+            self.scr_prog_ep_array,
+            self.fn_str_request_set,
+            self.fn_str_request_release,
+            self.fn_stream_has_object_loaded,
+            self.fn_start_script_by_hash,
+            self.fn_game_heap_alloc_16,
+            self.fn_scr_gc_register_buf,
+            self.fn_scr_gc_unregister_buf,
+            self.fn_scr_gc_scope_enter,
+            self.fn_scr_gc_scope_exit,
+            self.fn_release_script_by_hash,
+            self.fn_terminate_script_thread,
+            self.fn_get_active_mission_hash,
+            self.fn_dispatch_ui_script_event,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -7539,5 +7858,34 @@ mod tests {
         let text = std::fs::read_to_string(&p).expect("read dump");
         assert!(text.contains("SP_STRENGTH_LEVEL\tFitness\tINT\t0x12345678"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave5_script_store_entry_and_shuffle_bag_exhausts_without_repeat() {
+        assert_eq!(std::mem::size_of::<ScriptStoreEntry>(), 12);
+        assert_eq!(std::mem::size_of::<UiScriptEventPayload>(), 24);
+        assert_eq!(std::mem::size_of::<ScriptProgramEntrypoint>(), 12);
+        assert_eq!(std::mem::size_of::<ScriptThreadStartParams>(), 32);
+        let cands = candidate_script_hashes(0x1234_5678, Some("AB_TEST01"));
+        assert_eq!(cands[0], 0x1234_5678);
+        assert!(cands.contains(&joaat32_lower("ab_test01")));
+        assert!(cands.contains(&joaat32_lower("abtest01")));
+        assert!(cands.contains(&joaat32_lower("m_ab_test01")));
+        assert!(cands.contains(&joaat32_lower("story_ab_test01")));
+        assert!(cands.contains(&joaat32_lower("test01")));
+        let mut bag = MissionShuffleBag::new(0xCAFE_BABE_1234_5678);
+        let n = 145usize;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..n {
+            let idx = bag.next_index(n).expect("next idx");
+            assert!(idx < n);
+            assert!(seen.insert(idx), "duplicate index {idx} before bag exhausted");
+        }
+        assert_eq!(seen.len(), n);
+        assert_eq!(bag.remaining(n), 0);
+        // Next pull seamlessly reshuffles a fresh cycle
+        let next = bag.next_index(n).expect("reshuffled next");
+        assert!(next < n);
+        assert_eq!(bag.remaining(n), n - 1);
     }
 }

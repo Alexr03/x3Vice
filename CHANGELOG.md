@@ -2,6 +2,24 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v2.5.0 — 145-Mission Async Launcher & RAM-Safe Chaos Randomizer
+
+### New Features
+- **Non-Blocking Async 145-Mission Launcher (`Misc Options → Mission Launcher`):**
+  - Browse all **`145` decoded missions** loaded dynamically from external `menyooStuff/names.json` (zero hardcoded mission or chapter names in binary) with dynamic **Chapter Filter**, live **Search Missions...** (`TextPromptKind::MissionSearch`), **Launch Selected Mission**, Fisher-Yates **Launch Next Shuffled Mission** (cycles through every mission before repeating), **Abort / Terminate Active Launched Mission**, and read-only active mission status (`get_active_mission_hash`).
+  - **100% Main-Thread Safe Async Launch Architecture:** Resolves live script stream indices (`126/145` exact live-verified script hashes + inline mission IDs in bundled `names.json`), requests async streaming (`str_request_set`), polls non-blocking (`stream_has_object_loaded` with bounded timeout and zero freezes), validates loaded script entrypoints under an RAII Domain-2 Script GC scope guard (`scr_gc_scope_enter` / `scr_gc_scope_exit`) for standalone zero-arg scripts while safely routing managed-context story missions through the deferred UI replay event dispatcher (`dispatch_ui_script_event`) so zero-initialized script contexts can never fault the VM, releases stream pins automatically (including on unload), and protects the main story controller thread from accidental termination.
+- **RAM-Safe Chaos Randomizer (`Misc Options → Chaos Randomizer (RAM-Safe)`):**
+  - Master Toggle + independent granular toggles + 1-click **`Clear Chaos Vehicles & Reset Randomizer`**:
+    - **`Random Street Vehicles (Cars / Boats / Planes + Paint)`:** Throttled ambient spawner (`60..240` ticks) spawning random vehicles from **every live vehicle class** (cars, boats, jetskis, planes, helicopters, trucks, heavy machinery, trains) ahead of the active camera, painted with random vivid colors via the 3-Tier **MetaVehicle Paint Shop** pipeline, and strictly bounded by a **`<= 6` vehicle FIFO eviction ring** so VRAM & system RAM stay rock-solid even during sustained chaos.
+    - **`Random NPC & Cop Weapons`:** Throttled ambient arming pass equipping nearby civilians and police officers with random live weapons from the full weapon catalog, strictly protected by the human-ped safety guard (`is_safe_human_npc`) so animals, dead peds, and the player are never targeted.
+    - **`Random Police Vehicles`:** Detects live police/emergency vehicles via model-info emergency flags and active sirens, substituting random chaotic painted vehicles sharing the same strict `<= 6` FIFO memory cap.
+    - **`Auto-Shuffle Next Mission on Completion`:** Watches active-mission completion edges with a safe cooldown to automatically advance the Fisher-Yates mission shuffle bag.
+- **Schema v18 (`508` RVAs) & Refreshed Schema v3 `names.json` (`10,567` Entries):**
+  - Expanded `config/rvas.example.json` to Schema v18 (`124` globals, `57` offsets, `17` hooks, `310` functions = **`508`** keys; **`507`** active bundled in Release ZIP) and updated external `names.json` (`10,567` verified entries including `126/145` live-verified script store hashes + inline `mission_id` hints and `214` decoded engine stats).
+  - Mapped `MissionLauncher`, `ChaosRandomizer`, and `MissionSearch` into Modern Revamp's built-in cleanroom SDF vector icons (`MenuIcon::Missions`, `MenuIcon::Misc`, `MenuIcon::Search`).
+
+---
+
 ## v2.4.0 — Body/Nutrition & Live Stats, Profiles, MetaVehicle Paint/Tuning IDs & NPC Weapons
 
 ### New Features

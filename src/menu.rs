@@ -252,6 +252,8 @@ pub enum SubmenuId {
     MiscOptions,
     WaterSeaLevel,
     ZombieApocalypse,
+    MissionLauncher,
+    ChaosRandomizer,
     StudioPresets,
     VisionHax,
     HudOptions,
@@ -359,6 +361,7 @@ pub enum TextPromptKind {
     AnimSearch,
     SavePartPreset,
     LiveStatSearch,
+    MissionSearch,
 }
 
 #[derive(Clone, Debug)]
@@ -859,6 +862,24 @@ pub enum Action {
     AssignSelectedWeaponNearbyNpcs,
     DisarmNearestNpc,
     DisarmNearbyNpcs,
+    // Wave 5 (`v2.5.0`): Non-Blocking Async Mission Launcher & RAM-Safe Chaos Randomizer
+    CycleMissionChapter,
+    ClearMissionSearch,
+    LaunchCatalogMission(usize),
+    LaunchNextShuffledMission,
+    AbortActiveMission,
+    RefreshMissionStatus,
+    DumpScriptStoreDiag,
+    ToggleChaosMaster,
+    ToggleChaosStreetVehs,
+    CycleChaosStreetInterval,
+    TriggerChaosStreetVehNow,
+    ToggleChaosNpcWeapons,
+    TriggerChaosNpcWeaponsNow,
+    ToggleChaosPoliceVehs,
+    TriggerChaosPoliceSwapNow,
+    ToggleChaosAutoMission,
+    ClearChaosVehiclesAndReset,
     // Schema v13: Skin Changer, Body Fat/Muscle, LOD Scale, Disable NPCs/Traffic
     BecomePlayerSkin(usize),
     RestoreOriginalSkin,
@@ -1701,6 +1722,21 @@ pub struct MenyooState {
     pub veh_tint_id: u8,
     pub veh_smoke_preset_idx: usize,
     pub npc_weapon_radius_idx: usize,
+    // Wave 5: Non-Blocking Async Mission Launcher & RAM-Safe Chaos Randomizer
+    pub mission_catalog: Vec<crate::names::MissionCatalogEntry>,
+    pub mission_id_hints: std::collections::HashMap<u32, String>,
+    pub mission_chapters: Vec<String>,
+    pub mission_chapter_idx: usize,
+    pub mission_search: String,
+    pub filtered_mission_indices: Vec<usize>,
+    pub mission_shuffle_bag: trainer::MissionShuffleBag,
+    pub last_mission_label: String,
+    pub chaos_master: bool,
+    pub chaos_street_vehs: bool,
+    pub chaos_street_interval_idx: usize,
+    pub chaos_npc_weapons: bool,
+    pub chaos_police_vehs: bool,
+    pub chaos_auto_mission: bool,
     // Cached search & category filter indices (rebuilt only on catalog scan or search/filter change!)
     pub outfit_search: String,
     pub ped_filter_idx: usize,
@@ -1780,6 +1816,17 @@ impl MenyooState {
                 anim_categories.push(a.category.clone());
             }
         }
+        let mission_catalog = crate::names::missions();
+        let mission_id_hints = trainer::load_mission_id_hints(&stuff_dir);
+        let mut mission_chapters = vec!["All".to_string()];
+        for m in &mission_catalog {
+            if !m.chapter.is_empty() && !mission_chapters.iter().any(|c| c == &m.chapter) {
+                mission_chapters.push(m.chapter.clone());
+            }
+        }
+        let shuffle_seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0x5A17_2500_0000_0001u64, |d| (d.as_nanos() as u64) | 1);
 
         let mut state = Self {
             stuff_dir,
@@ -2086,6 +2133,20 @@ impl MenyooState {
             veh_tint_id: 0,
             veh_smoke_preset_idx: 0,
             npc_weapon_radius_idx: 2,
+            mission_catalog,
+            mission_id_hints,
+            mission_chapters,
+            mission_chapter_idx: 0,
+            mission_search: String::new(),
+            filtered_mission_indices: Vec::new(),
+            mission_shuffle_bag: trainer::MissionShuffleBag::new(shuffle_seed),
+            last_mission_label: String::new(),
+            chaos_master: false,
+            chaos_street_vehs: false,
+            chaos_street_interval_idx: 1,
+            chaos_npc_weapons: false,
+            chaos_police_vehs: false,
+            chaos_auto_mission: false,
             outfit_search: String::new(),
             ped_filter_idx: 0,
             filtered_skin_indices: Vec::new(),
@@ -2103,6 +2164,9 @@ impl MenyooState {
         hook::set_car_launch_params(state.car_launch_speed, state.car_launch_random, 0);
         state.rebuild_wardrobe_item_filter();
         state.rebuild_anim_filter();
+        state.rebuild_mission_filter();
+        hook::set_mission_id_hints(state.mission_id_hints.clone());
+        state.sync_chaos_catalogs();
         if state.permanent_skin_enabled && state.permanent_skin_hash64 != 0 {
             let _ = hook::enqueue(MainThreadCmd::SetPermanentSkin {
                 enabled: true,
@@ -2280,6 +2344,7 @@ impl MenyooState {
         self.permanent_skin_hash64 = self.cfg.permanent_skin_hash64;
         self.saved_part_presets = trainer::load_saved_part_presets(&self.stuff_dir);
         self.refresh_wave3_catalogs();
+        self.refresh_wave5_catalogs();
         if self.permanent_skin_enabled && self.permanent_skin_hash64 != 0 {
             let _ = hook::enqueue(MainThreadCmd::SetPermanentSkin {
                 enabled: true,
@@ -2428,6 +2493,10 @@ impl MenyooState {
         if self.permanent_skin_enabled && self.permanent_skin_hash64 != 0 {
             mask_ex |= hook::LOOP_EX_PERMANENT_SKIN;
         }
+        if self.chaos_street_vehs { mask_ex |= hook::LOOP_EX_CHAOS_STREET_VEHS; }
+        if self.chaos_npc_weapons { mask_ex |= hook::LOOP_EX_CHAOS_NPC_WEAPONS; }
+        if self.chaos_police_vehs { mask_ex |= hook::LOOP_EX_CHAOS_POLICE_VEHS; }
+        if self.chaos_auto_mission { mask_ex |= hook::LOOP_EX_CHAOS_AUTO_MISSION; }
         hook::set_loop_mask_ex(mask_ex);
         hook::set_first_person_params(
             self.fp_eye_z,
@@ -2605,6 +2674,58 @@ impl MenyooState {
         self.rebuild_anim_filter();
     }
 
+    pub fn refresh_wave5_catalogs(&mut self) {
+        self.mission_catalog = crate::names::missions();
+        self.mission_id_hints = trainer::load_mission_id_hints(&self.stuff_dir);
+        hook::set_mission_id_hints(self.mission_id_hints.clone());
+        let mut chapters = vec!["All".to_string()];
+        for m in &self.mission_catalog {
+            if !m.chapter.is_empty() && !chapters.iter().any(|c| c == &m.chapter) {
+                chapters.push(m.chapter.clone());
+            }
+        }
+        self.mission_chapters = chapters;
+        if self.mission_chapter_idx >= self.mission_chapters.len() {
+            self.mission_chapter_idx = 0;
+        }
+        self.rebuild_mission_filter();
+        self.sync_chaos_catalogs();
+    }
+
+    pub fn rebuild_mission_filter(&mut self) {
+        let chapter = self
+            .mission_chapters
+            .get(self.mission_chapter_idx)
+            .map(String::as_str)
+            .unwrap_or("All");
+        self.filtered_mission_indices =
+            filter_mission_indices(&self.mission_catalog, chapter, &self.mission_search);
+    }
+
+    pub fn sync_chaos_catalogs(&self) {
+        let veh_hashes: Vec<u64> = self
+            .live_vehicles
+            .iter()
+            .filter(|v| v.hash64 != 0 && v.category != "Trains")
+            .map(|v| v.hash64)
+            .take(512)
+            .collect();
+        let wep_hashes: Vec<u32> = self
+            .live_weapons
+            .iter()
+            .filter(|w| w.hash32 != 0)
+            .map(|w| w.hash32)
+            .take(512)
+            .collect();
+        let mission_hashes: Vec<u32> = self
+            .mission_catalog
+            .iter()
+            .filter(|m| m.script_hash != 0)
+            .map(|m| m.script_hash)
+            .collect();
+        hook::update_chaos_catalogs(&veh_hashes, &wep_hashes, &mission_hashes);
+    }
+
     pub fn rebuild_wardrobe_item_filter(&mut self) {
         const SLOT_KEYS: [&str; 19] = [
             "all",
@@ -2722,6 +2843,7 @@ impl MenyooState {
             if !road_hashes.is_empty() {
                 hook::update_launch_vehicle_pool(&road_hashes);
             }
+            self.sync_chaos_catalogs();
         }
     }
 
@@ -2747,6 +2869,9 @@ impl MenyooState {
             out.push(idx);
         }
         self.filtered_wep_indices = out;
+        if !self.live_weapons.is_empty() {
+            self.sync_chaos_catalogs();
+        }
     }
 
     pub fn rebuild_outfit_filter(&mut self) {
@@ -3183,6 +3308,11 @@ impl MenyooState {
                 "Search Live Engine Stats",
                 "Filter CStatMap entries by name or hex hash (e.g. strength, cardio, relationship, criminal)",
                 self.live_stat_search.clone(),
+            ),
+            TextPromptKind::MissionSearch => (
+                "Search Mission Launcher",
+                "Filter missions by title, chapter, description, or hex hash (e.g. 0x...)",
+                self.mission_search.clone(),
             ),
         };
         self.text_prompt = Some(TextPrompt {
@@ -3681,6 +3811,20 @@ impl MenyooState {
                 self.clamp_selection(true);
                 sound::play(MenuSound::Select);
             }
+            TextPromptKind::MissionSearch => {
+                self.mission_search = val.to_owned();
+                self.rebuild_mission_filter();
+                self.current_op = 0;
+                self.clamp_selection(true);
+                sound::play(MenuSound::Select);
+                self.push_toast(
+                    "Mission Search",
+                    "Filter Updated",
+                    if val.is_empty() { "Showing all missions." } else { val },
+                    Duration::from_secs(3),
+                    false,
+                );
+            }
         }
     }
 
@@ -4149,6 +4293,23 @@ impl MenyooState {
             let _ = hook::enqueue(MainThreadCmd::ScanLiveStats);
         } else if next == SubmenuId::NpcWeaponAssign && self.live_weapons.is_empty() {
             self.rescan_live_weapons(true, false);
+        } else if next == SubmenuId::MissionLauncher {
+            if self.mission_catalog.is_empty() && crate::names::mission_count() > 0 {
+                self.refresh_wave5_catalogs();
+            }
+            let _ = hook::enqueue(MainThreadCmd::PollMissionActiveStatus);
+        } else if next == SubmenuId::ChaosRandomizer {
+            if self.mission_catalog.is_empty() && crate::names::mission_count() > 0 {
+                self.refresh_wave5_catalogs();
+            }
+            if self.live_vehicles.is_empty() {
+                self.rescan_live_vehicles(true);
+            }
+            if self.live_weapons.is_empty() {
+                self.rescan_live_weapons(true, false);
+            }
+            self.sync_chaos_catalogs();
+            let _ = hook::enqueue(MainThreadCmd::PollMissionActiveStatus);
         }
         self.clamp_selection(true);
     }
@@ -4229,6 +4390,8 @@ impl MenyooState {
             SubmenuId::MiscOptions => "Misc Options".into(),
             SubmenuId::WaterSeaLevel => "Water & Sea Level".into(),
             SubmenuId::ZombieApocalypse => "Zombie Apocalypse".into(),
+            SubmenuId::MissionLauncher => "Mission Launcher".into(),
+            SubmenuId::ChaosRandomizer => "Chaos Randomizer".into(),
             SubmenuId::StudioPresets => "Studio Presets".into(),
             SubmenuId::VisionHax => "Vision Hax".into(),
             SubmenuId::HudOptions => "HUD Options".into(),
@@ -6654,6 +6817,259 @@ impl MenyooState {
                 ));
             }
 
+            SubmenuId::MissionLauncher => {
+                let st = hook::wave5_status();
+                let status_tag = if st.pending_mission_hash != 0 {
+                    format!(
+                        "Streaming 0x{:08X} (slot {})",
+                        st.pending_mission_hash, st.pending_mission_stream_idx
+                    )
+                } else if st.mission_active {
+                    if st.active_mission_hash != 0 {
+                        format!("Active (0x{:08X})", st.active_mission_hash)
+                    } else {
+                        "Active".into()
+                    }
+                } else {
+                    "Idle".into()
+                };
+                let pool_len = if !self.filtered_mission_indices.is_empty() {
+                    self.filtered_mission_indices.len()
+                } else {
+                    self.mission_catalog.len()
+                };
+                let bag_rem = self.mission_shuffle_bag.remaining(pool_len);
+                let chapter_lbl = self
+                    .mission_chapters
+                    .get(self.mission_chapter_idx)
+                    .map(String::as_str)
+                    .unwrap_or("All");
+
+                items.push(MenuItem::sep("---Live Mission Control (Async)---"));
+                items.push(MenuItem::tag(
+                    "Mission Status",
+                    status_tag,
+                    "Live native mission active flag & non-blocking script stream progress (never freezes main thread!)",
+                    true,
+                ));
+                items.push(MenuItem::tag(
+                    "Thread / Launched / Aborted",
+                    format!(
+                        "#{} | {} ok / {} abort",
+                        st.last_launched_thread_id, st.missions_launched_ok, st.missions_aborted
+                    ),
+                    "Last launched script thread handle and cumulative session launch/abort counters",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    &format!("Launch Next Shuffled Mission (Bag: {bag_rem}/{pool_len})"),
+                    Action::LaunchNextShuffledMission,
+                    "Draws a non-repeating Fisher-Yates mission from the active chapter/filter and streams it asynchronously!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Abort / Terminate Active Launched Mission",
+                    Action::AbortActiveMission,
+                    "Cancels any pending script stream and cleanly terminates the last launched mission thread!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Refresh Mission Status",
+                    Action::RefreshMissionStatus,
+                    "Polls read-only active mission script hash immediately (zero autosave side effects!)",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Dump Script Store Diagnostics",
+                    Action::DumpScriptStoreDiag,
+                    "Writes 1 ms read-only g_ScriptStore hashes & active script threads to menyooStuff/script_store_dump.txt",
+                    true,
+                ));
+                if st.store_entries > 0 || st.ui_replay_ret > 0 {
+                    items.push(MenuItem::tag(
+                        "Store / UI Replay",
+                        format!(
+                            "{} entries / {} bkt | UI={}",
+                            st.store_entries, st.store_buckets, st.ui_replay_ret
+                        ),
+                        "Live g_ScriptStore hash table size and Pause Menu UI Replay dispatcher return status",
+                        true,
+                    ));
+                }
+                items.push(MenuItem::sep("---Filter & Search---"));
+                items.push(MenuItem::slider(
+                    "Chapter Filter",
+                    chapter_lbl.to_owned(),
+                    Action::CycleMissionChapter,
+                    "Filter missions by chapter (dynamically loaded from external Schema v3 names.json)",
+                    true,
+                ));
+                let search_lbl = if self.mission_search.is_empty() {
+                    "Search Missions...".into()
+                } else {
+                    format!("Search: \"{}\"", self.mission_search)
+                };
+                items.push(MenuItem::option(
+                    &search_lbl,
+                    Action::OpenTextPrompt(TextPromptKind::MissionSearch),
+                    "Filter missions by title, chapter, description, or 32-bit hex script hash",
+                    true,
+                ));
+                if !self.mission_search.is_empty() {
+                    items.push(MenuItem::option(
+                        "Clear Mission Search",
+                        Action::ClearMissionSearch,
+                        "Clears active mission text search filter",
+                        true,
+                    ));
+                }
+                items.push(MenuItem::sep(&format!(
+                    "---Missions ({} / {})---",
+                    self.filtered_mission_indices.len(),
+                    self.mission_catalog.len()
+                )));
+                if self.mission_catalog.is_empty() {
+                    items.push(MenuItem::tag(
+                        "No Missions Loaded",
+                        "Schema v3 names.json".into(),
+                        "Place Schema v3 names.json in menyooStuff/ and press Ctrl+F7 to populate the Mission Launcher!",
+                        true,
+                    ));
+                } else if self.filtered_mission_indices.is_empty() {
+                    items.push(MenuItem::tag(
+                        "No Matching Missions",
+                        "Clear Filter".into(),
+                        "No missions matched the current chapter or search text",
+                        true,
+                    ));
+                } else {
+                    for &orig_idx in &self.filtered_mission_indices {
+                        if let Some(m) = self.mission_catalog.get(orig_idx) {
+                            let desc = if m.description.is_empty() {
+                                format!("Async stream & launch mission script 0x{:08X}", m.script_hash)
+                            } else {
+                                format!("{} [0x{:08X}]", m.description, m.script_hash)
+                            };
+                            items.push(MenuItem::option(
+                                &format!("[{}] {}", m.chapter, m.name),
+                                Action::LaunchCatalogMission(orig_idx),
+                                &desc,
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            SubmenuId::ChaosRandomizer => {
+                const INTERVAL_LABELS: [&str; 4] = [
+                    "Fast (60 ticks)",
+                    "Normal (90 ticks)",
+                    "Relaxed (150 ticks)",
+                    "Slow (240 ticks)",
+                ];
+                let st = hook::wave5_status();
+                items.push(MenuItem::sep("---RAM-Safe Chaos Randomizer---"));
+                items.push(MenuItem::toggle(
+                    "Chaos Randomizer (Master Toggle)",
+                    self.chaos_master,
+                    Action::ToggleChaosMaster,
+                    "Master switch: ON enables Street Vehicles + NPC Weapons + Police Swaps; OFF disables all 4 chaos loops cleanly!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Vehicle Chaos (Max 6 FIFO Ring)---"));
+                items.push(MenuItem::toggle(
+                    "Random Street Vehicles (Cars/Boats/Planes + Paint)",
+                    self.chaos_street_vehs,
+                    Action::ToggleChaosStreetVehs,
+                    "Spawns random cars, boats, planes & bikes with random 3-Tier body paint inside a strict <=6 FIFO ring (<14.9 GB VRAM safe)!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Street Vehicle Spawn Interval",
+                    INTERVAL_LABELS[self.chaos_street_interval_idx % INTERVAL_LABELS.len()].to_owned(),
+                    Action::CycleChaosStreetInterval,
+                    "Ticks between chaos vehicle spawns/repaints (60..240 ticks)",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Spawn Chaos Street Vehicle Now",
+                    Action::TriggerChaosStreetVehNow,
+                    "Immediately spawns one random painted vehicle (evicting oldest non-player chaos vehicle if ring == 6)!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Random Police Vehicles",
+                    self.chaos_police_vehs,
+                    Action::ToggleChaosPoliceVehs,
+                    "Detects live law-enforcement/siren vehicles and repaints/swaps them with chaos variants inside the <=6 FIFO ring!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Chaos-Swap Police Vehicles Now",
+                    Action::TriggerChaosPoliceSwapNow,
+                    "Immediately scans nearby police/siren vehicles for chaos repaint & replacement!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Clear Chaos Vehicles & Reset",
+                    Action::ClearChaosVehiclesAndReset,
+                    "Disables all chaos loops, destroys all tracked chaos vehicles, and resets NPC armed ring!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---NPC & Mission Chaos---"));
+                items.push(MenuItem::toggle(
+                    "Random NPC & Cop Weapons",
+                    self.chaos_npc_weapons,
+                    Action::ToggleChaosNpcWeapons,
+                    "Continuously arms nearby human NPCs & cops with random catalog weapons (animals strictly skipped)!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Arm Nearby NPCs & Cops Now",
+                    Action::TriggerChaosNpcWeaponsNow,
+                    "Immediately assigns random weapons to up to 3 nearby unarmed human NPCs/cops!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Auto-Shuffle Next Mission on Completion",
+                    self.chaos_auto_mission,
+                    Action::ToggleChaosAutoMission,
+                    "Watches live mission completion (Active -> Idle) and asynchronously launches the next shuffled mission!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Live RAM-Safety Telemetry---"));
+                items.push(MenuItem::tag(
+                    "Chaos Vehicle Ring",
+                    format!(
+                        "{} / 6 Max ({} spawn / {} evict)",
+                        st.chaos_veh_ring_len, st.chaos_vehs_spawned, st.chaos_vehs_evicted
+                    ),
+                    "Hard-capped 6-vehicle FIFO ring prevents VRAM bloat during open-world chaos sessions",
+                    true,
+                ));
+                items.push(MenuItem::tag(
+                    "NPCs Armed / Police Swapped",
+                    format!(
+                        "{} NPCs | {} det / {} swap",
+                        st.chaos_npcs_armed, st.chaos_police_detected, st.chaos_police_swapped
+                    ),
+                    "Live counters for chaos-armed human NPCs and detected/swapped police vehicles",
+                    true,
+                ));
+                items.push(MenuItem::tag(
+                    "Chaos Catalog Pools",
+                    format!(
+                        "{} Veh | {} Wep | {} Miss",
+                        self.live_vehicles.len(),
+                        self.live_weapons.len(),
+                        self.mission_catalog.len()
+                    ),
+                    "Live RAM vehicle/weapon pools and Schema v3 mission pool feeding the Chaos Randomizer",
+                    true,
+                ));
+            }
+
             SubmenuId::WeaponAttachments => {
                 items.push(MenuItem::toggle("Weapon Flashlight / Laser", self.wep_flashlight, Action::ToggleWeaponFlashlight, "Native CWeaponComponentFlashlight toggle on active firearm!", true));
                 let scan_lbl = if self.live_attachments.is_empty() {
@@ -7007,6 +7423,13 @@ impl MenyooState {
                 items.push(MenuItem::sep("---World Physics & Chaos (LIVE)---"));
                 items.push(MenuItem::submenu("Water & Sea Level (Flood World)", SubmenuId::WaterSeaLevel, "Raise or drain global sea level (-50m .. +120m) & override ocean storm waves!", true));
                 items.push(MenuItem::submenu("Zombie Apocalypse Mode", SubmenuId::ZombieApocalypse, "Turns nearby NPCs into bloodied bare-handed melee zombies & spawns hordes (no cops)!", true));
+                let ml_lbl = if self.mission_catalog.is_empty() {
+                    "Mission Launcher".to_owned()
+                } else {
+                    format!("Mission Launcher ({} Missions)", self.mission_catalog.len())
+                };
+                items.push(MenuItem::submenu(&ml_lbl, SubmenuId::MissionLauncher, "Non-blocking async story mission launcher with chapter filter, search, shuffle bag & abort!", true));
+                items.push(MenuItem::submenu("Chaos Randomizer (RAM-Safe)", SubmenuId::ChaosRandomizer, "Random street cars/boats/planes + paint (<=6 FIFO ring), NPC/cop weapons, police swaps & mission shuffle!", true));
                 items.push(MenuItem::toggle("Mayhem / Aggressive Traffic", self.mayhem_traffic, Action::ToggleMayhemTraffic, "Floors nearby NPC traffic forward at high speed for wild street mayhem!", true));
                 items.push(MenuItem::toggle("Freeze World (Mannequin Photo Mode)", self.freeze_world_photo, Action::ToggleFreezeWorldPhoto, "Freezes nearby NPCs, traffic & world clock mid-action for Photo Cam shots!", true));
                 items.push(MenuItem::option("Orbital Strike At Crosshair", Action::OrbitalStrikeAtCrosshair, "Fires a 5-stage cascading sky-to-ground orbital beam at your crosshair!", true));
@@ -11266,6 +11689,322 @@ impl MenyooState {
                     );
                 }
             }
+            // Wave 5 (`v2.5.0`): Non-Blocking Async Mission Launcher & RAM-Safe Chaos Randomizer
+            Action::CycleMissionChapter => {
+                let n = self.mission_chapters.len().max(1);
+                self.mission_chapter_idx = if dir < 0 {
+                    (self.mission_chapter_idx + n - 1) % n
+                } else {
+                    (self.mission_chapter_idx + 1) % n
+                };
+                self.rebuild_mission_filter();
+                sound::play(MenuSound::NavLeftRight);
+            }
+            Action::ClearMissionSearch => {
+                self.mission_search.clear();
+                self.rebuild_mission_filter();
+                self.current_op = 0;
+                self.clamp_selection(true);
+                sound::play(MenuSound::Select);
+            }
+            Action::LaunchCatalogMission(orig_idx) => {
+                if let Some(m) = self.mission_catalog.get(orig_idx).cloned() {
+                    if m.script_hash == 0 {
+                        sound::play(MenuSound::Error);
+                        self.push_toast(
+                            "Mission Launcher",
+                            "Missing Hash",
+                            "Selected mission has no script hash.",
+                            Duration::from_secs(3),
+                            false,
+                        );
+                    } else if hook::enqueue(MainThreadCmd::LaunchMissionScript {
+                        script_hash32: m.script_hash,
+                    }) {
+                        self.last_mission_label = format!("[{}] {}", m.chapter, m.name);
+                        self.push_toast(
+                            "Mission Launcher",
+                            &m.chapter,
+                            &format!("Async streaming '{}' (0x{:08X})...", m.name, m.script_hash),
+                            Duration::from_secs(4),
+                            true,
+                        );
+                    } else {
+                        sound::play(MenuSound::Error);
+                        self.push_toast(
+                            "Mission Launcher",
+                            "Hook Off",
+                            "Enable Main-Thread Hook in RVA Inspector first.",
+                            Duration::from_secs(4),
+                            false,
+                        );
+                    }
+                }
+            }
+            Action::LaunchNextShuffledMission => {
+                let target_idx = if !self.filtered_mission_indices.is_empty() {
+                    self.mission_shuffle_bag
+                        .next_index(self.filtered_mission_indices.len())
+                        .and_then(|pos| self.filtered_mission_indices.get(pos).copied())
+                } else {
+                    self.mission_shuffle_bag
+                        .next_index(self.mission_catalog.len())
+                };
+                if let Some(orig_idx) = target_idx
+                    && let Some(m) = self.mission_catalog.get(orig_idx).cloned()
+                {
+                    let pool_len = if !self.filtered_mission_indices.is_empty() {
+                        self.filtered_mission_indices.len()
+                    } else {
+                        self.mission_catalog.len()
+                    };
+                    let rem = self.mission_shuffle_bag.remaining(pool_len);
+                    if hook::enqueue(MainThreadCmd::LaunchMissionScript {
+                        script_hash32: m.script_hash,
+                    }) {
+                        self.last_mission_label = format!("[{}] {}", m.chapter, m.name);
+                        self.push_toast(
+                            "Mission Shuffle",
+                            &format!("{} ({rem}/{pool_len} left)", m.chapter),
+                            &format!("Async streaming '{}' (0x{:08X})...", m.name, m.script_hash),
+                            Duration::from_secs(4),
+                            true,
+                        );
+                    } else {
+                        sound::play(MenuSound::Error);
+                        self.push_toast(
+                            "Mission Launcher",
+                            "Hook Off",
+                            "Enable Main-Thread Hook in RVA Inspector first.",
+                            Duration::from_secs(4),
+                            false,
+                        );
+                    }
+                } else {
+                    sound::play(MenuSound::Error);
+                    self.push_toast(
+                        "Mission Launcher",
+                        "Catalog Empty",
+                        "Load Schema v3 names.json in menyooStuff/ and press Ctrl+F7.",
+                        Duration::from_secs(4),
+                        false,
+                    );
+                }
+            }
+            Action::AbortActiveMission => {
+                if hook::enqueue(MainThreadCmd::AbortLaunchedMission) {
+                    self.push_toast(
+                        "Mission Launcher",
+                        "Aborted",
+                        "Cancelled pending stream & terminated active launched mission thread!",
+                        Duration::from_secs(3),
+                        false,
+                    );
+                }
+            }
+            Action::RefreshMissionStatus => {
+                let _ = hook::enqueue(MainThreadCmd::PollMissionActiveStatus);
+                let st = hook::wave5_status();
+                self.push_toast(
+                    "Mission Launcher",
+                    if st.mission_active { "Mission Active" } else { "Mission Idle" },
+                    &format!(
+                        "Active: 0x{:08X} | Thread #{} | Launched: {} | UI={}",
+                        st.active_mission_hash,
+                        st.last_launched_thread_id,
+                        st.missions_launched_ok,
+                        st.ui_replay_ret
+                    ),
+                    Duration::from_secs(3),
+                    st.mission_active,
+                );
+            }
+            Action::DumpScriptStoreDiag => {
+                if hook::enqueue(MainThreadCmd::DumpScriptStoreDiag) {
+                    self.push_toast(
+                        "Mission Launcher",
+                        "Script Store Dump",
+                        "Queued 1 ms read-only dump to menyooStuff/script_store_dump.txt!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::ToggleChaosMaster => {
+                const INTERVAL_TICKS: [u32; 4] = [60, 90, 150, 240];
+                self.chaos_master = !self.chaos_master;
+                if self.chaos_master {
+                    self.chaos_street_vehs = true;
+                    self.chaos_npc_weapons = true;
+                    self.chaos_police_vehs = true;
+                    if self.live_vehicles.is_empty() {
+                        self.rescan_live_vehicles(true);
+                    }
+                    if self.live_weapons.is_empty() {
+                        self.rescan_live_weapons(true, false);
+                    }
+                    self.sync_chaos_catalogs();
+                    let ticks = INTERVAL_TICKS[self.chaos_street_interval_idx % INTERVAL_TICKS.len()];
+                    let _ = hook::enqueue(MainThreadCmd::SetChaosStreetIntervalTicks(ticks));
+                } else {
+                    self.chaos_street_vehs = false;
+                    self.chaos_npc_weapons = false;
+                    self.chaos_police_vehs = false;
+                    self.chaos_auto_mission = false;
+                }
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Chaos Randomizer",
+                    if self.chaos_master { "MASTER ON" } else { "MASTER OFF" },
+                    if self.chaos_master {
+                        "Random Street Vehicles (<=6 FIFO), NPC/Cop Weapons & Police Swaps ACTIVE!"
+                    } else {
+                        "All Chaos Randomizer loops stopped cleanly."
+                    },
+                    Duration::from_secs(3),
+                    self.chaos_master,
+                );
+            }
+            Action::ToggleChaosStreetVehs => {
+                const INTERVAL_TICKS: [u32; 4] = [60, 90, 150, 240];
+                self.chaos_street_vehs = !self.chaos_street_vehs;
+                self.chaos_master = self.chaos_street_vehs
+                    || self.chaos_npc_weapons
+                    || self.chaos_police_vehs
+                    || self.chaos_auto_mission;
+                if self.chaos_street_vehs {
+                    if self.live_vehicles.is_empty() {
+                        self.rescan_live_vehicles(true);
+                    }
+                    self.sync_chaos_catalogs();
+                    let ticks = INTERVAL_TICKS[self.chaos_street_interval_idx % INTERVAL_TICKS.len()];
+                    let _ = hook::enqueue(MainThreadCmd::SetChaosStreetIntervalTicks(ticks));
+                }
+                self.sync_hook_loops();
+            }
+            Action::CycleChaosStreetInterval => {
+                const INTERVAL_TICKS: [u32; 4] = [60, 90, 150, 240];
+                let n = INTERVAL_TICKS.len();
+                self.chaos_street_interval_idx = if dir < 0 {
+                    (self.chaos_street_interval_idx + n - 1) % n
+                } else {
+                    (self.chaos_street_interval_idx + 1) % n
+                };
+                let ticks = INTERVAL_TICKS[self.chaos_street_interval_idx];
+                let _ = hook::enqueue(MainThreadCmd::SetChaosStreetIntervalTicks(ticks));
+                sound::play(MenuSound::NavLeftRight);
+            }
+            Action::TriggerChaosStreetVehNow => {
+                if self.live_vehicles.is_empty() {
+                    self.rescan_live_vehicles(true);
+                }
+                self.sync_chaos_catalogs();
+                if hook::enqueue(MainThreadCmd::TriggerChaosStreetVehicleNow) {
+                    self.push_toast(
+                        "Chaos Vehicles",
+                        "Spawning Now",
+                        "Queued random painted street vehicle inside the <=6 FIFO ring!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::ToggleChaosNpcWeapons => {
+                self.chaos_npc_weapons = !self.chaos_npc_weapons;
+                self.chaos_master = self.chaos_street_vehs
+                    || self.chaos_npc_weapons
+                    || self.chaos_police_vehs
+                    || self.chaos_auto_mission;
+                if self.chaos_npc_weapons {
+                    if self.live_weapons.is_empty() {
+                        self.rescan_live_weapons(true, false);
+                    }
+                    self.sync_chaos_catalogs();
+                }
+                self.sync_hook_loops();
+            }
+            Action::TriggerChaosNpcWeaponsNow => {
+                if self.live_weapons.is_empty() {
+                    self.rescan_live_weapons(true, false);
+                }
+                self.sync_chaos_catalogs();
+                if hook::enqueue(MainThreadCmd::TriggerChaosNpcWeaponsNow) {
+                    self.push_toast(
+                        "Chaos NPC Weapons",
+                        "Armed Nearby",
+                        "Assigned random weapons to nearby human NPCs & cops (animals skipped)!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::ToggleChaosPoliceVehs => {
+                self.chaos_police_vehs = !self.chaos_police_vehs;
+                self.chaos_master = self.chaos_street_vehs
+                    || self.chaos_npc_weapons
+                    || self.chaos_police_vehs
+                    || self.chaos_auto_mission;
+                if self.chaos_police_vehs {
+                    if self.live_vehicles.is_empty() {
+                        self.rescan_live_vehicles(true);
+                    }
+                    self.sync_chaos_catalogs();
+                }
+                self.sync_hook_loops();
+            }
+            Action::TriggerChaosPoliceSwapNow => {
+                if self.live_vehicles.is_empty() {
+                    self.rescan_live_vehicles(true);
+                }
+                self.sync_chaos_catalogs();
+                if hook::enqueue(MainThreadCmd::TriggerChaosPoliceSwapNow) {
+                    self.push_toast(
+                        "Chaos Police",
+                        "Scanning Law Vehicles",
+                        "Repainting & chaos-swapping nearby police/siren vehicles inside <=6 FIFO ring!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::ToggleChaosAutoMission => {
+                self.chaos_auto_mission = !self.chaos_auto_mission;
+                self.chaos_master = self.chaos_street_vehs
+                    || self.chaos_npc_weapons
+                    || self.chaos_police_vehs
+                    || self.chaos_auto_mission;
+                if self.chaos_auto_mission {
+                    self.sync_chaos_catalogs();
+                }
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Chaos Auto-Mission",
+                    if self.chaos_auto_mission { "ON" } else { "OFF" },
+                    if self.chaos_auto_mission {
+                        "Will asynchronously launch next shuffled mission after mission completion!"
+                    } else {
+                        "Auto-shuffle next mission disabled."
+                    },
+                    Duration::from_secs(3),
+                    self.chaos_auto_mission,
+                );
+            }
+            Action::ClearChaosVehiclesAndReset => {
+                self.chaos_master = false;
+                self.chaos_street_vehs = false;
+                self.chaos_npc_weapons = false;
+                self.chaos_police_vehs = false;
+                self.chaos_auto_mission = false;
+                self.sync_hook_loops();
+                let _ = hook::enqueue(MainThreadCmd::ClearChaosVehicles);
+                self.push_toast(
+                    "Chaos Randomizer",
+                    "Cleared & Reset",
+                    "Stopped all chaos loops, evicted tracked chaos vehicles & reset NPC ring!",
+                    Duration::from_secs(3),
+                    false,
+                );
+            }
             Action::RestrainNearestPed => {
                 if hook::enqueue(MainThreadCmd::RestrainNearestPed) {
                     self.push_toast("Tactical Actions", "Restrained NPC", "Forced nearest NPC into surrender & locked in place!", Duration::from_secs(3), true);
@@ -12411,10 +13150,68 @@ fn filter_live_stats_entries(
     out
 }
 
+fn filter_mission_indices(
+    missions: &[crate::names::MissionCatalogEntry],
+    chapter: &str,
+    search: &str,
+) -> Vec<usize> {
+    let needle = search.trim().to_ascii_lowercase();
+    let hex_needle = needle.strip_prefix("0x").unwrap_or(&needle);
+    let mut out = Vec::with_capacity(missions.len());
+    for (idx, m) in missions.iter().enumerate() {
+        if chapter != "All" && m.chapter != chapter {
+            continue;
+        }
+        if !needle.is_empty() {
+            let matches = m.name.to_ascii_lowercase().contains(&needle)
+                || m.chapter.to_ascii_lowercase().contains(&needle)
+                || m.description.to_ascii_lowercase().contains(&needle)
+                || (!hex_needle.is_empty()
+                    && format!("{:08x}", m.script_hash).contains(hex_needle));
+            if !matches {
+                continue;
+            }
+        }
+        out.push(idx);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::names::PedCatalogCategory;
+
+    #[test]
+    fn wave5_mission_filter_chapters_and_search() {
+        let missions = vec![
+            crate::names::MissionCatalogEntry {
+                chapter: "Chapter 1".into(),
+                name: "Opening Run".into(),
+                description: "Introductory highway getaway.".into(),
+                script_hash: 0x1122_3344,
+            },
+            crate::names::MissionCatalogEntry {
+                chapter: "Chapter 2".into(),
+                name: "Harbor Heist".into(),
+                description: "Dockside crane extraction.".into(),
+                script_hash: 0x5566_7788,
+            },
+            crate::names::MissionCatalogEntry {
+                chapter: "Chapter 2".into(),
+                name: "Skyline Drop".into(),
+                description: "Rooftop parachute escape.".into(),
+                script_hash: 0xCAFE_BABE,
+            },
+        ];
+        assert_eq!(filter_mission_indices(&missions, "All", ""), vec![0, 1, 2]);
+        assert_eq!(filter_mission_indices(&missions, "Chapter 1", ""), vec![0]);
+        assert_eq!(filter_mission_indices(&missions, "Chapter 2", ""), vec![1, 2]);
+        assert_eq!(filter_mission_indices(&missions, "All", "harbor"), vec![1]);
+        assert_eq!(filter_mission_indices(&missions, "Chapter 2", "parachute"), vec![2]);
+        assert_eq!(filter_mission_indices(&missions, "All", "0xcafebabe"), vec![2]);
+        assert!(filter_mission_indices(&missions, "Chapter 1", "harbor").is_empty());
+    }
 
     #[test]
     fn live_stats_filter_categories_and_search() {

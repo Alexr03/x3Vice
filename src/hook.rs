@@ -125,6 +125,10 @@ pub const LOOP_EX_CAR_LAUNCH_GUN: u64 = 1 << 34;
 pub const LOOP_EX_ZOMBIE_MODE: u64 = 1 << 35;
 pub const LOOP_EX_BIRD_FLIGHT_BOOST: u64 = 1 << 36;
 pub const LOOP_EX_PERMANENT_SKIN: u64 = 1 << 37;
+pub const LOOP_EX_CHAOS_STREET_VEHS: u64 = 1 << 38;
+pub const LOOP_EX_CHAOS_NPC_WEAPONS: u64 = 1 << 39;
+pub const LOOP_EX_CHAOS_POLICE_VEHS: u64 = 1 << 40;
+pub const LOOP_EX_CHAOS_AUTO_MISSION: u64 = 1 << 41;
 
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
@@ -522,6 +526,50 @@ pub enum MainThreadCmd {
         max_radius: f32,
         max_count: u32,
     },
+    // Wave 5 (`v2.5.0`): Non-Blocking Async Mission Launcher & RAM-Safe Chaos Randomizer
+    LaunchMissionScript {
+        script_hash32: u32,
+    },
+    AbortLaunchedMission,
+    PollMissionActiveStatus,
+    DumpScriptStoreDiag,
+    SetChaosStreetIntervalTicks(u32),
+    TriggerChaosStreetVehicleNow,
+    TriggerChaosNpcWeaponsNow,
+    TriggerChaosPoliceSwapNow,
+    ClearChaosVehicles,
+}
+
+/// Live telemetry snapshot for Wave 5 features (Async Mission Launcher & RAM-Safe Chaos Randomizer).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wave5Status {
+    pub mission_active: bool,
+    pub active_mission_hash: u32,
+    pub pending_mission_hash: u32,
+    pub pending_mission_stream_idx: u32,
+    pub resolved_script_hash: u32,
+    pub last_launched_script_hash: u32,
+    pub last_launched_thread_id: u32,
+    pub missions_launched_ok: u32,
+    pub missions_aborted: u32,
+    pub mission_launch_timeouts: u32,
+    pub has_loaded: bool,
+    pub pending_ticks_waited: u32,
+    pub ep_count: u32,
+    pub ep_hash: u32,
+    pub ep_arg_qwords: u32,
+    pub ui_replay_ret: u32,
+    pub store_buckets: u32,
+    pub store_entries: u32,
+    pub store_mod_id: u32,
+    pub store_main_idx: u32,
+    pub script_dump_written: u32,
+    pub chaos_veh_ring_len: u32,
+    pub chaos_vehs_spawned: u32,
+    pub chaos_vehs_evicted: u32,
+    pub chaos_npcs_armed: u32,
+    pub chaos_police_detected: u32,
+    pub chaos_police_swapped: u32,
 }
 
 /// Live telemetry snapshot for Wave 4 features (Live Engine Stats, Body/Nutrition/Profiles, Vehicle Tuning IDs, NPC Weapons).
@@ -661,13 +709,30 @@ struct CarLaunchSpec {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct ChaosVehSpec {
+    pos: [f32; 3],
+    right: [f32; 3],
+    fwd: [f32; 3],
+    paint_rgb: [u8; 3],
+    paint_preset: u8,
+    replace_old_veh: u64,
+    is_police_swap: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum VehPostSpawn {
+    Launch(CarLaunchSpec),
+    Chaos(ChaosVehSpec),
+}
+
+#[derive(Clone, Copy, Debug)]
 struct PendingSpawn {
     hash64: u64,
     token: u32,
     prev_handle: u32,
     keep_prev: bool,
     warp_inside: bool,
-    launch: Option<CarLaunchSpec>,
+    post: Option<VehPostSpawn>,
     retries_left: u32,
 }
 
@@ -676,8 +741,17 @@ struct PendingVehDrop {
     prev_handle: u32,
     keep_prev: bool,
     warp_inside: bool,
-    launch: Option<CarLaunchSpec>,
+    post: Option<VehPostSpawn>,
     ticks_left: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingMissionLaunch {
+    script_hash32: u32,
+    mission_id_hash32: u32,
+    stream_idx: u32,
+    req_token: u32,
+    ticks_waited: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1049,6 +1123,109 @@ pub fn cached_live_stats() -> Vec<trainer::LiveStatEntry> {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default()
+}
+
+// Wave 5 (`v2.5.0`) Async Mission Launcher & RAM-Safe Chaos Randomizer state
+const MAX_CHAOS_VEHICLES: usize = 6;
+static PENDING_MISSION: Mutex<Option<PendingMissionLaunch>> = Mutex::new(None);
+static HAS_PENDING_MISSION: AtomicBool = AtomicBool::new(false);
+static CHAOS_VEH_RING: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
+static CHAOS_ARMED_PED_IDS: Mutex<VecDeque<u32>> = Mutex::new(VecDeque::new());
+static CHAOS_VEH_CATALOG: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static CHAOS_WEP_CATALOG: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static CHAOS_MISSION_CATALOG: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static MISSION_ID_HINTS: Mutex<Option<std::collections::HashMap<u32, String>>> = Mutex::new(None);
+static CHAOS_MISSION_BAG: Mutex<Option<trainer::MissionShuffleBag>> = Mutex::new(None);
+static CHAOS_STREET_INTERVAL_TICKS: AtomicU32 = AtomicU32::new(90);
+static CHAOS_AUTO_MISSION_COOLDOWN: AtomicU32 = AtomicU32::new(0);
+static CHAOS_PREV_MISSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DIAG_W5_MISSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DIAG_W5_ACTIVE_MISSION_HASH: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_PENDING_MISSION_HASH: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_PENDING_STREAM_IDX: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_RESOLVED_SCRIPT_HASH: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_LAST_LAUNCHED_HASH: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_LAST_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_MISSIONS_LAUNCHED_OK: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_MISSIONS_ABORTED: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_MISSION_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_HAS_LOADED: AtomicBool = AtomicBool::new(false);
+static DIAG_W5_PENDING_TICKS_WAITED: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_EP_COUNT: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_EP_HASH: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_EP_ARG_QWORDS: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_UI_REPLAY_RET: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_STORE_BUCKETS: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_STORE_ENTRIES: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_STORE_MOD_ID: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_STORE_MAIN_IDX: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_SCRIPT_DUMP_WRITTEN: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_CHAOS_RING_LEN: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_CHAOS_VEHS_SPAWNED: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_CHAOS_VEHS_EVICTED: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_CHAOS_NPCS_ARMED: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_CHAOS_POLICE_DETECTED: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_CHAOS_POLICE_SWAPPED: AtomicU32 = AtomicU32::new(0);
+
+/// Returns a lock-free telemetry snapshot for Wave 5 Mission Launcher & Chaos Randomizer.
+pub fn wave5_status() -> Wave5Status {
+    Wave5Status {
+        mission_active: DIAG_W5_MISSION_ACTIVE.load(Ordering::Relaxed),
+        active_mission_hash: DIAG_W5_ACTIVE_MISSION_HASH.load(Ordering::Relaxed),
+        pending_mission_hash: DIAG_W5_PENDING_MISSION_HASH.load(Ordering::Relaxed),
+        pending_mission_stream_idx: DIAG_W5_PENDING_STREAM_IDX.load(Ordering::Relaxed),
+        resolved_script_hash: DIAG_W5_RESOLVED_SCRIPT_HASH.load(Ordering::Relaxed),
+        last_launched_script_hash: DIAG_W5_LAST_LAUNCHED_HASH.load(Ordering::Relaxed),
+        last_launched_thread_id: DIAG_W5_LAST_THREAD_ID.load(Ordering::Relaxed),
+        missions_launched_ok: DIAG_W5_MISSIONS_LAUNCHED_OK.load(Ordering::Relaxed),
+        missions_aborted: DIAG_W5_MISSIONS_ABORTED.load(Ordering::Relaxed),
+        mission_launch_timeouts: DIAG_W5_MISSION_TIMEOUTS.load(Ordering::Relaxed),
+        has_loaded: DIAG_W5_HAS_LOADED.load(Ordering::Relaxed),
+        pending_ticks_waited: DIAG_W5_PENDING_TICKS_WAITED.load(Ordering::Relaxed),
+        ep_count: DIAG_W5_EP_COUNT.load(Ordering::Relaxed),
+        ep_hash: DIAG_W5_EP_HASH.load(Ordering::Relaxed),
+        ep_arg_qwords: DIAG_W5_EP_ARG_QWORDS.load(Ordering::Relaxed),
+        ui_replay_ret: DIAG_W5_UI_REPLAY_RET.load(Ordering::Relaxed),
+        store_buckets: DIAG_W5_STORE_BUCKETS.load(Ordering::Relaxed),
+        store_entries: DIAG_W5_STORE_ENTRIES.load(Ordering::Relaxed),
+        store_mod_id: DIAG_W5_STORE_MOD_ID.load(Ordering::Relaxed),
+        store_main_idx: DIAG_W5_STORE_MAIN_IDX.load(Ordering::Relaxed),
+        script_dump_written: DIAG_W5_SCRIPT_DUMP_WRITTEN.load(Ordering::Relaxed),
+        chaos_veh_ring_len: DIAG_W5_CHAOS_RING_LEN.load(Ordering::Relaxed),
+        chaos_vehs_spawned: DIAG_W5_CHAOS_VEHS_SPAWNED.load(Ordering::Relaxed),
+        chaos_vehs_evicted: DIAG_W5_CHAOS_VEHS_EVICTED.load(Ordering::Relaxed),
+        chaos_npcs_armed: DIAG_W5_CHAOS_NPCS_ARMED.load(Ordering::Relaxed),
+        chaos_police_detected: DIAG_W5_CHAOS_POLICE_DETECTED.load(Ordering::Relaxed),
+        chaos_police_swapped: DIAG_W5_CHAOS_POLICE_SWAPPED.load(Ordering::Relaxed),
+    }
+}
+
+/// Registers optional external `script_hash32 -> mission_id` hints for multi-pattern `g_ScriptStore` resolution.
+pub fn set_mission_id_hints(hints: std::collections::HashMap<u32, String>) {
+    if !hints.is_empty()
+        && let Ok(mut g) = MISSION_ID_HINTS.lock()
+    {
+        *g = Some(hints);
+    }
+}
+
+/// Feeds live vehicle/weapon/mission hash catalogs into Wave 5's Chaos Randomizer safely.
+pub fn update_chaos_catalogs(veh_hashes: &[u64], wep_hashes: &[u32], mission_hashes: &[u32]) {
+    if !veh_hashes.is_empty()
+        && let Ok(mut g) = CHAOS_VEH_CATALOG.lock()
+    {
+        *g = veh_hashes.to_vec();
+    }
+    if !wep_hashes.is_empty()
+        && let Ok(mut g) = CHAOS_WEP_CATALOG.lock()
+    {
+        *g = wep_hashes.to_vec();
+    }
+    if !mission_hashes.is_empty()
+        && let Ok(mut g) = CHAOS_MISSION_CATALOG.lock()
+    {
+        *g = mission_hashes.to_vec();
+    }
 }
 static CMD_QUEUE: Mutex<VecDeque<MainThreadCmd>> = Mutex::new(VecDeque::new());
 static PENDING_SPAWN: Mutex<Option<PendingSpawn>> = Mutex::new(None);
@@ -2834,6 +3011,21 @@ pub fn uninstall() -> Result<(), &'static str> {
     if let Ok(mut c) = VEH_PAINT_ITEM_CACHE.lock() {
         *c = None;
     }
+    if let Ok(mut pm) = PENDING_MISSION.lock()
+        && let Some(mut job) = pm.take()
+    {
+        release_mission_str_request(h.base, &h.rvas, &mut job.req_token);
+    }
+    HAS_PENDING_MISSION.store(false, Ordering::Relaxed);
+    DIAG_W5_PENDING_MISSION_HASH.store(0, Ordering::Relaxed);
+    DIAG_W5_PENDING_STREAM_IDX.store(0, Ordering::Relaxed);
+    if let Ok(mut ring) = CHAOS_VEH_RING.lock() {
+        ring.clear();
+    }
+    if let Ok(mut ids) = CHAOS_ARMED_PED_IDS.lock() {
+        ids.clear();
+    }
+    DIAG_W5_CHAOS_RING_LEN.store(0, Ordering::Relaxed);
     if let Ok(mut q) = METAPED_ITEM_QUEUE.lock() {
         q.clear();
     }
@@ -3152,7 +3344,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || HAS_CAR_LAUNCH_IMPULSE.load(Ordering::Relaxed)
         || ZOMBIE_MODE_WAS_ACTIVE.load(Ordering::Relaxed)
         || POST_SWAP_SETTLE_TICKS.load(Ordering::Relaxed) > 0
-        || VEH_PAINT_REAPPLY_TICKS.load(Ordering::Relaxed) > 0;
+        || VEH_PAINT_REAPPLY_TICKS.load(Ordering::Relaxed) > 0
+        || HAS_PENDING_MISSION.load(Ordering::Relaxed);
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
 
@@ -4192,6 +4385,24 @@ fn step_extra_powers_and_photo_freeze(
         VEH_PAINT_REAPPLY_TICKS.store(paint_left - 1, Ordering::Relaxed);
         reapply_cached_vehicle_paint(base, rvas);
     }
+    if HAS_PENDING_MISSION.load(Ordering::Relaxed) {
+        step_pending_mission_launch(base, rvas);
+    }
+    if (loops_ex & LOOP_EX_CHAOS_STREET_VEHS) != 0 {
+        let interval = u64::from(CHAOS_STREET_INTERVAL_TICKS.load(Ordering::Relaxed).clamp(45, 300));
+        if tick % interval == 0 {
+            step_chaos_street_vehicles(base, rvas);
+        }
+    }
+    if (loops_ex & LOOP_EX_CHAOS_NPC_WEAPONS) != 0 && tick % 30 == 0 {
+        step_chaos_npc_weapons(base, rvas, 3);
+    }
+    if (loops_ex & LOOP_EX_CHAOS_POLICE_VEHS) != 0 && tick % 60 == 0 {
+        step_chaos_police_vehicles(base, rvas);
+    }
+    if (loops_ex & LOOP_EX_CHAOS_AUTO_MISSION) != 0 && tick % 15 == 0 {
+        step_chaos_auto_mission(base, rvas);
+    }
     if (loops_ex & LOOP_EX_MAYHEM_TRAFFIC) != 0 && tick % 2 == 0 {
         if let Some(ped) = read_local_ped(base, rvas)
             && let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
@@ -4473,7 +4684,7 @@ fn try_complete_veh_drop(
     prev_handle: u32,
     keep_prev: bool,
     warp_inside: bool,
-    launch: Option<CarLaunchSpec>,
+    post: Option<VehPostSpawn>,
 ) -> bool {
     if rvas.cheat_vehicle_handle == 0 {
         return false;
@@ -4490,13 +4701,20 @@ fn try_complete_veh_drop(
             unsafe { std::mem::transmute((base + rvas.fn_get_entity_from_handle) as usize) };
         let veh = get_ent(after_handle);
         if veh > 0x10000 {
-            DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Relaxed);
-            if let Some(spec) = launch {
-                apply_launched_vehicle_blast(base, rvas, veh, spec);
-            } else {
-                drop_vehicle_in_front_of_player(base, rvas, veh, warp_inside);
-                if warp_inside {
-                    let _ = warp_local_ped_into_vehicle_reliable(base, rvas, veh, 0);
+            match post {
+                Some(VehPostSpawn::Launch(spec)) => {
+                    DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Relaxed);
+                    apply_launched_vehicle_blast(base, rvas, veh, spec);
+                }
+                Some(VehPostSpawn::Chaos(spec)) => {
+                    apply_chaos_spawned_vehicle(base, rvas, veh, spec);
+                }
+                None => {
+                    DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Relaxed);
+                    drop_vehicle_in_front_of_player(base, rvas, veh, warp_inside);
+                    if warp_inside {
+                        let _ = warp_local_ped_into_vehicle_reliable(base, rvas, veh, 0);
+                    }
                 }
             }
         }
@@ -4512,7 +4730,7 @@ fn finish_vehicle_spawn_now(
     prev_handle: u32,
     keep_prev: bool,
     warp_inside: bool,
-    launch: Option<CarLaunchSpec>,
+    post: Option<VehPostSpawn>,
 ) -> bool {
     if keep_prev {
         let _ = trainer::detach_last_spawned_vehicle(base, rvas);
@@ -4537,7 +4755,9 @@ fn finish_vehicle_spawn_now(
         *w = None;
         HAS_PENDING_VEH_WARP.store(false, Ordering::Relaxed);
     }
-    DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
+    if !matches!(post, Some(VehPostSpawn::Chaos(_))) {
+        DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
+    }
     let f: extern "system" fn(u64) =
         unsafe { std::mem::transmute((base + rvas.fn_spawn_cheat_vehicle) as usize) };
     f(hash64);
@@ -4545,17 +4765,17 @@ fn finish_vehicle_spawn_now(
         SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
         return true;
     }
-    if try_complete_veh_drop(base, rvas, prev_handle, keep_prev, warp_inside, launch) {
+    if try_complete_veh_drop(base, rvas, prev_handle, keep_prev, warp_inside, post) {
         return true;
     }
-    // `spawn_cheat_vehicle` spawns asynchronously via completion callback; poll up to 60 ticks
+    // `spawn_cheat_vehicle` spawns asynchronously via completion callback; poll up to 120 ticks
     // so we catch the spawned `CVehicle*` as soon as it materializes and drop it cleanly ahead!
     if let Ok(mut d) = PENDING_VEH_DROP.try_lock() {
         *d = Some(PendingVehDrop {
             prev_handle,
             keep_prev,
             warp_inside,
-            launch,
+            post,
             ticks_left: 120,
         });
         HAS_PENDING_VEH_DROP.store(true, Ordering::Release);
@@ -4580,7 +4800,7 @@ fn step_pending_veh_drop(base: u64, rvas: &RvaTable) {
         job.prev_handle,
         job.keep_prev,
         job.warp_inside,
-        job.launch,
+        job.post,
     ) {
         HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
         return;
@@ -4613,12 +4833,12 @@ fn start_vehicle_spawn_ex(
     hash64: u64,
     keep_prev: bool,
     warp_inside: bool,
-    launch: Option<CarLaunchSpec>,
+    post: Option<VehPostSpawn>,
 ) {
     if rvas.fn_spawn_cheat_vehicle == 0 || hash64 == 0 {
         return;
     }
-    if launch.is_none() {
+    if post.is_none() {
         CAR_LAUNCH_SELECTED_HASH64.store(hash64, Ordering::Relaxed);
     }
     // Release any prior pending streaming request token before starting a new one!
@@ -4659,7 +4879,7 @@ fn start_vehicle_spawn_ex(
             prev_handle,
             keep_prev,
             warp_inside,
-            launch,
+            post,
         );
         return;
     }
@@ -4681,7 +4901,7 @@ fn start_vehicle_spawn_ex(
             prev_handle,
             keep_prev,
             warp_inside,
-            launch,
+            post,
         );
         release_str_request(base, rvas, &mut token);
     } else if let Ok(mut p) = PENDING_SPAWN.try_lock() {
@@ -4691,7 +4911,7 @@ fn start_vehicle_spawn_ex(
             prev_handle,
             keep_prev,
             warp_inside,
-            launch,
+            post,
             retries_left: 240,
         });
         HAS_PENDING_SPAWN.store(true, Ordering::Release);
@@ -4730,7 +4950,7 @@ fn step_pending_vehicle_spawn(base: u64, rvas: &RvaTable) {
             job.prev_handle,
             job.keep_prev,
             job.warp_inside,
-            job.launch,
+            job.post,
         );
         release_str_request(base, rvas, &mut job.token);
         HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
@@ -5628,6 +5848,33 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             max_count,
         } => {
             apply_disarm_nearby_npcs(base, rvas, max_radius, max_count);
+        }
+        MainThreadCmd::LaunchMissionScript { script_hash32 } => {
+            start_async_mission_launch(base, rvas, script_hash32, None);
+        }
+        MainThreadCmd::AbortLaunchedMission => {
+            apply_abort_launched_mission(base, rvas);
+        }
+        MainThreadCmd::PollMissionActiveStatus => {
+            let _ = poll_mission_active_status(base, rvas);
+        }
+        MainThreadCmd::DumpScriptStoreDiag => {
+            dump_script_store_diag(base, rvas, None);
+        }
+        MainThreadCmd::SetChaosStreetIntervalTicks(ticks) => {
+            CHAOS_STREET_INTERVAL_TICKS.store(ticks.clamp(45, 300), Ordering::Relaxed);
+        }
+        MainThreadCmd::TriggerChaosStreetVehicleNow => {
+            step_chaos_street_vehicles(base, rvas);
+        }
+        MainThreadCmd::TriggerChaosNpcWeaponsNow => {
+            step_chaos_npc_weapons(base, rvas, 6);
+        }
+        MainThreadCmd::TriggerChaosPoliceSwapNow => {
+            step_chaos_police_vehicles(base, rvas);
+        }
+        MainThreadCmd::ClearChaosVehicles => {
+            apply_clear_chaos_vehicles(base, rvas);
         }
     }
 }
@@ -16270,7 +16517,14 @@ fn step_car_launch_gun(base: u64, rvas: &RvaTable) {
         fwd: [cf[0] / flen, cf[1] / flen, 0.0],
         vel: [cf[0] * speed, cf[1] * speed, cf[2] * speed + 2.0],
     };
-    start_vehicle_spawn_ex(base, rvas, hash64, true, false, Some(spec));
+    start_vehicle_spawn_ex(
+        base,
+        rvas,
+        hash64,
+        true,
+        false,
+        Some(VehPostSpawn::Launch(spec)),
+    );
 }
 
 fn apply_clear_launched_vehicles(base: u64, rvas: &RvaTable) {
@@ -19271,6 +19525,1159 @@ fn apply_disarm_nearby_npcs(base: u64, rvas: &RvaTable, max_radius: f32, max_cou
     }
 }
 
+// =================================================================================================
+// WAVE 5 (`v2.5.0`): Non-Blocking Async Mission Launcher & RAM-Safe Chaos Randomizer
+// =================================================================================================
+
+fn release_mission_str_request(base: u64, rvas: &RvaTable, req_token: &mut u32) {
+    if *req_token != 0x0FFF_FFFF && *req_token != 0 {
+        if rvas.fn_str_request_release != 0 {
+            let rel: extern "system" fn(*mut u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_str_request_release) as usize) };
+            rel(req_token);
+        }
+    }
+    *req_token = 0x0FFF_FFFF;
+}
+
+fn lookup_script_store_hash(
+    reader: &mut trainer::FastSafeReader,
+    buckets: u64,
+    bucket_count: u32,
+    entries: u64,
+    mod_id: u32,
+    script_hash32: u32,
+) -> Option<u32> {
+    if script_hash32 == 0 || bucket_count == 0 || buckets <= 0x10000 || entries <= 0x10000 {
+        return None;
+    }
+    let bucket = (script_hash32 % bucket_count) as u64;
+    let mut idx = reader.read::<i32>((buckets + bucket * 4) as usize)?;
+    let mut hops = 0u32;
+    while idx >= 0 && hops < 256 {
+        let entry_addr = entries.wrapping_add((idx as u64).wrapping_mul(12));
+        let e = reader.read::<trainer::ScriptStoreEntry>(entry_addr as usize)?;
+        if e.hash == script_hash32 {
+            if e.raw_slot == 0xFFFF_FFFF {
+                return None;
+            }
+            let slot_low = e.raw_slot & 0x003F_FFFF;
+            if slot_low == 0x003F_FFFF {
+                return None;
+            }
+            return Some(mod_id.wrapping_add(slot_low) & 0x0FFF_FFFF);
+        }
+        idx = e.next;
+        hops += 1;
+    }
+    None
+}
+
+/// Resolves candidate script hashes inside `g_ScriptStore` (`fwAssetStore`) via `FastSafeReader`
+/// into `(resolved_script_hash32, stream_idx)` (`< 5 us`, zero blocking!).
+fn resolve_script_stream_candidates(
+    base: u64,
+    rvas: &RvaTable,
+    primary_hash32: u32,
+    mission_id: Option<&str>,
+) -> Option<(u32, u32)> {
+    if primary_hash32 == 0
+        || rvas.g_script_store_bucket_count == 0
+        || rvas.g_script_store_buckets == 0
+        || rvas.g_script_store_entries == 0
+        || rvas.g_script_store_mod_id == 0
+    {
+        return None;
+    }
+    let mut reader = trainer::FastSafeReader::new();
+    let bucket_count = reader.read::<u32>((base + rvas.g_script_store_bucket_count) as usize)?;
+    let buckets = reader.read::<u64>((base + rvas.g_script_store_buckets) as usize)?;
+    let entries = reader.read::<u64>((base + rvas.g_script_store_entries) as usize)?;
+    let mod_id = reader.read::<u32>((base + rvas.g_script_store_mod_id) as usize)?;
+    let entry_count = if rvas.g_script_store_entry_count != 0 {
+        reader
+            .read::<u32>((base + rvas.g_script_store_entry_count) as usize)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    DIAG_W5_STORE_BUCKETS.store(bucket_count, Ordering::Relaxed);
+    DIAG_W5_STORE_ENTRIES.store(entry_count, Ordering::Relaxed);
+    DIAG_W5_STORE_MOD_ID.store(mod_id, Ordering::Relaxed);
+    if rvas.script_hash_main != 0 {
+        let main_idx = lookup_script_store_hash(
+            &mut reader,
+            buckets,
+            bucket_count,
+            entries,
+            mod_id,
+            rvas.script_hash_main,
+        )
+        .unwrap_or(0);
+        DIAG_W5_STORE_MAIN_IDX.store(main_idx, Ordering::Relaxed);
+    }
+    if bucket_count == 0 || buckets <= 0x10000 || entries <= 0x10000 {
+        return None;
+    }
+    let owned_hint = if mission_id.is_none() {
+        MISSION_ID_HINTS
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|m| m.get(&primary_hash32).cloned()))
+    } else {
+        None
+    };
+    let effective_id = mission_id.or(owned_hint.as_deref());
+    for cand_hash in trainer::candidate_script_hashes(primary_hash32, effective_id) {
+        if let Some(stream_idx) = lookup_script_store_hash(
+            &mut reader,
+            buckets,
+            bucket_count,
+            entries,
+            mod_id,
+            cand_hash,
+        ) {
+            return Some((cand_hash, stream_idx));
+        }
+    }
+    None
+}
+
+/// 100% read-only mission active poll (`get_active_mission_hash() != 0`, never triggers autosave!).
+fn poll_mission_active_status(base: u64, rvas: &RvaTable) -> bool {
+    let active_hash = if rvas.fn_get_active_mission_hash != 0 {
+        let get_h: extern "system" fn() -> u32 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_active_mission_hash) as usize) };
+        get_h()
+    } else {
+        0
+    };
+    let active = active_hash != 0;
+    DIAG_W5_MISSION_ACTIVE.store(active, Ordering::Relaxed);
+    DIAG_W5_ACTIVE_MISSION_HASH.store(active_hash, Ordering::Relaxed);
+    active
+}
+
+/// Path B fallback: Official Pause Menu Progress -> Missions Replay dispatcher
+/// (`dispatch_ui_script_event` with externalized channel/event hashes from `rvas.json`).
+fn dispatch_ui_replay_event(base: u64, rvas: &RvaTable, mission_id_hash: u32) -> u8 {
+    if mission_id_hash == 0
+        || rvas.g_ui_script_event_mgr == 0
+        || rvas.fn_dispatch_ui_script_event == 0
+        || rvas.ui_event_channel_progress == 0
+        || rvas.ui_event_type_item_select == 0
+    {
+        DIAG_W5_UI_REPLAY_RET.store(2, Ordering::Relaxed);
+        return 0;
+    }
+    let Some(mgr) = trainer::safe_read::<u64>((base + rvas.g_ui_script_event_mgr) as usize) else {
+        DIAG_W5_UI_REPLAY_RET.store(2, Ordering::Relaxed);
+        return 0;
+    };
+    if mgr <= 0x10000 {
+        DIAG_W5_UI_REPLAY_RET.store(2, Ordering::Relaxed);
+        return 0;
+    }
+    let payload = trainer::UiScriptEventPayload {
+        event_type_hash: rvas.ui_event_type_item_select,
+        int_param: 0,
+        hash_param: mission_id_hash,
+        pad_0c: 0,
+        data_hash: 0,
+        pad_14: 0,
+    };
+    let dispatch_fn: extern "system" fn(
+        *const std::ffi::c_void,
+        u32,
+        *const trainer::UiScriptEventPayload,
+    ) -> u8 = unsafe { std::mem::transmute((base + rvas.fn_dispatch_ui_script_event) as usize) };
+    let ret = dispatch_fn(
+        mgr as *const std::ffi::c_void,
+        rvas.ui_event_channel_progress,
+        &payload,
+    );
+    DIAG_W5_UI_REPLAY_RET.store(u32::from(ret), Ordering::Relaxed);
+    ret
+}
+
+/// 1 ms read-only snapshot of `g_ScriptStore` (`entries[0..entry_count]`, 12B stride) and active
+/// `g_scr_threads` (`tid`, `state`, `hash`) written to `script_store_dump.txt`.
+fn dump_script_store_diag(base: u64, rvas: &RvaTable, custom_path: Option<&str>) {
+    use std::fmt::Write as _;
+    let mut reader = trainer::FastSafeReader::new();
+    let bucket_count = if rvas.g_script_store_bucket_count != 0 {
+        reader
+            .read::<u32>((base + rvas.g_script_store_bucket_count) as usize)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let buckets = if rvas.g_script_store_buckets != 0 {
+        reader
+            .read::<u64>((base + rvas.g_script_store_buckets) as usize)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let entries = if rvas.g_script_store_entries != 0 {
+        reader
+            .read::<u64>((base + rvas.g_script_store_entries) as usize)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let entry_count = if rvas.g_script_store_entry_count != 0 {
+        reader
+            .read::<u32>((base + rvas.g_script_store_entry_count) as usize)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mod_id = if rvas.g_script_store_mod_id != 0 {
+        reader
+            .read::<u32>((base + rvas.g_script_store_mod_id) as usize)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let main_idx = if rvas.script_hash_main != 0 {
+        lookup_script_store_hash(
+            &mut reader,
+            buckets,
+            bucket_count,
+            entries,
+            mod_id,
+            rvas.script_hash_main,
+        )
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    DIAG_W5_STORE_BUCKETS.store(bucket_count, Ordering::Relaxed);
+    DIAG_W5_STORE_ENTRIES.store(entry_count, Ordering::Relaxed);
+    DIAG_W5_STORE_MOD_ID.store(mod_id, Ordering::Relaxed);
+    DIAG_W5_STORE_MAIN_IDX.store(main_idx, Ordering::Relaxed);
+    let _ = poll_mission_active_status(base, rvas);
+    let active_hash = DIAG_W5_ACTIVE_MISSION_HASH.load(Ordering::Relaxed);
+    let ui_ret = DIAG_W5_UI_REPLAY_RET.load(Ordering::Relaxed);
+
+    let mut out = String::with_capacity(64 * 1024);
+    let _ = writeln!(
+        out,
+        "store_buckets={} store_entries={} store_mod_id={} main_hash=0x{:08X} main_idx={} active_mission_hash=0x{:08X} ui_replay_ret={}",
+        bucket_count, entry_count, mod_id, rvas.script_hash_main, main_idx, active_hash, ui_ret
+    );
+
+    // Dump active script thread table (ptr at +0x00, u16 count at +0x08)
+    let mut thread_rows = Vec::new();
+    if rvas.g_scr_threads != 0
+        && rvas.scr_thread_id != 0
+        && rvas.scr_thread_state != 0
+        && rvas.scr_thread_script_hash != 0
+    {
+        let arr_ptr = reader
+            .read::<u64>((base + rvas.g_scr_threads) as usize)
+            .unwrap_or(0);
+        let arr_cnt = reader
+            .read::<u16>((base + rvas.g_scr_threads + 8) as usize)
+            .unwrap_or(0) as usize;
+        if arr_ptr > 0x10000 {
+            for i in 0..arr_cnt.min(512) {
+                let Some(tptr) = reader.read::<u64>((arr_ptr + (i as u64) * 8) as usize) else {
+                    continue;
+                };
+                if tptr <= 0x10000 {
+                    continue;
+                }
+                let tid = reader
+                    .read::<u32>((tptr + rvas.scr_thread_id) as usize)
+                    .unwrap_or(0);
+                let state = reader
+                    .read::<u8>((tptr + rvas.scr_thread_state) as usize)
+                    .unwrap_or(0xFF);
+                let shash = reader
+                    .read::<u32>((tptr + rvas.scr_thread_script_hash) as usize)
+                    .unwrap_or(0);
+                let prog = if rvas.scr_thread_program_ptr != 0 {
+                    reader
+                        .read::<u64>((tptr + rvas.scr_thread_program_ptr) as usize)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let (ep_cnt, ep0_qwords) = if prog > 0x10000
+                    && rvas.scr_prog_ep_count != 0
+                    && rvas.scr_prog_ep_array != 0
+                {
+                    let c = reader
+                        .read::<u32>(prog.wrapping_add(rvas.scr_prog_ep_count) as usize)
+                        .unwrap_or(0);
+                    let arr = reader
+                        .read::<u64>(prog.wrapping_add(rvas.scr_prog_ep_array) as usize)
+                        .unwrap_or(0);
+                    let q0 = if c > 0 && arr > 0x10000 {
+                        reader
+                            .read::<u32>(arr.wrapping_add(8) as usize)
+                            .unwrap_or(0xFFFF_FFFF)
+                    } else {
+                        0xFFFF_FFFF
+                    };
+                    (c, q0)
+                } else {
+                    (0, 0xFFFF_FFFF)
+                };
+                let thread_arg_qwords = reader
+                    .read::<u64>(tptr.wrapping_add(0x2f8) as usize)
+                    .unwrap_or(0);
+                if tid != 0 || shash != 0 {
+                    thread_rows.push((i, tid, state, shash, prog, ep_cnt, ep0_qwords, thread_arg_qwords));
+                }
+            }
+        }
+    }
+    let _ = writeln!(out, "[ACTIVE_THREADS count={}]", thread_rows.len());
+    for (i, tid, state, shash, prog, ep_cnt, ep0_qwords, thread_arg_qwords) in thread_rows {
+        let _ = writeln!(
+            out,
+            "idx={} tid={} state={} hash=0x{:08X} prog=0x{:016X} ep_cnt={} ep0_qwords={} thread_arg_qwords={}",
+            i, tid, state, shash, prog, ep_cnt, ep0_qwords, thread_arg_qwords
+        );
+    }
+
+    // Dump live UI script-event channel subscriptions (SwissTable at mgr + 0x38 / +0x40, 0xd0 stride)
+    let mut sub_rows = Vec::new();
+    if rvas.g_ui_script_event_mgr != 0
+        && let Some(mgr) = reader.read::<u64>((base + rvas.g_ui_script_event_mgr) as usize)
+        && mgr > 0x10000
+    {
+        let num_groups = reader
+            .read::<u32>(mgr.wrapping_add(0x38) as usize)
+            .unwrap_or(0);
+        let groups_ptr = reader
+            .read::<u64>(mgr.wrapping_add(0x40) as usize)
+            .unwrap_or(0);
+        if groups_ptr > 0x10000 {
+            for g in 0..(num_groups as usize).min(1024) {
+                let g_addr = groups_ptr.wrapping_add((g as u64).wrapping_mul(0xd0));
+                for s in 0..16u64 {
+                    let Some(ctrl) = reader.read::<u8>(g_addr.wrapping_add(s) as usize) else {
+                        continue;
+                    };
+                    if (ctrl & 0x80) != 0 {
+                        continue;
+                    }
+                    let slot_addr = g_addr.wrapping_add(0x10 + s * 12);
+                    let ch = reader.read::<u32>(slot_addr as usize).unwrap_or(0);
+                    let cb = reader.read::<u32>(slot_addr.wrapping_add(4) as usize).unwrap_or(0);
+                    let tid = reader.read::<u32>(slot_addr.wrapping_add(8) as usize).unwrap_or(0);
+                    if ch != 0 || tid != 0 {
+                        sub_rows.push((ch, cb, tid));
+                    }
+                }
+            }
+        }
+    }
+    let _ = writeln!(out, "[UI_EVENT_SUBSCRIPTIONS count={}]", sub_rows.len());
+    for (ch, cb, tid) in sub_rows {
+        let _ = writeln!(out, "channel_hash=0x{:08X} cb_handle=0x{:08X} tid={}", ch, cb, tid);
+    }
+
+    // Dump g_ScriptStore entries[0..entry_count] (12-byte ScriptStoreEntry stride)
+    let alloc_bitset = if rvas.g_script_store_alloc_bitset != 0 {
+        reader
+            .read::<u64>((base + rvas.g_script_store_alloc_bitset) as usize)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let slots_base = if rvas.g_script_store_slots != 0 {
+        reader
+            .read::<u64>((base + rvas.g_script_store_slots) as usize)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let slot_stride = if rvas.g_script_store_slot_stride != 0 {
+        reader
+            .read::<u32>((base + rvas.g_script_store_slot_stride) as usize)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let limit = (entry_count as usize).min(8192);
+    let _ = writeln!(out, "[SCRIPT_STORE_ENTRIES count={}]", limit);
+    if entries > 0x10000 {
+        for i in 0..limit {
+            let addr = entries.wrapping_add((i as u64).wrapping_mul(12));
+            if let Some(e) = reader.read::<trainer::ScriptStoreEntry>(addr as usize)
+                && e.hash != 0
+            {
+                let slot_low = e.raw_slot & 0x003F_FFFF;
+                let sidx = if e.raw_slot == 0xFFFF_FFFF || slot_low == 0x003F_FFFF {
+                    0xFFFF_FFFFu32
+                } else {
+                    mod_id.wrapping_add(slot_low) & 0x0FFF_FFFF
+                };
+                let mut loaded_suffix = String::new();
+                if sidx != 0xFFFF_FFFF
+                    && alloc_bitset > 0x10000
+                    && slots_base > 0x10000
+                    && (8..=1024).contains(&slot_stride)
+                    && rvas.scr_prog_ep_count != 0
+                    && rvas.scr_prog_ep_array != 0
+                    && let Some(b) =
+                        reader.read::<u8>(alloc_bitset.wrapping_add((slot_low >> 3) as u64) as usize)
+                    && (b & (1u8 << (slot_low & 7))) != 0
+                    && let Some(pptr) = reader.read::<u64>(
+                        slots_base.wrapping_add((slot_low as u64).wrapping_mul(slot_stride as u64))
+                            as usize,
+                    )
+                    && pptr > 0x10000
+                {
+                    let c = reader
+                        .read::<u32>(pptr.wrapping_add(rvas.scr_prog_ep_count) as usize)
+                        .unwrap_or(0);
+                    let arr = reader
+                        .read::<u64>(pptr.wrapping_add(rvas.scr_prog_ep_array) as usize)
+                        .unwrap_or(0);
+                    let q0 = if c > 0 && arr > 0x10000 {
+                        reader
+                            .read::<u32>(arr.wrapping_add(8) as usize)
+                            .unwrap_or(0xFFFF_FFFF)
+                    } else {
+                        0xFFFF_FFFF
+                    };
+                    let _ = write!(loaded_suffix, " loaded=1 ep_cnt={} ep0_qwords={}", c, q0);
+                }
+                let _ = writeln!(
+                    out,
+                    "idx={} hash=0x{:08X} raw_slot=0x{:08X} stream_idx={}{}",
+                    i, e.hash, e.raw_slot, sidx, loaded_suffix
+                );
+            }
+        }
+    }
+
+    let out_path = if let Some(p) = custom_path
+        && !p.trim().is_empty()
+    {
+        std::path::PathBuf::from(p)
+    } else if let Ok(env_p) = std::env::var("MENYOO_SCRIPT_STORE_DUMP_PATH")
+        && !env_p.trim().is_empty()
+    {
+        std::path::PathBuf::from(env_p)
+    } else {
+        crate::config::resolve_stuff_dir().join("script_store_dump.txt")
+    };
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&out_path, out.as_bytes()).is_ok() {
+        DIAG_W5_SCRIPT_DUMP_WRITTEN.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Pure helper selecting the preferred entrypoint from a script program's entrypoint table
+/// (prefers anonymous `hash == 0` main entrypoint, falling back to `entries[0]`).
+fn choose_script_entrypoint(entries: &[trainer::ScriptProgramEntrypoint]) -> Option<(u32, u32)> {
+    if entries.is_empty() {
+        return None;
+    }
+    if let Some(ep) = entries.iter().find(|e| e.hash == 0) {
+        return Some((ep.hash, ep.expected_arg_qwords));
+    }
+    Some((entries[0].hash, entries[0].expected_arg_qwords))
+}
+
+/// Discovers `(entrypoint_hash, expected_arg_qwords)` from a loaded script program inside
+/// `g_ScriptStore` via `FastSafeReader` (zero crashes on unallocated or invalid slots).
+fn discover_loaded_script_entrypoint(
+    base: u64,
+    rvas: &RvaTable,
+    stream_idx: u32,
+) -> Option<(u32, u32)> {
+    if rvas.g_script_store_mod_id == 0
+        || rvas.g_script_store_slots == 0
+        || rvas.g_script_store_slot_stride == 0
+        || rvas.g_script_store_alloc_bitset == 0
+        || rvas.scr_prog_ep_count == 0
+        || rvas.scr_prog_ep_array == 0
+    {
+        return None;
+    }
+    let mut reader = trainer::FastSafeReader::new();
+    let mod_id = reader.read::<u32>((base + rvas.g_script_store_mod_id) as usize)?;
+    let alloc_bitset = reader.read::<u64>((base + rvas.g_script_store_alloc_bitset) as usize)?;
+    let slots_base = reader.read::<u64>((base + rvas.g_script_store_slots) as usize)?;
+    let slot_stride = reader.read::<u32>((base + rvas.g_script_store_slot_stride) as usize)?;
+    if alloc_bitset <= 0x10000 || slots_base <= 0x10000 || !(8..=1024).contains(&slot_stride) {
+        return None;
+    }
+    let slot_low = stream_idx.wrapping_sub(mod_id) & 0x003F_FFFF;
+    let bit_byte = reader.read::<u8>(alloc_bitset.wrapping_add((slot_low >> 3) as u64) as usize)?;
+    if (bit_byte & (1u8 << (slot_low & 7))) == 0 {
+        return None;
+    }
+    let slot_addr = slots_base.wrapping_add((slot_low as u64).wrapping_mul(slot_stride as u64));
+    let prog_ptr = reader.read::<u64>(slot_addr as usize)?;
+    if prog_ptr <= 0x10000 {
+        return None;
+    }
+    let ep_count = reader.read::<u32>(prog_ptr.wrapping_add(rvas.scr_prog_ep_count) as usize)?;
+    let ep_arr = reader.read::<u64>(prog_ptr.wrapping_add(rvas.scr_prog_ep_array) as usize)?;
+    DIAG_W5_EP_COUNT.store(ep_count, Ordering::Relaxed);
+    if ep_count == 0 || ep_arr <= 0x10000 {
+        return None;
+    }
+    let limit = (ep_count as usize).min(256);
+    let mut eps = Vec::with_capacity(limit);
+    for i in 0..limit {
+        let addr = ep_arr.wrapping_add((i as u64).wrapping_mul(12));
+        if let Some(ep) = reader.read::<trainer::ScriptProgramEntrypoint>(addr as usize) {
+            eps.push(ep);
+        }
+    }
+    choose_script_entrypoint(&eps)
+}
+
+struct ScriptGcScopeGuard {
+    scope: [u32; 2],
+    exit_fn: extern "system" fn(*mut [u32; 2]),
+}
+
+impl Drop for ScriptGcScopeGuard {
+    fn drop(&mut self) {
+        (self.exit_fn)(&mut self.scope);
+    }
+}
+
+fn finish_loaded_mission_script(base: u64, rvas: &RvaTable, job: &mut PendingMissionLaunch) {
+    DIAG_W5_HAS_LOADED.store(true, Ordering::Relaxed);
+    DIAG_W5_PENDING_TICKS_WAITED.store(job.ticks_waited, Ordering::Relaxed);
+    let discovered = discover_loaded_script_entrypoint(base, rvas, job.stream_idx);
+    let (ep_hash, ep_arg_qwords) = discovered.unwrap_or((0, 0));
+    DIAG_W5_EP_HASH.store(ep_hash, Ordering::Relaxed);
+    DIAG_W5_EP_ARG_QWORDS.store(ep_arg_qwords, Ordering::Relaxed);
+
+    // HARD SAFETY GUARD: Only direct-launch verified 0-arg standalone scripts via `start_script_by_hash`!
+    // Managed-context story missions (`ep_arg_qwords > 0`) expect a live GC context object owned by the
+    // story controller — passing zeroed args causes a VM null-deref fault, so route them cleanly to Path B!
+    if matches!(discovered, Some((_, 0)))
+        && rvas.fn_start_script_by_hash != 0
+        && rvas.fn_scr_gc_scope_enter != 0
+        && rvas.fn_scr_gc_scope_exit != 0
+    {
+        // Enter main-thread-safe Story Script VM GC domain (domain_idx = 2); RAII guarantees exit!
+        let mut gc_guard = ScriptGcScopeGuard {
+            scope: [0u32; 2],
+            exit_fn: unsafe { std::mem::transmute((base + rvas.fn_scr_gc_scope_exit) as usize) },
+        };
+        let enter_fn: extern "system" fn(*mut [u32; 2], u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_scr_gc_scope_enter) as usize) };
+        enter_fn(&mut gc_guard.scope, 2);
+
+        let mut params = trainer::ScriptThreadStartParams {
+            mode: 0,
+            pad_04: 0,
+            entrypoint_hash: ep_hash,
+            pad_0c: 0,
+            arg_buf_ptr: std::ptr::null_mut(),
+            arg_qwords: 0,
+        };
+        let start_scr: extern "system" fn(u32, *mut trainer::ScriptThreadStartParams) -> u32 =
+            unsafe { std::mem::transmute((base + rvas.fn_start_script_by_hash) as usize) };
+        let tid = start_scr(job.script_hash32, &mut params);
+        drop(gc_guard);
+        DIAG_W5_LAST_LAUNCHED_HASH.store(job.script_hash32, Ordering::Relaxed);
+        DIAG_W5_LAST_THREAD_ID.store(tid, Ordering::Relaxed);
+        if tid != 0 {
+            DIAG_W5_MISSIONS_LAUNCHED_OK.fetch_add(1, Ordering::Relaxed);
+        }
+        // Release streaming pin immediately — the new script thread holds its own refcount!
+        release_mission_str_request(base, rvas, &mut job.req_token);
+    } else {
+        // Release streaming pin first, then route managed-context story mission to Path B UI Replay!
+        release_mission_str_request(base, rvas, &mut job.req_token);
+        let replay_hash = if job.mission_id_hash32 != 0 {
+            job.mission_id_hash32
+        } else {
+            job.script_hash32
+        };
+        let ui_ret = dispatch_ui_replay_event(base, rvas, replay_hash);
+        if ui_ret != 0 {
+            DIAG_W5_LAST_LAUNCHED_HASH.store(replay_hash, Ordering::Relaxed);
+            DIAG_W5_MISSIONS_LAUNCHED_OK.fetch_add(1, Ordering::Relaxed);
+        }
+        if DIAG_W5_SCRIPT_DUMP_WRITTEN.load(Ordering::Relaxed) == 0
+            && (std::env::var_os("MENYOO_W5_DUMP_STORE").is_some()
+                || std::env::var_os("MENYOO_SCRIPT_STORE_DUMP_PATH").is_some())
+        {
+            dump_script_store_diag(base, rvas, None);
+        }
+    }
+    DIAG_W5_PENDING_MISSION_HASH.store(0, Ordering::Relaxed);
+    DIAG_W5_PENDING_STREAM_IDX.store(0, Ordering::Relaxed);
+    let _ = poll_mission_active_status(base, rvas);
+}
+
+/// Dual-path non-blocking async mission launcher:
+/// - **Path A:** Multi-pattern `g_ScriptStore` resolution (`< 5 us`) -> `str_request_set` -> poll `stream_has_object_loaded` -> discover entrypoint -> direct launch (`ep_arg_qwords == 0`) inside domain-2 GC scope, OR safe Path-B handoff (`ep_arg_qwords > 0`).
+/// - **Path B:** Official Pause Menu Progress -> Missions Replay dispatcher (`dispatch_ui_script_event`) for managed-context story missions or store misses.
+fn start_async_mission_launch(
+    base: u64,
+    rvas: &RvaTable,
+    script_hash32: u32,
+    mission_id: Option<&str>,
+) {
+    if script_hash32 == 0
+        || (rvas.script_hash_main != 0 && script_hash32 == rvas.script_hash_main)
+    {
+        return;
+    }
+    // Cleanly release any prior pending mission streaming pin before requesting a new one.
+    if let Ok(mut pm) = PENDING_MISSION.try_lock()
+        && let Some(mut old) = pm.take()
+    {
+        release_mission_str_request(base, rvas, &mut old.req_token);
+        HAS_PENDING_MISSION.store(false, Ordering::Relaxed);
+    }
+    DIAG_W5_UI_REPLAY_RET.store(0, Ordering::Relaxed);
+    DIAG_W5_RESOLVED_SCRIPT_HASH.store(0, Ordering::Relaxed);
+    DIAG_W5_HAS_LOADED.store(false, Ordering::Relaxed);
+    DIAG_W5_PENDING_TICKS_WAITED.store(0, Ordering::Relaxed);
+    DIAG_W5_EP_COUNT.store(0, Ordering::Relaxed);
+    DIAG_W5_EP_HASH.store(0, Ordering::Relaxed);
+    DIAG_W5_EP_ARG_QWORDS.store(0, Ordering::Relaxed);
+
+    // Derive mission_id_hash32 from external mission_id hint if present (for Path B UI Replay!)
+    let owned_hint = if mission_id.is_none() {
+        MISSION_ID_HINTS
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|m| m.get(&script_hash32).cloned()))
+    } else {
+        None
+    };
+    let effective_id = mission_id.or(owned_hint.as_deref());
+    let mission_id_hash32 = effective_id
+        .map(trainer::joaat32_lower)
+        .filter(|&h| h != 0)
+        .unwrap_or(script_hash32);
+
+    // Path A: Direct non-blocking g_ScriptStore stream & start
+    if rvas.fn_str_request_set != 0
+        && rvas.fn_stream_has_object_loaded != 0
+        && rvas.fn_start_script_by_hash != 0
+        && let Some((resolved_hash, stream_idx)) =
+            resolve_script_stream_candidates(base, rvas, script_hash32, effective_id)
+    {
+        DIAG_W5_RESOLVED_SCRIPT_HASH.store(resolved_hash, Ordering::Relaxed);
+        let mut req_token: u32 = 0x0FFF_FFFF;
+        let req_set: extern "system" fn(*mut u32, u32, u16) =
+            unsafe { std::mem::transmute((base + rvas.fn_str_request_set) as usize) };
+        // `0x28` = `MISSION_REQUIRED | PRIORITY_LOAD` (verified non-blocking async `strRequest::Request`).
+        req_set(&mut req_token, stream_idx, 0x28);
+
+        let mut job = PendingMissionLaunch {
+            script_hash32: resolved_hash,
+            mission_id_hash32,
+            stream_idx,
+            req_token,
+            ticks_waited: 0,
+        };
+        let has_loaded: extern "system" fn(*const u32) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_stream_has_object_loaded) as usize) };
+        if has_loaded(&job.stream_idx) != 0 {
+            finish_loaded_mission_script(base, rvas, &mut job);
+            return;
+        }
+        DIAG_W5_PENDING_MISSION_HASH.store(resolved_hash, Ordering::Relaxed);
+        DIAG_W5_PENDING_STREAM_IDX.store(stream_idx, Ordering::Relaxed);
+        if let Ok(mut pm) = PENDING_MISSION.try_lock() {
+            *pm = Some(job);
+            HAS_PENDING_MISSION.store(true, Ordering::Release);
+        } else {
+            release_mission_str_request(base, rvas, &mut job.req_token);
+        }
+        return;
+    }
+
+    // Path B: Official Pause Menu Progress -> Missions Replay fallback
+    DIAG_W5_PENDING_MISSION_HASH.store(0, Ordering::Relaxed);
+    DIAG_W5_PENDING_STREAM_IDX.store(0, Ordering::Relaxed);
+    let ui_ret = dispatch_ui_replay_event(base, rvas, mission_id_hash32);
+    if ui_ret != 0 {
+        DIAG_W5_LAST_LAUNCHED_HASH.store(mission_id_hash32, Ordering::Relaxed);
+        DIAG_W5_MISSIONS_LAUNCHED_OK.fetch_add(1, Ordering::Relaxed);
+    }
+    let _ = poll_mission_active_status(base, rvas);
+    if DIAG_W5_SCRIPT_DUMP_WRITTEN.load(Ordering::Relaxed) == 0
+        && (std::env::var_os("MENYOO_W5_DUMP_STORE").is_some()
+            || std::env::var_os("MENYOO_SCRIPT_STORE_DUMP_PATH").is_some())
+    {
+        dump_script_store_diag(base, rvas, None);
+    }
+}
+
+fn step_pending_mission_launch(base: u64, rvas: &RvaTable) {
+    let mut job = match PENDING_MISSION.try_lock() {
+        Ok(mut g) => match g.take() {
+            Some(j) => j,
+            None => {
+                HAS_PENDING_MISSION.store(false, Ordering::Relaxed);
+                return;
+            }
+        },
+        Err(_) => return,
+    };
+    if rvas.fn_stream_has_object_loaded == 0 {
+        release_mission_str_request(base, rvas, &mut job.req_token);
+        HAS_PENDING_MISSION.store(false, Ordering::Relaxed);
+        return;
+    }
+    let has_loaded: extern "system" fn(*const u32) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_stream_has_object_loaded) as usize) };
+    if has_loaded(&job.stream_idx) != 0 {
+        finish_loaded_mission_script(base, rvas, &mut job);
+        HAS_PENDING_MISSION.store(false, Ordering::Relaxed);
+        return;
+    }
+    job.ticks_waited += 1;
+    DIAG_W5_PENDING_TICKS_WAITED.store(job.ticks_waited, Ordering::Relaxed);
+    if job.ticks_waited >= 240 {
+        release_mission_str_request(base, rvas, &mut job.req_token);
+        DIAG_W5_PENDING_MISSION_HASH.store(0, Ordering::Relaxed);
+        DIAG_W5_PENDING_STREAM_IDX.store(0, Ordering::Relaxed);
+        DIAG_W5_MISSION_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        HAS_PENDING_MISSION.store(false, Ordering::Relaxed);
+        return;
+    }
+    if let Ok(mut g) = PENDING_MISSION.try_lock() {
+        *g = Some(job);
+    } else {
+        release_mission_str_request(base, rvas, &mut job.req_token);
+        HAS_PENDING_MISSION.store(false, Ordering::Relaxed);
+    }
+}
+
+fn apply_abort_launched_mission(base: u64, rvas: &RvaTable) {
+    if let Ok(mut pm) = PENDING_MISSION.try_lock()
+        && let Some(mut job) = pm.take()
+    {
+        release_mission_str_request(base, rvas, &mut job.req_token);
+        HAS_PENDING_MISSION.store(false, Ordering::Relaxed);
+        DIAG_W5_PENDING_MISSION_HASH.store(0, Ordering::Relaxed);
+        DIAG_W5_PENDING_STREAM_IDX.store(0, Ordering::Relaxed);
+    }
+    let mut tid = DIAG_W5_LAST_THREAD_ID.swap(0, Ordering::AcqRel);
+    if tid == 0
+        && rvas.g_scr_threads != 0
+        && rvas.scr_thread_id != 0
+        && rvas.scr_thread_state != 0
+        && rvas.scr_thread_script_hash != 0
+    {
+        let target_a = DIAG_W5_RESOLVED_SCRIPT_HASH.load(Ordering::Relaxed);
+        let target_b = DIAG_W5_LAST_LAUNCHED_HASH.load(Ordering::Relaxed);
+        let target_c = DIAG_W5_ACTIVE_MISSION_HASH.load(Ordering::Relaxed);
+        let mut reader = trainer::FastSafeReader::new();
+        if let Some(arr_ptr) = reader.read::<u64>((base + rvas.g_scr_threads) as usize)
+            && arr_ptr > 0x10000
+        {
+            let arr_cnt = reader
+                .read::<u16>((base + rvas.g_scr_threads + 8) as usize)
+                .unwrap_or(0) as usize;
+            for i in 0..arr_cnt.min(512) {
+                let Some(tptr) = reader.read::<u64>((arr_ptr + (i as u64) * 8) as usize) else {
+                    continue;
+                };
+                if tptr <= 0x10000 {
+                    continue;
+                }
+                let state = reader
+                    .read::<u8>((tptr + rvas.scr_thread_state) as usize)
+                    .unwrap_or(0xFF);
+                if state > 3 {
+                    continue;
+                }
+                let shash = reader
+                    .read::<u32>((tptr + rvas.scr_thread_script_hash) as usize)
+                    .unwrap_or(0);
+                if shash == 0 || (rvas.script_hash_main != 0 && shash == rvas.script_hash_main) {
+                    continue;
+                }
+                if (target_a != 0 && shash == target_a)
+                    || (target_b != 0 && shash == target_b)
+                    || (target_c != 0 && shash == target_c)
+                {
+                    tid = reader
+                        .read::<u32>((tptr + rvas.scr_thread_id) as usize)
+                        .unwrap_or(0);
+                    if tid != 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if tid != 0 && rvas.fn_terminate_script_thread != 0 {
+        let term: extern "system" fn(u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_terminate_script_thread) as usize) };
+        term(tid);
+        DIAG_W5_MISSIONS_ABORTED.fetch_add(1, Ordering::Relaxed);
+    }
+    let _ = poll_mission_active_status(base, rvas);
+}
+
+fn step_chaos_auto_mission(base: u64, rvas: &RvaTable) {
+    let active = poll_mission_active_status(base, rvas);
+    let was_active = CHAOS_PREV_MISSION_ACTIVE.swap(active, Ordering::Relaxed);
+    let cd = CHAOS_AUTO_MISSION_COOLDOWN.load(Ordering::Relaxed);
+    if cd > 0 {
+        CHAOS_AUTO_MISSION_COOLDOWN.store(cd.saturating_sub(15), Ordering::Relaxed);
+        return;
+    }
+    if was_active && !active && !HAS_PENDING_MISSION.load(Ordering::Relaxed) {
+        let next_hash = if let Ok(cat) = CHAOS_MISSION_CATALOG.try_lock()
+            && !cat.is_empty()
+            && let Ok(mut bag_slot) = CHAOS_MISSION_BAG.try_lock()
+        {
+            let bag = bag_slot.get_or_insert_with(|| trainer::MissionShuffleBag::new(next_wave2_rng()));
+            bag.next_index(cat.len()).map(|i| cat[i])
+        } else {
+            None
+        };
+        if let Some(h) = next_hash
+            && h != 0
+        {
+            CHAOS_AUTO_MISSION_COOLDOWN.store(600, Ordering::Relaxed);
+            start_async_mission_launch(base, rvas, h, None);
+        }
+    }
+}
+
+/// Pure helper evaluating `CVehicleModelInfo` flags0/flags3/flags4 & siren flags for Police/Emergency detection.
+fn police_vehicle_flags_match(flags0: u32, flags3: u32, flags4: u32, siren_flags: u32) -> bool {
+    (flags0 & 0x0C00_0000) != 0
+        || (flags3 & 0x0004_0000) != 0
+        || (flags4 & 0x0000_4000) != 0
+        || (siren_flags & 1) != 0
+}
+
+/// Disassembly-verified Police / Emergency vehicle detector using externalized `rvas.json` offsets
+/// (`veh_model_info_flags0` bits 26/27, `flags3` bit 18, `flags4` bit 14, and live `veh_siren_flags` bit 0).
+fn is_police_or_emergency_vehicle(veh: u64, rvas: &RvaTable) -> bool {
+    if veh <= 0x10000 {
+        return false;
+    }
+    let mut reader = trainer::FastSafeReader::new();
+    let (mut f0, mut f3, mut f4) = (0u32, 0u32, 0u32);
+    if let Some(mi) = reader.read::<u64>((veh + 0x20) as usize)
+        && mi > 0x10000
+    {
+        if rvas.veh_model_info_flags0 != 0 {
+            f0 = reader
+                .read::<u32>((mi + rvas.veh_model_info_flags0) as usize)
+                .unwrap_or(0);
+        }
+        if rvas.veh_model_info_flags3 != 0 {
+            f3 = reader
+                .read::<u32>((mi + rvas.veh_model_info_flags3) as usize)
+                .unwrap_or(0);
+        }
+        if rvas.veh_model_info_flags4 != 0 {
+            f4 = reader
+                .read::<u32>((mi + rvas.veh_model_info_flags4) as usize)
+                .unwrap_or(0);
+        }
+    }
+    let siren = if rvas.veh_siren_flags != 0 {
+        reader
+            .read::<u32>((veh + rvas.veh_siren_flags) as usize)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    police_vehicle_flags_match(f0, f3, f4, siren)
+}
+
+fn pick_random_chaos_vehicle_hash(base: u64, rvas: &RvaTable) -> Option<u64> {
+    if let Ok(cat) = CHAOS_VEH_CATALOG.try_lock()
+        && !cat.is_empty()
+    {
+        let idx = (next_wave2_rng() as usize) % cat.len();
+        let h = cat[idx];
+        if h != 0 {
+            return Some(h);
+        }
+    }
+    pick_car_launch_hash(base, rvas)
+}
+
+fn pick_random_chaos_weapon_hash() -> u32 {
+    if let Ok(cat) = CHAOS_WEP_CATALOG.try_lock()
+        && !cat.is_empty()
+    {
+        let idx = (next_wave2_rng() as usize) % cat.len();
+        let h = cat[idx];
+        if h != 0 {
+            return h;
+        }
+    }
+    DEFAULT_PED_WEAPON_HASH.load(Ordering::Relaxed)
+}
+
+fn pick_vivid_chaos_paint() -> (u8, [u8; 3]) {
+    const VIVID_IDS: [u8; 12] = [9, 10, 13, 14, 18, 19, 22, 24, 25, 27, 31, 8];
+    let preset = VIVID_IDS[(next_wave2_rng() as usize) % VIVID_IDS.len()];
+    (preset, paint_preset_id_to_rgb(preset))
+}
+
+fn apply_chaos_spawned_vehicle(base: u64, rvas: &RvaTable, veh: u64, spec: ChaosVehSpec) {
+    if veh <= 0x10000 {
+        return;
+    }
+    let cur_v = read_current_vehicle(base, rvas);
+    // Strictly enforce bounded `<= 6` chaos vehicle FIFO ring so VRAM stays safely < 14.9 GB!
+    let evicted = if let Ok(mut ring) = CHAOS_VEH_RING.try_lock() {
+        ring.retain(|&v| trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v));
+        let ev = push_launched_veh_ring_pure(&mut ring, veh, MAX_CHAOS_VEHICLES);
+        DIAG_W5_CHAOS_RING_LEN.store(ring.len() as u32, Ordering::Relaxed);
+        ev
+    } else {
+        None
+    };
+    if let Some(old) = evicted
+        && old != veh
+        && cur_v != Some(old)
+        && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, old)
+        && rvas.fn_destroy_entity != 0
+    {
+        let destroy: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+        destroy(old, 0);
+        DIAG_W5_CHAOS_VEHS_EVICTED.fetch_add(1, Ordering::Relaxed);
+    }
+    if spec.replace_old_veh > 0x10000
+        && spec.replace_old_veh != veh
+        && cur_v != Some(spec.replace_old_veh)
+        && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, spec.replace_old_veh)
+        && rvas.fn_destroy_entity != 0
+    {
+        let destroy: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+        destroy(spec.replace_old_veh, 0);
+    }
+    let _ = teleport_entity_native(
+        base,
+        rvas,
+        veh,
+        spec.pos,
+        Some((spec.right, spec.fwd)),
+        false,
+    );
+    if rvas.fn_phys_unfreeze != 0 {
+        let unfreeze: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+        unfreeze(veh);
+    }
+    set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -1.2]);
+    // Paint with vivid real MetaVehicle Paint Shop items (Wave 4 Tier 1–4)!
+    apply_vehicle_body_paint_rgb(base, rvas, veh, 0, spec.paint_rgb, spec.paint_preset, true);
+    DIAG_W5_CHAOS_VEHS_SPAWNED.fetch_add(1, Ordering::Relaxed);
+    if spec.is_police_swap {
+        DIAG_W5_CHAOS_POLICE_SWAPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn step_chaos_street_vehicles(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((right, fwd, _up, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let cur_v = read_current_vehicle(base, rvas);
+    let mut exclude = Vec::with_capacity(2);
+    if let Some(cv) = cur_v {
+        exclude.push(cv);
+    }
+    // Zero-VRAM ambient street chaos: vividly repaint up to 2 nearby world vehicles via MetaVehicle Paint!
+    let nearby_vehs = trainer::find_nearby_entities_in_pool(
+        base,
+        rvas,
+        rvas.vehicle_pool,
+        ppos,
+        70.0,
+        &exclude,
+        4,
+    );
+    for (_d, nv) in nearby_vehs.iter().take(2) {
+        let (preset, rgb) = pick_vivid_chaos_paint();
+        apply_vehicle_body_paint_rgb(base, rvas, *nv, 0, rgb, preset, true);
+    }
+    // Bounded <= 6 FIFO random-class vehicle spawner (cars, boats, jetskis, planes, helis, trucks!)
+    if HAS_PENDING_SPAWN.load(Ordering::Relaxed) || HAS_PENDING_VEH_DROP.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(hash64) = pick_random_chaos_vehicle_hash(base, rvas) else {
+        return;
+    };
+    let (basis_right, basis_fwd) = if let Some((cr, cf, _cu, _cp)) = trainer::read_camera_mat34(base, rvas) {
+        (cr, cf)
+    } else {
+        (right, fwd)
+    };
+    let flen = basis_fwd[0].hypot(basis_fwd[1]).max(0.001);
+    let rlen = basis_right[0].hypot(basis_right[1]).max(0.001);
+    let (fx, fy) = (basis_fwd[0] / flen, basis_fwd[1] / flen);
+    let (rx, ry) = (basis_right[0] / rlen, basis_right[1] / rlen);
+    let side = if (next_wave2_rng() & 1) == 0 { 3.5f32 } else { -3.5f32 };
+    let ahead = 10.0 + ((next_wave2_rng() % 9) as f32);
+    let (paint_preset, paint_rgb) = pick_vivid_chaos_paint();
+    let spec = ChaosVehSpec {
+        pos: [
+            ppos[0] + fx * ahead + rx * side,
+            ppos[1] + fy * ahead + ry * side,
+            ppos[2] + 0.75,
+        ],
+        right: [rx, ry, 0.0],
+        fwd: [fx, fy, 0.0],
+        paint_rgb,
+        paint_preset,
+        replace_old_veh: 0,
+        is_police_swap: false,
+    };
+    start_vehicle_spawn_ex(
+        base,
+        rvas,
+        hash64,
+        true,
+        false,
+        Some(VehPostSpawn::Chaos(spec)),
+    );
+}
+
+fn step_chaos_npc_weapons(base: u64, rvas: &RvaTable, max_per_pass: usize) {
+    let npcs = collect_nearby_safe_human_npcs(base, rvas, 45.0);
+    let mut armed_now = 0usize;
+    for (_d, npc) in npcs {
+        if armed_now >= max_per_pass {
+            break;
+        }
+        let Some(ent_id) = trainer::safe_read::<u32>((npc + rvas.ped_entity_id) as usize) else {
+            continue;
+        };
+        if let Ok(ids) = CHAOS_ARMED_PED_IDS.try_lock()
+            && ids.contains(&ent_id)
+        {
+            continue;
+        }
+        let wep_hash = pick_random_chaos_weapon_hash();
+        if wep_hash == 0 {
+            continue;
+        }
+        if arm_safe_human_npc_with_weapon(base, rvas, npc, wep_hash) {
+            DIAG_W5_CHAOS_NPCS_ARMED.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut ids) = CHAOS_ARMED_PED_IDS.try_lock() {
+                if ids.len() >= 64 {
+                    ids.pop_front();
+                }
+                ids.push_back(ent_id);
+            }
+            armed_now += 1;
+        }
+    }
+}
+
+fn step_chaos_police_vehicles(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_pr, _pf, _pu, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let cur_v = read_current_vehicle(base, rvas);
+    let mut exclude = Vec::with_capacity(2);
+    if let Some(cv) = cur_v {
+        exclude.push(cv);
+    }
+    let nearby = trainer::find_nearby_entities_in_pool(
+        base,
+        rvas,
+        rvas.vehicle_pool,
+        ppos,
+        110.0,
+        &exclude,
+        24,
+    );
+    let mut first_police: Option<(u64, [f32; 3], [f32; 3], [f32; 3])> = None;
+    let mut detected = 0u32;
+    for (_d, v) in nearby {
+        if !is_police_or_emergency_vehicle(v, rvas) {
+            continue;
+        }
+        detected += 1;
+        let (preset, rgb) = pick_vivid_chaos_paint();
+        apply_vehicle_body_paint_rgb(base, rvas, v, 0, rgb, preset, true);
+        if first_police.is_none()
+            && let Some((vr, vf, _vu, vpos)) = trainer::read_entity_basis_and_pos(v, rvas)
+        {
+            first_police = Some((v, vr, vf, vpos));
+        }
+    }
+    if detected > 0 {
+        DIAG_W5_CHAOS_POLICE_DETECTED.fetch_add(detected, Ordering::Relaxed);
+    }
+    if let Some((old_pol, vr, vf, vpos)) = first_police
+        && !HAS_PENDING_SPAWN.load(Ordering::Relaxed)
+        && !HAS_PENDING_VEH_DROP.load(Ordering::Relaxed)
+        && let Some(hash64) = pick_random_chaos_vehicle_hash(base, rvas)
+    {
+        let flen = vf[0].hypot(vf[1]).max(0.001);
+        let rlen = vr[0].hypot(vr[1]).max(0.001);
+        let (paint_preset, paint_rgb) = pick_vivid_chaos_paint();
+        let spec = ChaosVehSpec {
+            pos: [vpos[0], vpos[1], vpos[2] + 0.65],
+            right: [vr[0] / rlen, vr[1] / rlen, 0.0],
+            fwd: [vf[0] / flen, vf[1] / flen, 0.0],
+            paint_rgb,
+            paint_preset,
+            replace_old_veh: old_pol,
+            is_police_swap: true,
+        };
+        start_vehicle_spawn_ex(
+            base,
+            rvas,
+            hash64,
+            true,
+            false,
+            Some(VehPostSpawn::Chaos(spec)),
+        );
+    }
+}
+
+fn apply_clear_chaos_vehicles(base: u64, rvas: &RvaTable) {
+    let cur_v = read_current_vehicle(base, rvas);
+    let vehs: Vec<u64> = CHAOS_VEH_RING
+        .try_lock()
+        .map(|mut ring| ring.drain(..).collect())
+        .unwrap_or_default();
+    if let Ok(mut ids) = CHAOS_ARMED_PED_IDS.try_lock() {
+        ids.clear();
+    }
+    DIAG_W5_CHAOS_RING_LEN.store(0, Ordering::Relaxed);
+    if rvas.fn_destroy_entity == 0 {
+        return;
+    }
+    let destroy: extern "system" fn(u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+    for v in vehs {
+        if Some(v) != cur_v && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v) {
+            destroy(v, 0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19506,5 +20913,33 @@ mod tests {
         assert_eq!(picked.0, 0x2222_0002);
         assert_eq!(picked.1, [240, 28, 150]);
         assert_eq!(picked.2, 4 + 9 + 9);
+    }
+
+    #[test]
+    fn wave5_police_flags_detector_and_chaos_fifo_ring() {
+        assert!(!police_vehicle_flags_match(0, 0, 0, 0));
+        assert!(police_vehicle_flags_match(1 << 26, 0, 0, 0)); // LAW_ENFORCEMENT
+        assert!(police_vehicle_flags_match(1 << 27, 0, 0, 0)); // EMERGENCY_SERVICE
+        assert!(police_vehicle_flags_match(0, 1 << 18, 0, 0)); // HELI_POLICE
+        assert!(police_vehicle_flags_match(0, 0, 1 << 14, 0)); // POLICE_VAN
+        assert!(police_vehicle_flags_match(0, 0, 0, 1)); // Active siren
+
+        let mut ring = VecDeque::new();
+        for i in 1u64..=6 {
+            assert_eq!(push_launched_veh_ring_pure(&mut ring, i * 0x20000, MAX_CHAOS_VEHICLES), None);
+        }
+        assert_eq!(ring.len(), 6);
+        assert_eq!(
+            push_launched_veh_ring_pure(&mut ring, 7 * 0x20000, MAX_CHAOS_VEHICLES),
+            Some(0x20000)
+        );
+        assert_eq!(ring.len(), 6);
+        assert_eq!(choose_script_entrypoint(&[]), None);
+        let eps = [
+            trainer::ScriptProgramEntrypoint { hash: 0x1111_2222, pc: 16, expected_arg_qwords: 4 },
+            trainer::ScriptProgramEntrypoint { hash: 0, pc: 0, expected_arg_qwords: 12 },
+        ];
+        assert_eq!(choose_script_entrypoint(&eps), Some((0, 12)));
+        assert_eq!(choose_script_entrypoint(&eps[..1]), Some((0x1111_2222, 4)));
     }
 }

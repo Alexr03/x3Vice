@@ -1567,7 +1567,10 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
             | SubmenuId::SpoonerSettings => MenuIcon::Spooner,
             SubmenuId::WaterSeaLevel => MenuIcon::Water,
             SubmenuId::ZombieApocalypse => MenuIcon::Zombie,
-            SubmenuId::MiscOptions | SubmenuId::EngineTools => MenuIcon::Misc,
+            SubmenuId::MissionLauncher => MenuIcon::Missions,
+            SubmenuId::MiscOptions | SubmenuId::EngineTools | SubmenuId::ChaosRandomizer => {
+                MenuIcon::Misc
+            }
             SubmenuId::Settings
             | SubmenuId::SettingsThemes
             | SubmenuId::SettingsColours
@@ -1586,7 +1589,8 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
             | TextPromptKind::PedSearch
             | TextPromptKind::OutfitSearch
             | TextPromptKind::SkinSearch
-            | TextPromptKind::LiveStatSearch,
+            | TextPromptKind::LiveStatSearch
+            | TextPromptKind::MissionSearch,
         ) => Some(MenuIcon::Search),
         _ => {
             let low = item.label.to_ascii_lowercase();
@@ -4231,6 +4235,7 @@ impl MenyooRenderer {
                     | TextPromptKind::OutfitSearch
                     | TextPromptKind::SkinSearch
                     | TextPromptKind::LiveStatSearch
+                    | TextPromptKind::MissionSearch
             );
             let title_x = if is_search {
                 let mask = *self.icons.resolve(stuff_dir, MenuIcon::Search);
