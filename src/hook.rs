@@ -11,8 +11,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -132,6 +132,7 @@ pub const LOOP_EX_CHAOS_AUTO_MISSION: u64 = 1 << 41;
 pub const LOOP_EX_DISABLE_CLONE_KEY: u64 = 1 << 42;
 pub const LOOP_EX_LOCK_RELATIONSHIP: u64 = 1 << 43;
 pub const LOOP_EX_LOCK_TEMPERAMENT: u64 = 1 << 44;
+pub const LOOP_EX_DISABLE_TRACKER: u64 = 1 << 45;
 
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
@@ -583,6 +584,21 @@ pub enum MainThreadCmd {
     ClearWantedIfActive,
     /// One-click world interaction / prompt recovery (zero new RVAs).
     FixWorldPrompts,
+    // Wave 8 (`v2.8.0`): Vehicle Tracker Removal, Inventory Consumables/Tools Spawner,
+    // Multi-Accessory MetaPed Stacking + Active Ped Gender, and Live 3D Ghost Vehicle Preview
+    SetDisableVehicleTracker(bool),
+    DisableCurrentOrNearestVehTracker,
+    RefreshVehicleTrackerStatus,
+    GiveInventoryItem {
+        item_hash32: u32,
+        quantity: u32,
+    },
+    SetMetaPedStackMode(bool),
+    RefreshActivePedMetaType,
+    SetGhostPreviewTarget {
+        hash64: u64,
+    },
+    ClearGhostVehiclePreview,
 }
 
 /// Live telemetry snapshot for Wave 6 features (Immobilizer/Keyless Bypass, Granular Body Morphs,
@@ -811,6 +827,7 @@ struct ChaosVehSpec {
 enum VehPostSpawn {
     Launch(CarLaunchSpec),
     Chaos(ChaosVehSpec),
+    GhostPreview(u64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1402,6 +1419,202 @@ pub fn wave6_status() -> Wave6Status {
         temp_p1_hud: DIAG_W6_TEMP_P1_HUD.load(Ordering::Relaxed),
         temp_p1_lock: DIAG_W6_TEMP_P1_LOCK.load(Ordering::Relaxed),
         temp_ops_ok: DIAG_W6_TEMP_OPS_OK.load(Ordering::Relaxed),
+    }
+}
+
+/// Lock-free telemetry snapshot for Wave 8 (`v2.8.0`) features (`W8D..W8G`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wave8Status {
+    /// Total vehicle tracker disables executed.
+    pub tracker_removals: u32,
+    /// Last removed vehicle tracker mod item hash (`0` if none removed).
+    pub tracker_last_mod_removed: u32,
+    /// Last `[CVehicleTrackerComponent + veh_tracker_flags_off]` byte after disable (`0xFFFF` if unset).
+    pub tracker_last_flags_after: u32,
+    /// Last `[CVehicleTrackerComponent + veh_tracker_timer_off]` value after disable.
+    pub tracker_last_timer_after: u32,
+    /// Current vehicle tracker badge: `0=No Vehicle`, `1=None (Sellable)`, `2=Active Tracker`, `3=Jammed / Blocked`.
+    pub tracker_status_code: u8,
+    /// Total inventory items granted via `inv_add_item_direct_slot`.
+    pub inv_items_given: u32,
+    /// Last granted inventory item hash.
+    pub inv_last_item_hash: u32,
+    /// Last non-zero inventory transaction ID returned.
+    pub inv_last_tx: u32,
+    /// Cached active player `metaped_type` (`0=Male`, `1=Female`, `2=Other`, `0xFF=Unknown`).
+    pub active_ped_metaped_type: u8,
+    /// Whether single-item MetaPed stacking (`mode = 1` merge) is enabled.
+    pub metaped_stack_mode: bool,
+    /// Last `mode` (`r8b`) passed to `apply_metaped_item_direct` (`1=Merge/Stack`, `2=Replace`, `0xFF=None`).
+    pub metaped_last_replace_flag: u8,
+    /// Total live 3D ghost preview vehicles spawned.
+    pub ghost_spawns: u32,
+    /// Total live 3D ghost preview vehicles cleanly despawned.
+    pub ghost_despawns: u32,
+    /// Currently active ghost preview `CVehicle*` pointer (`0` when none active).
+    pub ghost_active_veh_ptr: u64,
+    /// Currently active ghost preview vehicle model `hash64` (`0` when none active).
+    pub ghost_active_hash64: u64,
+}
+
+static LAST_TRACKER_CLEANED_VEH: AtomicU64 = AtomicU64::new(0);
+static DIAG_W8_TRACKER_REMOVALS: AtomicU32 = AtomicU32::new(0);
+static DIAG_W8_TRACKER_MOD_REMOVED: AtomicU32 = AtomicU32::new(0);
+static DIAG_W8_TRACKER_FLAGS_AFTER: AtomicU32 = AtomicU32::new(0xFFFF);
+static DIAG_W8_TRACKER_TIMER_AFTER: AtomicU32 = AtomicU32::new(0);
+static DIAG_W8_TRACKER_STATUS: AtomicU8 = AtomicU8::new(0);
+
+static DIAG_W8_INV_ITEMS_GIVEN: AtomicU32 = AtomicU32::new(0);
+static DIAG_W8_INV_LAST_ITEM_HASH: AtomicU32 = AtomicU32::new(0);
+static DIAG_W8_INV_LAST_TX: AtomicU32 = AtomicU32::new(0);
+
+static ACTIVE_PLAYER_METAPED_TYPE: AtomicU8 = AtomicU8::new(0xFF);
+static METAPED_STACK_MODE: AtomicBool = AtomicBool::new(true);
+static DIAG_W8_METAPED_LAST_REPLACE_FLAG: AtomicU8 = AtomicU8::new(0xFF);
+
+/// W8G: Minimum hover dwell time before spawning a 3D ghost preview vehicle (`350 ms`).
+pub(crate) const GHOST_PREVIEW_DEBOUNCE_MS: u64 = 350;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GhostPreviewAction {
+    Idle,
+    Despawn,
+    Spawn(u64),
+    Spin,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GhostPreviewController {
+    pub wanted_hash64: u64,
+    pub wanted_since_ms: u64,
+    pub spawned_hash64: u64,
+    pub in_flight_hash64: u64,
+}
+
+impl GhostPreviewController {
+    pub(crate) fn set_target(&mut self, hash64: u64, now_ms: u64) {
+        if hash64 == 0 {
+            self.wanted_hash64 = 0;
+            self.wanted_since_ms = now_ms;
+            return;
+        }
+        if self.wanted_hash64 != hash64 {
+            self.wanted_hash64 = hash64;
+            self.wanted_since_ms = now_ms;
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.wanted_hash64 = 0;
+        self.wanted_since_ms = 0;
+        self.spawned_hash64 = 0;
+        self.in_flight_hash64 = 0;
+    }
+
+    pub(crate) fn poll_action(
+        &mut self,
+        menu_open: bool,
+        now_ms: u64,
+        active_veh_live: bool,
+    ) -> GhostPreviewAction {
+        if !active_veh_live {
+            self.spawned_hash64 = 0;
+        }
+        if !menu_open || self.wanted_hash64 == 0 {
+            if active_veh_live || self.in_flight_hash64 != 0 {
+                return GhostPreviewAction::Despawn;
+            }
+            return GhostPreviewAction::Idle;
+        }
+        if active_veh_live && self.spawned_hash64 == self.wanted_hash64 {
+            return GhostPreviewAction::Spin;
+        }
+        if self.in_flight_hash64 == self.wanted_hash64 {
+            return GhostPreviewAction::Idle;
+        }
+        if now_ms.saturating_sub(self.wanted_since_ms) >= GHOST_PREVIEW_DEBOUNCE_MS {
+            return GhostPreviewAction::Spawn(self.wanted_hash64);
+        }
+        if active_veh_live {
+            // Keep spinning previous ghost gently until debounce expires & next model takes over.
+            return GhostPreviewAction::Spin;
+        }
+        GhostPreviewAction::Idle
+    }
+}
+
+static GHOST_PREVIEW_CTRL: Mutex<GhostPreviewController> = Mutex::new(GhostPreviewController {
+    wanted_hash64: 0,
+    wanted_since_ms: 0,
+    spawned_hash64: 0,
+    in_flight_hash64: 0,
+});
+static GHOST_PREVIEW_ACTIVE_VEH: AtomicU64 = AtomicU64::new(0);
+static GHOST_PREVIEW_ACTIVE_HASH64: AtomicU64 = AtomicU64::new(0);
+static GHOST_PREVIEW_YAW_BITS: AtomicU32 = AtomicU32::new(0);
+static HAS_GHOST_PREVIEW_WORK: AtomicBool = AtomicBool::new(false);
+static DIAG_W8_GHOST_SPAWNS: AtomicU32 = AtomicU32::new(0);
+static DIAG_W8_GHOST_DESPAWNS: AtomicU32 = AtomicU32::new(0);
+
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn mono_now_ms() -> u64 {
+    MONO_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Returns a lock-free telemetry snapshot for all Wave 8 (`v2.8.0`) features (`W8D..W8G`).
+pub fn wave8_status() -> Wave8Status {
+    Wave8Status {
+        tracker_removals: DIAG_W8_TRACKER_REMOVALS.load(Ordering::Relaxed),
+        tracker_last_mod_removed: DIAG_W8_TRACKER_MOD_REMOVED.load(Ordering::Relaxed),
+        tracker_last_flags_after: DIAG_W8_TRACKER_FLAGS_AFTER.load(Ordering::Relaxed),
+        tracker_last_timer_after: DIAG_W8_TRACKER_TIMER_AFTER.load(Ordering::Relaxed),
+        tracker_status_code: DIAG_W8_TRACKER_STATUS.load(Ordering::Relaxed),
+        inv_items_given: DIAG_W8_INV_ITEMS_GIVEN.load(Ordering::Relaxed),
+        inv_last_item_hash: DIAG_W8_INV_LAST_ITEM_HASH.load(Ordering::Relaxed),
+        inv_last_tx: DIAG_W8_INV_LAST_TX.load(Ordering::Relaxed),
+        active_ped_metaped_type: ACTIVE_PLAYER_METAPED_TYPE.load(Ordering::Relaxed),
+        metaped_stack_mode: METAPED_STACK_MODE.load(Ordering::Relaxed),
+        metaped_last_replace_flag: DIAG_W8_METAPED_LAST_REPLACE_FLAG.load(Ordering::Relaxed),
+        ghost_spawns: DIAG_W8_GHOST_SPAWNS.load(Ordering::Relaxed),
+        ghost_despawns: DIAG_W8_GHOST_DESPAWNS.load(Ordering::Relaxed),
+        ghost_active_veh_ptr: GHOST_PREVIEW_ACTIVE_VEH.load(Ordering::Relaxed),
+        ghost_active_hash64: GHOST_PREVIEW_ACTIVE_HASH64.load(Ordering::Relaxed),
+    }
+}
+
+/// Returns the cached active player `metaped_type` (`0 = Male`, `1 = Female`, `2 = Other`, `0xFF = Unknown`).
+pub fn active_player_metaped_type() -> u8 {
+    ACTIVE_PLAYER_METAPED_TYPE.load(Ordering::Relaxed)
+}
+
+/// Returns whether MetaPed individual item/accessory stacking (`mode = 1`) is enabled.
+pub fn metaped_stack_mode() -> bool {
+    METAPED_STACK_MODE.load(Ordering::Relaxed)
+}
+
+/// Sets whether MetaPed individual item/accessory stacking (`mode = 1`) is enabled.
+pub fn set_metaped_stack_mode(on: bool) {
+    METAPED_STACK_MODE.store(on, Ordering::Relaxed);
+}
+
+/// W8D: Computes the jammed/disabled tracker flags byte (`[CVehicleTrackerComponent + veh_tracker_flags_off]`):
+/// sets bit `0x40` (`TRACKER_BLOCKED`) and clears bit `0x10` (active countdown), preserving all other bits.
+pub(crate) fn compute_disabled_tracker_flags(old: u8) -> u8 {
+    (old | 0x40) & !0x10
+}
+
+/// W8F: Computes the engine `r8b` mode byte for `apply_metaped_item_direct` (`0 = RESET/CLEAR ALL`
+/// is NEVER used because it strips the ped's body & clothing down to a single item!):
+/// - `1u8` (`MERGE / ADDITIVE STACK`): leaves the remove mask empty and merges the new item/accessory
+///   cleanly into existing worn layers (Hat + Shades + Watch + Bag + Shirt + Pants + Body stack!).
+/// - `2u8` (`REPLACE`): used only when `stack_mode == false` for single items.
+pub(crate) fn metaped_apply_replace_flag(handle12b: &[u8; 12], stack_mode: bool) -> u8 {
+    let handle_kind = handle12b[8] & 0x0F;
+    if !stack_mode && handle_kind == 1 {
+        2u8
+    } else {
+        1u8
     }
 }
 
@@ -3209,6 +3422,13 @@ pub fn uninstall() -> Result<(), &'static str> {
     NO_WITNESSES_WAS_ACTIVE.store(false, Ordering::Relaxed);
     NO_OPEN_CARRY_WAS_ACTIVE.store(false, Ordering::Relaxed);
     HAS_QUEUED_CMDS.store(false, Ordering::Relaxed);
+    LAST_TRACKER_CLEANED_VEH.store(0, Ordering::Relaxed);
+    HAS_GHOST_PREVIEW_WORK.store(false, Ordering::Relaxed);
+    GHOST_PREVIEW_ACTIVE_VEH.store(0, Ordering::Relaxed);
+    GHOST_PREVIEW_ACTIVE_HASH64.store(0, Ordering::Relaxed);
+    if let Ok(mut g) = GHOST_PREVIEW_CTRL.lock() {
+        g.clear();
+    }
     DIAG_W6_ACTIVE_MORPH_OVERRIDES.store(0, Ordering::Relaxed);
     REL_LOCK_TARGET_MODE.store(0xFF, Ordering::Relaxed);
     REL_LOCK_TARGET_SCORE.store(-1, Ordering::Relaxed);
@@ -3600,7 +3820,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || DISABLE_CLONE_KEY_WAS_ACTIVE.load(Ordering::Relaxed)
         || HAS_CUSTOM_BODY_MORPHS.load(Ordering::Relaxed)
         || NO_WITNESSES_WAS_ACTIVE.load(Ordering::Relaxed)
-        || NO_OPEN_CARRY_WAS_ACTIVE.load(Ordering::Relaxed);
+        || NO_OPEN_CARRY_WAS_ACTIVE.load(Ordering::Relaxed)
+        || HAS_GHOST_PREVIEW_WORK.load(Ordering::Relaxed)
+        || GHOST_PREVIEW_ACTIVE_VEH.load(Ordering::Relaxed) != 0;
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
 
@@ -4319,13 +4541,14 @@ fn teleport_entity_native(
         } else if let Some(set_mat_addr) = trainer::safe_read::<u64>((vtable + 0x170) as usize)
             && set_mat_addr > 0x10000
         {
-            // SAFETY: verified virtual `CEntity::SetMatrix(ent, &Mat34V, bUpdatePhys=1, bWarp, bClearTasks)`.
-            // Only request a full portal-tracker warp rescan (`bWarp=1`) on cross-area moves (>12m) so
-            // per-tick flight/tow nudges never overflow the engine's 64-slot `CPortalTracker` ring buffer!
+            // SAFETY: verified virtual `CEntity::SetMatrix(ent, &Mat34V, bUpdatePhys=1, bUpdateWorldMatrix=1, bWarp)`.
+            // Always pass `bUpdateWorldMatrix=1` (matching every engine caller), and only request a full
+            // portal-tracker warp rescan (`bWarp=1`) on cross-area moves (>12m) so per-tick moves never
+            // overflow the engine's 64-slot `CPortalTracker` ring buffer!
             let warp = u8::from(is_far_warp);
             let set_mat: extern "system" fn(u64, *const trainer::Mat34V, u8, u8, u8) =
                 unsafe { std::mem::transmute(set_mat_addr as usize) };
-            set_mat(ent, &mat, 1, warp, warp);
+            set_mat(ent, &mat, 1, 1, warp);
             called_vtable = true;
         }
     }
@@ -4693,6 +4916,8 @@ fn step_extra_powers_and_photo_freeze(
         step_chaos_auto_mission(base, rvas);
     }
     step_disable_clone_key(base, rvas, (loops_ex & LOOP_EX_DISABLE_CLONE_KEY) != 0, tick);
+    step_disable_vehicle_tracker(base, rvas, (loops_ex & LOOP_EX_DISABLE_TRACKER) != 0, tick);
+    step_ghost_vehicle_preview(base, rvas, menu_open);
     if (loops_ex & LOOP_EX_LOCK_RELATIONSHIP) != 0 && tick % 60 == 0 {
         step_lock_relationship(base, rvas);
     }
@@ -4997,8 +5222,13 @@ fn try_complete_veh_drop(
             unsafe { std::mem::transmute((base + rvas.fn_get_entity_from_handle) as usize) };
         let veh = get_ent(after_handle);
         if veh > 0x10000 {
-            if (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_DISABLE_CLONE_KEY) != 0 {
-                let _ = bypass_vehicle_immobilizer(base, rvas, veh, false);
+            if !matches!(post, Some(VehPostSpawn::GhostPreview(_))) {
+                if (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_DISABLE_CLONE_KEY) != 0 {
+                    let _ = bypass_vehicle_immobilizer(base, rvas, veh, false);
+                }
+                if (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_DISABLE_TRACKER) != 0 {
+                    let _ = disable_vehicle_tracker_on(base, rvas, veh, false);
+                }
             }
             match post {
                 Some(VehPostSpawn::Launch(spec)) => {
@@ -5007,6 +5237,10 @@ fn try_complete_veh_drop(
                 }
                 Some(VehPostSpawn::Chaos(spec)) => {
                     apply_chaos_spawned_vehicle(base, rvas, veh, spec);
+                }
+                Some(VehPostSpawn::GhostPreview(hash64)) => {
+                    apply_ghost_preview_vehicle(base, rvas, veh, hash64);
+                    return true;
                 }
                 None => {
                     DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Relaxed);
@@ -5054,7 +5288,10 @@ fn finish_vehicle_spawn_now(
         *w = None;
         HAS_PENDING_VEH_WARP.store(false, Ordering::Relaxed);
     }
-    if !matches!(post, Some(VehPostSpawn::Chaos(_))) {
+    if !matches!(
+        post,
+        Some(VehPostSpawn::Chaos(_)) | Some(VehPostSpawn::GhostPreview(_))
+    ) {
         DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
     }
     let f: extern "system" fn(u64) =
@@ -5354,6 +5591,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             keep_prev,
             warp_inside,
         } => {
+            clear_ghost_vehicle_preview(base, rvas);
             start_vehicle_spawn(base, rvas, hash64, keep_prev, warp_inside);
         }
         MainThreadCmd::SetClockTime { hour, minute, second } => {
@@ -6255,6 +6493,38 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::FixWorldPrompts => {
             apply_fix_world_prompts(base, rvas);
+        }
+        MainThreadCmd::SetDisableVehicleTracker(enable) => {
+            LAST_TRACKER_CLEANED_VEH.store(0, Ordering::Relaxed);
+            if enable {
+                apply_disable_current_or_nearest_veh_tracker(base, rvas, false);
+            } else {
+                refresh_vehicle_tracker_status(base, rvas);
+            }
+        }
+        MainThreadCmd::DisableCurrentOrNearestVehTracker => {
+            apply_disable_current_or_nearest_veh_tracker(base, rvas, true);
+        }
+        MainThreadCmd::RefreshVehicleTrackerStatus => {
+            refresh_vehicle_tracker_status(base, rvas);
+        }
+        MainThreadCmd::GiveInventoryItem {
+            item_hash32,
+            quantity,
+        } => {
+            let _ = apply_give_inventory_item(base, rvas, item_hash32, quantity);
+        }
+        MainThreadCmd::SetMetaPedStackMode(on) => {
+            METAPED_STACK_MODE.store(on, Ordering::Relaxed);
+        }
+        MainThreadCmd::RefreshActivePedMetaType => {
+            refresh_active_ped_metaped_type(base, rvas);
+        }
+        MainThreadCmd::SetGhostPreviewTarget { hash64 } => {
+            set_ghost_preview_target(base, rvas, hash64);
+        }
+        MainThreadCmd::ClearGhostVehiclePreview => {
+            clear_ghost_vehicle_preview(base, rvas);
         }
     }
 }
@@ -15192,6 +15462,9 @@ fn apply_player_emote_action(base: u64, rvas: &RvaTable, kind: u8) {
             // dict so the player visibly raises both hands (bypassing AI-cop target check in
             // `CTaskHandsUp`!).
             let mp_type = read_ped_metaped_type(base, rvas, ped);
+    if read_local_ped(base, rvas) == Some(ped) {
+        ACTIVE_PLAYER_METAPED_TYPE.store(mp_type, Ordering::Relaxed);
+    }
             let dict = if mp_type == 1 && rvas.hands_up_anim_dict_female != 0 {
                 rvas.hands_up_anim_dict_female
             } else {
@@ -18428,6 +18701,9 @@ fn apply_inspect_equipped_metaped_parts(base: u64, rvas: &RvaTable, nearest_npc:
         .min(128);
     let default_var = rvas.metaped_default_var_hash;
     let mp_type = read_ped_metaped_type(base, rvas, ped);
+    if read_local_ped(base, rvas) == Some(ped) {
+        ACTIVE_PLAYER_METAPED_TYPE.store(mp_type, Ordering::Relaxed);
+    }
     let mut parts = Vec::<trainer::SavedMetaPedPart>::with_capacity(count as usize);
     for i in 0..count {
         let chunk_addr = (mp_data + 0x168 + u64::from(i / 3) * 8) as usize;
@@ -18584,7 +18860,14 @@ fn invoke_apply_metaped_item_ped(
     #[repr(C, align(32))]
     struct Zero32([u8; 32]);
     let zero32 = Zero32([0u8; 32]);
-    // SAFETY: verified 6-arg `CPed` MetaPed direct apply `(ped, &h12, 1u8, null, &zero32, &zero32) -> u8`.
+    let replace_flag = metaped_apply_replace_flag(
+        handle12b,
+        METAPED_STACK_MODE.load(Ordering::Relaxed),
+    );
+    DIAG_W8_METAPED_LAST_REPLACE_FLAG.store(replace_flag, Ordering::Relaxed);
+    // SAFETY: verified 6-arg `CPed` MetaPed direct apply `(ped, &h12, mode_flag, null, &zero32, &zero32) -> u8`.
+    // Passing `mode_flag = 1` (`MERGE / ADDITIVE STACK`) leaves the remove mask empty so accessories &
+    // clothing stack cleanly onto existing worn attire without ever stripping the ped's body!
     let apply_direct: extern "system" fn(
         u64,
         *const [u8; 12],
@@ -18596,7 +18879,7 @@ fn invoke_apply_metaped_item_ped(
     apply_direct(
         ped,
         handle12b,
-        1u8,
+        replace_flag,
         std::ptr::null(),
         &zero32.0,
         &zero32.0,
@@ -18690,6 +18973,9 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
         return;
     }
     let mp_type = read_ped_metaped_type(base, rvas, ped);
+    if read_local_ped(base, rvas) == Some(ped) {
+        ACTIVE_PLAYER_METAPED_TYPE.store(mp_type, Ordering::Relaxed);
+    }
     let mut var_hash = if item.var_hash != 0 {
         item.var_hash
     } else {
@@ -22680,6 +22966,527 @@ fn apply_clear_chaos_vehicles(base: u64, rvas: &RvaTable) {
     }
 }
 
+// =========================================================================
+// Wave 8 (`v2.8.0`): Vehicle Tracker Removal (W8D), Inventory Items (W8E),
+// Active Ped MetaPed Gender (W8F), and Live 3D Ghost Vehicle Preview (W8G)
+// =========================================================================
+
+fn query_vehicle_tracker_mod_hash(base: u64, rvas: &RvaTable, ent_id: u32) -> u32 {
+    if rvas.fn_get_veh_mod_by_cat == 0 || rvas.veh_tracker_cat_hash == 0 || ent_id == 0 {
+        return 0;
+    }
+    let mut out_hash: u32 = 0;
+    // SAFETY: verified 3-arg `GetVehicleModByCategory(&mut out_hash, ent_id, cat_hash) -> *mut u32`.
+    let get_mod: extern "system" fn(*mut u32, u32, u32) -> *mut u32 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_mod_by_cat) as usize) };
+    let _ = get_mod(&mut out_hash, ent_id, rvas.veh_tracker_cat_hash);
+    out_hash
+}
+
+fn read_vehicle_tracker_comp(base: u64, rvas: &RvaTable, ent_id: u32) -> u64 {
+    if rvas.fn_get_veh_tracker_comp == 0 || ent_id == 0 {
+        return 0;
+    }
+    // SAFETY: verified 1-arg `GetVehicleTrackerComponent(ent_id) -> CVehicleTrackerComponent*`.
+    let get_comp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_tracker_comp) as usize) };
+    let comp = get_comp(ent_id);
+    if comp > 0x10000 { comp } else { 0 }
+}
+
+fn resolve_target_vehicle_for_tracker(base: u64, rvas: &RvaTable) -> Option<u64> {
+    if let Some(v) = read_current_vehicle(base, rvas) {
+        return Some(v);
+    }
+    if let Some(v) = active_or_last_vehicle(base, rvas) {
+        return Some(v);
+    }
+    let ped = read_local_ped(base, rvas)?;
+    let (_, _, _, ppos) = trainer::read_entity_basis_and_pos(ped, rvas)?;
+    trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, ppos, 14.0, &[], 1)
+        .into_iter()
+        .next()
+        .map(|(_, v)| v)
+}
+
+fn refresh_vehicle_tracker_status(base: u64, rvas: &RvaTable) {
+    let Some(veh) = resolve_target_vehicle_for_tracker(base, rvas) else {
+        DIAG_W8_TRACKER_STATUS.store(0, Ordering::Relaxed);
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        DIAG_W8_TRACKER_STATUS.store(0, Ordering::Relaxed);
+        return;
+    };
+    let mod_hash = query_vehicle_tracker_mod_hash(base, rvas, ent_id);
+    let tcomp = read_vehicle_tracker_comp(base, rvas, ent_id);
+    let flags = if tcomp > 0x10000 && rvas.veh_tracker_flags_off != 0 {
+        trainer::safe_read::<u8>((tcomp + rvas.veh_tracker_flags_off) as usize)
+    } else {
+        None
+    };
+    let status = if mod_hash == 0 && flags.is_none_or(|f| (f & 0x10) == 0) {
+        1u8 // None (Sellable)
+    } else if flags.is_some_and(|f| (f & 0x40) != 0 && (f & 0x10) == 0) {
+        3u8 // Jammed / Blocked
+    } else {
+        2u8 // Active Tracker
+    };
+    DIAG_W8_TRACKER_STATUS.store(status, Ordering::Relaxed);
+}
+
+/// W8D: 2-layer vehicle tracker removal (uninstalls tracker mod item so chop-shop / fence sale
+/// & HUD immediately clear, AND sets `TRACKER_BLOCKED` bit `0x40`, clears countdown bit `0x10`,
+/// and zeroes the countdown timestamp on `CVehicleTrackerComponent`).
+fn disable_vehicle_tracker_on(base: u64, rvas: &RvaTable, veh: u64, force_count: bool) -> bool {
+    if veh <= 0x10000 {
+        return false;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return false;
+    };
+    let mut changed = false;
+
+    // Layer 1: Uninstall any installed tracker mod item via `veh_remove_mod_item_native`.
+    let before_mod = query_vehicle_tracker_mod_hash(base, rvas, ent_id);
+    let mut after_mod = before_mod;
+    if before_mod != 0
+        && rvas.fn_veh_remove_mod_item_native != 0
+        && let Some(vh) = get_entity_script_handle(base, rvas, veh)
+    {
+        // SAFETY: verified 2-arg `RemoveVehicleModItem(&ScriptHandle, item_hash)`.
+        let remove_mod: extern "system" fn(*const trainer::ScriptHandle, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_remove_mod_item_native) as usize) };
+        remove_mod(&vh, before_mod);
+        DIAG_W8_TRACKER_MOD_REMOVED.store(before_mod, Ordering::Relaxed);
+        after_mod = query_vehicle_tracker_mod_hash(base, rvas, ent_id);
+        changed = true;
+    }
+
+    // Layer 2: Jam `CVehicleTrackerComponent` & zero countdown timer so active police pings stop immediately.
+    let tcomp = read_vehicle_tracker_comp(base, rvas, ent_id);
+    let mut flags_after: Option<u8> = None;
+    if tcomp > 0x10000 {
+        if rvas.veh_tracker_flags_off != 0 {
+            let faddr = tcomp.wrapping_add(rvas.veh_tracker_flags_off) as usize;
+            if let Some(old) = trainer::safe_read::<u8>(faddr) {
+                let new_flags = compute_disabled_tracker_flags(old);
+                if new_flags != old {
+                    let _ = trainer::safe_write::<u8>(faddr, new_flags);
+                    changed = true;
+                }
+                flags_after = Some(new_flags);
+                DIAG_W8_TRACKER_FLAGS_AFTER.store(u32::from(new_flags), Ordering::Relaxed);
+            }
+        }
+        if rvas.veh_tracker_timer_off != 0 {
+            let taddr = tcomp.wrapping_add(rvas.veh_tracker_timer_off) as usize;
+            if let Some(old_ts) = trainer::safe_read::<u32>(taddr)
+                && old_ts != 0
+            {
+                let _ = trainer::safe_write::<u32>(taddr, 0u32);
+                changed = true;
+            }
+            DIAG_W8_TRACKER_TIMER_AFTER.store(0, Ordering::Relaxed);
+        }
+    }
+
+    let status = if after_mod == 0 && flags_after.is_none_or(|f| (f & 0x10) == 0) {
+        1u8 // None (Sellable)
+    } else if flags_after.is_some_and(|f| (f & 0x40) != 0 && (f & 0x10) == 0) {
+        3u8 // Jammed / Blocked
+    } else {
+        2u8 // Active Tracker
+    };
+    DIAG_W8_TRACKER_STATUS.store(status, Ordering::Relaxed);
+
+    if changed || force_count {
+        DIAG_W8_TRACKER_REMOVALS.fetch_add(1, Ordering::Relaxed);
+    }
+    changed || force_count
+}
+
+fn apply_disable_current_or_nearest_veh_tracker(base: u64, rvas: &RvaTable, force_count: bool) {
+    if let Some(veh) = resolve_target_vehicle_for_tracker(base, rvas) {
+        let _ = disable_vehicle_tracker_on(base, rvas, veh, force_count);
+    } else {
+        DIAG_W8_TRACKER_STATUS.store(0, Ordering::Relaxed);
+    }
+}
+
+fn step_disable_vehicle_tracker(base: u64, rvas: &RvaTable, enabled: bool, tick: u64) {
+    if !enabled {
+        return;
+    }
+    let Some(veh) = read_current_vehicle(base, rvas) else {
+        return;
+    };
+    let last = LAST_TRACKER_CLEANED_VEH.load(Ordering::Relaxed);
+    if veh != last || (tick % 90 == 0 && DIAG_W8_TRACKER_STATUS.load(Ordering::Relaxed) == 2) {
+        let _ = disable_vehicle_tracker_on(base, rvas, veh, false);
+        LAST_TRACKER_CLEANED_VEH.store(veh, Ordering::Relaxed);
+    }
+}
+
+/// W8E: Grants any verified `g_ItemDB` inventory item (consumables, medical buffs, drugs,
+/// food/drinks, tools/heist gear, valuables, ammo) directly via `inv_add_item_direct_slot`.
+fn apply_give_inventory_item(base: u64, rvas: &RvaTable, item_hash32: u32, quantity: u32) -> bool {
+    if item_hash32 == 0 {
+        return false;
+    }
+    let qty = i64::from(quantity.clamp(1, 999));
+    let mut invs: Vec<u64> = Vec::with_capacity(3);
+    if let Some(inv_p) = read_local_ped_inventory_primary(base, rvas)
+        && inv_p > 0x10000
+    {
+        invs.push(inv_p);
+    }
+    if let Some((_ped, _id, inv_a)) = read_local_ped_inventory_alt(base, rvas)
+        && inv_a > 0x10000
+    {
+        if !invs.contains(&inv_a) {
+            invs.push(inv_a);
+        }
+        if let Some(sub_inv) = trainer::safe_read::<u64>((inv_a + 0x198) as usize)
+            && sub_inv > 0x10000
+            && !invs.contains(&sub_inv)
+        {
+            invs.push(sub_inv);
+        }
+    }
+    if invs.is_empty() {
+        return false;
+    }
+
+    let reasons = [
+        rvas.give_loadout_reason,
+        rvas.add_item_reason,
+        rvas.weapon_add_reason,
+    ];
+    let zero_flags = [0u8; 16];
+    let mut granted = false;
+    let mut got_tx: u32 = 0;
+
+    if rvas.fn_inv_add_item_direct_slot != 0 {
+        // SAFETY: verified 6-arg `InvAddItemDirectSlot(inv, &mut tx, item_hash32, qty, reason, &zero16) -> u8`.
+        let add_direct: extern "system" fn(u64, *mut u32, u32, i64, u32, *const u8) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_inv_add_item_direct_slot) as usize) };
+        'outer: for &inv in &invs {
+            for &reason in &reasons {
+                if reason == 0 {
+                    continue;
+                }
+                let mut tx: u32 = 0;
+                let ok = add_direct(inv, &mut tx, item_hash32, qty, reason, zero_flags.as_ptr());
+                if tx != 0 || ok != 0 {
+                    got_tx = tx;
+                    granted = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    if !granted {
+        for &inv in &invs {
+            let tx = add_inventory_item_by_hash(base, rvas, inv, item_hash32);
+            if tx != 0 {
+                got_tx = tx;
+                granted = true;
+                break;
+            }
+        }
+    }
+
+    if granted {
+        DIAG_W8_INV_ITEMS_GIVEN.fetch_add(1, Ordering::Relaxed);
+        DIAG_W8_INV_LAST_ITEM_HASH.store(item_hash32, Ordering::Relaxed);
+        if got_tx != 0 {
+            DIAG_W8_INV_LAST_TX.store(got_tx, Ordering::Relaxed);
+        }
+    }
+    granted
+}
+
+/// W8F: Refreshes `ACTIVE_PLAYER_METAPED_TYPE` (`0 = Male`, `1 = Female`, `2 = Other`) from the live player ped.
+fn refresh_active_ped_metaped_type(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if rvas.fn_get_metaped_type != 0 {
+        let mp = read_ped_metaped_type(base, rvas, ped);
+        ACTIVE_PLAYER_METAPED_TYPE.store(mp, Ordering::Relaxed);
+        return;
+    }
+    if let Some(h64) = read_ped_model_hash64(ped) {
+        if rvas.protag_model_hash_0 != 0 && h64 == rvas.protag_model_hash_0 {
+            ACTIVE_PLAYER_METAPED_TYPE.store(0, Ordering::Relaxed);
+        } else if rvas.protag_model_hash_1 != 0 && h64 == rvas.protag_model_hash_1 {
+            ACTIVE_PLAYER_METAPED_TYPE.store(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// W8G: Cancels any pending `VehPostSpawn::GhostPreview` streaming/drop jobs WITHOUT disturbing real spawns.
+fn cancel_pending_ghost_preview_jobs(base: u64, rvas: &RvaTable) {
+    if let Ok(mut p) = PENDING_SPAWN.try_lock()
+        && let Some(job) = p.as_ref()
+        && matches!(job.post, Some(VehPostSpawn::GhostPreview(_)))
+        && let Some(mut old) = p.take()
+    {
+        release_str_request(base, rvas, &mut old.token);
+        HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
+    }
+    if let Ok(mut d) = PENDING_VEH_DROP.try_lock()
+        && let Some(job) = d.as_ref()
+        && matches!(job.post, Some(VehPostSpawn::GhostPreview(_)))
+    {
+        *d = None;
+        HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
+    }
+}
+
+/// W8G: Safely destroys the single active ghost preview vehicle (if live in `vehicle_pool`).
+fn destroy_ghost_preview_now(base: u64, rvas: &RvaTable) {
+    let veh = GHOST_PREVIEW_ACTIVE_VEH.swap(0, Ordering::AcqRel);
+    GHOST_PREVIEW_ACTIVE_HASH64.store(0, Ordering::Relaxed);
+    if veh > 0x10000
+        && rvas.fn_destroy_entity != 0
+        && read_current_vehicle(base, rvas) != Some(veh)
+        && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
+    {
+        let destroy: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+        destroy(veh, 0);
+        DIAG_W8_GHOST_DESPAWNS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn set_ghost_preview_target(base: u64, rvas: &RvaTable, hash64: u64) {
+    if hash64 == 0 {
+        clear_ghost_vehicle_preview(base, rvas);
+        return;
+    }
+    let now = mono_now_ms();
+    if let Ok(mut ctrl) = GHOST_PREVIEW_CTRL.try_lock() {
+        ctrl.set_target(hash64, now);
+    }
+    HAS_GHOST_PREVIEW_WORK.store(true, Ordering::Release);
+}
+
+fn clear_ghost_vehicle_preview(base: u64, rvas: &RvaTable) {
+    cancel_pending_ghost_preview_jobs(base, rvas);
+    destroy_ghost_preview_now(base, rvas);
+    if let Ok(mut ctrl) = GHOST_PREVIEW_CTRL.try_lock() {
+        ctrl.clear();
+    }
+    HAS_GHOST_PREVIEW_WORK.store(false, Ordering::Relaxed);
+}
+
+fn compute_ghost_preview_pose(base: u64, rvas: &RvaTable, yaw: f32) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+    let ped = read_local_ped(base, rvas)?;
+    let (ped_right, ped_fwd, _ped_up, ped_pos) = trainer::read_entity_basis_and_pos(ped, rvas)?;
+    let (anchor_xy, basis_right, basis_fwd) =
+        if let Some((cr, cf, _cu, cp)) = trainer::read_camera_mat34(base, rvas) {
+            ([cp[0], cp[1]], cr, cf)
+        } else {
+            ([ped_pos[0], ped_pos[1]], ped_right, ped_fwd)
+        };
+    let flen = basis_fwd[0].hypot(basis_fwd[1]).max(0.001);
+    let fx = basis_fwd[0] / flen;
+    let fy = basis_fwd[1] / flen;
+    let rlen = basis_right[0].hypot(basis_right[1]).max(0.001);
+    let rx = basis_right[0] / rlen;
+    let ry = basis_right[1] / rlen;
+    // Place 8.5 m directly in front of the active camera (+1.1 m right so the left-side menu never occludes it)
+    // hovering +0.75 m above the player's ground plane!
+    let hover_pos = [
+        anchor_xy[0] + fx * 8.5 + rx * 1.1,
+        anchor_xy[1] + fy * 8.5 + ry * 1.1,
+        ped_pos[2] + 0.75,
+    ];
+    let (s, c) = yaw.sin_cos();
+    let rot_right = [c, s, 0.0];
+    let rot_fwd = [-s, c, 0.0];
+    Some((hover_pos, rot_right, rot_fwd))
+}
+
+fn apply_ghost_preview_vehicle(base: u64, rvas: &RvaTable, veh: u64, hash64: u64) {
+    // Always detach from `cheat_vehicle_handle` so a subsequent real vehicle spawn never collides!
+    let _ = trainer::detach_last_spawned_vehicle(base, rvas);
+
+    let still_wanted = BRIDGE.menu_open.load(Ordering::Relaxed)
+        && GHOST_PREVIEW_CTRL
+            .try_lock()
+            .is_ok_and(|g| g.wanted_hash64 == hash64);
+    if !still_wanted {
+        if rvas.fn_destroy_entity != 0
+            && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
+        {
+            let destroy: extern "system" fn(u64, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+            destroy(veh, 0);
+            DIAG_W8_GHOST_DESPAWNS.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Ok(mut ctrl) = GHOST_PREVIEW_CTRL.try_lock()
+            && ctrl.in_flight_hash64 == hash64
+        {
+            ctrl.in_flight_hash64 = 0;
+        }
+        return;
+    }
+
+    // Guarantee strictly 1 ghost vehicle exists at any time.
+    destroy_ghost_preview_now(base, rvas);
+
+    // 1. Move to camera-centered showcase pose FIRST (while physics transform is still live!).
+    let init_yaw = 0.45f32;
+    GHOST_PREVIEW_YAW_BITS.store(init_yaw.to_bits(), Ordering::Relaxed);
+    if let Some((hover_pos, rot_right, rot_fwd)) = compute_ghost_preview_pose(base, rvas, init_yaw) {
+        let _ = teleport_entity_native(base, rvas, veh, hover_pos, Some((rot_right, rot_fwd)), true);
+    }
+    // 2. Disable collision while keeping physics transform handle (`keep_physics = 1`) so per-tick spins update cleanly!
+    if rvas.fn_set_entity_collision != 0 {
+        // SAFETY: verified 4-arg `CEntity::SetCollision(entity, toggle=0, keep_physics=1, record=1)`.
+        let set_col: extern "system" fn(u64, u8, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
+        set_col(veh, 0, 1, 1);
+    }
+    // 3. Freeze physics so it hovers cleanly without dropping.
+    if rvas.fn_phys_freeze != 0 {
+        let freeze: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+        freeze(veh);
+    }
+    // 4. Disable gravity + lock doors via ScriptHandle.
+    if let Some(vh) = get_entity_script_handle(base, rvas, veh) {
+        if rvas.fn_veh_set_gravity_enabled != 0 {
+            let set_grav: extern "system" fn(*const trainer::ScriptHandle, u8) = unsafe {
+                std::mem::transmute((base + rvas.fn_veh_set_gravity_enabled) as usize)
+            };
+            set_grav(&vh, 0);
+        }
+        if rvas.fn_veh_set_lock_flag != 0 {
+            let set_lock: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
+            set_lock(&vh, 2);
+        }
+    }
+    // 5. Crisp translucent ghost alpha (`160 / 255`).
+    apply_entity_alpha_value(base, rvas, veh, 160);
+    // 6. Damage-proof so stray NPC fire or explosions never detonate the preview.
+    let _ = call_damage_proof(base, rvas, veh, true);
+
+    GHOST_PREVIEW_ACTIVE_VEH.store(veh, Ordering::Release);
+    GHOST_PREVIEW_ACTIVE_HASH64.store(hash64, Ordering::Relaxed);
+    DIAG_W8_GHOST_SPAWNS.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut ctrl) = GHOST_PREVIEW_CTRL.try_lock() {
+        ctrl.spawned_hash64 = hash64;
+        ctrl.in_flight_hash64 = 0;
+    }
+    HAS_GHOST_PREVIEW_WORK.store(true, Ordering::Release);
+}
+
+fn step_ghost_vehicle_preview(base: u64, rvas: &RvaTable, menu_open: bool) {
+    if !HAS_GHOST_PREVIEW_WORK.load(Ordering::Relaxed)
+        && GHOST_PREVIEW_ACTIVE_VEH.load(Ordering::Relaxed) == 0
+    {
+        return;
+    }
+    let active_ptr = GHOST_PREVIEW_ACTIVE_VEH.load(Ordering::Acquire);
+    let active_live = active_ptr > 0x10000
+        && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, active_ptr);
+    if active_ptr != 0 && !active_live {
+        GHOST_PREVIEW_ACTIVE_VEH.store(0, Ordering::Release);
+        GHOST_PREVIEW_ACTIVE_HASH64.store(0, Ordering::Relaxed);
+    }
+
+    let now_ms = mono_now_ms();
+    let action = match GHOST_PREVIEW_CTRL.try_lock() {
+        Ok(mut ctrl) => {
+            // Clear stale in-flight state if the underlying spawn/drop job already timed out.
+            if ctrl.in_flight_hash64 != 0
+                && !HAS_PENDING_SPAWN.load(Ordering::Relaxed)
+                && !HAS_PENDING_VEH_DROP.load(Ordering::Relaxed)
+            {
+                ctrl.in_flight_hash64 = 0;
+            }
+            ctrl.poll_action(menu_open, now_ms, active_live)
+        }
+        Err(_) => return,
+    };
+
+    match action {
+        GhostPreviewAction::Despawn => {
+            clear_ghost_vehicle_preview(base, rvas);
+        }
+        GhostPreviewAction::Spawn(hash64) => {
+            // Never interrupt an active real user vehicle spawn.
+            let real_spawn_busy = PENDING_SPAWN
+                .try_lock()
+                .is_ok_and(|g| g.as_ref().is_some_and(|j| !matches!(j.post, Some(VehPostSpawn::GhostPreview(_)))))
+                || PENDING_VEH_DROP
+                    .try_lock()
+                    .is_ok_and(|g| g.as_ref().is_some_and(|j| !matches!(j.post, Some(VehPostSpawn::GhostPreview(_)))));
+            if real_spawn_busy {
+                return;
+            }
+            cancel_pending_ghost_preview_jobs(base, rvas);
+            destroy_ghost_preview_now(base, rvas);
+            if let Ok(mut ctrl) = GHOST_PREVIEW_CTRL.try_lock() {
+                ctrl.in_flight_hash64 = hash64;
+                ctrl.spawned_hash64 = 0;
+            }
+            start_vehicle_spawn_ex(
+                base,
+                rvas,
+                hash64,
+                true,
+                false,
+                Some(VehPostSpawn::GhostPreview(hash64)),
+            );
+        }
+        GhostPreviewAction::Spin => {
+            if active_live {
+                let yaw = (f32::from_bits(GHOST_PREVIEW_YAW_BITS.load(Ordering::Relaxed)) + 0.025)
+                    .rem_euclid(std::f32::consts::TAU);
+                GHOST_PREVIEW_YAW_BITS.store(yaw.to_bits(), Ordering::Relaxed);
+                if let Some((hover_pos, rot_right, rot_fwd)) =
+                    compute_ghost_preview_pose(base, rvas, yaw)
+                {
+                    if rvas.fn_phys_unfreeze != 0 {
+                        let unfreeze: extern "system" fn(u64) =
+                            unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+                        unfreeze(active_ptr);
+                    }
+                    let _ = teleport_entity_native(
+                        base,
+                        rvas,
+                        active_ptr,
+                        hover_pos,
+                        Some((rot_right, rot_fwd)),
+                        false,
+                    );
+                    if rvas.fn_phys_freeze != 0 {
+                        let freeze: extern "system" fn(u64) =
+                            unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+                        freeze(active_ptr);
+                    }
+                }
+            }
+        }
+        GhostPreviewAction::Idle => {
+            if !active_live
+                && GHOST_PREVIEW_CTRL
+                    .try_lock()
+                    .is_ok_and(|c| c.wanted_hash64 == 0 && c.in_flight_hash64 == 0)
+            {
+                HAS_GHOST_PREVIEW_WORK.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -23061,5 +23868,47 @@ mod tests {
         IN_MAIN_TICK.with(|c| c.set(true));
         let _g = MainTickReentrancyGuard;
         assert!(resolve_text_hashes_blocking(&[0x1234_5678]).is_empty());
+    }
+
+    #[test]
+    fn wave8_tracker_flags_metaped_stack_and_ghost_preview_state_machine() {
+        // W8D: Tracker flags bitmask sets 0x40 (TRACKER_BLOCKED), clears 0x10 (countdown), preserves other bits.
+        assert_eq!(compute_disabled_tracker_flags(0x10), 0x40);
+        assert_eq!(compute_disabled_tracker_flags(0x95), 0xC5);
+        assert_eq!(compute_disabled_tracker_flags(0x00), 0x40);
+
+        // W8F: MetaPed mode byte NEVER passes 0 (RESET/CLEAR ALL)!
+        // Passes 1 (MERGE / ADDITIVE STACK) for stacked single items & full outfits, and 2 (REPLACE)
+        // only for single items when Stack Mode is explicitly disabled.
+        let mut single_item = [0u8; 12];
+        single_item[8] = 0x01;
+        let mut full_outfit = [0u8; 12];
+        full_outfit[8] = 0x02;
+        assert_eq!(metaped_apply_replace_flag(&single_item, true), 1);
+        assert_eq!(metaped_apply_replace_flag(&single_item, false), 2);
+        assert_eq!(metaped_apply_replace_flag(&full_outfit, true), 1);
+        assert_eq!(metaped_apply_replace_flag(&full_outfit, false), 1);
+
+        // W8G: Ghost preview debounce (>= 350 ms) suppresses rapid scroll churn & cleanly despawns on close.
+        let mut ctrl = GhostPreviewController::default();
+        assert_eq!(ctrl.poll_action(true, 100, false), GhostPreviewAction::Idle);
+        ctrl.set_target(0x1111_2222_3333_4444, 1000);
+        assert_eq!(ctrl.poll_action(true, 1100, false), GhostPreviewAction::Idle);
+        assert_eq!(ctrl.poll_action(true, 1349, false), GhostPreviewAction::Idle);
+        // Rapid scroll to a new target resets the 350 ms debounce timer!
+        ctrl.set_target(0x5555_6666_7777_8888, 1300);
+        assert_eq!(ctrl.poll_action(true, 1600, false), GhostPreviewAction::Idle);
+        assert_eq!(
+            ctrl.poll_action(true, 1650, false),
+            GhostPreviewAction::Spawn(0x5555_6666_7777_8888)
+        );
+        // Simulate spawn completion -> steady turntable Spin while hovered & menu open.
+        ctrl.spawned_hash64 = 0x5555_6666_7777_8888;
+        assert_eq!(ctrl.poll_action(true, 1700, true), GhostPreviewAction::Spin);
+        // Menu close -> immediate Despawn!
+        assert_eq!(ctrl.poll_action(false, 1750, true), GhostPreviewAction::Despawn);
+        // Clearing target while menu stays open -> immediate Despawn!
+        ctrl.set_target(0, 1800);
+        assert_eq!(ctrl.poll_action(true, 1800, true), GhostPreviewAction::Despawn);
     }
 }

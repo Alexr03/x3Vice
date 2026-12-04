@@ -1497,6 +1497,13 @@ pub struct RvaTable {
     pub fn_get_temperament_lock: u64,
     pub fn_get_temp_tier_from_score: u64,
     pub fn_temp_tier_to_hud: u64,
+    // Schema v20 (Wave 8: Vehicle Tracker Removal, Live 3D Ghost Vehicle Preview)
+    pub veh_tracker_cat_hash: u32,
+    pub veh_tracker_flags_off: u64,
+    pub veh_tracker_timer_off: u64,
+    pub fn_get_veh_mod_by_cat: u64,
+    pub fn_get_veh_tracker_comp: u64,
+    pub fn_set_entity_collision: u64,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
     pub builtin_vehicles: Vec<CheatVehicleEntry>,
     /// Generic `key -> u64` RVA map parsed from `rvas.json` for `RvaTable::lookup_by_name`.
@@ -2226,6 +2233,14 @@ impl RvaTable {
         t.fn_get_temp_tier_from_score =
             parse_json_hex(&text, "get_temp_tier_from_score").unwrap_or(0);
         t.fn_temp_tier_to_hud = parse_json_hex(&text, "temp_tier_to_hud").unwrap_or(0);
+        // Schema v20 (Wave 8)
+        t.veh_tracker_cat_hash =
+            parse_json_hex(&text, "veh_tracker_cat_hash").unwrap_or(0) as u32;
+        t.veh_tracker_flags_off = parse_json_hex(&text, "veh_tracker_flags_off").unwrap_or(0);
+        t.veh_tracker_timer_off = parse_json_hex(&text, "veh_tracker_timer_off").unwrap_or(0);
+        t.fn_get_veh_mod_by_cat = parse_json_hex(&text, "get_veh_mod_by_cat").unwrap_or(0);
+        t.fn_get_veh_tracker_comp = parse_json_hex(&text, "get_veh_tracker_comp").unwrap_or(0);
+        t.fn_set_entity_collision = parse_json_hex(&text, "set_entity_collision").unwrap_or(0);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
         t
@@ -2831,6 +2846,12 @@ impl RvaTable {
             self.fn_get_temperament_lock,
             self.fn_get_temp_tier_from_score,
             self.fn_temp_tier_to_hud,
+            u64::from(self.veh_tracker_cat_hash),
+            self.veh_tracker_flags_off,
+            self.veh_tracker_timer_off,
+            self.fn_get_veh_mod_by_cat,
+            self.fn_get_veh_tracker_comp,
+            self.fn_set_entity_collision,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -8526,5 +8547,32 @@ mod tests {
         assert_eq!(buf, [1, 2, 3, 4]);
         assert!(!safe_read_bytes(0x100, &mut out));
         assert!(!safe_write_bytes(0x100, &[1, 2, 3, 4]));
+
+        // Schema v20 (Wave 8) RVA/offset/global parsing & populated_count coverage
+        let dir = std::env::temp_dir().join(format!("menyoo_rva_v20_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let v20_json = r#"{
+            "schema_version": 20,
+            "globals": { "veh_tracker_cat_hash": "0x11223344" },
+            "offsets": { "veh_tracker_flags_off": "0x10", "veh_tracker_timer_off": "0x20" },
+            "functions": {
+                "get_veh_mod_by_cat": "0x00100000",
+                "get_veh_tracker_comp": "0x00200000",
+                "set_entity_collision": "0x00300000"
+            }
+        }"#;
+        std::fs::write(dir.join("rvas.json"), "{}").expect("write empty rvas");
+        let base_count = RvaTable::load(&dir).populated_count();
+        std::fs::write(dir.join("rvas.json"), v20_json).expect("write v20 rvas");
+        let parsed = RvaTable::load(&dir);
+        assert_eq!(parsed.veh_tracker_cat_hash, 0x1122_3344);
+        assert_eq!(parsed.veh_tracker_flags_off, 0x10);
+        assert_eq!(parsed.veh_tracker_timer_off, 0x20);
+        assert_eq!(parsed.fn_get_veh_mod_by_cat, 0x0010_0000);
+        assert_eq!(parsed.fn_get_veh_tracker_comp, 0x0020_0000);
+        assert_eq!(parsed.fn_set_entity_collision, 0x0030_0000);
+        assert_eq!(parsed.populated_count(), base_count + 6);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

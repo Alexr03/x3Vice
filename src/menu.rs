@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::time::{Duration, Instant};
 
 use super::config::{
-    FREECAM_CYCLE_KEYS, MenuFont, MenyooConfig, OPEN_KEYS, PRESET_COLOURS, Rgba, THEMES,
-    resolve_stuff_dir, vk_name,
+    FREECAM_CYCLE_KEYS, MenuFont, MenyooConfig, OPEN_KEYS, PRESET_COLOURS, Rgba, StartupPreset,
+    THEMES, resolve_stuff_dir, vk_name,
 };
 use super::hook::{self, MainThreadCmd};
 use super::postfx::PostFxParams;
@@ -99,8 +99,10 @@ pub struct LiveBridge {
     pub title_image_base: AtomicU64,
     /// Title total presented frame counter.
     pub frame_count: AtomicU64,
-    /// Connected gamepad flag & live button bitmask (updated by `gameinput.rs`).
+    /// Connected gamepad flag & live button bitmask (updated by `gameinput.rs` / native poller).
     pub pad_connected: AtomicBool,
+    /// Detected active controller family (`0` = Xbox/XInput, `1` = PlayStation PS5/PS4, `2` = Generic DirectInput).
+    pub pad_kind: AtomicU8,
     pub pad_buttons: AtomicU32,
     /// Live XInput analog triggers (`0..=255`) & left-stick axes (`f32::to_bits`, `-1.0..=1.0`).
     pub pad_lt_u8: AtomicU32,
@@ -172,6 +174,7 @@ impl LiveBridge {
             title_image_base: AtomicU64::new(0),
             frame_count: AtomicU64::new(0),
             pad_connected: AtomicBool::new(false),
+            pad_kind: AtomicU8::new(0),
             pad_buttons: AtomicU32::new(0),
             pad_lt_u8: AtomicU32::new(0),
             pad_rt_u8: AtomicU32::new(0),
@@ -414,6 +417,7 @@ pub enum SubmenuId {
     MainMenu,
     Players,
     PlayerOptions,
+    InventoryItems,
     SurvivalCores,
     CashEditor,
     WardrobeOutfits,
@@ -574,6 +578,7 @@ pub enum TextPromptKind {
     LiveStatSearch,
     MissionSearch,
     TattooSearch,
+    InventorySearch,
 }
 
 #[derive(Clone, Debug)]
@@ -1181,6 +1186,27 @@ pub enum Action {
     ReloadPlugins,
     UnloadAllPlugins,
     PluginInvokeItem(u32),
+    // Wave 8 (`v2.8.0`): Controller Glyphs, Startup Presets, Tracker Removal, Inventory Items,
+    // Gender/Grooming Wardrobe Filters + Multi-Accessory Stacking, and Live 3D Ghost Vehicle Preview
+    CycleControllerGlyphs,
+    SaveStartupPreset,
+    LoadStartupPreset,
+    ToggleStartupPresetAutoApply,
+    ClearStartupPreset,
+    ToggleDisableVehTracker,
+    DisableCurrentVehTracker,
+    CycleInventoryCategory,
+    ClearInventorySearch,
+    CycleInventoryQuantity,
+    GiveCatalogInventoryItem(usize),
+    GiveInventoryBuffsPack,
+    GiveInventoryToolsKit,
+    GiveInventoryCurrentCategory,
+    CycleWardrobeGenderFilter,
+    CycleOutfitGenderFilter,
+    ToggleWardrobeGroomingOnly,
+    ToggleWardrobeStackMode,
+    ToggleVehGhostPreview,
 }
 
 #[derive(Clone, Debug)]
@@ -2006,6 +2032,29 @@ pub struct MenyooState {
     pub filtered_veh_indices: Vec<usize>,
     pub filtered_wep_indices: Vec<usize>,
     pub filtered_outfit_indices: Vec<usize>,
+    /// Last observed mouse canvas coordinates so stationary parked cursors never override D-Pad/arrows.
+    pub last_mouse_pos: Option<(i32, i32)>,
+    /// Ensures `startup_preset.ini` auto-applies at most once after live local player ped spawns.
+    pub startup_preset_applied: bool,
+    /// Wave 8D toggle state for disabling vehicle tracker / sell lock.
+    pub disable_veh_tracker: bool,
+    /// Wave 8E inventory consumables / drugs / buffs / tools catalog state.
+    pub inventory_catalog: Vec<crate::names::InventoryItemEntry>,
+    pub inventory_categories: Vec<String>,
+    pub inventory_category_idx: usize,
+    pub inventory_search: String,
+    pub inventory_qty_idx: usize,
+    pub filtered_inventory_indices: Vec<usize>,
+    /// Wave 8F gender & grooming filter + multi-accessory stack mode state.
+    /// `0 = Auto (Current Ped)`, `1 = Male`, `2 = Female`, `3 = Unisex`, `4 = All`.
+    pub wardrobe_gender_filter_idx: usize,
+    pub outfit_gender_filter_idx: usize,
+    pub wardrobe_grooming_only: bool,
+    pub wardrobe_stack_mode: bool,
+    pub last_observed_metaped_type: u8,
+    /// Wave 8G opt-in live 3D ghost vehicle preview (default OFF!).
+    pub veh_ghost_preview: bool,
+    pub last_ghost_preview_hash64: u64,
 }
 
 impl MenyooState {
@@ -2440,7 +2489,24 @@ impl MenyooState {
             filtered_veh_indices: Vec::new(),
             filtered_wep_indices: Vec::new(),
             filtered_outfit_indices: Vec::new(),
+            last_mouse_pos: None,
+            startup_preset_applied: false,
+            disable_veh_tracker: false,
+            inventory_catalog: Vec::new(),
+            inventory_categories: vec!["All".to_string()],
+            inventory_category_idx: 0,
+            inventory_search: String::new(),
+            inventory_qty_idx: 0,
+            filtered_inventory_indices: Vec::new(),
+            wardrobe_gender_filter_idx: 0,
+            outfit_gender_filter_idx: 0,
+            wardrobe_grooming_only: false,
+            wardrobe_stack_mode: true,
+            last_observed_metaped_type: 0xFF,
+            veh_ghost_preview: false,
+            last_ghost_preview_hash64: 0,
         };
+        hook::set_metaped_stack_mode(state.wardrobe_stack_mode);
         hook::set_initial_population(state.ped_density, state.veh_density);
         hook::set_gravity_gun_params(
             state.gravity_gun_dist,
@@ -2452,6 +2518,7 @@ impl MenyooState {
         state.rebuild_anim_filter();
         state.rebuild_mission_filter();
         state.refresh_wave6_catalogs();
+        state.refresh_wave8_catalogs();
         hook::set_mission_id_hints(state.mission_id_hints.clone());
         state.sync_chaos_catalogs();
         if state.permanent_skin_enabled && state.permanent_skin_hash64 != 0 {
@@ -2643,6 +2710,7 @@ impl MenyooState {
         self.refresh_wave3_catalogs();
         self.refresh_wave5_catalogs();
         self.refresh_wave6_catalogs();
+        self.refresh_wave8_catalogs();
         if self.permanent_skin_enabled && self.permanent_skin_hash64 != 0 {
             let _ = hook::enqueue(MainThreadCmd::SetPermanentSkin {
                 enabled: true,
@@ -2803,6 +2871,7 @@ impl MenyooState {
         if self.disable_clone_key { mask_ex |= hook::LOOP_EX_DISABLE_CLONE_KEY; }
         if self.rel_locked { mask_ex |= hook::LOOP_EX_LOCK_RELATIONSHIP; }
         if self.temp_locked { mask_ex |= hook::LOOP_EX_LOCK_TEMPERAMENT; }
+        if self.disable_veh_tracker { mask_ex |= hook::LOOP_EX_DISABLE_TRACKER; }
         hook::set_loop_mask_ex(mask_ex);
         hook::set_first_person_params(
             self.fp_eye_z,
@@ -3139,6 +3208,55 @@ impl MenyooState {
         self.rebuild_tattoo_filter();
     }
 
+    pub fn refresh_wave8_catalogs(&mut self) {
+        self.inventory_catalog = crate::names::inventory_items();
+        let mut cats = vec!["All".to_string()];
+        for it in &self.inventory_catalog {
+            if !it.category.is_empty() && !cats.iter().any(|c| c == &it.category) {
+                cats.push(it.category.clone());
+            }
+        }
+        self.inventory_categories = cats;
+        if self.inventory_category_idx >= self.inventory_categories.len() {
+            self.inventory_category_idx = 0;
+        }
+        self.rebuild_inventory_filter();
+        self.rebuild_wardrobe_item_filter();
+        self.rebuild_outfit_filter();
+    }
+
+    pub fn rebuild_inventory_filter(&mut self) {
+        let cat = self
+            .inventory_categories
+            .get(self.inventory_category_idx)
+            .map(String::as_str)
+            .unwrap_or("All");
+        self.filtered_inventory_indices =
+            filter_inventory_item_indices(&self.inventory_catalog, cat, &self.inventory_search);
+    }
+
+    fn effective_active_metaped_type(&self) -> u8 {
+        let cached = hook::active_player_metaped_type();
+        if cached <= 1 {
+            return cached;
+        }
+        0xFF
+    }
+
+    fn gender_filter_display_label(&self, filter_idx: usize) -> String {
+        match filter_idx % 5 {
+            0 => match self.effective_active_metaped_type() {
+                0 => "Auto (Male)".into(),
+                1 => "Auto (Female)".into(),
+                _ => "Auto (Current Ped)".into(),
+            },
+            1 => "Male".into(),
+            2 => "Female".into(),
+            3 => "Unisex".into(),
+            _ => "All".into(),
+        }
+    }
+
     pub fn rebuild_body_morph_filter(&mut self) {
         let region = self
             .body_morph_regions
@@ -3194,47 +3312,16 @@ impl MenyooState {
     }
 
     pub fn rebuild_wardrobe_item_filter(&mut self) {
-        const SLOT_KEYS: [&str; 19] = [
-            "all",
-            "hair",
-            "beard",
-            "mustache",
-            "stubble",
-            "shirts",
-            "tshirts",
-            "tanktops",
-            "jackets",
-            "pants",
-            "shorts",
-            "skirts",
-            "shoes",
-            "hats",
-            "masks",
-            "gloves",
-            "watches",
-            "bags",
-            "underwear",
-        ];
-        let slot_key = SLOT_KEYS[self.wardrobe_item_slot_idx % SLOT_KEYS.len()];
-        let needle = self.wardrobe_item_search.trim().to_ascii_lowercase();
-        let hex_needle = needle.strip_prefix("0x").unwrap_or(&needle);
-        let mut out = Vec::with_capacity(self.wardrobe_items_catalog.len().min(600));
-        for (idx, it) in self.wardrobe_items_catalog.iter().enumerate() {
-            if slot_key != "all" && !it.slot.eq_ignore_ascii_case(slot_key) {
-                continue;
-            }
-            if !needle.is_empty()
-                && !it.name.to_ascii_lowercase().contains(&needle)
-                && !it.slot.to_ascii_lowercase().contains(&needle)
-                && !it.gender.to_ascii_lowercase().contains(&needle)
-                && (hex_needle.is_empty()
-                    || !format!("{:08x}", it.item_hash).contains(hex_needle))
-            {
-                continue;
-            }
-            out.push(idx);
-        }
-        self.filtered_wardrobe_item_indices = out;
+        let slot_key = WARDROBE_SLOT_DEFS[self.wardrobe_item_slot_idx % WARDROBE_SLOT_DEFS.len()].1;
+        let mp = self.effective_active_metaped_type();
+        self.filtered_wardrobe_item_indices = filter_wardrobe_item_indices(
+            &self.wardrobe_items_catalog,
+            slot_key,
+            self.wardrobe_gender_filter_idx,
+            self.wardrobe_grooming_only,
+            mp,
+            &self.wardrobe_item_search,
+        );
     }
 
     pub fn rebuild_anim_filter(&mut self) {
@@ -3345,8 +3432,19 @@ impl MenyooState {
         let needle = self.outfit_search.trim().to_ascii_lowercase();
         let hex_needle = needle.strip_prefix("0x").unwrap_or(&needle);
         let num_needle = needle.strip_prefix('#').unwrap_or(&needle);
+        let gcode = gender_filter_code(
+            self.outfit_gender_filter_idx,
+            self.effective_active_metaped_type(),
+        );
         let mut out = Vec::with_capacity(self.live_outfits.len());
         for (idx, o) in self.live_outfits.iter().enumerate() {
+            if gcode != "all" {
+                let og = crate::names::lookup_outfit_gender(o.handle)
+                    .unwrap_or_else(|| "U".to_owned());
+                if !crate::names::gender_matches(&og, gcode) {
+                    continue;
+                }
+            }
             if !needle.is_empty() {
                 let idx_str = format!("{idx:03}");
                 let idx_short = idx.to_string();
@@ -3661,6 +3759,11 @@ impl MenyooState {
                 "Search Tattoo Studio",
                 "Filter tattoos by name, zone, slot, gender, or hex hash (e.g. skull, sleeve, 0x...)",
                 self.tattoo_search.clone(),
+            ),
+            TextPromptKind::InventorySearch => (
+                "Search Inventory Items",
+                "Filter consumables, buffs, drugs, food, drinks, tools & valuables by name, category, or hex hash",
+                self.inventory_search.clone(),
             ),
         };
         self.text_prompt = Some(TextPrompt {
@@ -4187,6 +4290,20 @@ impl MenyooState {
                     false,
                 );
             }
+            TextPromptKind::InventorySearch => {
+                self.inventory_search = val.to_owned();
+                self.rebuild_inventory_filter();
+                self.current_op = 0;
+                self.clamp_selection(true);
+                sound::play(MenuSound::Select);
+                self.push_toast(
+                    "Inventory & Consumables",
+                    "Filter Updated",
+                    if val.is_empty() { "Showing all inventory items." } else { val },
+                    Duration::from_secs(3),
+                    false,
+                );
+            }
         }
     }
 
@@ -4232,6 +4349,175 @@ impl MenyooState {
     }
 
     /// Handles classic Menyoo Mouse Support (`Menu::bit_mouse`) in `1920x1080` canvas coords.
+    /// Returns `true` when PlayStation (PS5 DualSense / PS4) prompt badges should be rendered
+    /// (respecting `Settings -> Controller Prompts` override and auto-detected `BRIDGE.pad_kind`).
+    pub fn use_playstation_glyphs(&self) -> bool {
+        match self.cfg.controller_glyphs {
+            1 => false,
+            2 => true,
+            _ => BRIDGE.pad_kind.load(Ordering::Relaxed) == 1,
+        }
+    }
+
+    /// Snapshots current RAM/performance settings & safe cheats into a `StartupPreset`
+    /// (strictly excluding Chaos Randomizer, Zombie Mode, and FreeCam for clean boot safety).
+    pub fn capture_startup_preset(&self) -> StartupPreset {
+        StartupPreset {
+            lod_scale: self.lod_scale,
+            ped_density: self.ped_density,
+            veh_density: self.veh_density,
+            disable_all_traffic: self.disable_all_traffic,
+            disable_all_npcs: self.disable_all_npcs,
+            weather_locked: self.engine_weather_locked,
+            weather_id: if self.engine_weather_locked {
+                self.engine_weather_id
+            } else {
+                -1
+            },
+            time_paused: self.time_paused,
+            time_hour: if self.time_paused {
+                self.time_hour
+            } else {
+                -1
+            },
+            time_minute: self.time_minute,
+            cam_fov_deg: self.cam_fov_deg,
+            vision_preset: self.cfg.vision_preset,
+            ssao_strength: self.ssao_strength,
+            player_invincible: self.player_invincible,
+            player_never_wanted: self.player_never_wanted,
+            player_inf_stamina: self.player_inf_stamina,
+            player_no_ragdoll: self.player_no_ragdoll,
+            disable_clone_key: self.disable_clone_key,
+            disable_veh_tracker: self.disable_veh_tracker,
+            wep_inf_ammo: self.wep_inf_ammo,
+            wep_no_reload: self.wep_no_reload,
+            veh_invincible: self.veh_invincible,
+            player_super_run: self.player_super_run,
+            player_super_jump: self.player_super_jump,
+            player_scale: self.player_scale,
+            body_height_cm: self.body_height_cm,
+            rel_locked: self.rel_locked,
+            temp_locked: self.temp_locked,
+            temp_target_idx: self.temp_target_idx,
+            temp_raw_score: self.temp_raw_score,
+        }
+    }
+
+    /// Safely applies a `StartupPreset` (RAM/performance + safe cheats only; never Chaos/Zombie/FreeCam).
+    pub fn apply_startup_preset(&mut self, p: &StartupPreset, from_boot: bool) {
+        self.lod_scale = p.lod_scale.clamp(0.10, 3.00);
+        let _ = hook::enqueue(MainThreadCmd::SetLodScale(self.lod_scale));
+
+        self.disable_all_npcs = p.disable_all_npcs;
+        self.disable_all_traffic = p.disable_all_traffic;
+        self.ped_density = if self.disable_all_npcs {
+            0.0
+        } else {
+            p.ped_density.clamp(0.0, 3.0)
+        };
+        self.veh_density = if self.disable_all_traffic {
+            0.0
+        } else {
+            p.veh_density.clamp(0.0, 3.0)
+        };
+        self.decrease_peds = self.disable_all_npcs || self.ped_density < 0.5;
+        self.decrease_vehs = self.disable_all_traffic || self.veh_density < 0.5;
+        let _ = hook::enqueue(MainThreadCmd::SetPedDensity(self.ped_density));
+        let _ = hook::enqueue(MainThreadCmd::SetVehDensity(self.veh_density));
+
+        if p.weather_locked && p.weather_id >= 0 {
+            self.engine_weather_id = p.weather_id;
+            self.engine_weather_locked = true;
+            let _ = hook::enqueue(MainThreadCmd::ForceWeather {
+                prev: p.weather_id,
+                next: p.weather_id,
+                interp: 1.0,
+                lock: true,
+            });
+        }
+        if p.time_paused && p.time_hour >= 0 {
+            self.time_hour = p.time_hour.clamp(0, 23);
+            self.time_minute = p.time_minute.clamp(0, 59);
+            self.time_paused = true;
+            let _ = hook::enqueue(MainThreadCmd::SetClockTime {
+                hour: self.time_hour,
+                minute: self.time_minute,
+                second: 0,
+            });
+            let _ = hook::enqueue(MainThreadCmd::SetClockPaused(true));
+        }
+
+        self.cam_fov_deg = if p.cam_fov_deg < 10.0 {
+            0.0
+        } else {
+            p.cam_fov_deg.clamp(35.0, 115.0)
+        };
+        let _ = hook::enqueue(MainThreadCmd::SetCameraFov(self.cam_fov_deg));
+        self.cfg.vision_preset = p.vision_preset.min(VISION_PRESETS.len().saturating_sub(1));
+        self.ssao_strength = p.ssao_strength.clamp(0.0, 2.5);
+
+        self.player_invincible = p.player_invincible;
+        self.player_never_wanted = p.player_never_wanted;
+        if self.player_never_wanted {
+            self.player_wanted_level = 0;
+            let _ = hook::enqueue(MainThreadCmd::ClearWantedIfActive);
+        }
+        self.player_inf_stamina = p.player_inf_stamina;
+        self.player_no_ragdoll = p.player_no_ragdoll;
+        self.disable_clone_key = p.disable_clone_key;
+        let _ = hook::enqueue(MainThreadCmd::SetDisableCloneKey(self.disable_clone_key));
+        self.disable_veh_tracker = p.disable_veh_tracker;
+        let _ = hook::enqueue(MainThreadCmd::SetDisableVehicleTracker(
+            self.disable_veh_tracker,
+        ));
+        self.wep_inf_ammo = p.wep_inf_ammo;
+        self.wep_no_reload = p.wep_no_reload;
+        self.veh_invincible = p.veh_invincible;
+        self.player_super_run = p.player_super_run;
+        self.player_super_jump = p.player_super_jump;
+
+        self.player_scale = p.player_scale.clamp(0.45, 2.00);
+        if (self.player_scale - 1.0).abs() > 0.02 {
+            let _ = hook::enqueue(MainThreadCmd::SetPlayerScale(self.player_scale));
+        }
+        self.body_height_cm = p.body_height_cm.clamp(120, 240);
+        if self.body_height_cm != 180 {
+            self.sync_body_and_nutrition(true);
+        }
+        self.rel_locked = p.rel_locked;
+        if self.rel_locked {
+            let _ = hook::enqueue(MainThreadCmd::SetRelationshipLock(true));
+        }
+        self.temp_target_idx = p.temp_target_idx.min(2);
+        self.temp_raw_score = p.temp_raw_score.clamp(-1000.0, 1000.0);
+        self.temp_locked = p.temp_locked;
+        if self.temp_locked {
+            let _ = hook::enqueue(MainThreadCmd::SetTemperamentLock {
+                target: self.temp_target_idx,
+                locked: true,
+            });
+        }
+
+        self.sync_hook_loops();
+        self.sync_bridge();
+        self.dirty = true;
+        self.push_toast(
+            "Startup Preset",
+            if from_boot {
+                "Startup Preset Applied"
+            } else {
+                "Preset Loaded"
+            },
+            &format!(
+                "Applied LOD {:.2}x, Ped {:.2}x, Traffic {:.2}x & saved safe cheats!",
+                self.lod_scale, self.ped_density, self.veh_density
+            ),
+            Duration::from_secs(4),
+            true,
+        );
+    }
+
     pub fn handle_mouse(
         &mut self,
         cx: i32,
@@ -4250,6 +4536,19 @@ impl MenyooState {
         }
         if right_click {
             self.nav_back(false);
+            return;
+        }
+
+        // Gate hover selection strictly on >= 2px cursor delta so a stationary mouse cursor
+        // parked over the menu never steals focus from D-Pad or keyboard arrow navigation!
+        let moved = match self.last_mouse_pos {
+            Some((lx, ly)) => (cx - lx).abs() >= 2 || (cy - ly).abs() >= 2,
+            None => true,
+        };
+        if moved {
+            self.last_mouse_pos = Some((cx, cy));
+        }
+        if !left_click && !moved {
             return;
         }
 
@@ -4286,6 +4585,7 @@ impl MenyooState {
             self.current_op = idx;
             sound::play(MenuSound::NavUpDown);
             self.dirty = true;
+            self.sync_ghost_vehicle_preview();
         }
         if left_click {
             if matches!(items[idx].right, ItemRight::Slider { adjustable: true, .. }) {
@@ -4346,6 +4646,16 @@ impl MenyooState {
     pub fn tick_animations(&mut self, now: Instant) {
         if CATALOG_HAS_RESULTS.load(Ordering::Acquire) {
             self.drain_catalog_scan_results();
+        }
+        let mp_now = hook::active_player_metaped_type();
+        if mp_now != self.last_observed_metaped_type {
+            self.last_observed_metaped_type = mp_now;
+            if self.wardrobe_gender_filter_idx == 0 {
+                self.rebuild_wardrobe_item_filter();
+            }
+            if self.outfit_gender_filter_idx == 0 {
+                self.rebuild_outfit_filter();
+            }
         }
         for (title, sub, body) in crate::plugins::drain_notifications() {
             self.push_toast(&title, &sub, &body, Duration::from_secs(4), true);
@@ -4411,6 +4721,14 @@ impl MenyooState {
                 self.world = w;
                 crate::plugins::update_world_snapshot(w.ped_ptr, w.current_veh_ptr, w.player_xyz);
                 let hook_ready = hook::is_installed() && hook::tick_count() >= 15;
+                if w.ped_ptr != 0 && hook_ready && !self.startup_preset_applied {
+                    self.startup_preset_applied = true;
+                    if self.cfg.startup_preset_auto_apply
+                        && let Some(preset) = StartupPreset::load(&self.stuff_dir)
+                    {
+                        self.apply_startup_preset(&preset, true);
+                    }
+                }
                 let allow_initial_scan = !hook::auto_install_env() || hook_ready;
                 if w.ped_ptr != 0
                     && ((allow_initial_scan && !self.live_vehicles_scanned)
@@ -4560,9 +4878,46 @@ impl MenyooState {
     pub fn close_menu(&mut self) {
         self.looc_sub = self.current_sub;
         self.is_open = false;
+        self.last_mouse_pos = None;
+        self.clear_ghost_vehicle_preview();
         sound::play(MenuSound::Back);
         self.sync_bridge();
         self.dirty = true;
+    }
+
+    fn clear_ghost_vehicle_preview(&mut self) {
+        if self.last_ghost_preview_hash64 != 0 || hook::wave8_status().ghost_active_veh_ptr != 0 {
+            self.last_ghost_preview_hash64 = 0;
+            let _ = hook::enqueue(MainThreadCmd::ClearGhostVehiclePreview);
+        }
+    }
+
+    fn sync_ghost_vehicle_preview(&mut self) {
+        if !self.is_open || !self.veh_ghost_preview || self.current_sub != SubmenuId::VehicleSpawner {
+            self.clear_ghost_vehicle_preview();
+            return;
+        }
+        let items = self.build_items();
+        let desired = match items.get(self.current_op).map(|it| it.action) {
+            Some(Action::SpawnLiveVehicle(idx)) => {
+                self.live_vehicles.get(idx).map(|v| v.hash64).unwrap_or(0)
+            }
+            Some(Action::SpawnBuiltInVehicle(idx)) => self
+                .rvas
+                .builtin_vehicles
+                .get(idx)
+                .map(|v| v.hash64)
+                .unwrap_or(0),
+            _ => 0,
+        };
+        if desired != self.last_ghost_preview_hash64 {
+            self.last_ghost_preview_hash64 = desired;
+            if desired == 0 {
+                let _ = hook::enqueue(MainThreadCmd::ClearGhostVehiclePreview);
+            } else {
+                let _ = hook::enqueue(MainThreadCmd::SetGhostPreviewTarget { hash64: desired });
+            }
+        }
     }
 
     pub fn nav_up(&mut self, via_controller: bool) {
@@ -4587,6 +4942,7 @@ impl MenyooState {
         }
         sound::play(MenuSound::NavUpDown);
         self.dirty = true;
+        self.sync_ghost_vehicle_preview();
     }
 
     pub fn nav_down(&mut self, via_controller: bool) {
@@ -4607,6 +4963,7 @@ impl MenyooState {
         }
         sound::play(MenuSound::NavUpDown);
         self.dirty = true;
+        self.sync_ghost_vehicle_preview();
     }
 
     pub fn nav_back(&mut self, via_controller: bool) {
@@ -4626,6 +4983,7 @@ impl MenyooState {
             self.current_sub = prev_sub;
             self.current_op = prev_op;
             self.clamp_selection(true);
+            self.sync_ghost_vehicle_preview();
             sound::play(MenuSound::Back);
             self.dirty = true;
         } else {
@@ -4699,6 +5057,13 @@ impl MenyooState {
             }
         } else if next == SubmenuId::VehicleOptions {
             let _ = hook::enqueue(MainThreadCmd::RefreshWave6Status);
+            let _ = hook::enqueue(MainThreadCmd::RefreshVehicleTrackerStatus);
+        } else if next == SubmenuId::WardrobeOutfits || next == SubmenuId::WardrobeItemsBrowser {
+            let _ = hook::enqueue(MainThreadCmd::RefreshActivePedMetaType);
+        } else if next == SubmenuId::InventoryItems {
+            if self.inventory_catalog.is_empty() && crate::names::inventory_item_count() > 0 {
+                self.refresh_wave8_catalogs();
+            }
         } else if next == SubmenuId::NpcWeaponAssign && self.live_weapons.is_empty() {
             self.rescan_live_weapons(true, false);
         } else if next == SubmenuId::MissionLauncher {
@@ -4720,6 +5085,7 @@ impl MenyooState {
             let _ = hook::enqueue(MainThreadCmd::PollMissionActiveStatus);
         }
         self.clamp_selection(true);
+        self.sync_ghost_vehicle_preview();
     }
 
     fn clamp_selection(&mut self, forward: bool) {
@@ -4753,11 +5119,12 @@ impl MenyooState {
             SubmenuId::MainMenu => "MENYOO".into(),
             SubmenuId::Players => "Players".into(),
             SubmenuId::PlayerOptions => "Player Options".into(),
+            SubmenuId::InventoryItems => "Inventory & Consumables".into(),
             SubmenuId::SurvivalCores => "Survival & Cores".into(),
             SubmenuId::CashEditor => "Cash & Bank".into(),
             SubmenuId::WardrobeOutfits => "Wardrobe & Outfits".into(),
             SubmenuId::WardrobePartTransfer => "Wardrobe Part Transfer".into(),
-            SubmenuId::WardrobeItemsBrowser => "Hair, Beards & Shirts".into(),
+            SubmenuId::WardrobeItemsBrowser => "Clothing, Hair & Accessories".into(),
             SubmenuId::TattooStudio => "Tattoo Studio".into(),
             SubmenuId::PlayerModelChanger => "Skin / Model Changer".into(),
             SubmenuId::PlayAsAnimals => "Play As Animals".into(),
@@ -4839,6 +5206,12 @@ impl MenyooState {
                     items.push(MenuItem::submenu("Vehicle Options", SubmenuId::VehicleOptions, "All-Vehicles Spawner, Rainbow/RGB Customs, Seatbelt, Horn Boost & Fly", true));
                     items.push(MenuItem::submenu("Teleport & Waypoints", SubmenuId::TeleportOptions, "Waypoint Teleport [F6], Auto-TP, Waypoint Manager [Shift+F6], Landmarks & XYZ", true));
                     items.push(MenuItem::submenu("Weapon Options", SubmenuId::WeaponOptions, "Balanced Loadout, Weapon Browser, Infinite Ammo, No Reload & Explosive", true));
+                    items.push(MenuItem::submenu(
+                        &format!("Inventory & Consumables ({})", self.inventory_catalog.len()),
+                        SubmenuId::InventoryItems,
+                        "Give verified consumables, medical buffs, stimulants, food, drinks, tools & valuables!",
+                        true,
+                    ));
                     items.push(MenuItem::submenu("Weather Options", SubmenuId::WeatherLighting, if proxy { "Live world weather presets" } else { "Engine weather, real-time ambient GI & SSAO" }, true));
                     items.push(MenuItem::submenu("Time Options", SubmenuId::TimeOptions, if proxy { "Live world clock, sunrise/sunset presets & clock HUD" } else { "World clock, Game speed, bullet time & clock HUD" }, true));
                     items.push(MenuItem::submenu("Object Spooner", SubmenuId::ObjectSpooner, "LIVE world prop spawner, move/rotate/freeze/god-mode & deletion", true));
@@ -4906,6 +5279,12 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Body, Nutrition & Profiles", SubmenuId::BodyProfiles, "Phone Body & Nutrition (Fat, Muscle, Calories, Strength/Cardio/Focus, Height), Relationship & Criminal Profiles + Live Stats Browser!", true));
                 items.push(MenuItem::submenu("Body, Fat & Muscle", SubmenuId::PlayerBodyPhysique, "Live Body Fat, Muscle / Brawniness, Body Scale/Height & Physique Presets!", true));
                 items.push(MenuItem::submenu("Wardrobe & Saved Outfits", SubmenuId::WardrobeOutfits, "Apply outfits by Numeric ID / Hash, browse all live MetaPed outfits & save presets!", true));
+                items.push(MenuItem::submenu(
+                    &format!("Inventory & Consumables ({})", self.inventory_catalog.len()),
+                    SubmenuId::InventoryItems,
+                    "Spawn consumables, medical buffs, stimulants, food, drinks, tools & heist gear directly into inventory!",
+                    true,
+                ));
                 items.push(MenuItem::submenu("Survival & Cores", SubmenuId::SurvivalCores, "Survival Cores, Metabolism, Special Ability, Heat Shield, Witnesses & Flags!", true));
                 items.push(MenuItem::submenu("Cash / Wallet & Bank", SubmenuId::CashEditor, "Read live Story Mode Wallet & Bank balances & add cash (CURRENCY_CASH)", true));
                 items.push(MenuItem::submenu("Animations, Stances & Carry", SubmenuId::PlayerAnimations, "World Scenarios, Hands Up, Guard, Crouch, Prone, Restrain & Body Carry!", true));
@@ -4959,6 +5338,105 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Super Swim + Inf Breath", self.player_super_swim, Action::ToggleSuperSwim, "Hold Shift + W in water for turbo torpedo swim & zero drowning!", true));
                 items.push(MenuItem::option("Clear Player Tasks (Unstick)", Action::ClearPlayerTasks, "Immediately clears all active AI/animation tasks on local player ped!", true));
                 items.push(MenuItem::option("Fix / Re-Enable World Prompts", Action::FixWorldPrompts, "Restores broken Greet/Taunt/Safe/Cashier prompts, clears stuck tasks & resets hidden Ignore/Freeze flags!", true));
+            }
+
+            SubmenuId::InventoryItems => {
+                let w8 = hook::wave8_status();
+                let cat_lbl = self
+                    .inventory_categories
+                    .get(self.inventory_category_idx)
+                    .map(String::as_str)
+                    .unwrap_or("All");
+                let qty = INVENTORY_QTY_PRESETS[self.inventory_qty_idx % INVENTORY_QTY_PRESETS.len()];
+                let search_lbl = if self.inventory_search.is_empty() {
+                    "Search Inventory Items...".into()
+                } else {
+                    format!("Search: \"{}\"", self.inventory_search)
+                };
+                items.push(MenuItem::sep("---Quick Packs & Controls (LIVE)---"));
+                items.push(MenuItem::option(
+                    "Give Buffs & Meds Pack",
+                    Action::GiveInventoryBuffsPack,
+                    "Instantly grants medical kits, stimulants, vitality buffs & recovery supplies directly into inventory!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Give Tools & Heist Gear Kit",
+                    Action::GiveInventoryToolsKit,
+                    "Instantly grants tracker jammers, lockpicks, bolt cutters, key cloner, plate changer & gear!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    &format!("Give All in Category ({cat_lbl}, x{qty})"),
+                    Action::GiveInventoryCurrentCategory,
+                    "Grants up to 48 items matching the active category & search filter at the chosen quantity!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Item Category",
+                    cat_lbl.into(),
+                    Action::CycleInventoryCategory,
+                    "Filter across all 15 verified inventory categories (Medical, Buffs, Food, Drinks, Tools, Valuables & more!)",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Grant Quantity",
+                    format!("x{qty}"),
+                    Action::CycleInventoryQuantity,
+                    "Choose stack count per click (x1 / x5 / x10 / x25 / x50)",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    &search_lbl,
+                    Action::OpenTextPrompt(TextPromptKind::InventorySearch),
+                    "Search consumables, buffs, drugs, drinks, tools, or hex hash!",
+                    true,
+                ));
+                if !self.inventory_search.is_empty() {
+                    items.push(MenuItem::option(
+                        "Clear Inventory Search",
+                        Action::ClearInventorySearch,
+                        "Show all items in the selected category",
+                        true,
+                    ));
+                }
+                items.push(MenuItem::tag(
+                    "Inventory Telemetry",
+                    format!("Granted={} | LastTx=0x{:X}", w8.inv_items_given, w8.inv_last_tx),
+                    "Live CPedInventory direct-slot item grant counter & last transaction ID",
+                    true,
+                ));
+                const MAX_VISIBLE_INV_ROWS: usize = 250;
+                let matched = self.filtered_inventory_indices.len();
+                let header = if matched > MAX_VISIBLE_INV_ROWS {
+                    format!("---Items ({MAX_VISIBLE_INV_ROWS} of {matched} — Filter/Search)---")
+                } else {
+                    format!("---Items ({matched} / {})---", self.inventory_catalog.len())
+                };
+                items.push(MenuItem::sep(&header));
+                for &idx in self.filtered_inventory_indices.iter().take(MAX_VISIBLE_INV_ROWS) {
+                    let it = &self.inventory_catalog[idx];
+                    let row = truncate_menu_label(&it.name, 36);
+                    let desc = if it.desc.is_empty() {
+                        format!("Give x{qty} [{}] {} (0x{:08X})", it.category, it.name, it.item_hash)
+                    } else {
+                        format!("[{}] {} (x{qty}) — {}", it.category, it.name, it.desc)
+                    };
+                    items.push(MenuItem::option(
+                        &row,
+                        Action::GiveCatalogInventoryItem(idx),
+                        &desc,
+                        true,
+                    ));
+                }
+                if matched == 0 {
+                    items.push(MenuItem::tag(
+                        "No Inventory Items Matched",
+                        "0 Found".into(),
+                        "Ensure menyooStuff/names.json (Schema v5) is present (Ctrl+F7 to reload) or clear search.",
+                        true,
+                    ));
+                }
             }
 
             SubmenuId::SurvivalCores => {
@@ -5044,9 +5522,9 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::submenu(
-                    &format!("Hairstyles, Beards & Shirts ({})", self.wardrobe_items_catalog.len()),
+                    &format!("Clothing, Hair & Accessories ({})", self.wardrobe_items_catalog.len()),
                     SubmenuId::WardrobeItemsBrowser,
-                    "Browse & equip individual hairstyles, beards, mustaches, Hawaiian/floral shirts & jackets!",
+                    "Browse & stack 9,665 hairstyles, grooming, shades, hats, bags, shirts, dresses & more with Gender Filters!",
                     true,
                 ));
                 items.push(MenuItem::submenu(
@@ -5114,6 +5592,13 @@ impl MenyooState {
                     format!("Rescan Story Outfits ({} Found)", self.live_outfits.len())
                 };
                 items.push(MenuItem::option(&scan_o_lbl, Action::ScanLiveOutfits, "Walks g_MetaPedOutfitStore to list all real outfits for your active character skin!", true));
+                items.push(MenuItem::slider(
+                    "Gender Filter",
+                    self.gender_filter_display_label(self.outfit_gender_filter_idx),
+                    Action::CycleOutfitGenderFilter,
+                    "Filter outfits by Auto (Current Ped), Male, Female, Unisex, or All!",
+                    true,
+                ));
                 let osearch_lbl = if self.outfit_search.is_empty() {
                     "Search Outfits...".into()
                 } else {
@@ -5153,14 +5638,17 @@ impl MenyooState {
                     }
                     for &idx in self.filtered_outfit_indices.iter().take(MAX_VISIBLE_OUTFIT_ROWS) {
                         let o = &self.live_outfits[idx];
+                        let glbl = crate::names::lookup_outfit_gender(o.handle)
+                            .map(|g| crate::names::gender_label(&g))
+                            .unwrap_or("Unisex");
                         let desc = if o.model_name.is_empty() {
                             format!(
-                                "Apply live MetaPed outfit ID #{idx} (hash 0x{:08X}, preset #{})",
+                                "Apply [{glbl}] live MetaPed outfit ID #{idx} (hash 0x{:08X}, preset #{})",
                                 o.handle, o.preset_idx
                             )
                         } else {
                             format!(
-                                "Apply {} [{}] (hash 0x{:08X}, preset #{})",
+                                "Apply [{glbl}] {} [{}] (hash 0x{:08X}, preset #{})",
                                 o.name, o.model_name, o.handle, o.preset_idx
                             )
                         };
@@ -6133,54 +6621,54 @@ impl MenyooState {
             }
 
             SubmenuId::WardrobeItemsBrowser => {
-                const SLOT_LABELS: [&str; 19] = [
-                    "All Slots",
-                    "Hair",
-                    "Beard",
-                    "Mustache",
-                    "Stubble",
-                    "Shirts",
-                    "T-Shirts",
-                    "Tanktops",
-                    "Jackets",
-                    "Pants",
-                    "Shorts",
-                    "Skirts",
-                    "Shoes",
-                    "Hats",
-                    "Masks",
-                    "Gloves",
-                    "Watches",
-                    "Bags",
-                    "Underwear",
-                ];
-                let slot_lbl = SLOT_LABELS[self.wardrobe_item_slot_idx % SLOT_LABELS.len()];
+                let slot_lbl = WARDROBE_SLOT_DEFS[self.wardrobe_item_slot_idx % WARDROBE_SLOT_DEFS.len()].0;
                 let tgt_lbl = if self.wardrobe_target_npc { "Nearest NPC" } else { "Player" };
                 let search_lbl = if self.wardrobe_item_search.is_empty() {
                     "Search Hair / Clothing...".into()
                 } else {
                     format!("Search: \"{}\"", self.wardrobe_item_search)
                 };
-                items.push(MenuItem::sep("---Hair, Beards & Clothing Browser---"));
+                items.push(MenuItem::sep("---Clothing, Hair & Accessories Browser---"));
                 items.push(MenuItem::option(
                     &search_lbl,
                     Action::OpenTextPrompt(TextPromptKind::WardrobeItemSearch),
-                    "Search hairstyles, beards, Hawaiian/floral shirts, jackets, pants, shoes, hats & masks!",
+                    "Search hairstyles, grooming, shades, hats, watches, bags, shirts, dresses, pants & shoes!",
                     true,
                 ));
                 if !self.wardrobe_item_search.is_empty() {
                     items.push(MenuItem::option(
                         "Clear Clothing Search",
                         Action::ClearWardrobeItemSearch,
-                        "Show all items in the selected slot",
+                        "Show all items in the selected slot & gender filter",
                         true,
                     ));
                 }
                 items.push(MenuItem::slider(
+                    "Gender Filter",
+                    self.gender_filter_display_label(self.wardrobe_gender_filter_idx),
+                    Action::CycleWardrobeGenderFilter,
+                    "Filter items by Auto (Current Ped), Male, Female, Unisex, or All!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Hairstyles & Grooming Only",
+                    self.wardrobe_grooming_only,
+                    Action::ToggleWardrobeGroomingOnly,
+                    "Quick-filter exclusively to Hair, Beards, Mustaches & Stubble!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Stack Mode (Merge Accessories)",
+                    self.wardrobe_stack_mode,
+                    Action::ToggleWardrobeStackMode,
+                    "ON: merges single items/accessories into existing clothing (Hat + Shades + Watch + Bag + Shirt stack cleanly!)",
+                    true,
+                ));
+                items.push(MenuItem::slider(
                     "Clothing Slot Filter",
                     slot_lbl.into(),
                     Action::CycleWardrobeItemSlot,
-                    "Filter across all 18 MetaPed slots: Hair, Beard, Shirts, T-Shirts, Jackets, Pants, Shoes, Hats & more!",
+                    "Filter across all 21 MetaPed slots: Hair, Beard, Shirts, Shades, Dresses, Sweatshirts, Bags, Hats & more!",
                     true,
                 ));
                 items.push(MenuItem::slider(
@@ -6209,9 +6697,10 @@ impl MenyooState {
                 for &idx in self.filtered_wardrobe_item_indices.iter().take(MAX_VISIBLE_WARDROBE_ROWS) {
                     let it = &self.wardrobe_items_catalog[idx];
                     let row = truncate_menu_label(&it.name, 36);
+                    let glbl = crate::names::gender_label(&it.gender);
                     let desc = format!(
                         "Equip [{} | {}] {} (0x{:08X}) -> {tgt_lbl}",
-                        it.slot, it.gender, it.name, it.item_hash
+                        it.slot, glbl, it.name, it.item_hash
                     );
                     items.push(MenuItem::option(
                         &row,
@@ -6224,7 +6713,7 @@ impl MenyooState {
                     items.push(MenuItem::tag(
                         "No Items Loaded / Matched",
                         "0 Found".into(),
-                        "Ensure menyooStuff/names.json is present (Ctrl+F7 to reload) or clear search.",
+                        "Ensure menyooStuff/names.json is present (Ctrl+F7 to reload) or adjust Gender/Slot filters.",
                         true,
                     ));
                 }
@@ -6587,6 +7076,33 @@ impl MenyooState {
                     "Live global keyless kill-switch byte, bypassed vehicles & ped key-cloner capability grants",
                     true,
                 ));
+                items.push(MenuItem::sep("---Vehicle Tracker Removal / Sellable Cars (LIVE)---"));
+                let w8 = hook::wave8_status();
+                let tracker_lbl = match w8.tracker_status_code {
+                    1 => "None (Sellable)",
+                    2 => "Active Tracker",
+                    3 => "Jammed / Blocked",
+                    _ => "No Vehicle",
+                };
+                items.push(MenuItem::toggle(
+                    "Auto-Disable Vehicle Trackers",
+                    self.disable_veh_tracker,
+                    Action::ToggleDisableVehTracker,
+                    "Automatically strips vehicle trackers & jams countdowns whenever you enter or spawn a car so tracked cars can be sold!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Disable Vehicle Tracker (Sellable)",
+                    Action::DisableCurrentVehTracker,
+                    "Uninstalls the tracker mod item (unlocking chop-shop / fence sale) & jams any active tracker ping immediately!",
+                    true,
+                ));
+                items.push(MenuItem::tag(
+                    "Vehicle Tracker Status",
+                    format!("{tracker_lbl} | Removed={}", w8.tracker_removals),
+                    "Live installed tracker status & total tracker removals this session",
+                    true,
+                ));
                 items.push(MenuItem::sep("---Vehicle Tools (LIVE)---"));
                 items.push(MenuItem::option("Fix & Clean Vehicle", Action::VehicleRepair, "Instantly repairs body, engine & washes dirt on main thread", true));
                 items.push(MenuItem::option("Flip Vehicle Upright", Action::FlipVehicleUpright, "Levels vehicle right-side up & settles tires cleanly onto road", true));
@@ -6716,6 +7232,7 @@ impl MenyooState {
                 items.push(MenuItem::option("Input Model Hash64...", Action::OpenTextPrompt(TextPromptKind::SpawnHash64), "Type any 64-bit Sandbox Engine model hash to auto-stream & spawn live", true));
                 items.push(MenuItem::toggle("Spawn Inside Vehicle", self.cfg.spawn_inside_vehicle, Action::ToggleSpawnInsideVehicle, "Automatically warps player into the driver's seat right after spawn!", true));
                 items.push(MenuItem::toggle("Keep Previous Spawned Cars", self.cfg.keep_spawned_vehicles, Action::ToggleKeepSpawnedVehicles, "Detaches previous cheat vehicle handle so spawning doesn't delete your last car", true));
+                items.push(MenuItem::toggle("Live 3D Ghost Preview (Hover)", self.veh_ghost_preview, Action::ToggleVehGhostPreview, "Opt-in: hovers a translucent, spinning, no-collision 3D preview 6.5m ahead after 350ms hover (despawns automatically on close/spawn)!", true));
                 items.push(MenuItem::option("Snap Vehicle Thumbnail (PNG)", Action::SnapVehicleThumbnail, "Captures a 320x180 PNG preview of your active vehicle into menyooStuff/Previews/vehicles/!", true));
 
                 let needle = self.vehicle_search.trim().to_ascii_lowercase();
@@ -8273,6 +8790,10 @@ impl MenyooState {
                 items.push(MenuItem::option("LOD Preset: 1.00x Native Default", Action::SetLodScalePreset(100), "Restores standard engine LOD scale (1.00x)!", true));
                 items.push(MenuItem::option("LOD Preset: 1.75x High Detail", Action::SetLodScalePreset(175), "Pushes high-detail 3D meshes & trees 1.75x farther out!", true));
                 items.push(MenuItem::option("LOD Preset: 2.50x Ultra Sharp", Action::SetLodScalePreset(250), "Pushes full-detail geometry & foliage 2.50x farther into the distance!", true));
+                items.push(MenuItem::sep("---Startup Preset (RAM & Perf Saver)---"));
+                items.push(MenuItem::option("Save Current Preset for Next Start", Action::SaveStartupPreset, "Saves LOD, population densities, weather/time lock, FOV & safe cheats to menyooStuff/startup_preset.ini!", true));
+                items.push(MenuItem::option("Load Saved Preset Now", Action::LoadStartupPreset, "Immediately applies your saved menyooStuff/startup_preset.ini settings!", true));
+                items.push(MenuItem::toggle("Auto-Apply Preset on Game Start", self.cfg.startup_preset_auto_apply, Action::ToggleStartupPresetAutoApply, "Automatically restores startup_preset.ini once live gameplay loads (great for 16 GB RAM rigs!)", true));
                 items.push(MenuItem::sep("---Flight, Hydraulics & Explosions---"));
                 items.push(MenuItem::toggle("FreeCam (No-Clip Flight)", self.freecam_enabled, Action::ToggleFreeCam, "WASD + Space/Ctrl + Shift turbo free flight across Metro", true));
                 items.push(MenuItem::toggle("Jump-Around Mode", self.jump_around, Action::ToggleJumpAround, "Hydraulic lowrider bounce on your current vehicle!", true));
@@ -8564,7 +9085,19 @@ impl MenyooState {
                 if has_trainer {
                     items.push(MenuItem::submenu("FreeCam Keybinds", SubmenuId::SettingsFreeCamBinds, "Rebind FreeCam movement, Up/Down, Turbo & Quick Toggle (WASD / ZQSD / Arrows / Custom)", true));
                 }
-                items.push(MenuItem::slider("Open Keybind", self.cfg.open_key_label().into(), Action::CycleOpenKey, "Keyboard toggle hotkey (Gamepad is always RB + D-Pad Left)", true));
+                items.push(MenuItem::slider("Open Keybind", self.cfg.open_key_label().into(), Action::CycleOpenKey, "Keyboard toggle hotkey (Gamepad: RB/R1 + D-Pad Left)", true));
+                items.push(MenuItem::slider("Controller Prompts", self.cfg.controller_glyphs_label().into(), Action::CycleControllerGlyphs, "Auto-detect or force Xbox vs PlayStation (PS5 DualSense) button glyphs!", true));
+                items.push(MenuItem::sep("---Startup Preset (Auto-Restore on Boot)---"));
+                let preset_state = if StartupPreset::exists(&self.stuff_dir) {
+                    "Saved"
+                } else {
+                    "None"
+                };
+                items.push(MenuItem::option("Save Current Preset for Next Start", Action::SaveStartupPreset, "Saves RAM/LOD/density settings, weather/time locks, FOV & safe cheats to startup_preset.ini!", true));
+                items.push(MenuItem::option(&format!("Load Saved Preset Now ({preset_state})"), Action::LoadStartupPreset, "Immediately loads & applies menyooStuff/startup_preset.ini!", true));
+                items.push(MenuItem::toggle("Auto-Apply Preset on Game Start", self.cfg.startup_preset_auto_apply, Action::ToggleStartupPresetAutoApply, "Automatically applies startup_preset.ini once your live player ped spawns!", true));
+                items.push(MenuItem::option("Clear Saved Preset", Action::ClearStartupPreset, "Deletes menyooStuff/startup_preset.ini so the game launches with defaults.", true));
+                items.push(MenuItem::sep("---Visuals & Behaviour---"));
                 items.push(MenuItem::toggle("Gradients", self.cfg.gradients, Action::ToggleGradients, "Classic CommonMenu Gradient_Nav / Gradient_Bgd shading", true));
                 items.push(MenuItem::toggle("Titlebox Globe", self.cfg.titlebox_globe, Action::ToggleTitleboxGlobe, "Animated MP_MENU_GLARE halftone globe inside header", true));
                 items.push(MenuItem::toggle("Thin Line Over Footer", self.cfg.thin_line_over_footer, Action::ToggleThinLine, "Crisp 1px pure white separator rule above option count bar", true));
@@ -9281,6 +9814,7 @@ impl MenyooState {
                 }
             }
             Action::SpawnBuiltInVehicle(idx) => {
+                self.last_ghost_preview_hash64 = 0;
                 if let Some(v) = self.rvas.builtin_vehicles.get(idx).cloned() {
                     if hook::enqueue(MainThreadCmd::SpawnVehicleHash64 {
                         hash64: v.hash64,
@@ -9306,6 +9840,7 @@ impl MenyooState {
                 }
             }
             Action::SpawnLiveVehicle(idx) => {
+                self.last_ghost_preview_hash64 = 0;
                 if let Some(v) = self.live_vehicles.get(idx).cloned() {
                     if hook::enqueue(MainThreadCmd::SpawnVehicleHash64 {
                         hash64: v.hash64,
@@ -9340,6 +9875,7 @@ impl MenyooState {
                     .rem_euclid(VEHICLE_CATEGORIES.len() as i32)) as usize;
                 self.rebuild_veh_filter();
                 self.clamp_selection(true);
+                self.sync_ghost_vehicle_preview();
             }
             Action::ToggleKeepSpawnedVehicles => {
                 self.cfg.keep_spawned_vehicles = !self.cfg.keep_spawned_vehicles;
@@ -9368,6 +9904,7 @@ impl MenyooState {
                 self.rebuild_veh_filter();
                 self.current_op = 0;
                 self.clamp_selection(true);
+                self.sync_ghost_vehicle_preview();
             }
             Action::VehicleRepair => {
                 self.veh_dirt_level = 0.0;
@@ -10698,6 +11235,312 @@ impl MenyooState {
                 for (title, sub, body) in crate::plugins::drain_notifications() {
                     self.push_toast(&title, &sub, &body, Duration::from_secs(4), true);
                 }
+            }
+            Action::CycleControllerGlyphs => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.cfg.controller_glyphs =
+                    ((self.cfg.controller_glyphs as i32 + d).rem_euclid(3)) as u8;
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.dirty = true;
+            }
+            Action::SaveStartupPreset => {
+                let preset = self.capture_startup_preset();
+                match preset.save(&self.stuff_dir) {
+                    Ok(_) => self.push_toast(
+                        "Startup Preset",
+                        "Preset Saved",
+                        &format!(
+                            "Saved LOD {:.2}x, Ped {:.2}x, Traffic {:.2}x & safe cheats to startup_preset.ini!",
+                            preset.lod_scale, preset.ped_density, preset.veh_density
+                        ),
+                        Duration::from_secs(4),
+                        true,
+                    ),
+                    Err(e) => self.push_toast(
+                        "Startup Preset",
+                        "Save Error",
+                        &format!("Failed to write startup_preset.ini: {e}"),
+                        Duration::from_secs(4),
+                        false,
+                    ),
+                }
+            }
+            Action::LoadStartupPreset => {
+                if let Some(preset) = StartupPreset::load(&self.stuff_dir) {
+                    self.apply_startup_preset(&preset, false);
+                } else {
+                    self.push_toast(
+                        "Startup Preset",
+                        "No Saved Preset",
+                        "Choose 'Save Current Preset for Next Start' first to create startup_preset.ini.",
+                        Duration::from_secs(4),
+                        false,
+                    );
+                }
+            }
+            Action::ToggleStartupPresetAutoApply => {
+                self.cfg.startup_preset_auto_apply = !self.cfg.startup_preset_auto_apply;
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "Startup Preset",
+                    if self.cfg.startup_preset_auto_apply {
+                        "Auto-Apply ON"
+                    } else {
+                        "Auto-Apply OFF"
+                    },
+                    if self.cfg.startup_preset_auto_apply {
+                        "Saved startup_preset.ini will auto-apply once live gameplay loads!"
+                    } else {
+                        "Startup preset will only apply when loaded manually."
+                    },
+                    Duration::from_secs(3),
+                    self.cfg.startup_preset_auto_apply,
+                );
+            }
+            Action::ClearStartupPreset => {
+                let removed = StartupPreset::clear(&self.stuff_dir);
+                self.push_toast(
+                    "Startup Preset",
+                    if removed { "Preset Cleared" } else { "Nothing Saved" },
+                    if removed {
+                        "Deleted menyooStuff/startup_preset.ini cleanly."
+                    } else {
+                        "No startup_preset.ini was present."
+                    },
+                    Duration::from_secs(3),
+                    false,
+                );
+            }
+            Action::ToggleDisableVehTracker => {
+                self.disable_veh_tracker = !self.disable_veh_tracker;
+                let _ = hook::enqueue(MainThreadCmd::SetDisableVehicleTracker(
+                    self.disable_veh_tracker,
+                ));
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Vehicle Tracker",
+                    if self.disable_veh_tracker {
+                        "Auto-Disable ON"
+                    } else {
+                        "Auto-Disable OFF"
+                    },
+                    if self.disable_veh_tracker {
+                        "Tracked vehicles will automatically have trackers stripped & jammed (sellable)!"
+                    } else {
+                        "Auto tracker removal disabled."
+                    },
+                    Duration::from_secs(3),
+                    self.disable_veh_tracker,
+                );
+            }
+            Action::DisableCurrentVehTracker => {
+                let _ = hook::enqueue(MainThreadCmd::DisableCurrentOrNearestVehTracker);
+                self.push_toast(
+                    "Vehicle Tracker",
+                    "Tracker Disabled",
+                    "Stripped tracker mod & jammed active countdown on current/nearest vehicle (sellable)!",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::CycleInventoryCategory => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                let n = self.inventory_categories.len().max(1) as i32;
+                self.inventory_category_idx =
+                    ((self.inventory_category_idx as i32 + d).rem_euclid(n)) as usize;
+                self.rebuild_inventory_filter();
+                self.clamp_selection(true);
+            }
+            Action::ClearInventorySearch => {
+                self.inventory_search.clear();
+                self.rebuild_inventory_filter();
+                self.current_op = 0;
+                self.clamp_selection(true);
+            }
+            Action::CycleInventoryQuantity => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                let n = INVENTORY_QTY_PRESETS.len() as i32;
+                self.inventory_qty_idx =
+                    ((self.inventory_qty_idx as i32 + d).rem_euclid(n)) as usize;
+            }
+            Action::GiveCatalogInventoryItem(idx) => {
+                let qty = INVENTORY_QTY_PRESETS[self.inventory_qty_idx % INVENTORY_QTY_PRESETS.len()];
+                if let Some(it) = self.inventory_catalog.get(idx).cloned() {
+                    let _ = hook::enqueue(MainThreadCmd::GiveInventoryItem {
+                        item_hash32: it.item_hash,
+                        quantity: qty,
+                    });
+                    self.push_toast(
+                        "Inventory",
+                        "Item Granted",
+                        &format!("Added x{qty} {} to inventory!", it.name),
+                        Duration::from_secs(2),
+                        true,
+                    );
+                }
+            }
+            Action::GiveInventoryBuffsPack => {
+                let mut pack: Vec<(u32, u32)> = self
+                    .inventory_catalog
+                    .iter()
+                    .filter(|it| {
+                        let c = it.category.to_ascii_lowercase();
+                        c.contains("medical") || c.contains("buff")
+                    })
+                    .take(12)
+                    .map(|it| (it.item_hash, it.default_qty.clamp(1, 10)))
+                    .collect();
+                for it in self.inventory_catalog.iter().filter(|it| {
+                    let c = it.category.to_ascii_lowercase();
+                    c.contains("drink") || c.contains("food")
+                }).take(4) {
+                    pack.push((it.item_hash, 5));
+                }
+                let cnt = pack.len();
+                if cnt > 0 {
+                    for (item_hash32, quantity) in pack {
+                        let _ = hook::enqueue(MainThreadCmd::GiveInventoryItem {
+                            item_hash32,
+                            quantity,
+                        });
+                    }
+                    self.push_toast(
+                        "Inventory",
+                        "Buffs & Meds Pack",
+                        &format!("Granted {cnt} medical kits, stimulants, buffs & supplies!"),
+                        Duration::from_secs(3),
+                        true,
+                    );
+                } else {
+                    self.push_toast(
+                        "Inventory",
+                        "Catalog Empty",
+                        "Ensure menyooStuff/names.json (Schema v5) is loaded (Ctrl+F7).",
+                        Duration::from_secs(3),
+                        false,
+                    );
+                }
+            }
+            Action::GiveInventoryToolsKit => {
+                let kit: Vec<(u32, u32)> = self
+                    .inventory_catalog
+                    .iter()
+                    .filter(|it| {
+                        let c = it.category.to_ascii_lowercase();
+                        c.contains("tool") || c.contains("heist")
+                    })
+                    .take(24)
+                    .map(|it| (it.item_hash, it.default_qty.clamp(1, 3)))
+                    .collect();
+                let cnt = kit.len();
+                if cnt > 0 {
+                    for (item_hash32, quantity) in kit {
+                        let _ = hook::enqueue(MainThreadCmd::GiveInventoryItem {
+                            item_hash32,
+                            quantity,
+                        });
+                    }
+                    self.push_toast(
+                        "Inventory",
+                        "Tools & Heist Kit",
+                        &format!("Granted {cnt} heist tools, jammers, lockpicks & gear!"),
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::GiveInventoryCurrentCategory => {
+                let qty = INVENTORY_QTY_PRESETS[self.inventory_qty_idx % INVENTORY_QTY_PRESETS.len()];
+                let batch: Vec<(u32, u32)> = self
+                    .filtered_inventory_indices
+                    .iter()
+                    .take(48)
+                    .filter_map(|&idx| self.inventory_catalog.get(idx))
+                    .map(|it| (it.item_hash, qty))
+                    .collect();
+                let cnt = batch.len();
+                if cnt > 0 {
+                    for (item_hash32, quantity) in batch {
+                        let _ = hook::enqueue(MainThreadCmd::GiveInventoryItem {
+                            item_hash32,
+                            quantity,
+                        });
+                    }
+                    self.push_toast(
+                        "Inventory",
+                        "Batch Granted",
+                        &format!("Granted {cnt} items (x{qty} each) directly to inventory!"),
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::CycleWardrobeGenderFilter => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.wardrobe_gender_filter_idx =
+                    ((self.wardrobe_gender_filter_idx as i32 + d).rem_euclid(5)) as usize;
+                let _ = hook::enqueue(MainThreadCmd::RefreshActivePedMetaType);
+                self.rebuild_wardrobe_item_filter();
+                self.clamp_selection(true);
+            }
+            Action::CycleOutfitGenderFilter => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.outfit_gender_filter_idx =
+                    ((self.outfit_gender_filter_idx as i32 + d).rem_euclid(5)) as usize;
+                let _ = hook::enqueue(MainThreadCmd::RefreshActivePedMetaType);
+                self.rebuild_outfit_filter();
+                self.clamp_selection(true);
+            }
+            Action::ToggleWardrobeGroomingOnly => {
+                self.wardrobe_grooming_only = !self.wardrobe_grooming_only;
+                if self.wardrobe_grooming_only {
+                    self.wardrobe_item_slot_idx = 0;
+                }
+                self.rebuild_wardrobe_item_filter();
+                self.clamp_selection(true);
+            }
+            Action::ToggleWardrobeStackMode => {
+                self.wardrobe_stack_mode = !self.wardrobe_stack_mode;
+                hook::set_metaped_stack_mode(self.wardrobe_stack_mode);
+                let _ = hook::enqueue(MainThreadCmd::SetMetaPedStackMode(self.wardrobe_stack_mode));
+                self.push_toast(
+                    "Wardrobe",
+                    if self.wardrobe_stack_mode {
+                        "Stack Mode ON"
+                    } else {
+                        "Stack Mode OFF"
+                    },
+                    if self.wardrobe_stack_mode {
+                        "Single accessories & clothing merge into worn attire without wiping existing layers!"
+                    } else {
+                        "Single items now use full replacement mode."
+                    },
+                    Duration::from_secs(3),
+                    self.wardrobe_stack_mode,
+                );
+            }
+            Action::ToggleVehGhostPreview => {
+                self.veh_ghost_preview = !self.veh_ghost_preview;
+                if self.veh_ghost_preview {
+                    self.sync_ghost_vehicle_preview();
+                } else {
+                    self.clear_ghost_vehicle_preview();
+                }
+                self.push_toast(
+                    "Vehicle Spawner",
+                    if self.veh_ghost_preview {
+                        "3D Ghost Preview ON"
+                    } else {
+                        "3D Ghost Preview OFF"
+                    },
+                    if self.veh_ghost_preview {
+                        "Hover any vehicle for 350ms to preview a spinning translucent 3D ghost ahead!"
+                    } else {
+                        "Live 3D ghost preview disabled & despawned cleanly."
+                    },
+                    Duration::from_secs(3),
+                    self.veh_ghost_preview,
+                );
             }
             Action::ToggleShowInstructional => self.cfg.show_instructional = !self.cfg.show_instructional,
             Action::ToggleShowDescriptionBar => self.cfg.show_description_bar = !self.cfg.show_description_bar,
@@ -12187,8 +13030,9 @@ impl MenyooState {
             }
             Action::CycleWardrobeItemSlot => {
                 let d = if step_dir == 0 { 1 } else { step_dir };
+                let n = WARDROBE_SLOT_DEFS.len() as i32;
                 self.wardrobe_item_slot_idx =
-                    ((self.wardrobe_item_slot_idx as i32 + d).rem_euclid(19)) as usize;
+                    ((self.wardrobe_item_slot_idx as i32 + d).rem_euclid(n)) as usize;
                 self.rebuild_wardrobe_item_filter();
             }
             Action::ClearWardrobeItemSearch => {
@@ -14382,6 +15226,110 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
     )
 }
 
+const INVENTORY_QTY_PRESETS: [u32; 5] = [1, 5, 10, 25, 50];
+
+const WARDROBE_SLOT_DEFS: [(&str, &str); 22] = [
+    ("All Slots", "all"),
+    ("Hair", "hair"),
+    ("Beard", "beard"),
+    ("Mustache", "mustache"),
+    ("Stubble", "stubble"),
+    ("Shirts", "shirts"),
+    ("T-Shirts", "tshirts"),
+    ("Sweatshirts", "sweatshirts"),
+    ("Tanktops", "tanktops"),
+    ("Jackets", "jackets"),
+    ("Dresses", "dress"),
+    ("Pants", "pants"),
+    ("Shorts", "shorts"),
+    ("Skirts", "skirts"),
+    ("Shoes", "shoes"),
+    ("Hats", "hats"),
+    ("Shades / Glasses", "shades"),
+    ("Masks", "masks"),
+    ("Gloves", "gloves"),
+    ("Watches", "watches"),
+    ("Bags", "bags"),
+    ("Underwear", "underwear"),
+];
+
+pub(crate) fn gender_filter_code(filter_idx: usize, active_metaped_type: u8) -> &'static str {
+    match filter_idx % 5 {
+        0 => match active_metaped_type {
+            0 => "auto_m",
+            1 => "auto_f",
+            _ => "all",
+        },
+        1 => "M",
+        2 => "F",
+        3 => "U",
+        _ => "all",
+    }
+}
+
+fn filter_wardrobe_item_indices(
+    items: &[crate::names::WardrobeItemEntry],
+    slot_key: &str,
+    gender_filter_idx: usize,
+    grooming_only: bool,
+    active_metaped_type: u8,
+    search: &str,
+) -> Vec<usize> {
+    let gcode = gender_filter_code(gender_filter_idx, active_metaped_type);
+    let needle = search.trim().to_ascii_lowercase();
+    let hex_needle = needle.strip_prefix("0x").unwrap_or(&needle);
+    let mut out = Vec::with_capacity(items.len().min(600));
+    for (idx, it) in items.iter().enumerate() {
+        if slot_key != "all" && !it.slot.eq_ignore_ascii_case(slot_key) {
+            continue;
+        }
+        if grooming_only && !(it.grooming || crate::names::is_grooming_slot(&it.slot)) {
+            continue;
+        }
+        if !crate::names::gender_matches(&it.gender, gcode) {
+            continue;
+        }
+        if !needle.is_empty()
+            && !it.name.to_ascii_lowercase().contains(&needle)
+            && !it.slot.to_ascii_lowercase().contains(&needle)
+            && !it.gender.to_ascii_lowercase().contains(&needle)
+            && !crate::names::gender_label(&it.gender)
+                .to_ascii_lowercase()
+                .contains(&needle)
+            && (hex_needle.is_empty() || !format!("{:08x}", it.item_hash).contains(hex_needle))
+        {
+            continue;
+        }
+        out.push(idx);
+    }
+    out
+}
+
+fn filter_inventory_item_indices(
+    items: &[crate::names::InventoryItemEntry],
+    category: &str,
+    search: &str,
+) -> Vec<usize> {
+    let needle = search.trim().to_ascii_lowercase();
+    let hex_needle = needle.strip_prefix("0x").unwrap_or(&needle);
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, it) in items.iter().enumerate() {
+        if category != "All" && it.category != category {
+            continue;
+        }
+        if !needle.is_empty()
+            && !it.name.to_ascii_lowercase().contains(&needle)
+            && !it.category.to_ascii_lowercase().contains(&needle)
+            && !it.desc.to_ascii_lowercase().contains(&needle)
+            && (hex_needle.is_empty() || !format!("{:08x}", it.item_hash).contains(hex_needle))
+        {
+            continue;
+        }
+        out.push(idx);
+    }
+    out
+}
+
 fn filter_ped_indices(peds: &[PedCatalogEntry], filter_idx: usize, search: &str) -> Vec<usize> {
     let needle = search.trim().to_ascii_lowercase();
     let hex_needle = needle.strip_prefix("0x").unwrap_or(&needle);
@@ -14722,6 +15670,140 @@ mod tests {
         assert!(state.toasts.is_empty());
         assert!(!state.has_visible_hud());
         assert!(!BRIDGE.overlay_active.load(Ordering::Acquire));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stationary_mouse_never_steals_focus_and_ps_glyph_override_works() {
+        let dir = std::env::temp_dir().join("menyoo_mouse_ps_glyph_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let mut s = MenyooState::new_in_dir(dir.clone());
+        s.open_menu();
+        s.current_sub = SubmenuId::MainMenu;
+        s.current_op = 0;
+
+        // First mouse move hovers row 2 cleanly and records cursor position.
+        let menu_x = ((0.06 + s.cfg.menu_pos_x) * 1920.0).round() as i32 + 40;
+        let row2_y = ((0.159 + s.cfg.menu_pos_y) * 1080.0).round() as i32 + 38 * 2 + 10;
+        s.handle_mouse(menu_x, row2_y, false, false, 0);
+        assert_eq!(s.current_op, 2);
+
+        // User navigates with D-Pad/arrows; stationary cursor parked over row 2 MUST NOT override!
+        s.nav_down(true);
+        assert_eq!(s.current_op, 3);
+        s.handle_mouse(menu_x, row2_y, false, false, 0);
+        assert_eq!(s.current_op, 3);
+        s.handle_mouse(menu_x + 1, row2_y, false, false, 0);
+        assert_eq!(s.current_op, 3);
+
+        // Real cursor movement (>= 2 px) DOES update hover cleanly!
+        s.handle_mouse(menu_x + 4, row2_y, false, false, 0);
+        assert_eq!(s.current_op, 2);
+
+        // PlayStation glyph auto-detection + manual overrides
+        BRIDGE.pad_kind.store(0, Ordering::Relaxed);
+        s.cfg.controller_glyphs = 0;
+        assert!(!s.use_playstation_glyphs());
+        BRIDGE.pad_kind.store(1, Ordering::Relaxed);
+        assert!(s.use_playstation_glyphs());
+        s.cfg.controller_glyphs = 1; // Forced Xbox
+        assert!(!s.use_playstation_glyphs());
+        s.cfg.controller_glyphs = 2; // Forced PlayStation
+        BRIDGE.pad_kind.store(0, Ordering::Relaxed);
+        assert!(s.use_playstation_glyphs());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave8_inventory_wardrobe_gender_and_ghost_preview_ui_filters() {
+        // W8E: Inventory category & search filtering
+        let inv = vec![
+            crate::names::InventoryItemEntry {
+                category: "Medical & Buffs".into(),
+                name: "Adrenaline".into(),
+                desc: "Boosts health and focus.".into(),
+                item_hash: 0x1111_2222,
+                default_qty: 5,
+            },
+            crate::names::InventoryItemEntry {
+                category: "Tools & Heist Gear".into(),
+                name: "Tracker Jammer".into(),
+                desc: "Silences active vehicle trackers.".into(),
+                item_hash: 0x3333_4444,
+                default_qty: 1,
+            },
+            crate::names::InventoryItemEntry {
+                category: "Food & Snacks".into(),
+                name: "Energy Bar".into(),
+                desc: "Quick stamina refill.".into(),
+                item_hash: 0x5555_6666,
+                default_qty: 10,
+            },
+        ];
+        assert_eq!(filter_inventory_item_indices(&inv, "All", ""), vec![0, 1, 2]);
+        assert_eq!(filter_inventory_item_indices(&inv, "Medical & Buffs", ""), vec![0]);
+        assert_eq!(filter_inventory_item_indices(&inv, "All", "jammer"), vec![1]);
+        assert_eq!(filter_inventory_item_indices(&inv, "All", "0x55556666"), vec![2]);
+
+        // W8F: Gender filter (Auto Male/Female, Male, Female, Unisex, All) & Grooming quick filter
+        assert_eq!(gender_filter_code(0, 0), "auto_m");
+        assert_eq!(gender_filter_code(0, 1), "auto_f");
+        assert_eq!(gender_filter_code(0, 0xFF), "all");
+        assert_eq!(gender_filter_code(1, 1), "M");
+        assert_eq!(gender_filter_code(2, 0), "F");
+        assert_eq!(gender_filter_code(3, 0), "U");
+        assert_eq!(gender_filter_code(4, 0), "all");
+
+        let ward = vec![
+            crate::names::WardrobeItemEntry {
+                slot: "hair".into(),
+                name: "Short Fade".into(),
+                item_hash: 0x1001,
+                cat_hash: 0x10,
+                gender: "M".into(),
+                grooming: true,
+            },
+            crate::names::WardrobeItemEntry {
+                slot: "dress".into(),
+                name: "Evening Dress".into(),
+                item_hash: 0x1002,
+                cat_hash: 0x20,
+                gender: "F".into(),
+                grooming: false,
+            },
+            crate::names::WardrobeItemEntry {
+                slot: "shades".into(),
+                name: "Aviator Shades".into(),
+                item_hash: 0x1003,
+                cat_hash: 0x30,
+                gender: "U".into(),
+                grooming: false,
+            },
+        ];
+        // Auto Male -> M + U
+        assert_eq!(filter_wardrobe_item_indices(&ward, "all", 0, false, 0, ""), vec![0, 2]);
+        // Auto Female -> F + U
+        assert_eq!(filter_wardrobe_item_indices(&ward, "all", 0, false, 1, ""), vec![1, 2]);
+        // Strictly Male / Strictly Female / Strictly Unisex
+        assert_eq!(filter_wardrobe_item_indices(&ward, "all", 1, false, 1, ""), vec![0]);
+        assert_eq!(filter_wardrobe_item_indices(&ward, "all", 2, false, 0, ""), vec![1]);
+        assert_eq!(filter_wardrobe_item_indices(&ward, "all", 3, false, 0, ""), vec![2]);
+        // Grooming quick filter
+        assert_eq!(filter_wardrobe_item_indices(&ward, "all", 4, true, 0xFF, ""), vec![0]);
+        // New Schema v5 slot filters (shades & dress)
+        assert_eq!(filter_wardrobe_item_indices(&ward, "shades", 4, false, 0xFF, ""), vec![2]);
+        assert_eq!(filter_wardrobe_item_indices(&ward, "dress", 4, false, 0xFF, ""), vec![1]);
+
+        // W8G: Ghost preview defaults strictly OFF and Wardrobe Stack Mode defaults strictly ON!
+        let dir = std::env::temp_dir().join("menyoo_wave8_defaults_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let s = MenyooState::new_in_dir(dir.clone());
+        assert!(!s.veh_ghost_preview);
+        assert!(s.wardrobe_stack_mode);
+        assert_eq!(s.wardrobe_gender_filter_idx, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

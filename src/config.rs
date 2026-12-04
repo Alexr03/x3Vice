@@ -529,6 +529,12 @@ pub struct MenyooConfig {
 
     // Persisted Native Rust Plugin Loader toggle (`[plugins] enabled`, Wave 7).
     pub plugins_enabled: bool,
+
+    /// Controller prompt glyph style (`0` = Auto, `1` = Xbox, `2` = PlayStation PS5).
+    pub controller_glyphs: u8,
+
+    /// Auto-apply `menyooStuff/startup_preset.ini` once live player ped loads on boot.
+    pub startup_preset_auto_apply: bool,
 }
 
 /// Ordered list of common Win32 VK codes for Left/Right cycling FreeCam keybinds.
@@ -767,6 +773,8 @@ impl Default for MenyooConfig {
             permanent_skin_hash64: 0,
             disable_clone_key: false,
             plugins_enabled: true,
+            controller_glyphs: 0,
+            startup_preset_auto_apply: true,
         }
     }
 }
@@ -833,6 +841,22 @@ impl MenyooConfig {
             0x23 => "END",
             0x6A => "NUM*",
             _ => "KEY",
+        }
+    }
+
+    pub fn controller_glyphs_label(&self) -> &'static str {
+        match self.controller_glyphs {
+            1 => "Xbox",
+            2 => "PlayStation (PS5)",
+            _ => "Auto",
+        }
+    }
+
+    pub fn controller_glyphs_ini(&self) -> &'static str {
+        match self.controller_glyphs {
+            1 => "xbox",
+            2 => "playstation",
+            _ => "auto",
         }
     }
 
@@ -1109,6 +1133,20 @@ impl MenyooConfig {
                 | ("", "plugins_enabled") => {
                     cfg.plugins_enabled = b();
                 }
+                ("controls", "controller_glyphs")
+                | ("settings", "controller_glyphs")
+                | ("", "controller_glyphs") => {
+                    cfg.controller_glyphs = match v.trim().to_ascii_lowercase().as_str() {
+                        "1" | "xbox" | "xinput" => 1,
+                        "2" | "playstation" | "ps" | "ps4" | "ps5" | "dualsense" => 2,
+                        _ => 0,
+                    };
+                }
+                ("startup_preset", "auto_apply")
+                | ("settings", "startup_preset_auto_apply")
+                | ("", "startup_preset_auto_apply") => {
+                    cfg.startup_preset_auto_apply = b();
+                }
                 _ => {}
             }
         }
@@ -1226,7 +1264,11 @@ impl MenyooConfig {
              [vehicle]\n\
              disable_clone_key = {}\n\n\
              [plugins]\n\
-             enabled = {}\n",
+             enabled = {}\n\n\
+             [controls]\n\
+             controller_glyphs = {}\n\n\
+             [startup_preset]\n\
+             auto_apply = {}\n",
             b(self.sync_with_config),
             self.open_key_vk,
             self.menu_pos_x,
@@ -1324,6 +1366,8 @@ impl MenyooConfig {
             self.permanent_skin_hash64,
             b(self.disable_clone_key),
             b(self.plugins_enabled),
+            self.controller_glyphs_ini(),
+            b(self.startup_preset_auto_apply),
         )
     }
 
@@ -1333,6 +1377,296 @@ impl MenyooConfig {
         let path = dir.join("menyooConfig.ini");
         std::fs::write(&path, self.format_ini())?;
         Ok(path)
+    }
+}
+
+/// Persisted startup preset (`menyooStuff/startup_preset.ini`) for one-click & automatic boot
+/// restoration of RAM/performance settings (LOD scale, population densities, weather/time locks,
+/// FOV/vision) and safe trainer cheats. Strictly excludes Chaos Randomizer, Zombie Mode, and FreeCam.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartupPreset {
+    // RAM / Performance / World
+    pub lod_scale: f32,
+    pub ped_density: f32,
+    pub veh_density: f32,
+    pub disable_all_traffic: bool,
+    pub disable_all_npcs: bool,
+    pub weather_locked: bool,
+    pub weather_id: i32,
+    pub time_paused: bool,
+    pub time_hour: i32,
+    pub time_minute: i32,
+    pub cam_fov_deg: f32,
+    pub vision_preset: usize,
+    pub ssao_strength: f32,
+    // Safe Cheats
+    pub player_invincible: bool,
+    pub player_never_wanted: bool,
+    pub player_inf_stamina: bool,
+    pub player_no_ragdoll: bool,
+    pub disable_clone_key: bool,
+    pub disable_veh_tracker: bool,
+    pub wep_inf_ammo: bool,
+    pub wep_no_reload: bool,
+    pub veh_invincible: bool,
+    pub player_super_run: bool,
+    pub player_super_jump: bool,
+    pub player_scale: f32,
+    pub body_height_cm: u32,
+    pub rel_locked: bool,
+    pub temp_locked: bool,
+    pub temp_target_idx: u8,
+    pub temp_raw_score: f32,
+}
+
+impl Default for StartupPreset {
+    fn default() -> Self {
+        Self {
+            lod_scale: 1.0,
+            ped_density: 1.0,
+            veh_density: 1.0,
+            disable_all_traffic: false,
+            disable_all_npcs: false,
+            weather_locked: false,
+            weather_id: -1,
+            time_paused: false,
+            time_hour: -1,
+            time_minute: 0,
+            cam_fov_deg: 0.0,
+            vision_preset: 0,
+            ssao_strength: 1.10,
+            player_invincible: false,
+            player_never_wanted: false,
+            player_inf_stamina: false,
+            player_no_ragdoll: false,
+            disable_clone_key: false,
+            disable_veh_tracker: false,
+            wep_inf_ammo: false,
+            wep_no_reload: false,
+            veh_invincible: false,
+            player_super_run: false,
+            player_super_jump: false,
+            player_scale: 1.0,
+            body_height_cm: 180,
+            rel_locked: false,
+            temp_locked: false,
+            temp_target_idx: 0,
+            temp_raw_score: 0.0,
+        }
+    }
+}
+
+impl StartupPreset {
+    pub fn path(dir: &Path) -> PathBuf {
+        dir.join("startup_preset.ini")
+    }
+
+    pub fn exists(dir: &Path) -> bool {
+        Self::path(dir).is_file()
+    }
+
+    pub fn load(dir: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(Self::path(dir)).ok()?;
+        Some(Self::parse_ini(&text))
+    }
+
+    pub fn save(&self, dir: &Path) -> std::io::Result<PathBuf> {
+        let _ = std::fs::create_dir_all(dir);
+        let path = Self::path(dir);
+        std::fs::write(&path, self.format_ini())?;
+        Ok(path)
+    }
+
+    pub fn clear(dir: &Path) -> bool {
+        let p = Self::path(dir);
+        if p.is_file() {
+            std::fs::remove_file(p).is_ok()
+        } else {
+            false
+        }
+    }
+
+    pub fn parse_ini(text: &str) -> Self {
+        let mut p = Self::default();
+        let mut section = String::new();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if let Some(s) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = s.trim().to_ascii_lowercase();
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let k = k.trim().to_ascii_lowercase();
+            let v = v.trim();
+            let b = || matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+            let f = |lo: f32, hi: f32| {
+                v.parse::<f32>()
+                    .ok()
+                    .filter(|val| val.is_finite())
+                    .map(|val| val.clamp(lo, hi))
+            };
+            match (section.as_str(), k.as_str()) {
+                ("performance", "lod_scale") | ("", "lod_scale") => {
+                    if let Some(val) = f(0.10, 3.00) {
+                        p.lod_scale = val;
+                    }
+                }
+                ("performance", "ped_density") | ("", "ped_density") => {
+                    if let Some(val) = f(0.0, 3.0) {
+                        p.ped_density = val;
+                    }
+                }
+                ("performance", "veh_density") | ("", "veh_density") => {
+                    if let Some(val) = f(0.0, 3.0) {
+                        p.veh_density = val;
+                    }
+                }
+                ("performance", "disable_all_traffic") => p.disable_all_traffic = b(),
+                ("performance", "disable_all_npcs") => p.disable_all_npcs = b(),
+                ("performance", "weather_locked") => p.weather_locked = b(),
+                ("performance", "weather_id") => {
+                    if let Ok(val) = v.parse::<i32>() {
+                        p.weather_id = val.clamp(-1, 95);
+                    }
+                }
+                ("performance", "time_paused") => p.time_paused = b(),
+                ("performance", "time_hour") => {
+                    if let Ok(val) = v.parse::<i32>() {
+                        p.time_hour = val.clamp(-1, 23);
+                    }
+                }
+                ("performance", "time_minute") => {
+                    if let Ok(val) = v.parse::<i32>() {
+                        p.time_minute = val.clamp(0, 59);
+                    }
+                }
+                ("performance", "cam_fov_deg") => {
+                    if let Some(val) = f(0.0, 115.0) {
+                        p.cam_fov_deg = if val < 10.0 { 0.0 } else { val.clamp(35.0, 115.0) };
+                    }
+                }
+                ("performance", "vision_preset") => {
+                    if let Ok(val) = v.parse::<usize>() {
+                        p.vision_preset = val.min(15);
+                    }
+                }
+                ("performance", "ssao_strength") => {
+                    if let Some(val) = f(0.0, 2.5) {
+                        p.ssao_strength = val;
+                    }
+                }
+                ("cheats", "player_invincible") => p.player_invincible = b(),
+                ("cheats", "player_never_wanted") => p.player_never_wanted = b(),
+                ("cheats", "player_inf_stamina") => p.player_inf_stamina = b(),
+                ("cheats", "player_no_ragdoll") => p.player_no_ragdoll = b(),
+                ("cheats", "disable_clone_key") => p.disable_clone_key = b(),
+                ("cheats", "disable_veh_tracker") => p.disable_veh_tracker = b(),
+                ("cheats", "wep_inf_ammo") => p.wep_inf_ammo = b(),
+                ("cheats", "wep_no_reload") => p.wep_no_reload = b(),
+                ("cheats", "veh_invincible") => p.veh_invincible = b(),
+                ("cheats", "player_super_run") => p.player_super_run = b(),
+                ("cheats", "player_super_jump") => p.player_super_jump = b(),
+                ("cheats", "player_scale") => {
+                    if let Some(val) = f(0.45, 2.00) {
+                        p.player_scale = val;
+                    }
+                }
+                ("cheats", "body_height_cm") => {
+                    if let Ok(val) = v.parse::<u32>() {
+                        p.body_height_cm = val.clamp(120, 240);
+                    }
+                }
+                ("cheats", "rel_locked") => p.rel_locked = b(),
+                ("cheats", "temp_locked") => p.temp_locked = b(),
+                ("cheats", "temp_target_idx") => {
+                    if let Ok(val) = v.parse::<u8>() {
+                        p.temp_target_idx = val.min(2);
+                    }
+                }
+                ("cheats", "temp_raw_score") => {
+                    if let Some(val) = f(-1000.0, 1000.0) {
+                        p.temp_raw_score = val;
+                    }
+                }
+                _ => {}
+            }
+        }
+        p
+    }
+
+    pub fn format_ini(&self) -> String {
+        let b = |v: bool| if v { "true" } else { "false" };
+        format!(
+            "# Menyoo DX12 Startup Preset (auto-applied on boot when [startup_preset] auto_apply = true)\n\
+             # Chaos Randomizer, Zombie Mode, and FreeCam are intentionally excluded for boot safety.\n\n\
+             [performance]\n\
+             lod_scale = {:.2}\n\
+             ped_density = {:.2}\n\
+             veh_density = {:.2}\n\
+             disable_all_traffic = {}\n\
+             disable_all_npcs = {}\n\
+             weather_locked = {}\n\
+             weather_id = {}\n\
+             time_paused = {}\n\
+             time_hour = {}\n\
+             time_minute = {}\n\
+             cam_fov_deg = {:.1}\n\
+             vision_preset = {}\n\
+             ssao_strength = {:.2}\n\n\
+             [cheats]\n\
+             player_invincible = {}\n\
+             player_never_wanted = {}\n\
+             player_inf_stamina = {}\n\
+             player_no_ragdoll = {}\n\
+             disable_clone_key = {}\n\
+             disable_veh_tracker = {}\n\
+             wep_inf_ammo = {}\n\
+             wep_no_reload = {}\n\
+             veh_invincible = {}\n\
+             player_super_run = {}\n\
+             player_super_jump = {}\n\
+             player_scale = {:.2}\n\
+             body_height_cm = {}\n\
+             rel_locked = {}\n\
+             temp_locked = {}\n\
+             temp_target_idx = {}\n\
+             temp_raw_score = {:.2}\n",
+            self.lod_scale.clamp(0.10, 3.00),
+            self.ped_density.clamp(0.0, 3.0),
+            self.veh_density.clamp(0.0, 3.0),
+            b(self.disable_all_traffic),
+            b(self.disable_all_npcs),
+            b(self.weather_locked),
+            self.weather_id.clamp(-1, 95),
+            b(self.time_paused),
+            self.time_hour.clamp(-1, 23),
+            self.time_minute.clamp(0, 59),
+            self.cam_fov_deg.clamp(0.0, 115.0),
+            self.vision_preset.min(15),
+            self.ssao_strength.clamp(0.0, 2.5),
+            b(self.player_invincible),
+            b(self.player_never_wanted),
+            b(self.player_inf_stamina),
+            b(self.player_no_ragdoll),
+            b(self.disable_clone_key),
+            b(self.disable_veh_tracker),
+            b(self.wep_inf_ammo),
+            b(self.wep_no_reload),
+            b(self.veh_invincible),
+            b(self.player_super_run),
+            b(self.player_super_jump),
+            self.player_scale.clamp(0.45, 2.00),
+            self.body_height_cm.clamp(120, 240),
+            b(self.rel_locked),
+            b(self.temp_locked),
+            self.temp_target_idx.min(2),
+            self.temp_raw_score.clamp(-1000.0, 1000.0),
+        )
     }
 }
 
@@ -1451,5 +1785,60 @@ mod tests {
         assert!(parsed.disable_clone_key);
         assert!(!parsed.startup_toast);
         assert!(!parsed.plugins_enabled);
+    }
+
+    #[test]
+    fn startup_preset_and_controller_glyphs_round_trip() {
+        let mut cfg = MenyooConfig::default();
+        assert_eq!(cfg.controller_glyphs, 0);
+        assert!(cfg.startup_preset_auto_apply);
+        cfg.controller_glyphs = 2;
+        cfg.startup_preset_auto_apply = false;
+        let parsed = MenyooConfig::parse_ini(&cfg.format_ini());
+        assert_eq!(parsed.controller_glyphs, 2);
+        assert!(!parsed.startup_preset_auto_apply);
+
+        let dir = std::env::temp_dir().join("menyoo_startup_preset_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let preset = StartupPreset {
+            lod_scale: 0.50,
+            ped_density: 0.25,
+            veh_density: 0.30,
+            disable_all_traffic: true,
+            disable_all_npcs: false,
+            weather_locked: true,
+            weather_id: 3,
+            time_paused: true,
+            time_hour: 18,
+            time_minute: 45,
+            cam_fov_deg: 85.0,
+            vision_preset: 4,
+            ssao_strength: 0.85,
+            player_invincible: true,
+            player_never_wanted: true,
+            player_inf_stamina: true,
+            player_no_ragdoll: true,
+            disable_clone_key: true,
+            disable_veh_tracker: true,
+            wep_inf_ammo: true,
+            wep_no_reload: true,
+            veh_invincible: true,
+            player_super_run: true,
+            player_super_jump: false,
+            player_scale: 1.15,
+            body_height_cm: 195,
+            rel_locked: true,
+            temp_locked: true,
+            temp_target_idx: 1,
+            temp_raw_score: 42.5,
+        };
+        assert!(!StartupPreset::exists(&dir));
+        preset.save(&dir).expect("save preset");
+        assert!(StartupPreset::exists(&dir));
+        let loaded = StartupPreset::load(&dir).expect("load preset");
+        assert_eq!(loaded, preset);
+        assert!(StartupPreset::clear(&dir));
+        assert!(!StartupPreset::exists(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

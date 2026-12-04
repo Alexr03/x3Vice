@@ -51,6 +51,14 @@ pub struct PedNameEntry {
     pub category: PedCatalogCategory,
 }
 
+/// Resolved name & gender metadata for a wardrobe outfit (`hash32`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutfitNameEntry {
+    pub name: String,
+    /// Normalized engine gender code: `"M"` (Male), `"F"` (Female), or `"U"` (Unisex/Shared).
+    pub gender: String,
+}
+
 /// Verified animation clip entry loaded from external `names.json` (`"animations"`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnimCatalogEntry {
@@ -69,7 +77,20 @@ pub struct WardrobeItemEntry {
     pub name: String,
     pub item_hash: u32,
     pub cat_hash: u32,
+    /// Normalized engine gender code: `"M"` (Male), `"F"` (Female), or `"U"` (Unisex/Any).
     pub gender: String,
+    /// `true` for hairstyle and facial-hair grooming slots (`hair`, `beard`, `mustache`, `stubble`).
+    pub grooming: bool,
+}
+
+/// Verified inventory consumable / buff / tool / valuable entry loaded from external `names.json` (`"items"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InventoryItemEntry {
+    pub category: String,
+    pub name: String,
+    pub desc: String,
+    pub item_hash: u32,
+    pub default_qty: u32,
 }
 
 /// Verified mission script entry loaded from external `names.json` (`"missions"`).
@@ -107,7 +128,7 @@ struct NameTable {
     peds: HashMap<u64, PedNameEntry>,
     vehicles: HashMap<u64, String>,
     weapons: HashMap<u32, String>,
-    outfits: HashMap<u32, String>,
+    outfits: HashMap<u32, OutfitNameEntry>,
     animations: Vec<AnimCatalogEntry>,
     wardrobe_items: Vec<WardrobeItemEntry>,
     wardrobe_by_hash: HashMap<u32, usize>,
@@ -117,6 +138,8 @@ struct NameTable {
     tattoos: Vec<TattooEntry>,
     tattoos_by_hash: HashMap<u32, usize>,
     tattoo_cat_hashes: Vec<u32>,
+    items: Vec<InventoryItemEntry>,
+    items_by_hash: HashMap<u32, usize>,
 }
 
 impl NameTable {
@@ -131,6 +154,7 @@ impl NameTable {
             + self.stats_map.len()
             + self.body_morphs.len()
             + self.tattoos.len()
+            + self.items.len()
     }
 
     fn parse_json(raw: &str) -> Self {
@@ -145,7 +169,7 @@ impl NameTable {
                 "peds" => parse_peds_section(value, &mut table.peds),
                 "vehicles" => parse_u64_name_section(value, &mut table.vehicles),
                 "weapons" => parse_u32_name_section(value, &mut table.weapons),
-                "outfits" => parse_u32_name_section(value, &mut table.outfits),
+                "outfits" => parse_outfits_section(value, &mut table.outfits),
                 "animations" => parse_animations_section(value, &mut table.animations),
                 "wardrobe_items" => parse_wardrobe_items_section(
                     value,
@@ -160,6 +184,11 @@ impl NameTable {
                     &mut table.tattoos,
                     &mut table.tattoos_by_hash,
                     &mut table.tattoo_cat_hashes,
+                ),
+                "items" | "inventory_items" => parse_inventory_items_section(
+                    value,
+                    &mut table.items,
+                    &mut table.items_by_hash,
                 ),
                 _ => {}
             }
@@ -244,7 +273,25 @@ pub fn lookup_outfit(hash32: u32) -> Option<String> {
         return None;
     }
     let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.outfits.get(&hash32).map(|e| e.name.clone())
+}
+
+/// Looks up a wardrobe outfit's full `(name, gender)` metadata (`"M"` / `"F"` / `"U"`).
+pub fn lookup_outfit_entry(hash32: u32) -> Option<OutfitNameEntry> {
+    if hash32 == 0 {
+        return None;
+    }
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
     guard.outfits.get(&hash32).cloned()
+}
+
+/// Looks up a wardrobe outfit's normalized gender code (`"M"`, `"F"`, or `"U"`) by its 32-bit hash.
+pub fn lookup_outfit_gender(hash32: u32) -> Option<String> {
+    if hash32 == 0 {
+        return None;
+    }
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.outfits.get(&hash32).map(|e| e.gender.clone())
 }
 
 /// Returns loaded entry counts as `(peds, vehicles, weapons, outfits)`.
@@ -348,6 +395,103 @@ pub fn lookup_tattoo(item_hash: u32) -> Option<TattooEntry> {
 pub fn wave6_stats() -> (usize, usize) {
     let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
     (guard.body_morphs.len(), guard.tattoos.len())
+}
+
+/// Normalizes any gender string (`"M"`, `"male"`, `"F"`, `"female"`, `"U"`, `"unisex"`, `"any"`)
+/// into the canonical Schema v5 code (`"M"`, `"F"`, or `"U"`).
+pub fn normalize_gender_code(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "m" | "male" => "M",
+        "f" | "female" => "F",
+        _ => "U",
+    }
+}
+
+/// Returns a clean human-readable gender label (`"Male"`, `"Female"`, or `"Unisex"`).
+pub fn gender_label(raw: &str) -> &'static str {
+    match normalize_gender_code(raw) {
+        "M" => "Male",
+        "F" => "Female",
+        _ => "Unisex",
+    }
+}
+
+/// Returns `true` when `slot` is a hairstyle or facial-hair grooming category.
+pub fn is_grooming_slot(slot: &str) -> bool {
+    matches!(
+        slot.trim().to_ascii_lowercase().as_str(),
+        "hair" | "beard" | "mustache" | "stubble"
+    )
+}
+
+/// Tests whether an item/outfit gender (`"M"`/`"F"`/`"U"` or legacy `"male"`/`"female"`/`"any"`)
+/// matches a UI filter (`"all"`, `"M"`/`"male"`, `"F"`/`"female"`, `"U"`/`"unisex"`/`"any"`,
+/// or ped-auto filters `"M+U"`/`"F+U"` which include unisex items for that ped).
+pub fn gender_matches(entry_gender: &str, filter: &str) -> bool {
+    let f = filter.trim().to_ascii_lowercase();
+    if f.is_empty() || f == "all" {
+        return true;
+    }
+    let g = normalize_gender_code(entry_gender);
+    match f.as_str() {
+        "m" | "male" => g == "M",
+        "f" | "female" => g == "F",
+        "u" | "unisex" | "any" | "shared" => g == "U",
+        "m+u" | "auto_m" => g == "M" || g == "U",
+        "f+u" | "auto_f" => g == "F" || g == "U",
+        _ => true,
+    }
+}
+
+/// Returns wardrobe items filtered by gender (`"all"`, `"M"`, `"F"`, `"U"`, `"M+U"`, `"F+U"`)
+/// and optional `grooming_only` flag (`hair`/`beard`/`mustache`/`stubble`).
+pub fn wardrobe_items_filtered(gender_filter: &str, grooming_only: bool) -> Vec<WardrobeItemEntry> {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard
+        .wardrobe_items
+        .iter()
+        .filter(|it| {
+            (!grooming_only || it.grooming) && gender_matches(&it.gender, gender_filter)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Returns all loaded inventory consumable / buff / tool / valuable items from external `names.json` (`"items"`).
+pub fn inventory_items() -> Vec<InventoryItemEntry> {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.items.clone()
+}
+
+/// Returns inventory items filtered by category (case-insensitive; `"all"` or `""` returns every item).
+pub fn inventory_items_by_category(category: &str) -> Vec<InventoryItemEntry> {
+    let cat = category.trim();
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    if cat.is_empty() || cat.eq_ignore_ascii_case("all") {
+        return guard.items.clone();
+    }
+    guard
+        .items
+        .iter()
+        .filter(|it| it.category.eq_ignore_ascii_case(cat))
+        .cloned()
+        .collect()
+}
+
+/// Looks up an inventory item entry by its 32-bit `item_hash`.
+pub fn lookup_inventory_item(item_hash: u32) -> Option<InventoryItemEntry> {
+    if item_hash == 0 {
+        return None;
+    }
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    let &idx = guard.items_by_hash.get(&item_hash)?;
+    guard.items.get(idx).cloned()
+}
+
+/// Returns the number of loaded inventory item entries from external `names.json` (`"items"`).
+pub fn inventory_item_count() -> usize {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.items.len()
 }
 
 /// Returns `true` when `name` is an unhelpful generic placeholder (such as `"Player"`,
@@ -1122,6 +1266,75 @@ fn parse_animations_section(val: JsonValue, out: &mut Vec<AnimCatalogEntry>) {
     }
 }
 
+fn parse_outfits_section(val: JsonValue, out: &mut HashMap<u32, OutfitNameEntry>) {
+    match val {
+        JsonValue::Object(entries) => {
+            for (key, entry_val) in entries {
+                let Some(hash) = parse_hex_u32(&key) else {
+                    continue;
+                };
+                match entry_val {
+                    JsonValue::String(s) => {
+                        let t = s.trim().to_owned();
+                        if !t.is_empty() {
+                            out.insert(
+                                hash,
+                                OutfitNameEntry {
+                                    name: t,
+                                    gender: "U".to_owned(),
+                                },
+                            );
+                        }
+                    }
+                    JsonValue::Object(fields) => {
+                        let mut name = String::new();
+                        let mut gender = "U".to_owned();
+                        for (k, v) in fields {
+                            if let JsonValue::String(s) = v {
+                                match k.as_str() {
+                                    "name" | "display_name" => name = s.trim().to_owned(),
+                                    "gender" => gender = normalize_gender_code(&s).to_owned(),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if !name.is_empty() {
+                            out.insert(hash, OutfitNameEntry { name, gender });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                let JsonValue::Object(fields) = item else {
+                    continue;
+                };
+                let mut hash = None;
+                let mut name = String::new();
+                let mut gender = "U".to_owned();
+                for (k, v) in fields {
+                    if let JsonValue::String(s) = v {
+                        match k.as_str() {
+                            "hash32" | "handle" | "hash" => hash = parse_hex_u32(&s),
+                            "name" | "display_name" => name = s.trim().to_owned(),
+                            "gender" => gender = normalize_gender_code(&s).to_owned(),
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(h) = hash
+                    && !name.is_empty()
+                {
+                    out.insert(h, OutfitNameEntry { name, gender });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn parse_wardrobe_items_section(
     val: JsonValue,
     out: &mut Vec<WardrobeItemEntry>,
@@ -1141,6 +1354,7 @@ fn parse_wardrobe_items_section(
         let mut item_hash = 0u32;
         let mut cat_hash = 0u32;
         let mut gender = String::new();
+        let mut grooming_explicit: Option<bool> = None;
 
         for (k, v) in fields {
             match k.as_str() {
@@ -1170,7 +1384,12 @@ fn parse_wardrobe_items_section(
                 }
                 "gender" => {
                     if let JsonValue::String(s) = v {
-                        gender = s.trim().to_owned();
+                        gender = normalize_gender_code(&s).to_owned();
+                    }
+                }
+                "grooming" => {
+                    if let JsonValue::Bool(b) = v {
+                        grooming_explicit = Some(b);
                     }
                 }
                 _ => {}
@@ -1183,8 +1402,9 @@ fn parse_wardrobe_items_section(
             slot = "misc".to_owned();
         }
         if gender.is_empty() {
-            gender = "any".to_owned();
+            gender = "U".to_owned();
         }
+        let grooming = grooming_explicit.unwrap_or_else(|| is_grooming_slot(&slot));
         let idx = out.len();
         out.push(WardrobeItemEntry {
             slot,
@@ -1192,8 +1412,90 @@ fn parse_wardrobe_items_section(
             item_hash,
             cat_hash,
             gender,
+            grooming,
         });
         by_hash.entry(item_hash).or_insert(idx);
+    }
+}
+
+fn parse_u32_json(val: &JsonValue) -> Option<u32> {
+    match val {
+        JsonValue::Number(n) if n.is_finite() && *n >= 0.0 => Some(n.round() as u32),
+        JsonValue::String(s) => s.trim().parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_inventory_items_section(
+    val: JsonValue,
+    out: &mut Vec<InventoryItemEntry>,
+    by_hash: &mut HashMap<u32, usize>,
+) {
+    let JsonValue::Array(items) = val else {
+        return;
+    };
+    out.reserve(items.len());
+    by_hash.reserve(items.len());
+    for item in items {
+        let JsonValue::Object(fields) = item else {
+            continue;
+        };
+        let mut category = String::new();
+        let mut name = String::new();
+        let mut desc = String::new();
+        let mut item_hash = 0u32;
+        let mut default_qty = 1u32;
+
+        for (k, v) in fields {
+            match k.as_str() {
+                "category" | "group" => {
+                    if let JsonValue::String(s) = v {
+                        category = s.trim().to_owned();
+                    }
+                }
+                "name" | "display_name" => {
+                    if let JsonValue::String(s) = v {
+                        name = s.trim().to_owned();
+                    }
+                }
+                "desc" | "description" => {
+                    if let JsonValue::String(s) = v {
+                        desc = s.trim().to_owned();
+                    }
+                }
+                "hash" | "item_hash" | "hash32" => {
+                    if let JsonValue::String(s) = v
+                        && let Some(h) = parse_hex_u32(&s)
+                    {
+                        item_hash = h;
+                    }
+                }
+                "default_qty" | "qty" | "quantity" => {
+                    if let Some(q) = parse_u32_json(&v) {
+                        default_qty = q.max(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if item_hash == 0 || name.is_empty() {
+            continue;
+        }
+        if category.is_empty() {
+            category = "General".to_owned();
+        }
+        if by_hash.contains_key(&item_hash) {
+            continue;
+        }
+        let idx = out.len();
+        out.push(InventoryItemEntry {
+            category,
+            name,
+            desc,
+            item_hash,
+            default_qty,
+        });
+        by_hash.insert(item_hash, idx);
     }
 }
 
@@ -1884,7 +2186,7 @@ mod tests {
             Some("Compact Carbine")
         );
         assert_eq!(
-            tbl.outfits.get(&0x8765_4321).map(String::as_str),
+            tbl.outfits.get(&0x8765_4321).map(|e| e.name.as_str()),
             Some("Beach Casual")
         );
     }
@@ -1999,7 +2301,8 @@ mod tests {
                 name: "Short Fade #01".into(),
                 item_hash: 0x1234_ABCD,
                 cat_hash: 0x1111_2222,
-                gender: "male".into(),
+                gender: "M".into(),
+                grooming: true,
             })
         );
         assert_eq!(lookup_wardrobe_item(0), None);
@@ -2170,5 +2473,84 @@ mod tests {
 
         // Deduplicated and sorted tattoo category hashes for 1-click removal.
         assert_eq!(tattoo_category_hashes(), vec![0x0000_AAAA, 0x0000_BBBB]);
+    }
+
+    #[test]
+    fn schema_v5_gender_grooming_outfits_and_inventory_items_roundtrip() {
+        let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_names_v5_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let payload = r#"{
+            "schema_version": 5,
+            "outfits": {
+                "0x0": { "name": "Ignored Zero", "gender": "M" },
+                "0x11111111": { "name": "Tactical Gear", "gender": "M" },
+                "0x22222222": { "name": "Evening Dress", "gender": "F" },
+                "0x33333333": "Legacy Plain Outfit"
+            },
+            "wardrobe_items": [
+                { "slot": "hair", "name": "Classic Fade", "item_hash": "0xaaaa0001", "cat_hash": "0x10000001", "gender": "M", "grooming": true },
+                { "slot": "shades", "name": "Aviator Shades", "item_hash": "0xaaaa0002", "cat_hash": "0x10000002", "gender": "F", "grooming": false },
+                { "slot": "bags", "name": "Utility Pack", "item_hash": "0xaaaa0003", "cat_hash": "0x10000003", "gender": "U" }
+            ],
+            "items": [
+                { "category": "Medical & Buffs", "name": "Ignored Zero", "desc": "Skip", "hash": "0x0", "default_qty": 1 },
+                { "category": "Medical & Buffs", "name": "Field Medkit", "desc": "Restores health.", "hash": "0xbbbb0001", "default_qty": 10 },
+                { "category": "Tools & Gear", "name": "Signal Jammer", "desc": "Blocks trackers.", "hash": "0xbbbb0002", "default_qty": 1 }
+            ]
+        }"#;
+        std::fs::write(dir.join("names.json"), payload).expect("write names.json");
+
+        let count = reload(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(count, 8);
+        assert_eq!(inventory_item_count(), 2);
+
+        // Outfits: both v5 object and v1-v4 legacy string work seamlessly!
+        assert_eq!(lookup_outfit(0x1111_1111).as_deref(), Some("Tactical Gear"));
+        assert_eq!(lookup_outfit_gender(0x1111_1111).as_deref(), Some("M"));
+        assert_eq!(lookup_outfit_gender(0x2222_2222).as_deref(), Some("F"));
+        assert_eq!(lookup_outfit(0x3333_3333).as_deref(), Some("Legacy Plain Outfit"));
+        assert_eq!(lookup_outfit_gender(0x3333_3333).as_deref(), Some("U"));
+        assert_eq!(
+            lookup_outfit_entry(0x2222_2222),
+            Some(OutfitNameEntry {
+                name: "Evening Dress".into(),
+                gender: "F".into(),
+            })
+        );
+
+        // Wardrobe gender & grooming filters:
+        assert_eq!(wardrobe_items_filtered("M", false).len(), 1);
+        assert_eq!(wardrobe_items_filtered("M+U", false).len(), 2);
+        assert_eq!(wardrobe_items_filtered("all", true).len(), 1);
+        assert_eq!(wardrobe_items_filtered("F", true).len(), 0);
+        assert_eq!(gender_label("M"), "Male");
+        assert_eq!(gender_label("female"), "Female");
+        assert_eq!(gender_label("any"), "Unisex");
+
+        // Inventory items lookup & category filter:
+        let all_inv = inventory_items();
+        assert_eq!(all_inv.len(), 2);
+        assert_eq!(
+            lookup_inventory_item(0xBBBB_0001),
+            Some(InventoryItemEntry {
+                category: "Medical & Buffs".into(),
+                name: "Field Medkit".into(),
+                desc: "Restores health.".into(),
+                item_hash: 0xBBBB_0001,
+                default_qty: 10,
+            })
+        );
+        assert_eq!(inventory_items_by_category("Tools & Gear").len(), 1);
+        assert_eq!(inventory_items_by_category("All").len(), 2);
+        assert_eq!(lookup_inventory_item(0), None);
     }
 }

@@ -490,61 +490,74 @@ fn hook_factory_vtable(factory_raw: *mut c_void) {
     if vtable.is_null() {
         return;
     }
-    let vt_key = vtable as usize;
 
-    // Slot 10: IDXGIFactory::CreateSwapChain
-    if !hooks.factory_create_sc.contains_key(&vt_key) {
-        if let Some(orig) =
-            unsafe { patch_vtable_slot(vtable, 10, hooked_create_swapchain as *const () as usize) }
-        {
-            hooks.factory_create_sc.insert(vt_key, orig);
+    // Helper: patch CreateSwapChain (10) + IDXGIFactory2 slots (15, 16, 24) on any distinct vtable
+    // so COM tear-offs and interposer/frame-gen wrappers (`IDXGIFactory2` / `IDXGIFactory4`) are all covered.
+    let mut patch_factory_vt = |vt: *mut usize, is_fac2: bool| {
+        if vt.is_null() {
+            return;
         }
-    }
+        let key = vt as usize;
+        if !hooks.factory_create_sc.contains_key(&key) {
+            if let Some(orig) =
+                unsafe { patch_vtable_slot(vt, 10, hooked_create_swapchain as *const () as usize) }
+            {
+                hooks.factory_create_sc.insert(key, orig);
+            }
+        }
+        if !is_fac2 {
+            return;
+        }
+        if !hooks.factory_create_sc_hwnd.contains_key(&key) {
+            if let Some(orig) = unsafe {
+                patch_vtable_slot(
+                    vt,
+                    15,
+                    hooked_create_swapchain_for_hwnd as *const () as usize,
+                )
+            } {
+                hooks.factory_create_sc_hwnd.insert(key, orig);
+            }
+        }
+        if !hooks.factory_create_sc_core.contains_key(&key) {
+            if let Some(orig) = unsafe {
+                patch_vtable_slot(
+                    vt,
+                    16,
+                    hooked_create_swapchain_for_core_window as *const () as usize,
+                )
+            } {
+                hooks.factory_create_sc_core.insert(key, orig);
+            }
+        }
+        if !hooks.factory_create_sc_comp.contains_key(&key) {
+            if let Some(orig) = unsafe {
+                patch_vtable_slot(
+                    vt,
+                    24,
+                    hooked_create_swapchain_for_composition as *const () as usize,
+                )
+            } {
+                hooks.factory_create_sc_comp.insert(key, orig);
+            }
+        }
+    };
 
-    // Check if the factory implements IDXGIFactory2:
+    patch_factory_vt(vtable, false);
+
+    // Check if the factory implements IDXGIFactory2 / IDXGIFactory4:
     // Slot 15: CreateSwapChainForHwnd
     // Slot 16: CreateSwapChainForCoreWindow (UWP / Game Pass PC)
     // Slot 24: CreateSwapChainForComposition (DirectComposition)
     let unk = unsafe { IUnknown::from_raw_borrowed(&factory_raw) };
-    if let Some(unk) = unk
-        && let Ok(fac2) = unk.cast::<IDXGIFactory2>()
-    {
-        let vt2 = unsafe { *(fac2.as_raw() as *const *mut usize) };
-        let vt2_key = vt2 as usize;
-        if !vt2.is_null() {
-            if !hooks.factory_create_sc_hwnd.contains_key(&vt2_key) {
-                if let Some(orig) = unsafe {
-                    patch_vtable_slot(
-                        vt2,
-                        15,
-                        hooked_create_swapchain_for_hwnd as *const () as usize,
-                    )
-                } {
-                    hooks.factory_create_sc_hwnd.insert(vt2_key, orig);
-                }
-            }
-            if !hooks.factory_create_sc_core.contains_key(&vt2_key) {
-                if let Some(orig) = unsafe {
-                    patch_vtable_slot(
-                        vt2,
-                        16,
-                        hooked_create_swapchain_for_core_window as *const () as usize,
-                    )
-                } {
-                    hooks.factory_create_sc_core.insert(vt2_key, orig);
-                }
-            }
-            if !hooks.factory_create_sc_comp.contains_key(&vt2_key) {
-                if let Some(orig) = unsafe {
-                    patch_vtable_slot(
-                        vt2,
-                        24,
-                        hooked_create_swapchain_for_composition as *const () as usize,
-                    )
-                } {
-                    hooks.factory_create_sc_comp.insert(vt2_key, orig);
-                }
-            }
+    if let Some(unk) = unk {
+        if let Ok(fac2) = unk.cast::<IDXGIFactory2>() {
+            let vt2 = unsafe { *(fac2.as_raw() as *const *mut usize) };
+            patch_factory_vt(vt2, true);
+        }
+        if let Ok(fac4) = unk.cast::<IDXGIFactory4>() {
+            let vt4 = unsafe { *(fac4.as_raw() as *const *mut usize) };
+            patch_factory_vt(vt4, true);
         }
     }
 }
@@ -779,10 +792,31 @@ impl SwapChainRegistry {
         let canon = unk.cast::<IUnknown>().ok()?.as_raw() as usize;
         if self.ctxs.contains_key(&canon) {
             self.aliases.insert(ptr, canon);
-            Some(canon)
-        } else {
-            None
+            return Some(canon);
         }
+        // Fallback for COM interposer / frame-gen wrapped swapchains (e.g. Streamline / FSR3)
+        // whose `IUnknown` identity differs from the inner swapchain: verify `GetDevice` matches
+        // the single active DX12 overlay context before aliasing!
+        if self.ctxs.len() == 1
+            && let Ok(sc3) = unk.cast::<IDXGISwapChain3>()
+            && let Ok(sc_dev) = unsafe { sc3.GetDevice::<ID3D12Device>() }
+            && let Ok(sc_dev_unk) = sc_dev.cast::<IUnknown>()
+            && let Some((&sole_key, sole_ctx)) = self.ctxs.iter().next()
+            && let Ok(ctx_dev_unk) = sole_ctx.device.cast::<IUnknown>()
+        {
+            let sc_dev_id = try_unwrap_streamline_raw(sc_dev_unk.as_raw())
+                .unwrap_or(sc_dev_unk.as_raw()) as usize;
+            let ctx_dev_id = try_unwrap_streamline_raw(ctx_dev_unk.as_raw())
+                .unwrap_or(ctx_dev_unk.as_raw()) as usize;
+            if sc_dev_id == ctx_dev_id {
+                self.aliases.insert(ptr, sole_key);
+                if !WRAPPED_SC_LOGGED.swap(true, Ordering::Relaxed) {
+                    proxy_log("[Menyoo DX12] Matched wrapped IDXGISwapChain3 via D3D12 device identity.");
+                }
+                return Some(sole_key);
+            }
+        }
+        None
     }
 }
 
@@ -823,6 +857,57 @@ static PROXY_LOG_INIT: Once = Once::new();
 static FIRST_PRESENT_LOGGED: AtomicBool = AtomicBool::new(false);
 static NON_DX12_LOGGED: AtomicBool = AtomicBool::new(false);
 static NON_DIRECT_LOGGED: AtomicBool = AtomicBool::new(false);
+static WRAPPED_SC_LOGGED: AtomicBool = AtomicBool::new(false);
+static DIAG_RESOLVE_MISS_LOGGED: AtomicBool = AtomicBool::new(false);
+static DIAG_GETBUF_ERR_LOGGED: AtomicBool = AtomicBool::new(false);
+static DIAG_RESET_ERR_LOGGED: AtomicBool = AtomicBool::new(false);
+static DIAG_SL_UNWRAP_LOGGED: AtomicBool = AtomicBool::new(false);
+
+type SlGetNativeInterfaceFn = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
+
+/// Optional zero-dependency Streamline (`sl.interposer.dll`) native COM unwrapper.
+/// Returns the underlying native COM pointer if `sl.interposer.dll` is loaded and recognizes
+/// `proxy_ptr`, or `None` otherwise (never loads `sl.interposer.dll` on its own).
+fn try_unwrap_streamline_raw(proxy_ptr: *mut c_void) -> Option<*mut c_void> {
+    if proxy_ptr.is_null() {
+        return None;
+    }
+    let h = unsafe { GetModuleHandleA(b"sl.interposer.dll\0".as_ptr()) };
+    if h.is_null() {
+        return None;
+    }
+    let proc = unsafe { GetProcAddress(h, b"slGetNativeInterface\0".as_ptr()) }?;
+    let f: SlGetNativeInterfaceFn = unsafe {
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, SlGetNativeInterfaceFn>(proc)
+    };
+    let mut native: *mut c_void = std::ptr::null_mut();
+    let res = unsafe { f(proxy_ptr, &mut native) };
+    if res == 0 && !native.is_null() && native != proxy_ptr {
+        Some(native)
+    } else {
+        None
+    }
+}
+
+fn detect_loaded_graphics_layers() -> String {
+    let mut found = Vec::new();
+    for (dll, label) in [
+        (b"sl.interposer.dll\0".as_slice(), "Streamline"),
+        (b"amd_fidelityfx_framegeneration_dx12.dll\0".as_slice(), "FSR3-FG"),
+        (b"D3D12Core.dll\0".as_slice(), "D3D12Agility"),
+        (b"vulkan-1.dll\0".as_slice(), "Vulkan"),
+    ] {
+        let h = unsafe { GetModuleHandleA(dll.as_ptr()) };
+        if !h.is_null() {
+            found.push(label);
+        }
+    }
+    if found.is_empty() {
+        "none".to_owned()
+    } else {
+        found.join(",")
+    }
+}
 
 fn proxy_stuff_dir() -> PathBuf {
     DLL_DIR
@@ -881,11 +966,12 @@ fn boot_menyoo_proxy_once() {
         let stuff = menyoo_dx12::config::resolve_stuff_dir();
         let rvas_init = menyoo_dx12::trainer::RvaTable::load(&stuff);
         proxy_log(&format!(
-            "[Menyoo DX12] Attached pid={} exe={} stuff={} chain={} open_vk={open_vk} (0x{open_vk:02X}) rvas_loaded={} rvas_count={} plugins_loaded={}",
+            "[Menyoo DX12] Attached pid={} exe={} stuff={} chain={} layers={} open_vk={open_vk} (0x{open_vk:02X}) rvas_loaded={} rvas_count={} plugins_loaded={}",
             std::process::id(),
             current_exe_name(),
             stuff.display(),
             CHAINED_BACKEND.get().map_or("System32\\dxgi.dll", String::as_str),
+            detect_loaded_graphics_layers(),
             rvas_init.loaded,
             rvas_init.populated_count(),
             menyoo_dx12::plugins::loaded_count(),
@@ -934,7 +1020,13 @@ fn boot_menyoo_proxy_once() {
                         attempts = attempts.saturating_add(1);
                         if attempts == 35 && !verify_ran {
                             verify_ran = true;
-                            proxy_log("[Menyoo DX12] Target PE not mapped yet after ~55s; backing off scan to 5s -> 10s...");
+                            if let Some(diag) = menyoo_dx12::diagnose_title_image_base_mismatch(&rvas) {
+                                proxy_log(&format!(
+                                    "[Menyoo DX12] Target PE callsite mismatch after ~55s ({diag}); backing off scan to 5s -> 10s..."
+                                ));
+                            } else {
+                                proxy_log("[Menyoo DX12] Target PE not mapped yet after ~55s; backing off scan to 5s -> 10s...");
+                            }
                             maybe_run_proxy_verify(0);
                         }
                         std::thread::sleep(base_scan_backoff_duration(attempts));
@@ -1300,7 +1392,13 @@ fn maybe_run_proxy_verify(base: usize) {
 fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void, hwnd: HWND) {
     // Only attach to DirectX 12 swapchains whose `pDevice` is a DIRECT `ID3D12CommandQueue`
     // (leaves D3D11/D3D10/compute/copy callers 100% untouched!).
-    let Some(dev_unk) = (unsafe { IUnknown::from_raw_borrowed(&device_or_queue) }) else {
+    // If Streamline (`sl.interposer.dll`) wrapped `pDevice`, safely unwrap to the native queue first.
+    let unwrapped_q = try_unwrap_streamline_raw(device_or_queue);
+    let q_src = unwrapped_q.unwrap_or(device_or_queue);
+    if unwrapped_q.is_some() && !DIAG_SL_UNWRAP_LOGGED.swap(true, Ordering::Relaxed) {
+        proxy_log("[Menyoo DX12] Unwrapped Streamline proxy ID3D12CommandQueue via slGetNativeInterface.");
+    }
+    let Some(dev_unk) = (unsafe { IUnknown::from_raw_borrowed(&q_src) }) else {
         return;
     };
     let Ok(queue) = dev_unk.cast::<ID3D12CommandQueue>() else {
@@ -1324,9 +1422,17 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
         proxy_log(&format!("[Menyoo DX12] Failed queue.GetDevice(ID3D12Device): {e}"));
         return;
     }
-    let Some(device) = device_opt else {
+    let Some(raw_device) = device_opt else {
         proxy_log("[Menyoo DX12] queue.GetDevice returned null ID3D12Device.");
         return;
+    };
+    let device = if let Some(nat_dev) = try_unwrap_streamline_raw(raw_device.as_raw())
+        && let Some(nat_unk) = (unsafe { IUnknown::from_raw_borrowed(&nat_dev) })
+        && let Ok(unwrapped_dev) = nat_unk.cast::<ID3D12Device>()
+    {
+        unwrapped_dev
+    } else {
+        raw_device
     };
     let Some(sc_unk) = (unsafe { IUnknown::from_raw_borrowed(&sc_raw) }) else {
         return;
@@ -1397,11 +1503,17 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
         install_wheel_subclass(hwnd);
     }
 
-    // Hook IDXGISwapChain::Present (8), ResizeBuffers (13), Present1 (22), ResizeBuffers1 (39).
+    // Hook IDXGISwapChain::Present (8), ResizeBuffers (13), Present1 (22), ResizeBuffers1 (39)
+    // across ALL distinct COM tear-off / wrapper vtables (`sc_raw`, `IDXGISwapChain1`, `IDXGISwapChain3`)
+    // so Streamline (`sl::DXGISwapChain`) & AMD FSR3 (`DXGISwapChain3FSR`) can never bypass `Present`!
+    let sc1_opt = sc_unk.cast::<IDXGISwapChain1>().ok();
+    let sc1_raw = sc1_opt.as_ref().map_or(0usize, |s| s.as_raw() as usize);
     if let Ok(mut hooks) = vtable_hooks().lock() {
-        let vt = unsafe { *(sc_raw as *const *mut usize) };
-        let vt_key = vt as usize;
-        if !vt.is_null() {
+        let mut hook_present_resize = |vt: *mut usize, has_present1: bool, has_resize1: bool| {
+            if vt.is_null() {
+                return;
+            }
+            let vt_key = vt as usize;
             if !hooks.sc_present.contains_key(&vt_key) {
                 if let Some(orig) =
                     unsafe { patch_vtable_slot(vt, 8, hooked_present as *const () as usize) }
@@ -1420,32 +1532,36 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
                     hooks.sc_resize.insert(vt_key, orig);
                 }
             }
-        }
-        if let Ok(sc1) = sc_unk.cast::<IDXGISwapChain1>() {
-            let vt1 = unsafe { *(sc1.as_raw() as *const *mut usize) };
-            let vt1_key = vt1 as usize;
-            if !vt1.is_null() && !hooks.sc_present1.contains_key(&vt1_key) {
+            if has_present1 && !hooks.sc_present1.contains_key(&vt_key) {
                 if let Some(orig) =
-                    unsafe { patch_vtable_slot(vt1, 22, hooked_present1 as *const () as usize) }
+                    unsafe { patch_vtable_slot(vt, 22, hooked_present1 as *const () as usize) }
                 {
-                    hooks.sc_present1.insert(vt1_key, orig);
+                    hooks.sc_present1.insert(vt_key, orig);
                     if FAST_PRESENT1_VT.load(Ordering::Relaxed) == 0 {
                         FAST_PRESENT1_FN.store(orig, Ordering::Relaxed);
-                        FAST_PRESENT1_VT.store(vt1_key, Ordering::Release);
+                        FAST_PRESENT1_VT.store(vt_key, Ordering::Release);
                     }
                 }
             }
+            if has_resize1 && !hooks.sc_resize1.contains_key(&vt_key) {
+                if let Some(orig) =
+                    unsafe { patch_vtable_slot(vt, 39, hooked_resize_buffers1 as *const () as usize) }
+                {
+                    hooks.sc_resize1.insert(vt_key, orig);
+                }
+            }
+        };
+
+        let vt = unsafe { *(sc_raw as *const *mut usize) };
+        hook_present_resize(vt, false, false);
+        if let Some(ref sc1) = sc1_opt {
+            let vt1 = unsafe { *(sc1.as_raw() as *const *mut usize) };
+            hook_present_resize(vt1, true, false);
         }
         let vt3 = unsafe { *(swapchain3.as_raw() as *const *mut usize) };
-        let vt3_key = vt3 as usize;
-        if !vt3.is_null() && !hooks.sc_resize1.contains_key(&vt3_key) {
-            if let Some(orig) =
-                unsafe { patch_vtable_slot(vt3, 39, hooked_resize_buffers1 as *const () as usize) }
-            {
-                hooks.sc_resize1.insert(vt3_key, orig);
-            }
-        }
+        hook_present_resize(vt3, true, true);
     }
+    drop(sc1_opt);
 
     let adapter3 = query_adapter3_for_device(&device);
     let sc3_raw = swapchain3.as_raw() as usize;
@@ -1467,6 +1583,9 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
             }
         }
         reg.aliases.insert(sc_raw as usize, canon_key);
+        if sc1_raw != 0 {
+            reg.aliases.insert(sc1_raw, canon_key);
+        }
         reg.aliases.insert(sc3_raw, canon_key);
         reg.ctxs.insert(
             canon_key,
@@ -1528,6 +1647,14 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
         return;
     };
     let Some(key) = reg.resolve_key(sc_raw) else {
+        if !DIAG_RESOLVE_MISS_LOGGED.swap(true, Ordering::Relaxed) {
+            proxy_log(&format!(
+                "[Menyoo DX12] Present skipped: swapchain 0x{:X} not in registry (ctxs={}, layers={}).",
+                sc_raw as usize,
+                reg.ctxs.len(),
+                detect_loaded_graphics_layers(),
+            ));
+        }
         return;
     };
     let Some(ctx) = reg.ctxs.get_mut(&key) else {
@@ -1582,8 +1709,14 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
         return;
     };
     let back_idx = unsafe { swapchain3.GetCurrentBackBufferIndex() };
-    let Ok(back) = (unsafe { swapchain3.GetBuffer::<ID3D12Resource>(back_idx) }) else {
-        return;
+    let back = match unsafe { swapchain3.GetBuffer::<ID3D12Resource>(back_idx) } {
+        Ok(b) => b,
+        Err(e) => {
+            if !DIAG_GETBUF_ERR_LOGGED.swap(true, Ordering::Relaxed) {
+                proxy_log(&format!("[Menyoo DX12] swapchain3.GetBuffer({back_idx}) failed: {e}"));
+            }
+            return;
+        }
     };
     let desc = unsafe { back.GetDesc() };
     let format = menyoo_dx12::d3d12_quad::normalize_rtv_format(desc.Format);
@@ -1592,10 +1725,16 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
         return;
     }
 
-    if unsafe { ctx.allocs[slot].Reset() }.is_err() {
+    if let Err(e) = unsafe { ctx.allocs[slot].Reset() } {
+        if !DIAG_RESET_ERR_LOGGED.swap(true, Ordering::Relaxed) {
+            proxy_log(&format!("[Menyoo DX12] CommandAllocator.Reset failed: {e}"));
+        }
         return;
     }
-    if unsafe { ctx.cmd_list.Reset(&ctx.allocs[slot], None) }.is_err() {
+    if let Err(e) = unsafe { ctx.cmd_list.Reset(&ctx.allocs[slot], None) } {
+        if !DIAG_RESET_ERR_LOGGED.swap(true, Ordering::Relaxed) {
+            proxy_log(&format!("[Menyoo DX12] CommandList.Reset failed: {e}"));
+        }
         return;
     }
 
@@ -1876,6 +2015,8 @@ static ORIG_XINPUT_1_4_EX: AtomicUsize = AtomicUsize::new(0);
 static ORIG_XINPUT_9_1_0: AtomicUsize = AtomicUsize::new(0);
 static ORIG_XINPUT_1_3: AtomicUsize = AtomicUsize::new(0);
 static ORIG_XINPUT_1_3_EX: AtomicUsize = AtomicUsize::new(0);
+static ORIG_HIDP_GET_USAGE_VALUE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_HIDP_GET_USAGES: AtomicUsize = AtomicUsize::new(0);
 
 type GetAsyncKeyStateFn = unsafe extern "system" fn(i32) -> i16;
 type GetKeyStateFn = unsafe extern "system" fn(i32) -> i16;
@@ -1883,6 +2024,33 @@ type GetKeyboardStateFn = unsafe extern "system" fn(*mut u8) -> i32;
 type GetRawInputDataFn =
     unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut u32, u32) -> u32;
 type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+type HidPGetUsageValueFn = unsafe extern "system" fn(
+    u32,
+    u16,
+    u16,
+    u16,
+    *mut u32,
+    *mut c_void,
+    *mut u8,
+    u32,
+) -> i32;
+type HidPGetUsagesFn = unsafe extern "system" fn(
+    u32,
+    u16,
+    u16,
+    *mut u16,
+    *mut u32,
+    *mut c_void,
+    *mut u8,
+    u32,
+) -> i32;
+
+const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
+const HIDP_INPUT_REPORT: u32 = 0;
+const HID_USAGE_PAGE_GENERIC_DESKTOP: u16 = 0x01;
+const HID_USAGE_GENERIC_HATSWITCH: u16 = 0x39;
+const HID_USAGE_PAGE_BUTTON: u16 = 0x09;
+const HID_HATSWITCH_NEUTRAL: u32 = 8;
 
 const RID_INPUT: u32 = 0x1000_0003;
 const RIM_TYPEKEYBOARD: u32 = 1;
@@ -2084,6 +2252,91 @@ unsafe extern "system" fn hook_xinput_get_state_ex_1_3(
     unsafe { xinput_get_state_filtered(&ORIG_XINPUT_1_3_EX, dw_user_index, p_state) }
 }
 
+/// Masks ONLY the HID D-Pad Hat Switch (`UsagePage 0x01 / Usage 0x39 -> 8` neutral) on native
+/// HID/DualSense/DS4 hosts while Menyoo is open or toggling, preserving sticks & triggers 100%!
+unsafe extern "system" fn hook_hidp_get_usage_value(
+    report_type: u32,
+    usage_page: u16,
+    link_collection: u16,
+    usage: u16,
+    usage_value: *mut u32,
+    preparsed_data: *mut c_void,
+    report: *mut u8,
+    report_length: u32,
+) -> i32 {
+    let orig_ptr = ORIG_HIDP_GET_USAGE_VALUE.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return -1;
+    }
+    let orig: HidPGetUsageValueFn = unsafe { std::mem::transmute(orig_ptr) };
+    let status = unsafe {
+        orig(
+            report_type,
+            usage_page,
+            link_collection,
+            usage,
+            usage_value,
+            preparsed_data,
+            report,
+            report_length,
+        )
+    };
+    if status == HIDP_STATUS_SUCCESS
+        && report_type == HIDP_INPUT_REPORT
+        && usage_page == HID_USAGE_PAGE_GENERIC_DESKTOP
+        && usage == HID_USAGE_GENERIC_HATSWITCH
+        && !usage_value.is_null()
+        && menyoo_dx12::blocks_game_dpad()
+    {
+        unsafe {
+            *usage_value = HID_HATSWITCH_NEUTRAL;
+        }
+    }
+    status
+}
+
+/// Suppresses native HID/DualSense button arrays (`UsagePage 0x09`) strictly during modal
+/// `text_prompt` / `awaiting_rebind` capture (never blocks normal gameplay face buttons!).
+unsafe extern "system" fn hook_hidp_get_usages(
+    report_type: u32,
+    usage_page: u16,
+    link_collection: u16,
+    usage_list: *mut u16,
+    usage_length: *mut u32,
+    preparsed_data: *mut c_void,
+    report: *mut u8,
+    report_length: u32,
+) -> i32 {
+    let orig_ptr = ORIG_HIDP_GET_USAGES.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return -1;
+    }
+    let orig: HidPGetUsagesFn = unsafe { std::mem::transmute(orig_ptr) };
+    let status = unsafe {
+        orig(
+            report_type,
+            usage_page,
+            link_collection,
+            usage_list,
+            usage_length,
+            preparsed_data,
+            report,
+            report_length,
+        )
+    };
+    if status == HIDP_STATUS_SUCCESS
+        && report_type == HIDP_INPUT_REPORT
+        && usage_page == HID_USAGE_PAGE_BUTTON
+        && !usage_length.is_null()
+        && menyoo_dx12::blocks_game_pad_capture()
+    {
+        unsafe {
+            *usage_length = 0;
+        }
+    }
+    status
+}
+
 fn read_pe_cstr(base: usize, rva: usize, image_size: usize, max_len: usize) -> Option<String> {
     if rva == 0 || rva >= image_size {
         return None;
@@ -2150,6 +2403,8 @@ enum IatHookTarget {
     XInput910,
     XInput13,
     XInput13Ex,
+    HidPGetUsageValue,
+    HidPGetUsages,
 }
 
 impl IatHookTarget {
@@ -2200,6 +2455,16 @@ impl IatHookTarget {
                 hook_xinput_get_state_ex_1_3 as *const () as usize,
                 "xinput1_3.dll!#100",
             ),
+            Self::HidPGetUsageValue => (
+                &ORIG_HIDP_GET_USAGE_VALUE,
+                hook_hidp_get_usage_value as *const () as usize,
+                "hid.dll!HidP_GetUsageValue",
+            ),
+            Self::HidPGetUsages => (
+                &ORIG_HIDP_GET_USAGES,
+                hook_hidp_get_usages as *const () as usize,
+                "hid.dll!HidP_GetUsages",
+            ),
         }
     }
 }
@@ -2216,6 +2481,11 @@ fn match_iat_by_name(dll_lower: &str, fn_name: &str) -> Option<IatHookTarget> {
         "xinput1_4.dll" if fn_name == "XInputGetState" => Some(IatHookTarget::XInput14),
         "xinput9_1_0.dll" if fn_name == "XInputGetState" => Some(IatHookTarget::XInput910),
         "xinput1_3.dll" if fn_name == "XInputGetState" => Some(IatHookTarget::XInput13),
+        "hid.dll" => match fn_name {
+            "HidP_GetUsageValue" => Some(IatHookTarget::HidPGetUsageValue),
+            "HidP_GetUsages" => Some(IatHookTarget::HidPGetUsages),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -2279,6 +2549,15 @@ fn match_iat_by_resolved_addr(dll_lower: &str, iat_addr: usize) -> Option<IatHoo
             }
             if resolve_export(b"xinput1_3.dll\0", 100usize as *const u8) == iat_addr {
                 return Some(IatHookTarget::XInput13Ex);
+            }
+            None
+        }
+        "hid.dll" => {
+            if resolve_export(b"hid.dll\0", b"HidP_GetUsageValue\0".as_ptr()) == iat_addr {
+                return Some(IatHookTarget::HidPGetUsageValue);
+            }
+            if resolve_export(b"hid.dll\0", b"HidP_GetUsages\0".as_ptr()) == iat_addr {
+                return Some(IatHookTarget::HidPGetUsages);
             }
             None
         }
@@ -2386,7 +2665,7 @@ fn hook_module_input_iat(base: usize) -> Vec<&'static str> {
             .to_ascii_lowercase();
         if !matches!(
             dll_base.as_str(),
-            "user32.dll" | "xinput1_4.dll" | "xinput9_1_0.dll" | "xinput1_3.dll"
+            "user32.dll" | "xinput1_4.dll" | "xinput9_1_0.dll" | "xinput1_3.dll" | "hid.dll"
         ) {
             continue;
         }
@@ -2893,6 +3172,136 @@ mod tests {
         let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
         assert!(!menyoo_dx12::is_open());
         ORIG_XINPUT_1_4.store(0, Ordering::Release);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hid_iat_hooks_mask_dpad_hatswitch_when_open_and_buttons_only_in_modal() {
+        let _guard = TEST_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(matches!(
+            match_iat_by_name("hid.dll", "HidP_GetUsageValue"),
+            Some(IatHookTarget::HidPGetUsageValue)
+        ));
+        assert!(matches!(
+            match_iat_by_name("hid.dll", "HidP_GetUsages"),
+            Some(IatHookTarget::HidPGetUsages)
+        ));
+
+        unsafe extern "system" fn mock_hid_val(
+            _rt: u32,
+            _up: u16,
+            _lc: u16,
+            _u: u16,
+            val: *mut u32,
+            _ppd: *mut c_void,
+            _rep: *mut u8,
+            _len: u32,
+        ) -> i32 {
+            if !val.is_null() {
+                unsafe { *val = 6 }; // West (D-Pad Left)
+            }
+            HIDP_STATUS_SUCCESS
+        }
+        unsafe extern "system" fn mock_hid_usages(
+            _rt: u32,
+            _up: u16,
+            _lc: u16,
+            list: *mut u16,
+            len: *mut u32,
+            _ppd: *mut c_void,
+            _rep: *mut u8,
+            _rlen: u32,
+        ) -> i32 {
+            if !list.is_null() && !len.is_null() && unsafe { *len } >= 2 {
+                unsafe {
+                    *list = 2; // Cross
+                    *list.add(1) = 6; // R1
+                    *len = 2;
+                }
+            }
+            HIDP_STATUS_SUCCESS
+        }
+
+        let tmp = std::env::temp_dir().join(format!("menyoo_proxy_hid_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        assert!(menyoo_dx12::enable_proxy_mode(Some(tmp.clone())));
+        ORIG_HIDP_GET_USAGE_VALUE.store(mock_hid_val as *const () as usize, Ordering::Release);
+        ORIG_HIDP_GET_USAGES.store(mock_hid_usages as *const () as usize, Ordering::Release);
+
+        const RB_LEFT: u32 = 0x800 | 0x100;
+        if menyoo_dx12::is_open() {
+            let _ = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
+            let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        }
+
+        // Closed: Hat Switch (0x01/0x39) and Buttons (0x09) pass through untouched!
+        let mut val = 0u32;
+        assert_eq!(
+            unsafe {
+                hook_hidp_get_usage_value(0, 0x01, 0, 0x39, &mut val, std::ptr::null_mut(), std::ptr::null_mut(), 0)
+            },
+            HIDP_STATUS_SUCCESS
+        );
+        assert_eq!(val, 6);
+        let mut btns = [0u16; 8];
+        let mut blen = 8u32;
+        assert_eq!(
+            unsafe {
+                hook_hidp_get_usages(0, 0x09, 0, btns.as_mut_ptr(), &mut blen, std::ptr::null_mut(), std::ptr::null_mut(), 0)
+            },
+            HIDP_STATUS_SUCCESS
+        );
+        assert_eq!(blen, 2);
+
+        // Open normal nav: Hat Switch (D-Pad) masked to 8 (neutral); Left Stick X (0x30) & Buttons (0x09) untouched!
+        assert!(menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true));
+        let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        assert!(menyoo_dx12::is_open());
+
+        assert_eq!(
+            unsafe {
+                hook_hidp_get_usage_value(0, 0x01, 0, 0x39, &mut val, std::ptr::null_mut(), std::ptr::null_mut(), 0)
+            },
+            HIDP_STATUS_SUCCESS
+        );
+        assert_eq!(val, HID_HATSWITCH_NEUTRAL);
+        assert_eq!(
+            unsafe {
+                hook_hidp_get_usage_value(0, 0x01, 0, 0x30, &mut val, std::ptr::null_mut(), std::ptr::null_mut(), 0)
+            },
+            HIDP_STATUS_SUCCESS
+        );
+        assert_eq!(val, 6, "stick axis must NOT be masked");
+        blen = 8;
+        assert_eq!(
+            unsafe {
+                hook_hidp_get_usages(0, 0x09, 0, btns.as_mut_ptr(), &mut blen, std::ptr::null_mut(), std::ptr::null_mut(), 0)
+            },
+            HIDP_STATUS_SUCCESS
+        );
+        assert_eq!(blen, 2, "face buttons stay untouched in normal menu nav");
+
+        // Modal text_prompt active: Button Page (0x09) zeroed (`blen == 0`)!
+        menyoo_dx12::menu::BRIDGE
+            .text_prompt_active
+            .store(true, Ordering::Release);
+        blen = 8;
+        assert_eq!(
+            unsafe {
+                hook_hidp_get_usages(0, 0x09, 0, btns.as_mut_ptr(), &mut blen, std::ptr::null_mut(), std::ptr::null_mut(), 0)
+            },
+            HIDP_STATUS_SUCCESS
+        );
+        assert_eq!(blen, 0);
+        menyoo_dx12::menu::BRIDGE
+            .text_prompt_active
+            .store(false, Ordering::Release);
+
+        // Cleanup
+        let _ = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
+        let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        ORIG_HIDP_GET_USAGE_VALUE.store(0, Ordering::Release);
+        ORIG_HIDP_GET_USAGES.store(0, Ordering::Release);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

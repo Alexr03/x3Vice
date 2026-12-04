@@ -1077,6 +1077,69 @@ impl Canvas {
         }
     }
 
+    /// Analytical vector PlayStation (DualSense / DualShock) face-button badge centered on `(cx, cy)`.
+    /// Renders a dark circular cap with subtle rim + anti-aliased SDF Cross/Circle/Square/Triangle glyph
+    /// (zero font dependency, razor-sharp at 1080p & 4K).
+    pub(crate) fn draw_ps_button(&mut self, cx: f32, cy: f32, kind: PsGlyph) {
+        const CAP_R: f32 = 11.0;
+        let x0 = (cx - CAP_R - 2.0).floor() as i32;
+        let y0 = (cy - CAP_R - 2.0).floor() as i32;
+        let x1 = (cx + CAP_R + 2.0).ceil() as i32;
+        let y1 = (cy + CAP_R + 2.0).ceil() as i32;
+        self.mark_dirty(x0, y0, x1 + 1, y1 + 1);
+
+        let (ir, ig, ib) = match kind {
+            PsGlyph::Cross => (112u8, 178u8, 255u8),    // PlayStation Blue Cross
+            PsGlyph::Circle => (255u8, 102u8, 102u8),   // PlayStation Coral/Red Circle
+            PsGlyph::Square => (236u8, 130u8, 212u8),   // PlayStation Pink Square
+            PsGlyph::Triangle => (74u8, 222u8, 165u8),  // PlayStation Mint Triangle
+        };
+
+        for py in y0..=y1 {
+            for px in x0..=x1 {
+                let lx = (px as f32 + 0.5) - cx;
+                let ly = (py as f32 + 0.5) - cy;
+                let dist_c = lx.hypot(ly);
+                let cap_cov = (CAP_R + 0.5 - dist_c).clamp(0.0, 1.0);
+                if cap_cov <= 0.0 {
+                    continue;
+                }
+                // Dark obsidian DualSense cap with crisp subtle rim highlight.
+                self.blend_px(px, py, 20, 25, 38, (246.0 * cap_cov) as u8);
+                let rim_cov = (0.95 - (dist_c - (CAP_R - 0.85)).abs()).clamp(0.0, 1.0) * cap_cov;
+                if rim_cov > 0.0 {
+                    self.blend_px(px, py, 226, 232, 240, (92.0 * rim_cov) as u8);
+                }
+
+                let sd = match kind {
+                    PsGlyph::Cross => {
+                        let d1 = sd_seg(lx, ly, -4.3, -4.3, 4.3, 4.3, 1.15);
+                        let d2 = sd_seg(lx, ly, -4.3, 4.3, 4.3, -4.3, 1.15);
+                        d1.min(d2)
+                    }
+                    PsGlyph::Circle => sd_ring(lx, ly, 0.0, 0.0, 4.55, 1.12),
+                    PsGlyph::Square => {
+                        let outer = sd_round_box(lx, ly, 0.0, 0.0, 4.35, 4.35, 0.55);
+                        let inner = sd_round_box(lx, ly, 0.0, 0.0, 2.55, 2.55, 0.25);
+                        outer.max(-inner)
+                    }
+                    PsGlyph::Triangle => {
+                        let a = (0.0f32, -4.8f32);
+                        let b = (-4.6f32, 3.5f32);
+                        let c = (4.6f32, 3.5f32);
+                        sd_seg(lx, ly, a.0, a.1, b.0, b.1, 1.05)
+                            .min(sd_seg(lx, ly, b.0, b.1, c.0, c.1, 1.05))
+                            .min(sd_seg(lx, ly, c.0, c.1, a.0, a.1, 1.05))
+                    }
+                };
+                let ink_cov = (0.5 - sd).clamp(0.0, 1.0) * cap_cov;
+                if ink_cov > 0.0 {
+                    self.blend_px(px, py, ir, ig, ib, (255.0 * ink_cov) as u8);
+                }
+            }
+        }
+    }
+
     /// `CommonMenu/shop_arrows_upANDdown`: a flat outline `^` over a `v`, centred on `(cx, cy)`.
     pub fn draw_scroll_arrows(&mut self, cx: f32, cy: f32, c: Rgba) {
         const HALF_W: f32 = 8.0;
@@ -1937,6 +2000,30 @@ fn derive_modern_palette(cfg: &super::config::MenyooConfig) -> ModernPalette {
 /// Square raster dimension (`18x18`, `15px` optical glyph + `1.5px` AA margin) for Modern UI mini-icons.
 const ICON_SZ: usize = 18;
 
+/// Analytical vector PlayStation face-button glyph variants (rendered inside `draw_ps_button`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum PsGlyph {
+    Cross,
+    Circle,
+    Square,
+    Triangle,
+}
+
+/// Resolves whether the overlay should render PlayStation (PS5/PS4) controller glyphs
+/// (`1` = forced Xbox, `2` = forced PlayStation, `0`/Auto = follow live `BRIDGE.pad_kind`).
+#[inline]
+fn state_use_playstation_glyphs(state: &MenyooState) -> bool {
+    match state.cfg.controller_glyphs {
+        1 => false,
+        2 => true,
+        _ => super::menu::BRIDGE
+            .pad_kind
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 1,
+    }
+}
+
 /// Built-in 100% original cleanroom vector/SDF icons for Modern Revamp mode.
 /// Users can optionally drop custom monochrome/transparent PNG overrides at
 /// `<stuff_dir>/icons/<slot>.png` without bundling any external assets in git or releases.
@@ -1960,12 +2047,13 @@ enum MenuIcon {
     Stats,
     Missions,
     Plugins,
+    Inventory,
     Misc,
 }
 
 impl MenuIcon {
     #[cfg(test)]
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 20] = [
         Self::Player,
         Self::Players,
         Self::Vehicle,
@@ -1984,6 +2072,7 @@ impl MenuIcon {
         Self::Stats,
         Self::Missions,
         Self::Plugins,
+        Self::Inventory,
         Self::Misc,
     ];
 
@@ -2007,6 +2096,7 @@ impl MenuIcon {
             Self::Stats => "stats",
             Self::Missions => "missions",
             Self::Plugins => "plugins",
+            Self::Inventory => "inventory",
             Self::Misc => "misc",
         }
     }
@@ -2073,6 +2163,7 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
             SubmenuId::ZombieApocalypse => MenuIcon::Zombie,
             SubmenuId::MissionLauncher => MenuIcon::Missions,
             SubmenuId::Plugins | SubmenuId::PluginCustom(_) => MenuIcon::Plugins,
+            SubmenuId::InventoryItems => MenuIcon::Inventory,
             SubmenuId::MiscOptions | SubmenuId::EngineTools | SubmenuId::ChaosRandomizer => {
                 MenuIcon::Misc
             }
@@ -2096,12 +2187,15 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
             | TextPromptKind::SkinSearch
             | TextPromptKind::LiveStatSearch
             | TextPromptKind::MissionSearch
-            | TextPromptKind::TattooSearch,
+            | TextPromptKind::TattooSearch
+            | TextPromptKind::InventorySearch,
         ) => Some(MenuIcon::Search),
         _ => {
             let low = item.label.to_ascii_lowercase();
             if low.starts_with("search ") || low.contains("search...") {
                 Some(MenuIcon::Search)
+            } else if low.contains("inventory") || low.contains("consumable") || low.contains("tonic") {
+                Some(MenuIcon::Inventory)
             } else if low.contains("mission") {
                 Some(MenuIcon::Missions)
             } else if current_sub == SubmenuId::MainMenu {
@@ -2365,6 +2459,16 @@ fn eval_icon_sdf(icon: MenuIcon, x: f32, y: f32) -> f32 {
             let body = sd_round_box(x, y, 0.0, -0.1, 3.65, 2.35, 1.15);
             let cord = sd_seg(x, y, 0.0, 2.2, 0.0, 5.7, 0.85);
             p_l.min(p_r).min(body).min(cord)
+        }
+        MenuIcon::Inventory => {
+            // Crisp cleanroom supply satchel / pack with top handle, flap crease, and clasp.
+            let body = sd_round_box(x, y, 0.0, 1.15, 5.1, 4.15, 1.25);
+            let handle_out = sd_round_box(x, y, 0.0, -3.55, 2.55, 1.55, 0.95);
+            let handle_in = sd_round_box(x, y, 0.0, -3.25, 1.35, 0.95, 0.45);
+            let handle = handle_out.max(-handle_in);
+            let seam = sd_seg(x, y, -4.6, -0.35, 4.6, -0.35, 0.42);
+            let buckle = sd_round_box(x, y, 0.0, -0.15, 1.15, 1.05, 0.35);
+            body.min(handle).max(-seam).min(buckle)
         }
         MenuIcon::Misc => {
             let l0 = sd_seg(x, y, -5.6, -4.0, 5.6, -4.0, 0.58);
@@ -3763,12 +3867,15 @@ impl MenyooRenderer {
             }
         }
 
-        // 5. Footer text & dynamic scroll indicators (`<KEY> TOGGLE • DX12` left, `<idx> / <total>` right).
+        // 5. Footer text & dynamic scroll indicators (`<KEY> TOGGLE • DX12` / `R1 + ◀ TOGGLE` left, `<idx> / <total>` right).
+        let use_ps = state_use_playstation_glyphs(state);
         let foot = compute_modern_footer_layout(
             &mut self.text,
             menu_x,
             menu_w,
             cfg.open_key_vk,
+            state.using_controller,
+            use_ps,
             state.current_op,
             total,
         );
@@ -4326,8 +4433,15 @@ impl MenyooRenderer {
         }
     }
 
-    /// Authentic GTA V bottom-right `instructional_buttons` bar (`Menu::set_opened_IB` & `draw_IB`).
+    /// Authentic GTA V bottom-right `instructional_buttons` bar (`Menu::set_opened_IB` & `draw_IB`),
+    /// automatically rendering PlayStation (PS5 DualSense) analytical vector glyphs or Xbox / KB+M badges.
     fn draw_instructional_buttons(&mut self, state: &MenyooState) {
+        enum PromptBadge<'a> {
+            Xbox(&'a str, Rgba),
+            Ps(PsGlyph),
+            Pill(&'a str),
+        }
+
         let bar_h = 34i32;
         let bar_y = CANVAS_H as i32 - 52;
         let back_lbl = if state.current_sub == SubmenuId::MainMenu {
@@ -4336,41 +4450,70 @@ impl MenyooRenderer {
             "Back"
         };
         let items = state.build_items();
+        let total = items.len();
         let on_slider = items
             .get(state.current_op)
             .is_some_and(|i| matches!(i.right, ItemRight::Slider { adjustable: true, .. }));
+        let use_ps = state_use_playstation_glyphs(state);
 
-        let pairs: Vec<(&str, &str, Option<Rgba>)> = if state.using_controller {
-            let mut v = vec![(back_lbl, "B", Some(Rgba::new(224, 50, 50, 255)))];
-            if on_slider {
-                v.push(("Adjust", "◄ ►", None));
+        let pairs: Vec<(&str, PromptBadge<'_>)> = if state.using_controller {
+            if use_ps {
+                let mut v = vec![(back_lbl, PromptBadge::Ps(PsGlyph::Circle))];
+                if on_slider {
+                    v.push(("Adjust", PromptBadge::Pill("◄ ►")));
+                } else {
+                    v.push(("Select", PromptBadge::Ps(PsGlyph::Cross)));
+                }
+                if total > MENU_MAXOP {
+                    v.push(("Page", PromptBadge::Pill("L1 / R1")));
+                }
+                if state.current_sub == SubmenuId::MainMenu {
+                    v.push(("Toggle", PromptBadge::Pill("R1 + ◀")));
+                }
+                v
             } else {
-                v.push(("Select", "A", Some(Rgba::new(114, 204, 114, 255))));
+                let mut v = vec![(
+                    back_lbl,
+                    PromptBadge::Xbox("B", Rgba::new(224, 50, 50, 255)),
+                )];
+                if on_slider {
+                    v.push(("Adjust", PromptBadge::Pill("◄ ►")));
+                } else {
+                    v.push((
+                        "Select",
+                        PromptBadge::Xbox("A", Rgba::new(114, 204, 114, 255)),
+                    ));
+                }
+                if total > MENU_MAXOP {
+                    v.push(("Page", PromptBadge::Pill("LB / RB")));
+                }
+                if state.current_sub == SubmenuId::MainMenu {
+                    v.push(("Toggle", PromptBadge::Pill("RB + ◀")));
+                }
+                v
             }
-            v
         } else {
-            let mut v = vec![(back_lbl, "BKSP", None)];
+            let mut v = vec![(back_lbl, PromptBadge::Pill("BKSP"))];
             if on_slider {
-                v.push(("Adjust", "◄ ►", None));
+                v.push(("Adjust", PromptBadge::Pill("◄ ►")));
             } else {
-                v.push(("Select", "ENTER", None));
+                v.push(("Select", PromptBadge::Pill("ENTER")));
             }
             v
         };
 
         let mut total_w = 18i32;
-        for (lbl, key, circle) in &pairs {
+        for (lbl, badge) in &pairs {
             let (lw, _) = self.text.measure(lbl, MenuFont::Arial, 16, false);
-            let kw = if circle.is_some() {
-                24
-            } else {
-                self.text.measure(key, MenuFont::Caps, 13, true).0 + 14
+            let kw = match badge {
+                PromptBadge::Xbox(_, _) | PromptBadge::Ps(_) => 24,
+                PromptBadge::Pill(key) => self.text.measure(key, MenuFont::Caps, 13, true).0 + 14,
             };
             total_w += lw + kw + 22;
         }
 
-        // Offset cleanly left of GTA's native bottom-right `PHONE [+]` / `TV [X]` prompts!
-        let bar_x = CANVAS_W as i32 - total_w - 220;
+        // Offset cleanly left of native bottom-right game prompts!
+        let bar_x = (CANVAS_W as i32 - total_w - 220).max(24);
         if state.cfg.modern_ui {
             let pal = derive_modern_palette(&state.cfg);
             self.canvas
@@ -4396,7 +4539,7 @@ impl MenyooRenderer {
         }
 
         let mut cx = bar_x + 12;
-        for (lbl, key, circle) in pairs {
+        for (lbl, badge) in pairs {
             let (lw, lh) = self.text.measure(lbl, MenuFont::Arial, 16, false);
             self.text.draw(
                 &mut self.canvas,
@@ -4411,55 +4554,63 @@ impl MenyooRenderer {
             );
             cx += lw + 8;
 
-            if let Some(col) = circle {
-                self.canvas
-                    .fill_circle((cx + 11) as f32, (bar_y + bar_h / 2) as f32, 11.0, col);
-                let (kw, kh) = self.text.measure(key, MenuFont::Arial, 14, true);
-                self.text.draw(
-                    &mut self.canvas,
-                    key,
-                    cx + 11 - kw / 2,
-                    bar_y + (bar_h - kh) / 2,
-                    MenuFont::Arial,
-                    14,
-                    true,
-                    Rgba::new(10, 10, 14, 255),
-                    None,
-                );
-                cx += 34;
-            } else {
-                let (kw, kh) = self.text.measure(key, MenuFont::Caps, 13, true);
-                let bw = kw + 12;
-                if state.cfg.modern_ui {
-                    self.canvas.fill_rounded_rect(
-                        cx,
-                        bar_y + 6,
-                        bw,
-                        bar_h - 12,
-                        5.0,
-                        Rgba::new(241, 245, 249, 240),
+            match badge {
+                PromptBadge::Xbox(key, col) => {
+                    self.canvas
+                        .fill_circle((cx + 11) as f32, (bar_y + bar_h / 2) as f32, 11.0, col);
+                    let (kw, kh) = self.text.measure(key, MenuFont::Arial, 14, true);
+                    self.text.draw(
+                        &mut self.canvas,
+                        key,
+                        cx + 11 - kw / 2,
+                        bar_y + (bar_h - kh) / 2,
+                        MenuFont::Arial,
+                        14,
+                        true,
+                        Rgba::new(10, 10, 14, 255),
+                        None,
                     );
-                } else {
-                    self.canvas.fill_rect(
-                        cx,
-                        bar_y + 6,
-                        bw,
-                        bar_h - 12,
-                        Rgba::new(242, 242, 242, 235),
-                    );
+                    cx += 34;
                 }
-                self.text.draw(
-                    &mut self.canvas,
-                    key,
-                    cx + 6,
-                    bar_y + (bar_h - kh) / 2,
-                    MenuFont::Caps,
-                    13,
-                    true,
-                    Rgba::new(10, 10, 14, 255),
-                    None,
-                );
-                cx += bw + 16;
+                PromptBadge::Ps(glyph) => {
+                    self.canvas
+                        .draw_ps_button((cx + 11) as f32, (bar_y + bar_h / 2) as f32, glyph);
+                    cx += 34;
+                }
+                PromptBadge::Pill(key) => {
+                    let (kw, kh) = self.text.measure(key, MenuFont::Caps, 13, true);
+                    let bw = kw + 12;
+                    if state.cfg.modern_ui {
+                        self.canvas.fill_rounded_rect(
+                            cx,
+                            bar_y + 6,
+                            bw,
+                            bar_h - 12,
+                            5.0,
+                            Rgba::new(241, 245, 249, 240),
+                        );
+                    } else {
+                        self.canvas.fill_rect(
+                            cx,
+                            bar_y + 6,
+                            bw,
+                            bar_h - 12,
+                            Rgba::new(242, 242, 242, 235),
+                        );
+                    }
+                    self.text.draw(
+                        &mut self.canvas,
+                        key,
+                        cx + 6,
+                        bar_y + (bar_h - kh) / 2,
+                        MenuFont::Caps,
+                        13,
+                        true,
+                        Rgba::new(10, 10, 14, 255),
+                        None,
+                    );
+                    cx += bw + 16;
+                }
             }
         }
     }
@@ -4955,6 +5106,7 @@ impl MenyooRenderer {
                     | TextPromptKind::LiveStatSearch
                     | TextPromptKind::MissionSearch
                     | TextPromptKind::TattooSearch
+                    | TextPromptKind::InventorySearch
             );
             let title_x = if is_search {
                 let mask = *self.icons.resolve(stuff_dir, MenuIcon::Search);
@@ -5297,13 +5449,17 @@ struct ModernFooterLayout {
     scroll_arrows_cx: Option<f32>,
 }
 
-/// Computes collision-free Modern UI footer coordinates for `<KEY> TOGGLE • DX12`,
-/// optional up/down scroll arrows, and the right-aligned `<cur> / <total>` counter.
+/// Computes collision-free Modern UI footer coordinates for `<KEY> TOGGLE • DX12`
+/// (or `R1 + ◀ TOGGLE` / `RB + ◀ TOGGLE` on controller), optional up/down scroll arrows,
+/// and the right-aligned `<cur> / <total>` counter.
+#[allow(clippy::too_many_arguments)]
 fn compute_modern_footer_layout(
     text_rast: &mut TextRasterizer,
     menu_x: i32,
     menu_w: i32,
     open_key_vk: u8,
+    using_controller: bool,
+    use_ps: bool,
     current_op: usize,
     total: usize,
 ) -> ModernFooterLayout {
@@ -5317,7 +5473,15 @@ fn compute_modern_footer_layout(
     let arrow_clearance = if has_scroll { 36 } else { 12 };
     let max_badge_w = (count_x - badge_x - arrow_clearance).max(48);
 
-    let key_lbl = super::config::vk_name(open_key_vk).to_uppercase();
+    let key_lbl = if using_controller {
+        if use_ps {
+            "R1 + ◀".to_owned()
+        } else {
+            "RB + ◀".to_owned()
+        }
+    } else {
+        super::config::vk_name(open_key_vk).to_uppercase()
+    };
     let full_badge = format!("{key_lbl} TOGGLE  •  DX12");
     let badge_text = if text_rast.measure(&full_badge, MenuFont::Arial, 13, true).0 <= max_badge_w {
         full_badge
@@ -5697,36 +5861,90 @@ mod tests {
         // Test short, medium, and long VK names: F8 (0x77), INSERT (0x2D), NUMPAD 0 (0x60),
         // BACKSPACE (0x08), SCROLL LOCK (0x91), PAGE UP (0x21).
         for vk in [0x77u8, 0x2D, 0x60, 0x08, 0x91, 0x21] {
-            for total in [8usize, 42, 2714] {
-                let foot = compute_modern_footer_layout(&mut text, menu_x, menu_w, vk, total - 1, total);
-                let badge_right = foot.badge_x + foot.badge_w;
-                assert!(
-                    badge_right + 10 <= foot.count_x,
-                    "vk=0x{vk:02X} total={total}: badge ({badge_right}) collided with counter ({})",
-                    foot.count_x
-                );
-                assert!(
-                    foot.count_x + foot.count_w <= menu_x + menu_w - 16 + 1,
-                    "vk=0x{vk:02X}: counter overflowed panel right edge"
-                );
-                if total > MENU_MAXOP {
-                    let fcx = foot.scroll_arrows_cx.expect("scroll arrows should appear when scrolling");
-                    let arrow_left = fcx - 9.5;
-                    let arrow_right = fcx + 9.5;
-                    assert!(
-                        arrow_left >= (badge_right as f32) + 4.0,
-                        "vk=0x{vk:02X} total={total}: scroll arrow left ({arrow_left:.1}) collided with badge right ({badge_right})"
+            for (using_ctrl, use_ps) in [(false, false), (true, false), (true, true)] {
+                for total in [8usize, 42, 2714] {
+                    let foot = compute_modern_footer_layout(
+                        &mut text,
+                        menu_x,
+                        menu_w,
+                        vk,
+                        using_ctrl,
+                        use_ps,
+                        total - 1,
+                        total,
                     );
+                    if using_ctrl {
+                        if use_ps {
+                            assert!(foot.badge_text.starts_with("R1 +"));
+                        } else {
+                            assert!(foot.badge_text.starts_with("RB +"));
+                        }
+                    }
+                    let badge_right = foot.badge_x + foot.badge_w;
                     assert!(
-                        arrow_right <= (foot.count_x as f32) - 4.0,
-                        "vk=0x{vk:02X} total={total}: scroll arrow right ({arrow_right:.1}) collided with counter ({})",
+                        badge_right + 10 <= foot.count_x,
+                        "vk=0x{vk:02X} total={total}: badge ({badge_right}) collided with counter ({})",
                         foot.count_x
                     );
-                } else {
-                    assert!(foot.scroll_arrows_cx.is_none());
+                    assert!(
+                        foot.count_x + foot.count_w <= menu_x + menu_w - 16 + 1,
+                        "vk=0x{vk:02X}: counter overflowed panel right edge"
+                    );
+                    if total > MENU_MAXOP {
+                        let fcx = foot.scroll_arrows_cx.expect("scroll arrows should appear when scrolling");
+                        let arrow_left = fcx - 9.5;
+                        let arrow_right = fcx + 9.5;
+                        assert!(
+                            arrow_left >= (badge_right as f32) + 4.0,
+                            "vk=0x{vk:02X} total={total}: scroll arrow left ({arrow_left:.1}) collided with badge right ({badge_right})"
+                        );
+                        assert!(
+                            arrow_right <= (foot.count_x as f32) - 4.0,
+                            "vk=0x{vk:02X} total={total}: scroll arrow right ({arrow_right:.1}) collided with counter ({})",
+                            foot.count_x
+                        );
+                    } else {
+                        assert!(foot.scroll_arrows_cx.is_none());
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn playstation_dualsense_glyphs_and_inventory_icon_render_cleanly() {
+        let mut canvas = Canvas::new();
+        for (idx, glyph) in [
+            PsGlyph::Cross,
+            PsGlyph::Circle,
+            PsGlyph::Square,
+            PsGlyph::Triangle,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cx = 60 + (idx as i32) * 40;
+            let cy = 60;
+            canvas.draw_ps_button(cx as f32, cy as f32, glyph);
+            // Verify non-zero colored glyph pixels inside the 22x22 button cap!
+            let mut colored = 0usize;
+            for py in (cy - 10)..=(cy + 10) {
+                for px in (cx - 10)..=(cx + 10) {
+                    let argb = canvas.pixels[py as usize * CANVAS_W + px as usize];
+                    let r = (argb >> 16) & 0xFF;
+                    let g = (argb >> 8) & 0xFF;
+                    let b = argb & 0xFF;
+                    if r > 120 || g > 120 || b > 120 {
+                        colored += 1;
+                    }
+                }
+            }
+            assert!(colored >= 16, "PS glyph {glyph:?} rendered too few bright pixels ({colored})");
+        }
+        // Verify MenuIcon::Inventory renders clean anti-aliased SDF coverage.
+        let mask = render_sdf_icon(MenuIcon::Inventory);
+        let lit = mask.iter().filter(|&&a| a > 32).count();
+        assert!((24..=280).contains(&lit), "MenuIcon::Inventory lit pixels out of bounds: {lit}");
     }
 
     #[test]

@@ -2,6 +2,36 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v2.8.0 — Native PS5 DualSense & Glyphs, Multi-Fork Proxy, Startup Presets, Tracker Removal, 241 Inventory Items, Gender Wardrobe Stacking & 3D Ghost Preview
+
+### New Features
+- **Native PS5 DualSense / PS4 DualShock / DirectInput Support + Analytical Vector PlayStation Prompts (`src/lib.rs`, `src/render.rs`, `src/config.rs`, `src/menu.rs`, `proxy/src/lib.rs`):**
+  - Added a zero-dependency dynamic `winmm.dll` (`joyGetPosEx` + `joyGetDevCapsW`) controller poller with **1 Hz disconnected backoff** (`0.00 ms` idle for KB+M; 125 Hz when connected) that works natively over **both USB and Bluetooth** without DS4Windows, auto-detecting PlayStation controllers (DualSense, DualSense Edge, DS4) alongside Xbox and generic DirectInput pads (`R1 + D-Pad Left` toggles menu, `✕` Select, `◯` Back, `L1`/`R1` Page, Left Stick FreeCam/NoClip).
+  - Added analytical SDF vector PlayStation button badges (**Blue `✕`**, **Coral `◯`**, **Pink `▢`**, **Mint `△`**, **`R1 + ◀ TOGGLE`**, **`L1 / R1`**) with zero font dependency plus a **`Settings → Controller Prompts`** override (`Auto / Xbox / PlayStation (PS5)` persisted in `[controls] controller_glyphs`).
+  - Added native `hid.dll` (`HidP_GetUsageValue` / `HidP_GetUsages`) IAT hooks in `proxy/src/lib.rs` giving PlayStation controllers the exact same D-Pad-only & search-modal game isolation as XInput.
+  - **Fixed Stationary Mouse-Over-Menu Controller Conflict:** Gated mouse-hover row selection strictly on `>= 2 px` cursor motion so a stationary mouse cursor parked over the menu never steals focus from D-Pad or arrow-key navigation.
+- **Multi-Fork / Interposer / Frame-Gen Proxy Hardening (`proxy/src/lib.rs`, `src/lib.rs`):**
+  - Patched swapchain `Present`, `Present1`, `ResizeBuffers`, and `ResizeBuffers1` slots across **all distinct COM wrapper / tear-off vtables** (`IDXGISwapChain`, `IDXGISwapChain1`, `IDXGISwapChain3`) and registered all COM interface aliases; extended factory hooking to cover both `IDXGIFactory2` and `IDXGIFactory4`.
+  - Added optional dynamic Streamline interposer native-interface unwrapping (`slGetNativeInterface`) with a single-context `GetDevice`-verified fallback, fast `O(1)` preferred base detection + PE-header-stripped fallback, and one-time diagnostic `menyoo_proxy.log` reporting for Streamline, FSR 3 Frame-Gen, D3D12 Agility SDK, and Vulkan layers.
+- **Save & Auto-Restore Startup Presets (`Settings` & `Misc Options`, `menyooStuff/startup_preset.ini`):**
+  - Added **`Save Current Preset for Next Start`**, **`Load Saved Preset Now`**, **`Auto-Apply Preset on Game Start`** (`[startup_preset] auto_apply`), and **`Clear Saved Preset`**.
+  - Persists & auto-applies RAM/performance settings (LOD Scale, Ped/Vehicle Population Density, Disable Traffic/Ambient NPCs, Weather/Time Lock, FOV, Vision Preset, SSAO) and safe cheats (God Mode, Never Wanted, Unlimited Stamina, No Ragdoll, Disable Clone-Key Lock, Disable Vehicle Tracker, Infinite Ammo, Never Reload, Vehicle God Mode, Super Speed/Jump, Scale/Height, Relationship & Temperament Locks) once the local player ped is live — strictly excluding Chaos Randomizer, Zombie Mode, and FreeCam from auto-boot.
+- **Vehicle Tracker Removal / Sellable Cars (`Vehicle Options`):**
+  - Added 1-click **`Disable Vehicle Tracker (Sellable)`**, always-on **`Auto-Disable Vehicle Trackers`** toggle (also supported by Startup Presets), and live tracker status readback — executing a 2-layer clean removal that strips the installed tracker mod item and sets the component's blocked/cleared state so tracked vehicles can be sold cleanly.
+- **241-Item Inventory, Drugs, Buffs & Tools Spawner (`Player Options → Inventory & Consumables` & `Main Menu`):**
+  - Added a dedicated **`Inventory & Consumables`** submenu (with new 20th cleanroom SDF vector icon `MenuIcon::Inventory`, slot `"inventory"`) powered by external Schema v5 `names.json` (`241` verified items across `15` categories: Medical & Buffs, Drugs & Smokes, Drugs & Narcotics, Food & Snacks, Drinks & Energy, Alcohol, Tools & Heist Gear, Fishing Lures, Bags & Containers, Valuables & Cash/Tech, Contraband, Throwables, Ammo Packs, Documents).
+  - Includes category filtering, live Search (`TextPromptKind::InventorySearch`), quantity cycler (`x1 / x5 / x10 / x25 / x50`), 1-click **`Give Buffs & Meds Pack`**, **`Give Tools & Heist Gear Kit`**, **`Give All in Category`**, and individual item grants.
+- **Gender & Grooming-Filtered Wardrobe (`9,665` Items / `353` Outfits) + Multi-Accessory Stack Mode (`Wardrobe`):**
+  - Added **`Gender Filter`** (`Auto (Current Ped)` / `Male` / `Female` / `Unisex` / `All`) across both Outfits and Clothing/Hair browsers plus **`Hairstyles & Grooming Only`** quick-filter (`735` grooming items) and **`Stack Mode (Merge Accessories)`** toggle (default ON).
+  - Expanded bundled wardrobe catalog by `+1,418` newly categorized items (`755` `Shades / Glasses`, `200` duffel `Bags`, `177` `Dresses`, `152` `Underwear`, `134` `Sweatshirts` -> `9,665` total across `21` slots) with `100%` engine-verified `M`/`F`/`U` gender tags across all `9,665` items and `353` outfits.
+  - Verified native additive merge flag (`1u8`) for individual accessories/clothing so stacking hats, glasses, watches, hairstyles, bags, and clothing preserves worn layers cleanly without wiping the base outfit.
+- **Opt-In Crash-Safe Live 3D Ghost Vehicle Preview (`Vehicle Spawner`):**
+  - Added default-OFF **`Live 3D Ghost Preview (Hover)`** toggle in `Vehicle Spawner` with a **`350 ms` hover debounce**, strictly `<= 1` active ghost entity, camera-forward hovering placement clear of the left-side menu, disabled collision (`keep_physics = 1`), zero gravity, frozen physics, translucent alpha (`160`), smooth turntable spin (`0.025 rad/tick`), and instant clean `destroy_entity` despawn on menu close, leaving `Vehicle Spawner`, toggling OFF, or spawning a real vehicle.
+- **Schema v20 (`565` Fields) & Schema v5 `names.json` (`13,711` Entries):**
+  - Upgraded `config/rvas.example.json` to Schema v20 (`139` globals, `75` offsets, `17` hooks, `334` functions = `565` keys; `0` non-zero in git) and `config/names.example.json` to Schema v5 (backwards-compatible with v1–v4, adding outfit `gender`, wardrobe `grooming`, and `items`; `13,711` verified entries bundled in Release ZIP).
+
+---
+
 ## v2.7.0 — Native Rust/C-ABI Plugin Loader, `menyoo-plugin-sdk` & Hot-Reload Host
 
 ### New Features

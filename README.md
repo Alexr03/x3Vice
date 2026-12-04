@@ -4,7 +4,7 @@
 
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-f74c00?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![DirectX 12](https://img.shields.io/badge/DirectX_12-Universal_Proxy-00d4ff?style=flat-square&logo=windows&logoColor=white)](docs/INSTALL.md)
-[![Schema v19](https://img.shields.io/badge/Schema-v19_(559_RVAs)-ff2e9f?style=flat-square)](config/rvas.example.json)
+[![Schema v20](https://img.shields.io/badge/Schema-v20_(565_RVAs)-ff2e9f?style=flat-square)](config/rvas.example.json)
 [![Plugin SDK v1](https://img.shields.io/badge/Plugin_SDK-v1_(Rust_%2F_C--ABI)-10b981?style=flat-square)](crates/menyoo-plugin-sdk/src/lib.rs)
 [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/P5yrCNCDFT)
 [![MIT](https://img.shields.io/badge/License-MIT-7c4dff?style=flat-square)](LICENSE)
@@ -15,7 +15,7 @@
 
 ---
 
-Universal DirectX 12 mod menu overlay & trainer framework in pure Rust. Drop-in **`dxgi.dll`** works on any DX12 game or runner (SDR, HDR10, scRGB FP16, and ReShade/OptiScaler `dxgi.dll.bak` chaining) with true `0.00 ms` closed-menu GPU passthrough, a **4-slot ring-buffered partial `D3D12_BOX` renderer** (`0.518 ms` warm Modern UI / `0.041 ms` HUD, `-88.4%` to `-99.4%` upload bandwidth), **Native Rust & C-ABI Plugin Loader + `menyoo-plugin-sdk` v1** *(drop `*.dll` plugins into `menyooStuff/plugins/` with live Hot-Reload, Unload All, `0.00 ms` empty-host overhead, and full `examples/hello-plugin` template)*, **Modern Revamp Rounded Glass UI** *(with 19 built-in cleanroom SDF vector icons, optional `menyooStuff/icons/*.png` overrides, and 1-click **Classic** toggle across all 16 themes)*, **Arrow-Keys-Only / D-Pad-Only game input isolation** + **Search keyboard lock**, Schema v4 **Real Catalog Names (`names.json`, `12,052` entries including `27` body morphs, `1,458` tattoos, `145` decoded missions & `214` decoded stats)**, **Vehicle Keyless / Immobilizer Bypass**, **27-Slider Granular Body Sculptor & 1,458-Item Tattoo Studio** *(with 1-click atomic `Remove ALL Tattoos`)*, **Save-Persisted Relationship & Criminal Temperament Profiles**, **Pause-Menu Mission Stage Controls (`Skip Stage`, `Restart Stage`, `Restart Mission`, `Quit Mission`) + Async 145-Mission Launcher**, **RAM-Safe Chaos Randomizer** *(bounded `<= 6` FIFO ring across Cars/Boats/Planes with 3-Tier MetaVehicle Paint, NPC & Cop Random Weapons, Police Vehicle Swap, and Auto-Shuffle Next Mission)*, **Background Serialized Catalog Worker** *(zero-hitch live vehicle/weapon/ped/outfit rescans)*, **Phone Body & Nutrition / Workout Stats + 16 Official Body Shape Presets + Height**, **23,808-Entry Live Engine Stats Browser**, **Real MetaVehicle Paint Shop Items + Vehicle Tuning by Numeric ID** *(with watercraft safety guard)*, **Assign/Disarm Weapons on NPCs** *(with animal skip guard)*, **Play As Animals (`261` Wildlife)**, **Permanent Skin Override (Gameplay & Cutscenes)**, **Cross-Ped Wardrobe Part Saver / Transfer & 8,247-Item Hair/Beard/Shirt Browser**, **113-Clip Animation Player**, **Water & Sea Level (Flood World)**, **Gravity Gun** & **Vehicle Launch Gun**, **Zombie Apocalypse Mode**, **First-Person Mode**, **Detached Photo/Drone FreeCam**, native DX12 Vision Hax filters, **Snap Vehicle Thumbnail** + zero-syscall LRU studio preview cards, and external JSON offset schema (`Ctrl+F7` hot-reload).
+Universal DirectX 12 mod menu overlay & trainer framework in pure Rust. Drop-in **`dxgi.dll`** works across DX12 games, multi-fork runners, and Streamline / FSR 3 Frame-Gen / ReShade / OptiScaler layers (`dxgi.dll.bak` chaining, SDR, HDR10, scRGB FP16) with true `0.00 ms` closed-menu GPU passthrough, a **4-slot ring-buffered partial `D3D12_BOX` renderer** (`0.518 ms` warm Modern UI / `0.041 ms` HUD, `-88.4%` to `-99.4%` upload bandwidth), **Native PS5 DualSense / PS4 DS4 / DirectInput Controller Support** *(USB & Bluetooth out of the box without DS4Windows, analytical vector PlayStation `✕`/`◯`/`R1 + ◀` prompts, native `hid.dll` D-Pad isolation, and stationary mouse-cursor focus guard)*, **Persistent Startup Presets (`menyooStuff/startup_preset.ini`)** *(save & auto-restore RAM/LOD/density settings and safe cheats on boot)*, **Vehicle Tracker Removal (Sellable Cars)**, **241-Item Inventory, Drugs, Buffs & Tools Spawner**, **Gender & Grooming-Filtered Wardrobe (`9,665` items across `21` slots + `353` gender-tagged outfits) with Multi-Accessory Stack Mode**, **Opt-In Crash-Safe Live 3D Ghost Vehicle Preview** *(350 ms hover debounce, hovering no-collision turntable with instant cleanup)*, **Native Rust & C-ABI Plugin Loader + `menyoo-plugin-sdk` v1** *(drop `*.dll` plugins into `menyooStuff/plugins/` with live Hot-Reload, Unload All, `0.00 ms` empty-host overhead, and `examples/hello-plugin`)*, **Modern Revamp Rounded Glass UI** *(20 built-in cleanroom SDF vector icons, optional `menyooStuff/icons/*.png` overrides, and 1-click **Classic** toggle across all 16 themes)*, Schema v5 **Real Catalog Names (`names.json`, `13,711` entries)**, **Vehicle Keyless / Immobilizer Bypass**, **27-Slider Granular Body Sculptor & 1,458-Item Tattoo Studio**, **Save-Persisted Relationship & Criminal Temperament Profiles**, **Pause-Menu Mission Stage Controls + Async 145-Mission Launcher**, **RAM-Safe Chaos Randomizer**, **Background Serialized Catalog Worker**, **23,808-Entry Live Engine Stats Browser**, **Real MetaVehicle Paint Shop & Tuning IDs**, **Play As Animals (`261` Wildlife)**, **Permanent Skin Override**, **113-Clip Animation Player**, **Water & Sea Level (Flood World)**, **Gravity & Vehicle Launch Guns**, **Zombie Apocalypse Mode**, **First-Person & Photo FreeCam**, native DX12 Vision Hax filters, and external JSON offset schema (`Ctrl+F7` hot-reload).
 
 ## Gallery
 
@@ -32,9 +32,9 @@ Universal DirectX 12 mod menu overlay & trainer framework in pure Rust. Drop-in 
 
 ## Install (3 Steps — All-In-One, No Rust Needed)
 
-1. Download **`Menyoo-DX12-v2.7.0-Windows-x64.zip`** from **[Releases](https://github.com/joeplenty/menyoo-dx12/releases)** and unzip it.
+1. Download **`Menyoo-DX12-v2.8.0-Windows-x64.zip`** from **[Releases](https://github.com/joeplenty/menyoo-dx12/releases)** and unzip it.
 2. Double-click **`Install-Menyoo.cmd`** and press **`1`**.
-3. Pick the folder containing your Windows DirectX 12 **engine / game `.exe`** *(if you use a desktop GUI launcher that unpacks or runs the engine `.exe` in another folder, `Install-Menyoo.cmd` automatically detects the real DirectX 12 engine folder and offers to redirect there!)*, then launch normally and press **`F7`** (or **`RB + D-Pad Left`**).
+3. Pick the folder containing your Windows DirectX 12 **engine / game `.exe`** *(if you use a desktop GUI launcher that unpacks or runs the engine `.exe` in another folder, `Install-Menyoo.cmd` automatically detects the real DirectX 12 engine folder and offers to redirect there!)*, then launch normally and press **`F7`** (or **`RB + D-Pad Left`** on Xbox / **`R1 + D-Pad Left`** on PS5 DualSense & PS4 DualShock).
 
 - **Everything is included** in the Release zip (`dxgi.dll`, `menyooStuff\rvas.json`, `menyooStuff\names.json`, `menyooConfig.ini`, 32 studio preview cards, `Install-Menyoo.cmd`, and root **`Uninstall-Menyoo.cmd`**). You can also **drag-and-drop** `dxgi.dll` + `menyooStuff\` straight into your runner/game `.exe` folder manually.
 - **ReShade / OptiScaler / Special K:** Any existing `dxgi.dll` backed up as `dxgi.dll.bak` (or named `dxgi_chain.dll`) is automatically chain-loaded!
@@ -63,17 +63,18 @@ Extend Menyoo DX12 with native 64-bit Windows `*.dll` plugins written in Rust (o
 
 ## Controls
 
-| Action | Keyboard | Controller |
+| Action | Keyboard | Controller (Xbox / PlayStation) |
 | :--- | :--- | :--- |
-| Open / Close | `F7` *(customizable)* | `RB + D-Pad Left` |
+| Open / Close | `F7` *(customizable)* | `RB + D-Pad Left` / `R1 + D-Pad Left` |
 | Navigate *(isolated from game)* | Arrows / Numpad `8 2 4 6` | `D-Pad` |
-| Select / Back *(isolated from game)* | `Enter` / `Backspace` | `A` / `B` |
+| Select / Back *(isolated from game)* | `Enter` / `Backspace` | `A` / `B` · `✕` / `◯` |
+| Page Scroll | `PageUp` / `PageDown` | `LB` / `RB` · `L1` / `R1` |
 | Search / Text Prompt | Type normally *(game keyboard locked; `Esc` closes prompt without pausing)* | — |
 | Warp to Waypoint / Manager | `F6` / `Shift + F6` *(works with menu closed)* | — |
 | Reload `rvas.json` & `names.json` | `Ctrl + F7` | — |
 | FreeCam / Photo Cam | `WASD` + `Space`/`Ctrl` *(rebindable in Settings → FreeCam Keybinds)* | Left Stick + Triggers |
 | First-Person Mode | **Player Options → First-Person & Camera** | Same |
-| Fun Gun | `LMB` | `RT` |
+| Fun Gun | `LMB` | `RT` / `R2` |
 
 ## Tests
 ```powershell

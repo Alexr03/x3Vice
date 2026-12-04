@@ -4,7 +4,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "v2.7.0",
+    [string]$Version = "v2.8.0",
     [string]$OutDir = "",
     [string]$RvasPath = "",
     [string]$NamesPath = "",
@@ -105,7 +105,7 @@ if ($NamesPath) {
     $namesCount = 0
     try {
         $namesJson = $namesRaw | ConvertFrom-Json
-        foreach ($sec in @("peds", "vehicles", "weapons", "outfits", "animations", "wardrobe_items", "missions", "stats", "body_morphs", "tattoos")) {
+        foreach ($sec in @("peds", "vehicles", "weapons", "outfits", "animations", "wardrobe_items", "missions", "stats", "body_morphs", "tattoos", "items")) {
             $obj = $namesJson.$sec
             if ($obj) {
                 if ($obj -is [System.Array]) {

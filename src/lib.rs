@@ -31,7 +31,7 @@ pub mod render;
 pub mod sound;
 pub mod trainer;
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -78,6 +78,18 @@ static XINPUT_LAST_PROBE_MS: [AtomicU64; 4] = [
     AtomicU64::new(0),
 ];
 const XINPUT_DISCONNECTED_REPROBE_MS: u64 = 1000;
+/// Active WinMM joystick/HID slot (`-1` = none) and auto-detected controller family (`0=Xbox`, `1=PlayStation`, `2=Generic`).
+static JOY_ACTIVE_SLOT: AtomicI32 = AtomicI32::new(-1);
+static JOY_ACTIVE_KIND: AtomicU8 = AtomicU8::new(0);
+static JOY_LAST_PROBE_MS: AtomicU64 = AtomicU64::new(0);
+/// Previous open-menu canvas cursor coordinates used to gate hover updates on actual motion (`>= 2 px`).
+static PREV_MOUSE_CX: AtomicI32 = AtomicI32::new(i32::MIN);
+static PREV_MOUSE_CY: AtomicI32 = AtomicI32::new(i32::MIN);
+
+/// Controller family values mirrored into `BRIDGE.pad_kind`.
+pub const PAD_KIND_XBOX: u8 = 0;
+pub const PAD_KIND_PLAYSTATION: u8 = 1;
+pub const PAD_KIND_GENERIC: u8 = 2;
 /// True while the `RB + D-Pad Left` controller toggle chord is held (until `D-Pad Left` releases).
 static PAD_TOGGLE_CHORD_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Brief release latch armed when exiting `text_prompt` or `awaiting_rebind` (e.g. `Esc`/`Enter`)
@@ -355,6 +367,12 @@ pub fn auto_detect_title_image_base(rvas: &trainer::RvaTable) -> Option<usize> {
         }
     }
 
+    // 2b. O(1) fast probe of standard 64-bit preferred title image base (`0x140000000`) before walking VADs.
+    const PREFERRED_TITLE_BASE: usize = 0x1_4000_0000;
+    if PREFERRED_TITLE_BASE != main_mod && matches_base(PREFERRED_TITLE_BASE) {
+        return Some(PREFERRED_TITLE_BASE);
+    }
+
     // 3. Fallback: scan committed 64 KB-aligned PE (`MZ` + `PE\0\0`) headers across virtual memory
     //    (covers custom non-LoadLibrary loaders & arena-mapped images where `region_base != alloc_base`).
     //    Uses kernel-guarded `ReadProcessMemory` directly (zero duplicate `VirtualQuery` syscalls!)
@@ -438,6 +456,86 @@ pub fn auto_detect_title_image_base(rvas: &trainer::RvaTable) -> Option<usize> {
             break;
         }
         cur = next;
+    }
+    None
+}
+
+/// Inspects large mapped PE images (`>= 64 MiB`) when [`auto_detect_title_image_base`] has not
+/// yet matched `rvas.main_tick_callsite` and returns a concise diagnostic line explaining the
+/// observed bytes at that RVA (strictly read-only, zero crashes).
+pub fn diagnose_title_image_base_mismatch(rvas: &trainer::RvaTable) -> Option<String> {
+    if !rvas.loaded || rvas.main_tick_callsite == 0 {
+        return None;
+    }
+    let main_mod = unsafe {
+        windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as usize
+    };
+    let mut candidates = Vec::<usize>::with_capacity(16);
+    candidates.push(0x1_4000_0000usize);
+    {
+        use windows_sys::Win32::System::ProcessStatus::K32EnumProcessModules;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut mods: Vec<*mut std::ffi::c_void> = vec![std::ptr::null_mut(); 2048];
+        let mut needed = 0u32;
+        let ok = unsafe {
+            K32EnumProcessModules(
+                GetCurrentProcess(),
+                mods.as_mut_ptr(),
+                (mods.len() * std::mem::size_of::<*mut std::ffi::c_void>()) as u32,
+                &mut needed,
+            ) != 0
+        };
+        if ok {
+            let count = (needed as usize / std::mem::size_of::<*mut std::ffi::c_void>()).min(mods.len());
+            for &h in &mods[..count] {
+                let b = h as usize;
+                if b >= 0x10000 && b != main_mod && !candidates.contains(&b) {
+                    candidates.push(b);
+                }
+            }
+        }
+    }
+    for base in candidates {
+        if base < 0x10000 || base == main_mod {
+            continue;
+        }
+        if trainer::safe_read::<u16>(base) != Some(0x5A4D) {
+            continue;
+        }
+        let Some(e_lfanew) = trainer::safe_read::<u32>(base + 0x3C) else {
+            continue;
+        };
+        if !(0x40..0x4000).contains(&e_lfanew) {
+            continue;
+        }
+        let nt = base.wrapping_add(e_lfanew as usize);
+        if trainer::safe_read::<u32>(nt) != Some(0x0000_4550) {
+            continue;
+        }
+        let size_of_image = trainer::safe_read::<u32>(nt + 0x50).unwrap_or(0) as usize;
+        if size_of_image < 64 * 1024 * 1024 {
+            continue;
+        }
+        let callsite = base.wrapping_add(rvas.main_tick_callsite as usize);
+        let mut bytes = [0u8; 5];
+        if trainer::safe_read_bytes(callsite, &mut bytes) {
+            return Some(format!(
+                "large PE base=0x{base:X} size={} MiB bytes@+0x{:X}=[{:02X} {:02X} {:02X} {:02X} {:02X}] (expected E8 rel32 -> +0x{:X})",
+                size_of_image / (1024 * 1024),
+                rvas.main_tick_callsite,
+                bytes[0],
+                bytes[1],
+                bytes[2],
+                bytes[3],
+                bytes[4],
+                rvas.main_tick_orig_target,
+            ));
+        }
+        return Some(format!(
+            "large PE base=0x{base:X} size={} MiB but +0x{:X} is unreadable",
+            size_of_image / (1024 * 1024),
+            rvas.main_tick_callsite,
+        ));
     }
     None
 }
@@ -700,6 +798,301 @@ fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
     })
 }
 
+const JOY_RETURNALL: u32 = 0x0000_00FF;
+const JOY_POVCENTERED: u32 = 0xFFFF;
+const SONY_VID: u16 = 0x054C;
+const MICROSOFT_VID: u16 = 0x045E;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct JoyInfoEx {
+    dw_size: u32,
+    dw_flags: u32,
+    dw_xpos: u32,
+    dw_ypos: u32,
+    dw_zpos: u32,
+    dw_rpos: u32,
+    dw_upos: u32,
+    dw_vpos: u32,
+    dw_buttons: u32,
+    dw_button_number: u32,
+    dw_pov: u32,
+    dw_reserved1: u32,
+    dw_reserved2: u32,
+}
+
+impl Default for JoyInfoEx {
+    fn default() -> Self {
+        Self {
+            dw_size: std::mem::size_of::<Self>() as u32,
+            dw_flags: JOY_RETURNALL,
+            dw_xpos: 32767,
+            dw_ypos: 32767,
+            dw_zpos: 32767,
+            dw_rpos: 32767,
+            dw_upos: 32767,
+            dw_vpos: 32767,
+            dw_buttons: 0,
+            dw_button_number: 0,
+            dw_pov: JOY_POVCENTERED,
+            dw_reserved1: 0,
+            dw_reserved2: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct JoyCapsW {
+    w_mid: u16,
+    w_pid: u16,
+    sz_pname: [u16; 32],
+    w_xmin: u32,
+    w_xmax: u32,
+    w_ymin: u32,
+    w_ymax: u32,
+    w_zmin: u32,
+    w_zmax: u32,
+    w_num_buttons: u32,
+    w_period_min: u32,
+    w_period_max: u32,
+    w_rmin: u32,
+    w_rmax: u32,
+    w_umin: u32,
+    w_umax: u32,
+    w_vmin: u32,
+    w_vmax: u32,
+    w_caps: u32,
+    w_max_axes: u32,
+    w_num_axes: u32,
+    w_max_buttons: u32,
+    sz_reg_key: [u16; 32],
+    sz_oem_vxd: [u16; 260],
+}
+
+impl Default for JoyCapsW {
+    fn default() -> Self {
+        // SAFETY: All-zeros is valid for plain integer/array C struct `JOYCAPSW`.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+type JoyGetPosExFn = unsafe extern "system" fn(u32, *mut JoyInfoEx) -> u32;
+type JoyGetDevCapsWFn = unsafe extern "system" fn(usize, *mut JoyCapsW, u32) -> u32;
+
+#[derive(Clone, Copy)]
+struct WinmmJoyFns {
+    get_pos_ex: JoyGetPosExFn,
+    get_dev_caps_w: JoyGetDevCapsWFn,
+}
+
+fn resolve_winmm_joy() -> Option<WinmmJoyFns> {
+    static FNS: OnceLock<Option<WinmmJoyFns>> = OnceLock::new();
+    *FNS.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetModuleHandleA, GetProcAddress, LoadLibraryA,
+        };
+        let mut h = GetModuleHandleA(b"winmm.dll\0".as_ptr());
+        if h.is_null() {
+            h = LoadLibraryA(b"winmm.dll\0".as_ptr());
+        }
+        if h.is_null() {
+            return None;
+        }
+        let pos = GetProcAddress(h, b"joyGetPosEx\0".as_ptr())?;
+        let caps = GetProcAddress(h, b"joyGetDevCapsW\0".as_ptr())?;
+        Some(WinmmJoyFns {
+            get_pos_ex: std::mem::transmute::<unsafe extern "system" fn() -> isize, JoyGetPosExFn>(
+                pos,
+            ),
+            get_dev_caps_w: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                JoyGetDevCapsWFn,
+            >(caps),
+        })
+    })
+}
+
+/// Classifies a WinMM/HID joystick (`JOYCAPSW.wMid`, `wPid`) into Xbox, PlayStation (PS5 DualSense /
+/// DualSense Edge / PS4 DualShock 4 over USB or Bluetooth), or Generic DirectInput.
+#[inline]
+fn classify_joy_pad(mid: u16, pid: u16) -> u8 {
+    if mid == SONY_VID {
+        let _known_sony = matches!(pid, 0x0CE6 | 0x0DF2 | 0x05C4 | 0x09CC | 0x0BA0);
+        PAD_KIND_PLAYSTATION
+    } else if mid == MICROSOFT_VID {
+        PAD_KIND_XBOX
+    } else {
+        PAD_KIND_GENERIC
+    }
+}
+
+#[inline]
+fn norm_joy_axis(raw: u32, invert: bool) -> f32 {
+    const CENTER: f32 = 32767.5;
+    const DZ: f32 = 0.24;
+    let clamped = (raw.min(65535) as f32 - CENTER) / CENTER;
+    let v = if invert { -clamped } else { clamped };
+    if v.abs() <= DZ {
+        0.0
+    } else {
+        ((v.abs() - DZ) / (1.0 - DZ)).clamp(0.0, 1.0).copysign(v)
+    }
+}
+
+/// Translates a WinMM `JOYINFOEX` snapshot into Menyoo's unified `BRIDGE.pad_*` bitmask & axes.
+///
+/// Works identically for PS5 DualSense & PS4 DualShock 4 over BOTH USB and Bluetooth:
+/// - **R1 + D-Pad Left** toggles Menyoo open/close (`0x0800 | 0x0100`).
+/// - **Cross (`Bit 1`)** = Select (`0x0004`), **Circle (`Bit 2`)** = Back (`0x0008`).
+/// - **L1/R1 (`Bits 4/5`)** = LB/RB (`0x0400`/`0x0800`), **Left Stick** = FreeCam/NoClip.
+fn translate_joy_to_bridge(info: &JoyInfoEx, pad_kind: u8) -> (u32, u8, u8, f32, f32) {
+    let b = info.dw_buttons;
+    let mut mask = 0u32;
+
+    // D-Pad from `dwPOV` (hundredths of a degree, 0 = Up, 9000 = Right, 18000 = Down, 27000 = Left),
+    // accepting diagonals cleanly so firm thumb presses still trigger `R1 + D-Pad Left` reliably.
+    if info.dw_pov != JOY_POVCENTERED && info.dw_pov < 36000 {
+        let pov = info.dw_pov;
+        if pov <= 4500 || pov >= 31500 {
+            mask |= 0x0040; // D-Pad Up
+        }
+        if (4500..=13500).contains(&pov) {
+            mask |= 0x0200; // D-Pad Right
+        }
+        if (13500..=22500).contains(&pov) {
+            mask |= 0x0080; // D-Pad Down
+        }
+        if (22500..=31500).contains(&pov) {
+            mask |= 0x0100; // D-Pad Left
+        }
+    }
+
+    let (lt, rt) = if pad_kind == PAD_KIND_PLAYSTATION {
+        // Sony DualSense & DualShock 4 standard Windows HID button ordering (USB + Bluetooth):
+        // Bit 0=Square, 1=Cross, 2=Circle, 3=Triangle, 4=L1, 5=R1, 6=L2, 7=R2,
+        // Bit 8=Create/Share, 9=Options, 10=L3, 11=R3.
+        if (b & (1 << 0)) != 0 { mask |= 0x0010; } // Square -> X
+        if (b & (1 << 1)) != 0 { mask |= 0x0004; } // Cross  -> A (Select)
+        if (b & (1 << 2)) != 0 { mask |= 0x0008; } // Circle -> B (Back)
+        if (b & (1 << 3)) != 0 { mask |= 0x0020; } // Triangle -> Y
+        if (b & (1 << 4)) != 0 { mask |= 0x0400; } // L1 -> LB
+        if (b & (1 << 5)) != 0 { mask |= 0x0800; } // R1 -> RB
+        if (b & (1 << 8)) != 0 { mask |= 0x0002; } // Create/Share -> Back
+        if (b & (1 << 9)) != 0 { mask |= 0x0001; } // Options -> Start
+        if (b & (1 << 10)) != 0 { mask |= 0x1000; } // L3
+        if (b & (1 << 11)) != 0 { mask |= 0x2000; } // R3
+        // Digital L2/R2 bits work identically across both USB and raw Bluetooth HID modes
+        // without phantom trigger activation from uncalibrated BT axis offsets!
+        let lt_v = if (b & (1 << 6)) != 0 { 255u8 } else { 0u8 };
+        let rt_v = if (b & (1 << 7)) != 0 { 255u8 } else { 0u8 };
+        (lt_v, rt_v)
+    } else {
+        // Standard DirectInput / HID gamepad button ordering (Switch Pro, Logitech, 8BitDo, etc.)
+        if (b & (1 << 0)) != 0 { mask |= 0x0004; } // A (Select)
+        if (b & (1 << 1)) != 0 { mask |= 0x0008; } // B (Back)
+        if (b & (1 << 2)) != 0 { mask |= 0x0010; } // X
+        if (b & (1 << 3)) != 0 { mask |= 0x0020; } // Y
+        if (b & (1 << 4)) != 0 { mask |= 0x0400; } // LB
+        if (b & (1 << 5)) != 0 { mask |= 0x0800; } // RB
+        if (b & (1 << 6)) != 0 { mask |= 0x0002; } // Back
+        if (b & (1 << 7)) != 0 { mask |= 0x0001; } // Start
+        if (b & (1 << 8)) != 0 { mask |= 0x1000; } // L3
+        if (b & (1 << 9)) != 0 { mask |= 0x2000; } // R3
+        let lt_v = if (b & (1 << 10)) != 0 { 255u8 } else { 0u8 };
+        let rt_v = if (b & (1 << 11)) != 0 { 255u8 } else { 0u8 };
+        (lt_v, rt_v)
+    };
+
+    let lx = norm_joy_axis(info.dw_xpos, false);
+    let ly = norm_joy_axis(info.dw_ypos, true);
+    (mask, lt, rt, lx, ly)
+}
+
+#[inline]
+fn publish_joy_connected_state(info: &JoyInfoEx, pad_kind: u8) {
+    let (mask, lt, rt, lx, ly) = translate_joy_to_bridge(info, pad_kind);
+    BRIDGE.pad_kind.store(pad_kind, Ordering::Relaxed);
+    BRIDGE.pad_lt_u8.store(u32::from(lt), Ordering::Relaxed);
+    BRIDGE.pad_rt_u8.store(u32::from(rt), Ordering::Relaxed);
+    BRIDGE.pad_lx_bits.store(lx.to_bits(), Ordering::Relaxed);
+    BRIDGE.pad_ly_bits.store(ly.to_bits(), Ordering::Relaxed);
+    if !HOST_FEEDS_GAMEPAD.load(Ordering::Relaxed) {
+        let _ = feed_gamepad_buttons_inner(mask, true);
+    }
+}
+
+/// Polls native PS5 DualSense, PS4 DualShock 4, and generic DirectInput/HID pads via `winmm.dll`.
+/// Uses 1 Hz backoff when no WinMM pad is connected (`0.00 ms` idle for KB+M users) and full
+/// 125 Hz polling on the single active slot once connected.
+fn poll_winmm_gamepad(now_ms: u64, skip_xbox_slots: bool) -> bool {
+    let Some(joy) = resolve_winmm_joy() else {
+        return false;
+    };
+    let mut info = JoyInfoEx::default();
+
+    // Fast path: poll the already-connected WinMM/DualSense slot directly at 125 Hz (1 call).
+    let active_slot = JOY_ACTIVE_SLOT.load(Ordering::Relaxed);
+    if active_slot >= 0 {
+        // SAFETY: valid `winmm!joyGetPosEx` entrypoint and size-initialized `JoyInfoEx`.
+        if unsafe { (joy.get_pos_ex)(active_slot as u32, &mut info) } == 0 {
+            let kind = JOY_ACTIVE_KIND.load(Ordering::Relaxed);
+            if !skip_xbox_slots || kind != PAD_KIND_XBOX {
+                publish_joy_connected_state(&info, kind);
+                return true;
+            }
+        }
+        JOY_ACTIVE_SLOT.store(-1, Ordering::Relaxed);
+        JOY_LAST_PROBE_MS.store(now_ms, Ordering::Relaxed);
+    }
+
+    // Disconnected backoff: probe WinMM slots at 1 Hz (1000 ms) so KB+M users incur ~0.00 ms!
+    let last_probe = JOY_LAST_PROBE_MS.load(Ordering::Relaxed);
+    if !should_probe_xinput_slot(false, last_probe, now_ms) {
+        return false;
+    }
+    JOY_LAST_PROBE_MS.store(now_ms, Ordering::Relaxed);
+
+    let mut fallback_generic: Option<(i32, u8, JoyInfoEx)> = None;
+    for slot in 0u32..16u32 {
+        info = JoyInfoEx::default();
+        // SAFETY: valid `winmm!joyGetPosEx` entrypoint and size-initialized `JoyInfoEx`.
+        if unsafe { (joy.get_pos_ex)(slot, &mut info) } != 0 {
+            continue;
+        }
+        let mut caps = JoyCapsW::default();
+        let kind = if unsafe {
+            (joy.get_dev_caps_w)(slot as usize, &mut caps, std::mem::size_of::<JoyCapsW>() as u32)
+        } == 0
+        {
+            classify_joy_pad(caps.w_mid, caps.w_pid)
+        } else {
+            PAD_KIND_GENERIC
+        };
+        if skip_xbox_slots && kind == PAD_KIND_XBOX {
+            continue;
+        }
+        // Prefer PlayStation DualSense / DS4 immediately over any virtual/generic HID device!
+        if kind == PAD_KIND_PLAYSTATION {
+            JOY_ACTIVE_SLOT.store(slot as i32, Ordering::Relaxed);
+            JOY_ACTIVE_KIND.store(kind, Ordering::Relaxed);
+            publish_joy_connected_state(&info, kind);
+            return true;
+        }
+        if fallback_generic.is_none() {
+            fallback_generic = Some((slot as i32, kind, info));
+        }
+    }
+
+    if let Some((slot, kind, snap)) = fallback_generic {
+        JOY_ACTIVE_SLOT.store(slot, Ordering::Relaxed);
+        JOY_ACTIVE_KIND.store(kind, Ordering::Relaxed);
+        publish_joy_connected_state(&snap, kind);
+        return true;
+    }
+    false
+}
+
 #[inline]
 fn should_probe_xinput_slot(connected: bool, last_probe_ms: u64, now_ms: u64) -> bool {
     connected
@@ -718,6 +1111,7 @@ fn publish_xinput_connected_state(state: &XInputState) {
             ((fv.abs() - DZ) / (32767.0 - DZ)).clamp(0.0, 1.0).copysign(fv)
         }
     };
+    BRIDGE.pad_kind.store(PAD_KIND_XBOX, Ordering::Relaxed);
     BRIDGE.pad_lt_u8.store(u32::from(state.gamepad.b_left_trigger), Ordering::Relaxed);
     BRIDGE.pad_rt_u8.store(u32::from(state.gamepad.b_right_trigger), Ordering::Relaxed);
     BRIDGE.pad_lx_bits.store(norm_axis(state.gamepad.s_thumb_lx).to_bits(), Ordering::Relaxed);
@@ -745,6 +1139,16 @@ fn publish_xinput_connected_state(state: &XInputState) {
     }
 }
 
+#[inline]
+fn xinput_has_activity(state: &XInputState) -> bool {
+    let gp = &state.gamepad;
+    gp.w_buttons != 0
+        || gp.b_left_trigger > 12
+        || gp.b_right_trigger > 12
+        || gp.s_thumb_lx.unsigned_abs() > 7849
+        || gp.s_thumb_ly.unsigned_abs() > 7849
+}
+
 fn poll_xinput_analog(focused: bool) {
     if !focused {
         if BRIDGE.pad_connected.load(Ordering::Relaxed)
@@ -758,40 +1162,54 @@ fn poll_xinput_analog(focused: bool) {
         }
         return;
     }
-    let Some(get_state) = resolve_xinput_get_state() else {
-        return;
-    };
     let now_ms = monotonic_ms();
-    let mut state = XInputState::default();
+    if let Some(get_state) = resolve_xinput_get_state() {
+        let mut state = XInputState::default();
 
-    // Pass 1: Poll already-connected controller slot(s) at full 125 Hz (zero added latency,
-    // and never probes disconnected ports 1..3 while an active controller is present).
-    for idx in 0..4usize {
-        if XINPUT_CONNECTED[idx].load(Ordering::Relaxed) {
+        // Pass 1: Poll already-connected XInput slot(s) at full 125 Hz (zero added latency,
+        // and never probes disconnected ports 1..3 while an active controller is present).
+        for idx in 0..4usize {
+            if XINPUT_CONNECTED[idx].load(Ordering::Relaxed) {
+                // SAFETY: valid XInputGetState entrypoint & initialized `XInputState` buffer.
+                if unsafe { get_state(idx as u32, &mut state) } == 0 {
+                    // If an Xbox pad is idle while a PlayStation DualSense/DS4 pad is also plugged in,
+                    // let the active PlayStation pad stay in control without fighting XInput!
+                    if !xinput_has_activity(&state)
+                        && JOY_ACTIVE_SLOT.load(Ordering::Relaxed) >= 0
+                        && JOY_ACTIVE_KIND.load(Ordering::Relaxed) == PAD_KIND_PLAYSTATION
+                        && poll_winmm_gamepad(now_ms, true)
+                    {
+                        return;
+                    }
+                    publish_xinput_connected_state(&state);
+                    return;
+                }
+                XINPUT_CONNECTED[idx].store(false, Ordering::Relaxed);
+                XINPUT_LAST_PROBE_MS[idx].store(now_ms, Ordering::Relaxed);
+            }
+        }
+
+        // Pass 2: Back off disconnected XInput ports to 1 Hz (1000 ms) so KB+M users incur 4 calls/sec
+        // instead of 500 `XInputGetState` calls/sec!
+        for idx in 0..4usize {
+            let last = XINPUT_LAST_PROBE_MS[idx].load(Ordering::Relaxed);
+            if !should_probe_xinput_slot(false, last, now_ms) {
+                continue;
+            }
+            XINPUT_LAST_PROBE_MS[idx].store(now_ms, Ordering::Relaxed);
             // SAFETY: valid XInputGetState entrypoint & initialized `XInputState` buffer.
             if unsafe { get_state(idx as u32, &mut state) } == 0 {
+                XINPUT_CONNECTED[idx].store(true, Ordering::Relaxed);
                 publish_xinput_connected_state(&state);
                 return;
             }
-            XINPUT_CONNECTED[idx].store(false, Ordering::Relaxed);
-            XINPUT_LAST_PROBE_MS[idx].store(now_ms, Ordering::Relaxed);
         }
     }
 
-    // Pass 2: Back off disconnected ports to 1 Hz (1000 ms) so KB+M users incur 4 HID calls/sec
-    // instead of 500 `XInputGetState` calls/sec!
-    for idx in 0..4usize {
-        let last = XINPUT_LAST_PROBE_MS[idx].load(Ordering::Relaxed);
-        if !should_probe_xinput_slot(false, last, now_ms) {
-            continue;
-        }
-        XINPUT_LAST_PROBE_MS[idx].store(now_ms, Ordering::Relaxed);
-        // SAFETY: valid XInputGetState entrypoint & initialized `XInputState` buffer.
-        if unsafe { get_state(idx as u32, &mut state) } == 0 {
-            XINPUT_CONNECTED[idx].store(true, Ordering::Relaxed);
-            publish_xinput_connected_state(&state);
-            return;
-        }
+    // Pass 3: Native PS5 DualSense / PS4 DualShock 4 / Generic DirectInput fallback (`winmm.dll`)
+    // over both USB and Bluetooth without DS4Windows (1 Hz disconnected backoff = 0.00 ms idle!).
+    if poll_winmm_gamepad(now_ms, false) {
+        return;
     }
 
     if BRIDGE.pad_connected.load(Ordering::Relaxed) {
@@ -803,6 +1221,27 @@ fn poll_xinput_analog(focused: bool) {
             let _ = feed_gamepad_buttons_inner(0, false);
         }
     }
+}
+
+/// Returns `true` only when the canvas cursor actually moved (`>= 2 px`) or a click/scroll fired,
+/// so a stationary mouse parked over the menu never steals selection from D-Pad or Arrow keys.
+#[inline]
+fn mouse_hover_should_dispatch(
+    prev_cx: i32,
+    prev_cy: i32,
+    cx: i32,
+    cy: i32,
+    left_click: bool,
+    right_click: bool,
+    wheel: i32,
+) -> bool {
+    if left_click || right_click || wheel != 0 {
+        return true;
+    }
+    if prev_cx == i32::MIN || prev_cy == i32::MIN {
+        return false;
+    }
+    (cx - prev_cx).abs() >= 2 || (cy - prev_cy).abs() >= 2
 }
 
 /// Starts a lightweight 120 Hz keyboard poller so Menyoo responds instantaneously
@@ -1101,12 +1540,24 @@ fn poll_keyboard_now() {
         if ok && pt.x >= 0 && pt.y >= 0 && pt.x < cw && pt.y < ch {
             let cx = ((pt.x as f32 / cw as f32) * CANVAS_W as f32) as i32;
             let cy = ((pt.y as f32 / ch as f32) * CANVAS_H as f32) as i32;
-            state.handle_mouse(cx, cy, left_click, right_click, wheel);
+            let prev_cx = PREV_MOUSE_CX.load(Ordering::Relaxed);
+            let prev_cy = PREV_MOUSE_CY.load(Ordering::Relaxed);
+            if prev_cx == i32::MIN || prev_cy == i32::MIN {
+                PREV_MOUSE_CX.store(cx, Ordering::Relaxed);
+                PREV_MOUSE_CY.store(cy, Ordering::Relaxed);
+            }
+            if mouse_hover_should_dispatch(prev_cx, prev_cy, cx, cy, left_click, right_click, wheel) {
+                PREV_MOUSE_CX.store(cx, Ordering::Relaxed);
+                PREV_MOUSE_CY.store(cy, Ordering::Relaxed);
+                state.handle_mouse(cx, cy, left_click, right_click, wheel);
+            }
         } else if wheel != 0 || right_click {
             state.handle_mouse(-1, -1, false, right_click, wheel);
         }
     } else {
         PENDING_WHEEL.store(0, Ordering::Relaxed);
+        PREV_MOUSE_CX.store(i32::MIN, Ordering::Relaxed);
+        PREV_MOUSE_CY.store(i32::MIN, Ordering::Relaxed);
     }
     sync_capture_flags(state);
 }
@@ -2458,5 +2909,54 @@ mod tests {
 
         // Restore clean closed state.
         with_state_mut(|s| s.close_menu());
+    }
+
+    #[test]
+    fn playstation_dualsense_winmm_mapping_and_mouse_delta_guard() {
+        // Exact Win64 `mmsystem.h` / `joystickapi.h` ABI layout sizes.
+        assert_eq!(std::mem::size_of::<JoyInfoEx>(), 52);
+        assert_eq!(std::mem::size_of::<JoyCapsW>(), 728);
+
+        // Auto-detect Sony PlayStation (PS5 DualSense / DualSense Edge / PS4 DS4), Xbox & Generic.
+        assert_eq!(classify_joy_pad(0x054C, 0x0CE6), PAD_KIND_PLAYSTATION); // PS5 DualSense
+        assert_eq!(classify_joy_pad(0x054C, 0x0DF2), PAD_KIND_PLAYSTATION); // PS5 DualSense Edge
+        assert_eq!(classify_joy_pad(0x054C, 0x05C4), PAD_KIND_PLAYSTATION); // PS4 DS4 v1
+        assert_eq!(classify_joy_pad(0x054C, 0x09CC), PAD_KIND_PLAYSTATION); // PS4 DS4 v2
+        assert_eq!(classify_joy_pad(0x054C, 0x0BA0), PAD_KIND_PLAYSTATION); // DS4 Wireless Dongle
+        assert_eq!(classify_joy_pad(0x045E, 0x0B12), PAD_KIND_XBOX);        // Xbox Series X|S
+        assert_eq!(classify_joy_pad(0x057E, 0x2009), PAD_KIND_GENERIC);     // Switch Pro
+
+        // DualSense R1 (bit 5) + D-Pad Left (27000) -> RB (0x800) | LEFT (0x100) open chord!
+        let mut info = JoyInfoEx::default();
+        info.dw_buttons = (1 << 5) | (1 << 1) | (1 << 6); // R1 + Cross + L2
+        info.dw_pov = 27000;
+        info.dw_xpos = 65535;
+        info.dw_ypos = 0; // Up in WinMM -> +1.0 in Menyoo!
+        let (mask, lt, rt, lx, ly) = translate_joy_to_bridge(&info, PAD_KIND_PLAYSTATION);
+        assert_eq!(mask & 0x0900, 0x0900, "R1 + D-Pad Left must map to RB | LEFT");
+        assert_eq!(mask & 0x0004, 0x0004, "Cross must map to Select (A)");
+        assert_eq!(lt, 255);
+        assert_eq!(rt, 0);
+        assert!((lx - 1.0).abs() < 1e-3);
+        assert!((ly - 1.0).abs() < 1e-3, "WinMM Y=0 (up) must invert to +1.0");
+
+        // Diagonal up-left (31500) + R1 still triggers D-Pad Left cleanly; Circle -> Back (0x8).
+        info.dw_buttons = (1 << 5) | (1 << 2) | (1 << 4); // R1 + Circle + L1
+        info.dw_pov = 31500;
+        info.dw_xpos = 32767;
+        info.dw_ypos = 32767;
+        let (mask2, lt2, rt2, lx2, ly2) = translate_joy_to_bridge(&info, PAD_KIND_PLAYSTATION);
+        assert_eq!(mask2 & 0x0140, 0x0140, "31500 diagonal must set Up | Left");
+        assert_eq!(mask2 & 0x0008, 0x0008, "Circle must map to Back (B)");
+        assert_eq!(mask2 & 0x0400, 0x0400, "L1 must map to LB");
+        assert_eq!((lt2, rt2, lx2, ly2), (0, 0, 0.0, 0.0));
+
+        // Stationary mouse cursor parked over the menu never fires hover updates!
+        assert!(!mouse_hover_should_dispatch(i32::MIN, i32::MIN, 300, 300, false, false, 0));
+        assert!(!mouse_hover_should_dispatch(300, 300, 300, 300, false, false, 0));
+        assert!(!mouse_hover_should_dispatch(300, 300, 301, 301, false, false, 0));
+        assert!(mouse_hover_should_dispatch(300, 300, 302, 300, false, false, 0));
+        assert!(mouse_hover_should_dispatch(300, 300, 300, 300, true, false, 0));
+        assert!(mouse_hover_should_dispatch(300, 300, 300, 300, false, false, 120));
     }
 }
