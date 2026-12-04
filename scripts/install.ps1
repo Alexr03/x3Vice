@@ -381,12 +381,39 @@ function Stage-StuffDir([string]$TargetStuff) {
         "$TargetStuff\Sounds",
         "$TargetStuff\Fonts",
         "$TargetStuff\Previews",
-        "$TargetStuff\Captures"
+        "$TargetStuff\Captures",
+        "$TargetStuff\plugins"
     )
     foreach ($f in $folders) {
         if (-not (Test-Path -LiteralPath $f)) {
             New-Item -ItemType Directory -Path $f -Force | Out-Null
         }
+    }
+
+    $pluginsReadmeSrc = "$RepoRoot\menyooStuff\plugins\README.txt"
+    $pluginsReadmeDst = "$TargetStuff\plugins\README.txt"
+    if (Test-Path -LiteralPath $pluginsReadmeSrc -PathType Leaf) {
+        Copy-Item -LiteralPath $pluginsReadmeSrc -Destination $pluginsReadmeDst -Force
+    } elseif (-not (Test-Path -LiteralPath $pluginsReadmeDst -PathType Leaf)) {
+        @"
+MENYOO DX12 - Native Plugins Folder (menyooStuff\plugins\)
+==========================================================
+
+HOW TO INSTALL PLUGINS:
+- Drop compiled 64-bit Windows plugin DLLs (*.dll) directly into this folder.
+- Menyoo DX12 loads every *.dll here on startup (when `[plugins] enabled = true`
+  in menyooStuff\menyooConfig.ini) and exposes their submenus under Main Menu -> Plugins.
+- Use Main Menu -> Plugins -> Reload Plugins to hot-reload updated DLLs live,
+  or Unload All Plugins to unload them cleanly. Diagnostics go to menyooStuff\plugins.log.
+- When this folder contains zero *.dll files, the plugin runtime adds 0.00 ms overhead.
+
+HOW TO BUILD YOUR OWN PLUGIN (Rust / C-ABI):
+- See `crates/menyoo-plugin-sdk` and `examples/hello-plugin` in the menyoo-dx12 repository
+  (https://github.com/joeplenty/menyoo-dx12):
+    cargo build --release -p hello-plugin
+  Then copy `target\release\hello_plugin.dll` into `menyooStuff\plugins\`.
+- Only load plugin DLLs from authors you trust — native DLLs run in-process.
+"@ | Set-Content -LiteralPath $pluginsReadmeDst -Encoding ASCII
     }
 
     $srcPreviews = @(

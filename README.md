@@ -5,16 +5,17 @@
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-f74c00?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![DirectX 12](https://img.shields.io/badge/DirectX_12-Universal_Proxy-00d4ff?style=flat-square&logo=windows&logoColor=white)](docs/INSTALL.md)
 [![Schema v19](https://img.shields.io/badge/Schema-v19_(559_RVAs)-ff2e9f?style=flat-square)](config/rvas.example.json)
+[![Plugin SDK v1](https://img.shields.io/badge/Plugin_SDK-v1_(Rust_%2F_C--ABI)-10b981?style=flat-square)](crates/menyoo-plugin-sdk/src/lib.rs)
 [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/P5yrCNCDFT)
 [![MIT](https://img.shields.io/badge/License-MIT-7c4dff?style=flat-square)](LICENSE)
 
-[Gallery](#gallery) · [Install](#install) · [Controls](#controls) · [Changelog](CHANGELOG.md) · [Known Issues](docs/KNOWN_ISSUES.md) · [Discord](https://discord.gg/P5yrCNCDFT)
+[Gallery](#gallery) · [Install](#install) · [Plugins & SDK](#native-rust-plugin-loader--sdk-v270) · [Controls](#controls) · [Changelog](CHANGELOG.md) · [Known Issues](docs/KNOWN_ISSUES.md) · [Discord](https://discord.gg/P5yrCNCDFT)
 
 </div>
 
 ---
 
-Universal DirectX 12 mod menu overlay & trainer framework in pure Rust. Drop-in **`dxgi.dll`** works on any DX12 game or runner (SDR, HDR10, scRGB FP16, and ReShade/OptiScaler `dxgi.dll.bak` chaining) with true `0.00 ms` closed-menu GPU passthrough, a **4-slot ring-buffered partial `D3D12_BOX` renderer** (`0.518 ms` warm Modern UI / `0.041 ms` HUD, `-88.4%` to `-99.4%` upload bandwidth), **Modern Revamp Rounded Glass UI** *(with 18 built-in cleanroom SDF vector icons, optional `menyooStuff/icons/*.png` overrides, and 1-click **Classic** toggle across all 16 themes)*, **Arrow-Keys-Only / D-Pad-Only game input isolation** + **Search keyboard lock**, Schema v4 **Real Catalog Names (`names.json`, `12,052` entries including `27` body morphs, `1,458` tattoos, `145` decoded missions & `214` decoded stats)**, **Vehicle Keyless / Immobilizer Bypass**, **27-Slider Granular Body Sculptor & 1,458-Item Tattoo Studio** *(with 1-click atomic `Remove ALL Tattoos`)*, **Save-Persisted Relationship & Criminal Temperament Profiles**, **Pause-Menu Mission Stage Controls (`Skip Stage`, `Restart Stage`, `Restart Mission`, `Quit Mission`) + Async 145-Mission Launcher**, **RAM-Safe Chaos Randomizer** *(bounded `<= 6` FIFO ring across Cars/Boats/Planes with 3-Tier MetaVehicle Paint, NPC & Cop Random Weapons, Police Vehicle Swap, and Auto-Shuffle Next Mission)*, **Background Serialized Catalog Worker** *(zero-hitch live vehicle/weapon/ped/outfit rescans)*, **Phone Body & Nutrition / Workout Stats + 16 Official Body Shape Presets + Height**, **23,808-Entry Live Engine Stats Browser**, **Real MetaVehicle Paint Shop Items + Vehicle Tuning by Numeric ID** *(with watercraft safety guard)*, **Assign/Disarm Weapons on NPCs** *(with animal skip guard)*, **Play As Animals (`261` Wildlife)**, **Permanent Skin Override (Gameplay & Cutscenes)**, **Cross-Ped Wardrobe Part Saver / Transfer & 8,247-Item Hair/Beard/Shirt Browser**, **113-Clip Animation Player**, **Water & Sea Level (Flood World)**, **Gravity Gun** & **Vehicle Launch Gun**, **Zombie Apocalypse Mode**, **First-Person Mode**, **Detached Photo/Drone FreeCam**, native DX12 Vision Hax filters, **Snap Vehicle Thumbnail** + zero-syscall LRU studio preview cards, and external JSON offset schema (`Ctrl+F7` hot-reload).
+Universal DirectX 12 mod menu overlay & trainer framework in pure Rust. Drop-in **`dxgi.dll`** works on any DX12 game or runner (SDR, HDR10, scRGB FP16, and ReShade/OptiScaler `dxgi.dll.bak` chaining) with true `0.00 ms` closed-menu GPU passthrough, a **4-slot ring-buffered partial `D3D12_BOX` renderer** (`0.518 ms` warm Modern UI / `0.041 ms` HUD, `-88.4%` to `-99.4%` upload bandwidth), **Native Rust & C-ABI Plugin Loader + `menyoo-plugin-sdk` v1** *(drop `*.dll` plugins into `menyooStuff/plugins/` with live Hot-Reload, Unload All, `0.00 ms` empty-host overhead, and full `examples/hello-plugin` template)*, **Modern Revamp Rounded Glass UI** *(with 19 built-in cleanroom SDF vector icons, optional `menyooStuff/icons/*.png` overrides, and 1-click **Classic** toggle across all 16 themes)*, **Arrow-Keys-Only / D-Pad-Only game input isolation** + **Search keyboard lock**, Schema v4 **Real Catalog Names (`names.json`, `12,052` entries including `27` body morphs, `1,458` tattoos, `145` decoded missions & `214` decoded stats)**, **Vehicle Keyless / Immobilizer Bypass**, **27-Slider Granular Body Sculptor & 1,458-Item Tattoo Studio** *(with 1-click atomic `Remove ALL Tattoos`)*, **Save-Persisted Relationship & Criminal Temperament Profiles**, **Pause-Menu Mission Stage Controls (`Skip Stage`, `Restart Stage`, `Restart Mission`, `Quit Mission`) + Async 145-Mission Launcher**, **RAM-Safe Chaos Randomizer** *(bounded `<= 6` FIFO ring across Cars/Boats/Planes with 3-Tier MetaVehicle Paint, NPC & Cop Random Weapons, Police Vehicle Swap, and Auto-Shuffle Next Mission)*, **Background Serialized Catalog Worker** *(zero-hitch live vehicle/weapon/ped/outfit rescans)*, **Phone Body & Nutrition / Workout Stats + 16 Official Body Shape Presets + Height**, **23,808-Entry Live Engine Stats Browser**, **Real MetaVehicle Paint Shop Items + Vehicle Tuning by Numeric ID** *(with watercraft safety guard)*, **Assign/Disarm Weapons on NPCs** *(with animal skip guard)*, **Play As Animals (`261` Wildlife)**, **Permanent Skin Override (Gameplay & Cutscenes)**, **Cross-Ped Wardrobe Part Saver / Transfer & 8,247-Item Hair/Beard/Shirt Browser**, **113-Clip Animation Player**, **Water & Sea Level (Flood World)**, **Gravity Gun** & **Vehicle Launch Gun**, **Zombie Apocalypse Mode**, **First-Person Mode**, **Detached Photo/Drone FreeCam**, native DX12 Vision Hax filters, **Snap Vehicle Thumbnail** + zero-syscall LRU studio preview cards, and external JSON offset schema (`Ctrl+F7` hot-reload).
 
 ## Gallery
 
@@ -31,7 +32,7 @@ Universal DirectX 12 mod menu overlay & trainer framework in pure Rust. Drop-in 
 
 ## Install (3 Steps — All-In-One, No Rust Needed)
 
-1. Download **`Menyoo-DX12-v2.6.0-Windows-x64.zip`** from **[Releases](https://github.com/joeplenty/menyoo-dx12/releases)** and unzip it.
+1. Download **`Menyoo-DX12-v2.7.0-Windows-x64.zip`** from **[Releases](https://github.com/joeplenty/menyoo-dx12/releases)** and unzip it.
 2. Double-click **`Install-Menyoo.cmd`** and press **`1`**.
 3. Pick the folder containing your Windows DirectX 12 **engine / game `.exe`** *(if you use a desktop GUI launcher that unpacks or runs the engine `.exe` in another folder, `Install-Menyoo.cmd` automatically detects the real DirectX 12 engine folder and offers to redirect there!)*, then launch normally and press **`F7`** (or **`RB + D-Pad Left`**).
 
@@ -42,6 +43,23 @@ Universal DirectX 12 mod menu overlay & trainer framework in pure Rust. Drop-in 
 - **Building from source:** Install [Rust](https://rustup.rs/) and run `Install-Menyoo.cmd`.
 
 See **[docs/INSTALL.md](docs/INSTALL.md)** for CLI flags / Rust crate embedding and **[docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)** for fixes.
+
+## Native Rust Plugin Loader & SDK (`v2.7.0`)
+
+Extend Menyoo DX12 with native 64-bit Windows `*.dll` plugins written in Rust (or any C-ABI language) without recompiling `dxgi.dll`:
+
+- **Zero-Friction Drop-In:** Place compiled `*.dll` plugins inside **`menyooStuff/plugins/`** (controlled by `[plugins] enabled = true` in `menyooStuff/menyooConfig.ini`). Diagnostics log cleanly to **`menyooStuff/plugins.log`**.
+- **In-Game `Main Menu → Plugins`:** Browse every plugin's registered submenu(s) with native **Modern Revamp** & **Classic** Actions, live ON/OFF Toggles, and Left/Right Sliders, plus live **`Reload Plugins`** (hot-reload updated DLLs without restarting) and **`Unload All Plugins`**.
+- **`0.00 ms` Empty-Host Overhead:** When `menyooStuff/plugins/` has zero loaded DLLs, `tick_plugins()` short-circuits on a single relaxed atomic check.
+- **Cleanroom SDK (`crates/menyoo-plugin-sdk`):** Stable C-ABI v1 (`MENYOO_PLUGIN_API_VERSION = 1`, `MenyooPluginInfo`, `MenyooPluginApi`) plus safe panic-guarded Rust wrappers (`PluginContext`, `MenuHandle`, `define_menyoo_plugin!`) exposing:
+  - Logging (`log`) & native in-game toast notifications (`notify`)
+  - Host process & schema access (`game_base`, `lookup_rva`, page-validated `safe_read` / `safe_write`)
+  - Live world & player helpers (`local_ped`, `current_vehicle`, `get_player_pos`, `teleport_player`)
+  - Native UI registration (`register_submenu`, `on_action` / `add_action`, `on_toggle` / `add_toggle`, `on_slider` / `add_slider`) and optional main-thread `menyoo_plugin_tick` / `menyoo_plugin_shutdown` hooks.
+- **Working Template (`examples/hello-plugin`):** Build the included demo plugin in one command and copy `target\release\hello_plugin.dll` into `menyooStuff\plugins\`:
+  ```powershell
+  cargo build --release -p hello-plugin
+  ```
 
 ## Controls
 

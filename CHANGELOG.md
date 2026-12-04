@@ -2,6 +2,25 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v2.7.0 — Native Rust/C-ABI Plugin Loader, `menyoo-plugin-sdk` & Hot-Reload Host
+
+### New Features
+- **Native Rust & C-ABI Plugin Host Runtime (`src/plugins.rs`, `src/lib.rs`, `src/hook.rs`, `src/config.rs`, `proxy/src/lib.rs`):**
+  - Automatically scans **`menyooStuff/plugins/*.dll`** on startup (auto-creates the directory if missing; controlled by `[plugins] enabled = true` in `menyooConfig.ini`) and writes structured load/reload/error diagnostics to **`menyooStuff/plugins.log`**.
+  - Calls `menyoo_plugin_init(api, out_info) -> i32`, optional main-thread `menyoo_plugin_tick()`, and optional `menyoo_plugin_shutdown()` with panic-safe unwinding and clean `FreeLibrary` lifecycle (including dynamic `DLL_PROCESS_DETACH` cleanup).
+  - **`0.00 ms` Overhead When Empty:** `has_loaded_plugins()` / `tick_plugins()` short-circuit on a single relaxed atomic check when zero plugins are loaded.
+  - Exposes page-validated `safe_read` / `safe_write` (`VirtualQuery`-checked so a bad plugin address can never crash the host), live `RvaTable::lookup_by_name(&str)` over all parsed `rvas.json` keys, lock-free cached `local_ped` / `current_vehicle` / `get_player_pos` world snapshots, `teleport_player`, and native in-game toast notifications (`notify`).
+- **Cleanroom Plugin SDK (`crates/menyoo-plugin-sdk`):**
+  - Published stable C-ABI v1 (`MENYOO_PLUGIN_API_VERSION = 1`, `#[repr(C)] MenyooPluginInfo`, `#[repr(C)] MenyooPluginApi` with all 14 host callbacks) alongside ergonomic, panic-safe Rust wrappers (`PluginContext`, `MenuHandle` with `on_action` / `on_toggle` / `on_slider` closures, and the `define_menyoo_plugin!` macro) so modders can build native DLL plugins in ~20 lines with zero raw FFI boilerplate.
+- **In-Game `Main Menu → Plugins` + 19th SDF Plug Icon (`src/menu.rs`, `src/render.rs`):**
+  - Added **`Plugins`** directly on the Main Menu displaying the live loaded plugin count, opening each plugin's registered submenu(s) with native **Modern Revamp** & **Classic** Actions, live ON/OFF Toggles, and Left/Right Sliders, plus **`Reload Plugins`** (live hot-reload without restarting) and **`Unload All Plugins`**.
+  - Added a 19th built-in analytical cleanroom SDF vector icon (`MenuIcon::Plugins`, slot `"plugins"`, overridable via `menyooStuff/icons/plugins.png`).
+- **Compilable Example Plugin Template (`examples/hello-plugin`) & Release Folder Guide (`scripts/package-release.ps1`, `scripts/install.ps1`):**
+  - Included a complete `cdylib` demo plugin (`cargo build --release -p hello-plugin` -> `hello_plugin.dll`) registering `"Hello Plugin (SDK Demo)"` with live base/RVA/ped `safe_read` inspection, `+3m` Teleport API hop, Toggle (with live tick counter), and Slider controls.
+  - Release packages & installer create `menyooStuff/plugins/README.txt` with quick-start instructions without pre-installing the demo DLL active into players' `plugins/` folder (and preserve any user-installed `*.dll` plugins across upgrades).
+
+---
+
 ## v2.6.0 — Keyless Bypass, 27 Body Morphs, 1,458 Tattoos, Save-Persisted Profiles, Skip Stage, 0ms Closed FPS & 17 QA Fixes
 
 ### New Features

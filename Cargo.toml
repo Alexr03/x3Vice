@@ -1,11 +1,11 @@
 [workspace]
-members = [".", "proxy"]
+members = [".", "proxy", "crates/menyoo-plugin-sdk", "examples/hello-plugin"]
 default-members = [".", "proxy"]
 resolver = "3"
 
 [package]
 name = "menyoo-dx12"
-version = "2.6.0"
+version = "2.7.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"

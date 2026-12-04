@@ -1499,6 +1499,8 @@ pub struct RvaTable {
     pub fn_temp_tier_to_hud: u64,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
     pub builtin_vehicles: Vec<CheatVehicleEntry>,
+    /// Generic `key -> u64` RVA map parsed from `rvas.json` for `RvaTable::lookup_by_name`.
+    pub raw_rvas: std::collections::HashMap<String, u64>,
 }
 
 impl RvaTable {
@@ -1536,6 +1538,7 @@ impl RvaTable {
             source_label: path
                 .file_name()
                 .map_or_else(|| "rvas.json".into(), |f| f.to_string_lossy().into_owned()),
+            raw_rvas: parse_all_json_hex_pairs(&text),
             ..Self::default()
         };
         t.local_player_ped = parse_json_hex(&text, "local_player_ped").unwrap_or(0);
@@ -2228,6 +2231,45 @@ impl RvaTable {
         t
     }
 
+    /// Looks up any named RVA from `rvas.json` (with fallback to core struct fields so
+    /// programmatically populated `RvaTable` instances also resolve cleanly).
+    pub fn lookup_by_name(&self, key: &str) -> Option<u64> {
+        let k = key.trim();
+        if k.is_empty() {
+            return None;
+        }
+        if let Some(&v) = self.raw_rvas.get(k)
+            && v != 0
+        {
+            return Some(v);
+        }
+        let v = match k {
+            "local_player_ped" => self.local_player_ped,
+            "current_vehicle" => self.current_vehicle,
+            "cam_mat_base" => self.cam_mat_base,
+            "ped_pool" => self.ped_pool,
+            "vehicle_pool" => self.vehicle_pool,
+            "object_pool" => self.object_pool,
+            "net_player_pool" => self.net_player_pool,
+            "weather_struct" => self.weather_struct,
+            "world_gravity_scale" => self.world_gravity_scale,
+            "clock_datetime" => self.clock_datetime,
+            "clock_pause_flag" => self.clock_pause_flag,
+            "clock_ms_per_minute" => self.clock_ms_per_minute,
+            "main_tick_callsite" => self.main_tick_callsite,
+            "ped_pos_packed" => self.ped_pos_packed,
+            "ped_forward_vec" => self.ped_forward_vec,
+            "ped_right_vec" => self.ped_right_vec,
+            "ped_up_vec" => self.ped_up_vec,
+            "ped_entity_id" => self.ped_entity_id,
+            "max_wanted_level" => self.max_wanted_level,
+            "set_wanted_level" => self.fn_set_wanted_level,
+            "get_text_by_hash" => self.fn_get_text_by_hash,
+            _ => 0,
+        };
+        (v != 0).then_some(v)
+    }
+
     pub fn populated_count(&self) -> usize {
         [
             self.local_player_ped,
@@ -2796,6 +2838,84 @@ impl RvaTable {
     }
 }
 
+fn parse_all_json_hex_pairs(text: &str) -> std::collections::HashMap<String, u64> {
+    let mut map = std::collections::HashMap::with_capacity(512);
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let key_start = i + 1;
+        i += 1;
+        while i < bytes.len() && bytes[i] != b'"' {
+            if bytes[i] == b'\\' {
+                i += 1;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key = &text[key_start..i];
+        i += 1;
+        // Skip whitespace after key
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'{' || bytes[i] == b'[' {
+            continue;
+        }
+        let tok_slice = if bytes[i] == b'"' {
+            let vs = i + 1;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let s = &text[vs..i];
+            i += 1;
+            s.trim()
+        } else {
+            let vs = i;
+            while i < bytes.len()
+                && !matches!(bytes[i], b',' | b'}' | b']' | b'\n' | b'\r' | b' ' | b'\t')
+            {
+                i += 1;
+            }
+            text[vs..i].trim()
+        };
+        let parsed = if let Some(hex) = tok_slice
+            .strip_prefix("0x")
+            .or_else(|| tok_slice.strip_prefix("0X"))
+        {
+            u64::from_str_radix(hex, 16).ok()
+        } else {
+            tok_slice.parse::<u64>().ok()
+        };
+        if let Some(val) = parsed
+            && val != 0
+            && !key.is_empty()
+        {
+            map.entry(key.to_owned()).or_insert(val);
+        }
+    }
+    map
+}
+
 fn parse_json_hex(text: &str, key: &str) -> Option<u64> {
     let needle = format!("\"{key}\"");
     let pos = text.find(&needle)?;
@@ -3106,6 +3226,26 @@ pub fn safe_write<T: Copy>(addr: usize, val: T) -> bool {
     }
     // SAFETY: verified committed + writable across `[addr, addr + size_of::<T>())`.
     unsafe { std::ptr::write_unaligned(addr as *mut T, val) };
+    true
+}
+
+/// Page-validated raw byte read (`VirtualQuery` across the entire slice; never faults on bad addresses).
+pub fn safe_read_bytes(addr: usize, dst: &mut [u8]) -> bool {
+    if dst.is_empty() || !is_readable_range(addr, dst.len()) {
+        return false;
+    }
+    // SAFETY: `[addr, addr + dst.len())` verified committed & readable.
+    unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, dst.as_mut_ptr(), dst.len()) };
+    true
+}
+
+/// Page-validated raw byte write (`VirtualQuery` across the entire slice; never faults on bad addresses).
+pub fn safe_write_bytes(addr: usize, src: &[u8]) -> bool {
+    if src.is_empty() || !is_writable_range(addr, src.len()) {
+        return false;
+    }
+    // SAFETY: `[addr, addr + src.len())` verified committed & writable.
+    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), addr as *mut u8, src.len()) };
     true
 }
 
@@ -8353,5 +8493,38 @@ mod tests {
         let label = b"~y~Sports Coupe~s~\0";
         let cleaned = read_clean_cstr_name_fast(&mut reader, label.as_ptr() as u64);
         assert_eq!(cleaned.as_deref(), Some("Sports Coupe"));
+    }
+
+    #[test]
+    fn rva_table_lookup_by_name_and_safe_bytes_roundtrip() {
+        let json = r#"{
+            "schema_version": 19,
+            "globals": {
+                "local_player_ped": "0x01234560",
+                "current_vehicle": "0x02345670",
+                "zero_entry": "0x0"
+            },
+            "functions": {
+                "custom_wave7_fn": "0x00ABCDEF"
+            }
+        }"#;
+        let mut t = RvaTable::default();
+        t.raw_rvas = parse_all_json_hex_pairs(json);
+        t.ped_pool = 0x0555_0000;
+        assert_eq!(t.lookup_by_name("local_player_ped"), Some(0x0123_4560));
+        assert_eq!(t.lookup_by_name("current_vehicle"), Some(0x0234_5670));
+        assert_eq!(t.lookup_by_name("custom_wave7_fn"), Some(0x00AB_CDEF));
+        assert_eq!(t.lookup_by_name("ped_pool"), Some(0x0555_0000));
+        assert_eq!(t.lookup_by_name("zero_entry"), None);
+        assert_eq!(t.lookup_by_name("nonexistent_key"), None);
+
+        let mut buf = [0xAAu8, 0xBB, 0xCC, 0xDD];
+        let mut out = [0u8; 4];
+        assert!(safe_read_bytes(buf.as_ptr() as usize, &mut out));
+        assert_eq!(out, [0xAA, 0xBB, 0xCC, 0xDD]);
+        assert!(safe_write_bytes(buf.as_mut_ptr() as usize, &[1, 2, 3, 4]));
+        assert_eq!(buf, [1, 2, 3, 4]);
+        assert!(!safe_read_bytes(0x100, &mut out));
+        assert!(!safe_write_bytes(0x100, &[1, 2, 3, 4]));
     }
 }

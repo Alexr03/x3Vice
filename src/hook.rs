@@ -3501,6 +3501,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let pending_escort = HAS_PENDING_ESCORT.load(Ordering::Relaxed);
     let pending_weps = HAS_WEAPON_QUEUE.load(Ordering::Relaxed);
     let pending_text = HAS_TEXT_RESOLVE.load(Ordering::Relaxed);
+    let has_plugins = crate::plugins::has_loaded_plugins();
 
     let mut batch: Vec<MainThreadCmd> = Vec::new();
     if HAS_QUEUED_CMDS.load(Ordering::Acquire)
@@ -3643,6 +3644,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         && !need_escort
         && !pending_weps
         && !pending_text
+        && !has_plugins
     {
         MAIN_TICKS.store(tick, Ordering::Release);
         return;
@@ -4012,6 +4014,21 @@ extern "system" fn menyoo_main_tick_trampoline() {
             wep_q_ms,
             "[MENYOO-HOOK] SLOW_TICK"
         );
+    }
+    if has_plugins {
+        if tick % 4 == 0 {
+            let ped = read_local_ped(base, &rvas).unwrap_or(0);
+            let veh = read_current_vehicle(base, &rvas).unwrap_or(0);
+            let xyz = if ped > 0x10000 {
+                trainer::safe_read::<[u32; 4]>((ped + rvas.ped_pos_packed) as usize)
+                    .map(trainer::unpack_sector_pos)
+                    .filter(|p| p.iter().all(|v| v.is_finite() && v.abs() < 100_000.0))
+            } else {
+                None
+            };
+            crate::plugins::update_world_snapshot(ped, veh, xyz);
+        }
+        crate::plugins::tick_plugins();
     }
     MAIN_TICKS.store(tick, Ordering::Release);
 }

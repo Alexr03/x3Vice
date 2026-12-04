@@ -526,6 +526,9 @@ pub struct MenyooConfig {
 
     // Persisted Vehicle Clone Key / Immobilizer bypass (Wave 6).
     pub disable_clone_key: bool,
+
+    // Persisted Native Rust Plugin Loader toggle (`[plugins] enabled`, Wave 7).
+    pub plugins_enabled: bool,
 }
 
 /// Ordered list of common Win32 VK codes for Left/Right cycling FreeCam keybinds.
@@ -763,6 +766,7 @@ impl Default for MenyooConfig {
             permanent_skin_enabled: false,
             permanent_skin_hash64: 0,
             disable_clone_key: false,
+            plugins_enabled: true,
         }
     }
 }
@@ -1099,6 +1103,12 @@ impl MenyooConfig {
                 ("vehicle", "disable_clone_key") | ("settings", "disable_clone_key") => {
                     cfg.disable_clone_key = b();
                 }
+                ("plugins", "enabled")
+                | ("plugins", "plugins_enabled")
+                | ("settings", "plugins_enabled")
+                | ("", "plugins_enabled") => {
+                    cfg.plugins_enabled = b();
+                }
                 _ => {}
             }
         }
@@ -1214,7 +1224,9 @@ impl MenyooConfig {
              permanent_skin_enabled = {}\n\
              permanent_skin_hash64 = 0x{:016X}\n\n\
              [vehicle]\n\
-             disable_clone_key = {}\n",
+             disable_clone_key = {}\n\n\
+             [plugins]\n\
+             enabled = {}\n",
             b(self.sync_with_config),
             self.open_key_vk,
             self.menu_pos_x,
@@ -1311,6 +1323,7 @@ impl MenyooConfig {
             b(self.permanent_skin_enabled),
             self.permanent_skin_hash64,
             b(self.disable_clone_key),
+            b(self.plugins_enabled),
         )
     }
 
@@ -1429,11 +1442,14 @@ mod tests {
         cfg.permanent_skin_hash64 = 0x1234_5678_9ABC_DEF0;
         cfg.disable_clone_key = true;
         assert!(cfg.startup_toast);
+        assert!(cfg.plugins_enabled);
         cfg.startup_toast = false;
+        cfg.plugins_enabled = false;
         let parsed = MenyooConfig::parse_ini(&cfg.format_ini());
         assert!(parsed.permanent_skin_enabled);
         assert_eq!(parsed.permanent_skin_hash64, 0x1234_5678_9ABC_DEF0);
         assert!(parsed.disable_clone_key);
         assert!(!parsed.startup_toast);
+        assert!(!parsed.plugins_enabled);
     }
 }

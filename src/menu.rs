@@ -478,6 +478,8 @@ pub enum SubmenuId {
     SettingsMenuPos,
     SettingsSound,
     SettingsFreeCamBinds,
+    Plugins,
+    PluginCustom(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1176,6 +1178,9 @@ pub enum Action {
     RefreshWave6Status,
     ToggleStartupToast,
     FixWorldPrompts,
+    ReloadPlugins,
+    UnloadAllPlugins,
+    PluginInvokeItem(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -2461,6 +2466,7 @@ impl MenyooState {
         }
         state.sync_bridge();
         state.sync_hook_loops();
+        crate::plugins::sync_rvas(&state.rvas);
         // Authentic Routine.cpp:94 compact Sandbox bottom-left load ticker (optional for zero frame-0 submits).
         if state.cfg.startup_toast {
             let key = state.cfg.open_key_short().to_owned();
@@ -2646,6 +2652,7 @@ impl MenyooState {
         }
         let _ = hook::enqueue(MainThreadCmd::SetDisableCloneKey(self.disable_clone_key));
         hook::refresh_rvas(&self.rvas);
+        crate::plugins::sync_rvas(&self.rvas);
         if !hook::is_installed()
             && self.rvas.loaded
             && self.rvas.main_tick_callsite != 0
@@ -4340,6 +4347,9 @@ impl MenyooState {
         if CATALOG_HAS_RESULTS.load(Ordering::Acquire) {
             self.drain_catalog_scan_results();
         }
+        for (title, sub, body) in crate::plugins::drain_notifications() {
+            self.push_toast(&title, &sub, &body, Duration::from_secs(4), true);
+        }
         let before = self.toasts.len();
         self.toasts.retain(|t| t.alpha(now) > 0.005);
         if self.toasts.len() != before || !self.toasts.is_empty() {
@@ -4399,6 +4409,7 @@ impl MenyooState {
                 }
                 self.time_paused = w.clock_paused;
                 self.world = w;
+                crate::plugins::update_world_snapshot(w.ped_ptr, w.current_veh_ptr, w.player_xyz);
                 let hook_ready = hook::is_installed() && hook::tick_count() >= 15;
                 let allow_initial_scan = !hook::auto_install_env() || hook_ready;
                 if w.ped_ptr != 0
@@ -4806,6 +4817,10 @@ impl MenyooState {
             SubmenuId::SettingsMenuPos => "Menu Position".into(),
             SubmenuId::SettingsSound => "Sound Settings".into(),
             SubmenuId::SettingsFreeCamBinds => "FreeCam Keybinds".into(),
+            SubmenuId::Plugins => "Plugins".into(),
+            SubmenuId::PluginCustom(id) => {
+                crate::plugins::submenu_title(id).unwrap_or_else(|| "Plugin Menu".into())
+            }
         }
     }
 
@@ -4828,12 +4843,26 @@ impl MenyooState {
                     items.push(MenuItem::submenu("Time Options", SubmenuId::TimeOptions, if proxy { "Live world clock, sunrise/sunset presets & clock HUD" } else { "World clock, Game speed, bullet time & clock HUD" }, true));
                     items.push(MenuItem::submenu("Object Spooner", SubmenuId::ObjectSpooner, "LIVE world prop spawner, move/rotate/freeze/god-mode & deletion", true));
                     items.push(MenuItem::submenu("Misc Options", SubmenuId::MiscOptions, "Meteor Shower, Studio Presets, Vision Hax, Population Density & Tools", true));
+                    let p_cnt = crate::plugins::loaded_count();
+                    let p_lbl = if p_cnt == 0 {
+                        "Plugins".to_owned()
+                    } else {
+                        format!("Plugins ({p_cnt})")
+                    };
+                    items.push(MenuItem::submenu(&p_lbl, SubmenuId::Plugins, "Load, reload & run native Rust DLL plugins from menyooStuff/plugins/*.dll", true));
                     items.push(MenuItem::submenu("Settings", SubmenuId::Settings, "Themes, colours, fonts, sounds & INI config", true));
                 } else {
                     items.push(MenuItem::submenu("Vision Hax (GPU Shaders)", SubmenuId::VisionHax, "16 live DirectX 12 HLSL screen filters + Exposure, Contrast & Saturation", true));
                     items.push(MenuItem::submenu("HUD & Crosshair Options", SubmenuId::HudOptions, "Live FPS, VRAM/RAM Telemetry Bar, Clocks, Letterbox & Crosshairs", true));
                     items.push(MenuItem::submenu("Live Memory Scanner", SubmenuId::MemoryScanner, "Scan & edit Float32/Int32 values live in any DX12 game's RAM", true));
                     items.push(MenuItem::submenu("DX12 Tools & Frame Cap", SubmenuId::EngineTools, "Universal FPS Cap, PNG Screenshot, Hot-Reload & Live GPU/RAM Stats", true));
+                    let p_cnt = crate::plugins::loaded_count();
+                    let p_lbl = if p_cnt == 0 {
+                        "Plugins".to_owned()
+                    } else {
+                        format!("Plugins ({p_cnt})")
+                    };
+                    items.push(MenuItem::submenu(&p_lbl, SubmenuId::Plugins, "Load, reload & run native Rust DLL plugins from menyooStuff/plugins/*.dll", true));
                     items.push(MenuItem::submenu("Settings & Themes", SubmenuId::Settings, "16 Themes, custom colours, fonts, position, sounds & INI config", true));
                     items.push(MenuItem::submenu("Session & Game Info", SubmenuId::Players, "Universal Mode — drop menyooStuff/rvas.json next to your runner .exe to unlock Teleport, Waypoints & Trainer tabs", true));
                 }
@@ -8410,6 +8439,120 @@ impl MenyooState {
             }
 
             // Exact MAFINS `Settings.cpp` layout + Sound Settings, Keybind & Info Bar toggle!
+            SubmenuId::Plugins => {
+                let loaded = crate::plugins::loaded_plugins_summary();
+                let submenus = crate::plugins::registered_submenus();
+                let errs = crate::plugins::last_load_errors();
+                items.push(MenuItem::sep("---Native Plugin Host (SDK v1)---"));
+                items.push(MenuItem::option(
+                    "Reload Plugins",
+                    Action::ReloadPlugins,
+                    "Cleanly unloads active plugins and rescans menyooStuff/plugins/*.dll live!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Unload All Plugins",
+                    Action::UnloadAllPlugins,
+                    "Calls menyoo_plugin_shutdown(), clears plugin menus & releases all plugin DLLs cleanly!",
+                    true,
+                ));
+                items.push(MenuItem::tag(
+                    "Plugins Folder",
+                    "menyooStuff/plugins/".into(),
+                    "Drop compiled *.dll plugins built with menyoo-plugin-sdk into this folder",
+                    true,
+                ));
+                if !submenus.is_empty() {
+                    items.push(MenuItem::sep(&format!("---Plugin Menus ({})---", submenus.len())));
+                    for sub in submenus {
+                        let desc = if sub.description.is_empty() {
+                            format!("{} ({} item(s))", sub.plugin_name, sub.item_count)
+                        } else {
+                            format!("{} — {} ({} item(s))", sub.plugin_name, sub.description, sub.item_count)
+                        };
+                        items.push(MenuItem::submenu(
+                            &truncate_menu_label(&sub.title, 34),
+                            SubmenuId::PluginCustom(sub.id),
+                            &desc,
+                            true,
+                        ));
+                    }
+                }
+                items.push(MenuItem::sep(&format!("---Loaded Plugins ({})---", loaded.len())));
+                if loaded.is_empty() {
+                    items.push(MenuItem::tag(
+                        "No Plugins Loaded",
+                        "0 Active".into(),
+                        "Drop native *.dll plugins into menyooStuff/plugins/ and select Reload Plugins!",
+                        true,
+                    ));
+                } else {
+                    for p in loaded {
+                        items.push(MenuItem::tag(
+                            &truncate_menu_label(&p.name, 26),
+                            format!("v{} ({})", p.version, p.filename),
+                            &format!("Author: {} | {} ({} menu(s))", p.author, p.description, p.submenu_count),
+                            true,
+                        ));
+                    }
+                }
+                if !errs.is_empty() {
+                    items.push(MenuItem::sep(&format!("---Load Errors ({})---", errs.len())));
+                    for e in errs.iter().take(6) {
+                        items.push(MenuItem::tag(
+                            "Load Error",
+                            truncate_menu_label(e, 26),
+                            e,
+                            false,
+                        ));
+                    }
+                }
+            }
+
+            SubmenuId::PluginCustom(sub_id) => {
+                let p_items = crate::plugins::submenu_items(sub_id);
+                if p_items.is_empty() {
+                    items.push(MenuItem::tag(
+                        "Plugin Submenu Empty",
+                        "Unloaded / 0 Items".into(),
+                        "Return to Plugins menu to reload plugins.",
+                        true,
+                    ));
+                } else {
+                    for it in p_items {
+                        let lbl = truncate_menu_label(&it.label, 34);
+                        match it.kind {
+                            crate::plugins::PluginItemKindSnapshot::Action => {
+                                items.push(MenuItem::option(
+                                    &lbl,
+                                    Action::PluginInvokeItem(it.id),
+                                    &it.description,
+                                    true,
+                                ));
+                            }
+                            crate::plugins::PluginItemKindSnapshot::Toggle { enabled } => {
+                                items.push(MenuItem::toggle(
+                                    &lbl,
+                                    enabled,
+                                    Action::PluginInvokeItem(it.id),
+                                    &it.description,
+                                    true,
+                                ));
+                            }
+                            crate::plugins::PluginItemKindSnapshot::Slider { value, .. } => {
+                                items.push(MenuItem::slider(
+                                    &lbl,
+                                    format!("{value:.2}"),
+                                    Action::PluginInvokeItem(it.id),
+                                    &it.description,
+                                    true,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
             SubmenuId::Settings => {
                 let ui_style_lbl = if self.cfg.modern_ui { "Modern Revamp" } else { "Classic" };
                 items.push(MenuItem::submenu("Themes", SubmenuId::SettingsThemes, "16 instant themes: Menyoo Classic Cyan, Vice & all 12 MAFINS themes", true));
@@ -10513,6 +10656,47 @@ impl MenyooState {
                         Duration::from_secs(4),
                         true,
                     );
+                }
+            }
+            Action::ReloadPlugins => {
+                let (ok, err) = crate::plugins::reload_plugins();
+                if matches!(self.current_sub, SubmenuId::PluginCustom(_)) {
+                    self.current_sub = SubmenuId::Plugins;
+                    self.current_op = 0;
+                    self.clamp_selection(true);
+                }
+                let body = if err == 0 {
+                    format!("Loaded {ok} native plugin(s) from menyooStuff/plugins/!")
+                } else {
+                    format!("Loaded {ok} plugin(s) with {err} error(s) — check menyooStuff/plugins.log.")
+                };
+                self.push_toast(
+                    "Plugins",
+                    "Reload Complete",
+                    &body,
+                    Duration::from_secs(4),
+                    ok > 0 && err == 0,
+                );
+            }
+            Action::UnloadAllPlugins => {
+                crate::plugins::unload_all_plugins();
+                if matches!(self.current_sub, SubmenuId::PluginCustom(_)) {
+                    self.current_sub = SubmenuId::Plugins;
+                    self.current_op = 0;
+                    self.clamp_selection(true);
+                }
+                self.push_toast(
+                    "Plugins",
+                    "Unloaded",
+                    "Shut down and unloaded all native DLL plugins cleanly!",
+                    Duration::from_secs(3),
+                    false,
+                );
+            }
+            Action::PluginInvokeItem(item_id) => {
+                let _ = crate::plugins::invoke_item(item_id, step_dir);
+                for (title, sub, body) in crate::plugins::drain_notifications() {
+                    self.push_toast(&title, &sub, &body, Duration::from_secs(4), true);
                 }
             }
             Action::ToggleShowInstructional => self.cfg.show_instructional = !self.cfg.show_instructional,

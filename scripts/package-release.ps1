@@ -4,7 +4,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "v2.6.0",
+    [string]$Version = "v2.7.0",
     [string]$OutDir = "",
     [string]$RvasPath = "",
     [string]$NamesPath = "",
@@ -30,7 +30,29 @@ $stage   = Join-Path $OutDir $pkgName
 $zipPath = Join-Path $OutDir "$pkgName.zip"
 
 Remove-Item $stage, $zipPath -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Path "$stage\scripts", "$stage\config", "$stage\menyooStuff\Previews", "$stage\menyooStuff\Outfits", "$stage\menyooStuff\Vehicles", "$stage\menyooStuff\Spooner", "$stage\menyooStuff\Sounds", "$stage\menyooStuff\Fonts", "$stage\menyooStuff\Screenshots" -Force | Out-Null
+New-Item -ItemType Directory -Path "$stage\scripts", "$stage\config", "$stage\menyooStuff\Previews", "$stage\menyooStuff\Outfits", "$stage\menyooStuff\Vehicles", "$stage\menyooStuff\Spooner", "$stage\menyooStuff\Sounds", "$stage\menyooStuff\Fonts", "$stage\menyooStuff\Screenshots", "$stage\menyooStuff\plugins" -Force | Out-Null
+
+@"
+MENYOO DX12 - Native Plugins Folder (menyooStuff\plugins\)
+==========================================================
+
+HOW TO INSTALL PLUGINS:
+- Drop compiled 64-bit Windows plugin DLLs (*.dll) directly into this folder.
+- Menyoo DX12 automatically loads every *.dll here on startup (when `[plugins] enabled = true`
+  in menyooStuff\menyooConfig.ini) and exposes their submenus under Main Menu -> Plugins.
+- Use Main Menu -> Plugins -> Reload Plugins to hot-reload updated DLLs without restarting,
+  or Unload All Plugins to unload them cleanly.
+- Load/reload diagnostics are written to menyooStuff\plugins.log.
+- When this folder contains zero *.dll files, the plugin runtime adds 0.00 ms overhead.
+
+HOW TO BUILD YOUR OWN PLUGIN (Rust / C-ABI):
+- See `crates/menyoo-plugin-sdk` and the complete working template in `examples/hello-plugin`
+  in the menyoo-dx12 repository (https://github.com/joeplenty/menyoo-dx12).
+- Quick build from source:
+    cargo build --release -p hello-plugin
+  Then copy `target\release\hello_plugin.dll` into `menyooStuff\plugins\`.
+- Only load plugin DLLs from authors you trust — native DLLs run in-process.
+"@ | Set-Content -LiteralPath "$stage\menyooStuff\plugins\README.txt" -Encoding ASCII
 
 Copy-Item "$RepoRoot\Install-Menyoo.cmd"               "$stage\Install-Menyoo.cmd" -Force
 @"

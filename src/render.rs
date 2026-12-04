@@ -1959,12 +1959,13 @@ enum MenuIcon {
     Anims,
     Stats,
     Missions,
+    Plugins,
     Misc,
 }
 
 impl MenuIcon {
     #[cfg(test)]
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::Player,
         Self::Players,
         Self::Vehicle,
@@ -1982,6 +1983,7 @@ impl MenuIcon {
         Self::Anims,
         Self::Stats,
         Self::Missions,
+        Self::Plugins,
         Self::Misc,
     ];
 
@@ -2004,6 +2006,7 @@ impl MenuIcon {
             Self::Anims => "anims",
             Self::Stats => "stats",
             Self::Missions => "missions",
+            Self::Plugins => "plugins",
             Self::Misc => "misc",
         }
     }
@@ -2069,6 +2072,7 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
             SubmenuId::WaterSeaLevel => MenuIcon::Water,
             SubmenuId::ZombieApocalypse => MenuIcon::Zombie,
             SubmenuId::MissionLauncher => MenuIcon::Missions,
+            SubmenuId::Plugins | SubmenuId::PluginCustom(_) => MenuIcon::Plugins,
             SubmenuId::MiscOptions | SubmenuId::EngineTools | SubmenuId::ChaosRandomizer => {
                 MenuIcon::Misc
             }
@@ -2354,6 +2358,13 @@ fn eval_icon_sdf(icon: MenuIcon, x: f32, y: f32) -> f32 {
                 d = d.min(sd_tri(x, y, (0.0, 0.0), tip, r_pt));
             }
             d
+        }
+        MenuIcon::Plugins => {
+            let p_l = sd_seg(x, y, -2.1, -5.6, -2.1, -2.1, 0.72);
+            let p_r = sd_seg(x, y, 2.1, -5.6, 2.1, -2.1, 0.72);
+            let body = sd_round_box(x, y, 0.0, -0.1, 3.65, 2.35, 1.15);
+            let cord = sd_seg(x, y, 0.0, 2.2, 0.0, 5.7, 0.85);
+            p_l.min(p_r).min(body).min(cord)
         }
         MenuIcon::Misc => {
             let l0 = sd_seg(x, y, -5.6, -4.0, 5.6, -4.0, 0.58);

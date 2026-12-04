@@ -274,13 +274,17 @@ dxgi_passthru!(UpdateHMDEmulationStatus, PASSTHRU_UPDATE_HMD);
 // ---------------------------------------------------------------------------
 
 #[unsafe(no_mangle)]
-pub extern "system" fn DllMain(hinst: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
+pub extern "system" fn DllMain(hinst: *mut c_void, reason: u32, reserved: *mut c_void) -> i32 {
     if reason == 1 {
         // DLL_PROCESS_ATTACH
         DLL_HMODULE.store(hinst as usize, Ordering::Relaxed);
         unsafe {
             let _ = DisableThreadLibraryCalls(hinst);
         }
+    } else if reason == 0 && reserved.is_null() {
+        // DLL_PROCESS_DETACH via dynamic FreeLibrary (skip when process is terminating so we
+        // never call FreeLibrary on plugin DLLs while the OS loader tears down the process).
+        menyoo_dx12::shutdown();
     }
     1
 }
@@ -877,13 +881,14 @@ fn boot_menyoo_proxy_once() {
         let stuff = menyoo_dx12::config::resolve_stuff_dir();
         let rvas_init = menyoo_dx12::trainer::RvaTable::load(&stuff);
         proxy_log(&format!(
-            "[Menyoo DX12] Attached pid={} exe={} stuff={} chain={} open_vk={open_vk} (0x{open_vk:02X}) rvas_loaded={} rvas_count={}",
+            "[Menyoo DX12] Attached pid={} exe={} stuff={} chain={} open_vk={open_vk} (0x{open_vk:02X}) rvas_loaded={} rvas_count={} plugins_loaded={}",
             std::process::id(),
             current_exe_name(),
             stuff.display(),
             CHAINED_BACKEND.get().map_or("System32\\dxgi.dll", String::as_str),
             rvas_init.loaded,
             rvas_init.populated_count(),
+            menyoo_dx12::plugins::loaded_count(),
         ));
         // Always expose the main executable base read-only for the universal Live Memory Scanner
         // so scanning works immediately on ANY DX12 game (never installs hooks by itself!).

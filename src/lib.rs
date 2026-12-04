@@ -24,6 +24,7 @@ pub mod hook;
 pub mod host_bridge;
 pub mod menu;
 pub mod names;
+pub mod plugins;
 pub mod postfx;
 pub mod previews;
 pub mod render;
@@ -589,8 +590,12 @@ static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
 
 fn runtime() -> &'static Mutex<Runtime> {
     RUNTIME.get_or_init(|| {
-        let state = MenyooState::new();
+        let mut state = MenyooState::new();
         sync_capture_flags(&state);
+        plugins::init_plugins(&state.stuff_dir, state.cfg.plugins_enabled);
+        for (title, sub, body) in plugins::drain_notifications() {
+            state.push_toast(&title, &sub, &body, Duration::from_secs(4), false);
+        }
         Mutex::new(Runtime {
             state,
             renderer: MenyooRenderer::new(),
@@ -1118,6 +1123,11 @@ pub(crate) fn with_state_mut<R>(f: impl FnOnce(&mut MenyooState) -> R) -> R {
     out
 }
 
+/// Cleanly shuts down and unloads all loaded native plugins (`menyoo_plugin_shutdown` + `FreeLibrary`).
+pub fn shutdown() {
+    plugins::unload_all_plugins();
+}
+
 /// Records the mapped title PE base address for Menyoo's Engine Inspector &
 /// optionally installs the self-validating 5-byte main-thread cheat dispatcher
 /// when `MENYOO_DX12_LIVE_HOOKS=1`.
@@ -1126,6 +1136,7 @@ pub fn set_title_image_base(base: usize) {
     if enabled() && base != 0 {
         let stuff_dir = config::resolve_stuff_dir();
         let rvas = trainer::RvaTable::load(&stuff_dir);
+        plugins::sync_rvas(&rvas);
         let auto_hooks = hook::auto_install_env()
             || (PROXY_MODE.load(Ordering::Relaxed)
                 && std::env::var("MENYOO_DX12_LIVE_HOOKS").ok().as_deref() != Some("0"));
