@@ -909,6 +909,28 @@ pub struct RvaTable {
     pub fn_request_clip_dict_by_hash: u64,
     pub fn_is_clip_dict_loaded: u64,
     pub fn_release_clip_dict_by_hash: u64,
+    // Schema v15 (Wave 2: Water/Sea Level, Gravity Gun & Car Launch, Zombie Apocalypse)
+    pub water_manager: u64,
+    pub water_height_offset: u64,
+    pub rel_group_zombie: u32,
+    pub zombie_ped_hash_1: u64,
+    pub zombie_ped_hash_2: u64,
+    pub zombie_ped_hash_3: u64,
+    pub fn_set_water_sea_state: u64,
+    pub fn_set_water_height_offset: u64,
+    pub fn_is_player_free_aiming: u64,
+    pub fn_get_entity_player_is_free_aiming_at: u64,
+    pub fn_get_player_target_entity: u64,
+    pub fn_get_player_comp: u64,
+    pub fn_get_ped_weapons: u64,
+    pub fn_activate_physics: u64,
+    pub fn_set_ped_combat_attributes: u64,
+    pub fn_set_ped_combat_movement: u64,
+    pub fn_apply_ped_damage_pack: u64,
+    pub fn_vfx_ped_lookup_1: u64,
+    pub fn_vfx_ped_lookup_2: u64,
+    pub fn_vfx_ped_damage_events: u64,
+    pub fn_set_ped_ai_flee_flags: u64,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
     pub builtin_vehicles: Vec<CheatVehicleEntry>,
 }
@@ -1400,6 +1422,32 @@ impl RvaTable {
         t.fn_is_clip_dict_loaded = parse_json_hex(&text, "is_clip_dict_loaded").unwrap_or(0);
         t.fn_release_clip_dict_by_hash =
             parse_json_hex(&text, "release_clip_dict_by_hash").unwrap_or(0);
+        t.water_manager = parse_json_hex(&text, "water_manager").unwrap_or(0);
+        t.water_height_offset = parse_json_hex(&text, "water_height_offset").unwrap_or(0);
+        t.rel_group_zombie = parse_json_hex(&text, "rel_group_zombie").unwrap_or(0) as u32;
+        t.zombie_ped_hash_1 = parse_json_hex(&text, "zombie_ped_hash_1").unwrap_or(0);
+        t.zombie_ped_hash_2 = parse_json_hex(&text, "zombie_ped_hash_2").unwrap_or(0);
+        t.zombie_ped_hash_3 = parse_json_hex(&text, "zombie_ped_hash_3").unwrap_or(0);
+        t.fn_set_water_sea_state = parse_json_hex(&text, "set_water_sea_state").unwrap_or(0);
+        t.fn_set_water_height_offset =
+            parse_json_hex(&text, "set_water_height_offset").unwrap_or(0);
+        t.fn_is_player_free_aiming = parse_json_hex(&text, "is_player_free_aiming").unwrap_or(0);
+        t.fn_get_entity_player_is_free_aiming_at =
+            parse_json_hex(&text, "get_entity_player_is_free_aiming_at").unwrap_or(0);
+        t.fn_get_player_target_entity =
+            parse_json_hex(&text, "get_player_target_entity").unwrap_or(0);
+        t.fn_get_player_comp = parse_json_hex(&text, "get_player_comp").unwrap_or(0);
+        t.fn_get_ped_weapons = parse_json_hex(&text, "get_ped_weapons").unwrap_or(0);
+        t.fn_activate_physics = parse_json_hex(&text, "activate_physics").unwrap_or(0);
+        t.fn_set_ped_combat_attributes =
+            parse_json_hex(&text, "set_ped_combat_attributes").unwrap_or(0);
+        t.fn_set_ped_combat_movement =
+            parse_json_hex(&text, "set_ped_combat_movement").unwrap_or(0);
+        t.fn_apply_ped_damage_pack = parse_json_hex(&text, "apply_ped_damage_pack").unwrap_or(0);
+        t.fn_vfx_ped_lookup_1 = parse_json_hex(&text, "vfx_ped_lookup_1").unwrap_or(0);
+        t.fn_vfx_ped_lookup_2 = parse_json_hex(&text, "vfx_ped_lookup_2").unwrap_or(0);
+        t.fn_vfx_ped_damage_events = parse_json_hex(&text, "vfx_ped_damage_events").unwrap_or(0);
+        t.fn_set_ped_ai_flee_flags = parse_json_hex(&text, "set_ped_ai_flee_flags").unwrap_or(0);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
         t
@@ -1682,6 +1730,27 @@ impl RvaTable {
             self.fn_request_clip_dict_by_hash,
             self.fn_is_clip_dict_loaded,
             self.fn_release_clip_dict_by_hash,
+            self.water_manager,
+            self.water_height_offset,
+            u64::from(self.rel_group_zombie),
+            self.zombie_ped_hash_1,
+            self.zombie_ped_hash_2,
+            self.zombie_ped_hash_3,
+            self.fn_set_water_sea_state,
+            self.fn_set_water_height_offset,
+            self.fn_is_player_free_aiming,
+            self.fn_get_entity_player_is_free_aiming_at,
+            self.fn_get_player_target_entity,
+            self.fn_get_player_comp,
+            self.fn_get_ped_weapons,
+            self.fn_activate_physics,
+            self.fn_set_ped_combat_attributes,
+            self.fn_set_ped_combat_movement,
+            self.fn_apply_ped_damage_pack,
+            self.fn_vfx_ped_lookup_1,
+            self.fn_vfx_ped_lookup_2,
+            self.fn_vfx_ped_damage_events,
+            self.fn_set_ped_ai_flee_flags,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -1945,7 +2014,7 @@ fn is_readable_range(addr: usize, len: usize) -> bool {
     true
 }
 
-fn is_writable_range(addr: usize, len: usize) -> bool {
+pub fn is_writable_range(addr: usize, len: usize) -> bool {
     if addr < 0x10000 || len == 0 {
         return false;
     }

@@ -219,6 +219,8 @@ pub enum SubmenuId {
     TeleportFavourites,
     WeaponOptions,
     WeaponAttachments,
+    GravityGun,
+    VehicleLaunchGun,
     WeatherLighting,
     WeatherTint,
     TimeOptions,
@@ -227,6 +229,8 @@ pub enum SubmenuId {
     SpoonerSettings,
     SpoonerScenes,
     MiscOptions,
+    WaterSeaLevel,
+    ZombieApocalypse,
     StudioPresets,
     VisionHax,
     HudOptions,
@@ -748,6 +752,22 @@ pub enum Action {
     StripNearbyNpcsClothes,
     ToggleStripWorldNpcs,
     TeleportNearestPoiBlip,
+    // Wave 2: Water & Sea Level, Gravity Gun, Vehicle Launch Gun, Zombie Apocalypse Mode
+    AdjustSeaLevelOffset,
+    SetSeaLevelPreset(i32),
+    CycleWaterSeaState,
+    ResetWaterAndSeaLevel,
+    ToggleGravityGun,
+    AdjustGravityGunDist,
+    AdjustGravityGunForce,
+    ToggleGravityGunProps,
+    ToggleCarLaunchGun,
+    AdjustCarLaunchSpeed,
+    ToggleCarLaunchRandom,
+    ClearLaunchedVehicles,
+    ToggleZombieApocalypse,
+    SpawnZombieHorde,
+    ClearZombieHorde,
     // Schema v13: Skin Changer, Body Fat/Muscle, LOD Scale, Disable NPCs/Traffic
     BecomePlayerSkin(usize),
     RestoreOriginalSkin,
@@ -790,6 +810,7 @@ pub enum Action {
     AdjustMenuPosX,
     AdjustMenuPosY,
     ResetMenuPos,
+    ToggleModernUi,
     ToggleGradients,
     ToggleTitleboxGlobe,
     ToggleThinLine,
@@ -1531,6 +1552,17 @@ pub struct MenyooState {
     pub seen_auto_wp_count: u64,
     // Wardrobe / World NPC continuous clothing strip
     pub strip_world_npcs: bool,
+    // Wave 2: Water & Sea Level, Gravity Gun, Vehicle Launch Gun, Zombie Apocalypse Mode
+    pub sea_level_offset: f32,
+    pub water_sea_state_idx: usize,
+    pub gravity_gun_mode: bool,
+    pub gravity_gun_dist: f32,
+    pub gravity_gun_force: f32,
+    pub gravity_gun_include_props: bool,
+    pub car_launch_gun_mode: bool,
+    pub car_launch_speed: f32,
+    pub car_launch_random: bool,
+    pub zombie_apocalypse_mode: bool,
     // Cached search & category filter indices (rebuilt only on catalog scan or search/filter change!)
     pub outfit_search: String,
     pub ped_filter_idx: usize,
@@ -1594,6 +1626,11 @@ impl MenyooState {
         };
         let decrease_peds = disable_all_npcs || ped_density < 0.5;
         let decrease_vehs = disable_all_traffic || veh_density < 0.5;
+        let gravity_gun_dist = cfg.gravity_gun_dist.clamp(4.0, 25.0);
+        let gravity_gun_force = cfg.gravity_gun_force.clamp(25.0, 150.0);
+        let gravity_gun_include_props = cfg.gravity_gun_include_props;
+        let car_launch_speed = cfg.car_launch_speed.clamp(40.0, 150.0);
+        let car_launch_random = cfg.car_launch_random;
 
         let mut state = Self {
             stuff_dir,
@@ -1845,6 +1882,16 @@ impl MenyooState {
             waypoint_hotkey_f6: true,
             seen_auto_wp_count: 0,
             strip_world_npcs: false,
+            sea_level_offset: 0.0,
+            water_sea_state_idx: 0,
+            gravity_gun_mode: false,
+            gravity_gun_dist,
+            gravity_gun_force,
+            gravity_gun_include_props,
+            car_launch_gun_mode: false,
+            car_launch_speed,
+            car_launch_random,
+            zombie_apocalypse_mode: false,
             outfit_search: String::new(),
             ped_filter_idx: 0,
             filtered_skin_indices: Vec::new(),
@@ -1854,6 +1901,12 @@ impl MenyooState {
             filtered_outfit_indices: Vec::new(),
         };
         hook::set_initial_population(state.ped_density, state.veh_density);
+        hook::set_gravity_gun_params(
+            state.gravity_gun_dist,
+            state.gravity_gun_force,
+            state.gravity_gun_include_props,
+        );
+        hook::set_car_launch_params(state.car_launch_speed, state.car_launch_random, 0);
         state.sync_bridge();
         state.sync_hook_loops();
         // Authentic Routine.cpp:94 compact Sandbox bottom-left load ticker (with a Sandbox Engine wink!)
@@ -2009,6 +2062,17 @@ impl MenyooState {
         self.decrease_peds = self.disable_all_npcs || self.ped_density < 0.5;
         self.decrease_vehs = self.disable_all_traffic || self.veh_density < 0.5;
         hook::set_initial_population(self.ped_density, self.veh_density);
+        self.gravity_gun_dist = self.cfg.gravity_gun_dist.clamp(4.0, 25.0);
+        self.gravity_gun_force = self.cfg.gravity_gun_force.clamp(25.0, 150.0);
+        self.gravity_gun_include_props = self.cfg.gravity_gun_include_props;
+        self.car_launch_speed = self.cfg.car_launch_speed.clamp(40.0, 150.0);
+        self.car_launch_random = self.cfg.car_launch_random;
+        hook::set_gravity_gun_params(
+            self.gravity_gun_dist,
+            self.gravity_gun_force,
+            self.gravity_gun_include_props,
+        );
+        hook::set_car_launch_params(self.car_launch_speed, self.car_launch_random, 0);
         hook::refresh_rvas(&self.rvas);
         if !hook::is_installed()
             && self.rvas.loaded
@@ -2143,6 +2207,9 @@ impl MenyooState {
         if self.lock_body_physique { mask_ex |= hook::LOOP_EX_LOCK_PHYSIQUE; }
         if self.auto_tp_waypoint { mask_ex |= hook::LOOP_EX_AUTO_TP_WAYPOINT; }
         if self.strip_world_npcs { mask_ex |= hook::LOOP_EX_STRIP_WORLD_NPCS; }
+        if self.gravity_gun_mode { mask_ex |= hook::LOOP_EX_GRAVITY_GUN; }
+        if self.car_launch_gun_mode { mask_ex |= hook::LOOP_EX_CAR_LAUNCH_GUN; }
+        if self.zombie_apocalypse_mode { mask_ex |= hook::LOOP_EX_ZOMBIE_MODE; }
         hook::set_loop_mask_ex(mask_ex);
         hook::set_first_person_params(
             self.fp_eye_z,
@@ -2279,6 +2346,16 @@ impl MenyooState {
         if let Some(p) = default_ped {
             hook::set_default_ped_model(p.hash64);
         }
+        if !self.live_peds.is_empty() {
+            let humanoids: Vec<u64> = self
+                .live_peds
+                .iter()
+                .filter(|p| p.category != crate::names::PedCatalogCategory::Animal)
+                .map(|p| p.hash64)
+                .take(512)
+                .collect();
+            hook::update_humanoid_ped_pool(&humanoids);
+        }
     }
 
     pub fn rebuild_skin_filter(&mut self) {
@@ -2316,6 +2393,23 @@ impl MenyooState {
             }
         }
         self.filtered_veh_indices = out;
+        if !self.live_vehicles.is_empty() {
+            let road_hashes: Vec<u64> = self
+                .live_vehicles
+                .iter()
+                .filter(|v| {
+                    !matches!(
+                        v.category.as_str(),
+                        "Boats" | "Planes" | "Helicopters" | "Trains"
+                    )
+                })
+                .map(|v| v.hash64)
+                .take(512)
+                .collect();
+            if !road_hashes.is_empty() {
+                hook::update_launch_vehicle_pool(&road_hashes);
+            }
+        }
     }
 
     pub fn rebuild_wep_filter(&mut self) {
@@ -3690,6 +3784,8 @@ impl MenyooState {
             SubmenuId::TeleportFavourites => "Favourites".into(),
             SubmenuId::WeaponOptions => "Weapon Options".into(),
             SubmenuId::WeaponAttachments => "Weapon Attachments".into(),
+            SubmenuId::GravityGun => "Gravity Gun".into(),
+            SubmenuId::VehicleLaunchGun => "Vehicle Launch Gun".into(),
             SubmenuId::WeatherLighting => "Weather Options".into(),
             SubmenuId::WeatherTint => "Ambient Tint RGB".into(),
             SubmenuId::TimeOptions => "Time Options".into(),
@@ -3698,6 +3794,8 @@ impl MenyooState {
             SubmenuId::SpoonerSettings => "Spooner Settings".into(),
             SubmenuId::SpoonerScenes => "Saved Spooner Scenes".into(),
             SubmenuId::MiscOptions => "Misc Options".into(),
+            SubmenuId::WaterSeaLevel => "Water & Sea Level".into(),
+            SubmenuId::ZombieApocalypse => "Zombie Apocalypse".into(),
             SubmenuId::StudioPresets => "Studio Presets".into(),
             SubmenuId::VisionHax => "Vision Hax".into(),
             SubmenuId::HudOptions => "HUD Options".into(),
@@ -4939,6 +5037,9 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Explosive Ammo", self.wep_explosive, Action::ToggleExplosiveBullets, "LIVE native PLAYER_RESET_FLAG_EXPLOSIVE_AMMO_ON every frame!", true));
                 items.push(MenuItem::toggle("Fire Ammo", self.wep_fire, Action::ToggleFireAmmo, "LIVE native PLAYER_RESET_FLAG_FIRE_AMMO_ON every frame!", true));
                 items.push(MenuItem::toggle("Explosive Melee", self.wep_explosive_melee, Action::ToggleExplosiveMelee, "LIVE native PLAYER_RESET_FLAG_EXPLOSIVE_MELEE_ON every frame!", true));
+                items.push(MenuItem::sep("---Special Physics & Launcher Guns---"));
+                items.push(MenuItem::submenu("Gravity Gun (Aim & Launch)", SubmenuId::GravityGun, "Aim (RMB/LT) to levitate cars, NPCs & props smoothly; Fire (LMB/RT) to launch!", true));
+                items.push(MenuItem::submenu("Vehicle Launch Gun", SubmenuId::VehicleLaunchGun, "Fires live cars nose-first along your crosshair with a safe 10-car cleanup ring!", true));
                 items.push(MenuItem::sep("---Arsenal (Physical Inventory Slots)---"));
                 items.push(MenuItem::option(
                     "Give Balanced Wheel Loadout",
@@ -5039,6 +5140,170 @@ impl MenyooState {
                         items.push(MenuItem::tag("No Weapons Match Filter", "0 Found".into(), "Clear Weapon Search or change Weapon Category above.", true));
                     }
                 }
+            }
+
+            SubmenuId::GravityGun => {
+                let st = hook::wave2_status();
+                let held_lbl = match st.grav_held_kind {
+                    1 => "Holding Vehicle",
+                    2 => "Holding NPC",
+                    3 => "Holding Prop",
+                    _ => "Idle",
+                };
+                items.push(MenuItem::sep("---Gravity Gun Controls---"));
+                items.push(MenuItem::toggle(
+                    "Gravity Gun (RMB/LT Hold, LMB/RT Fire)",
+                    self.gravity_gun_mode,
+                    Action::ToggleGravityGun,
+                    "Aim to smoothly levitate vehicles, NPCs & props; press Fire to blast forward!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Hold Distance",
+                    format!("{:.1} m", self.gravity_gun_dist),
+                    Action::AdjustGravityGunDist,
+                    "Distance in front of the camera where levitated targets hover (4.0 - 25.0 m)",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Launch Force",
+                    format!("{:.0} m/s", self.gravity_gun_force),
+                    Action::AdjustGravityGunForce,
+                    "Forward launch velocity when firing a held entity (25 - 150 m/s)",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Include Props / Objects",
+                    self.gravity_gun_include_props,
+                    Action::ToggleGravityGunProps,
+                    "Allow Gravity Gun to grab dynamic world props in addition to vehicles & NPCs",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Live Status---"));
+                items.push(MenuItem::tag(
+                    "Gravity Gun State",
+                    held_lbl.into(),
+                    "Shows whether a vehicle, NPC, or prop is currently levitated",
+                    true,
+                ));
+            }
+
+            SubmenuId::VehicleLaunchGun => {
+                let st = hook::wave2_status();
+                items.push(MenuItem::sep("---Vehicle Launch Gun---"));
+                items.push(MenuItem::toggle(
+                    "Vehicle Launch Gun (LMB / RT)",
+                    self.car_launch_gun_mode,
+                    Action::ToggleCarLaunchGun,
+                    "Fires live vehicles nose-first 6.5m ahead along your aim ray (~300ms cooldown)!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Launch Speed",
+                    format!("{:.0} m/s", self.car_launch_speed),
+                    Action::AdjustCarLaunchSpeed,
+                    "Initial forward muzzle velocity of launched vehicles (40 - 150 m/s)",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Randomize Vehicle Model",
+                    self.car_launch_random,
+                    Action::ToggleCarLaunchRandom,
+                    "ON: launches random scanned road cars; OFF: launches your last selected vehicle",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Clear Launched Vehicles",
+                    Action::ClearLaunchedVehicles,
+                    "Destroys all active vehicles in the 10-car launcher FIFO ring",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Live Ring Status---"));
+                items.push(MenuItem::tag(
+                    "Active Launched Cars",
+                    format!("{} / 10", st.launched_veh_count),
+                    "Bounded FIFO ring auto-cleans oldest cars after 10 launches for zero memory bloat",
+                    true,
+                ));
+            }
+
+            SubmenuId::WaterSeaLevel => {
+                let st = hook::wave2_status();
+                const SEA_STATES: [(&str, i32); 6] = [
+                    ("Default (-1)", -1),
+                    ("Calm (0)", 0),
+                    ("Light (2)", 2),
+                    ("Choppy (5)", 5),
+                    ("Storm (8)", 8),
+                    ("Hurricane (12)", 12),
+                ];
+                let (wave_lbl, _) = SEA_STATES[self.water_sea_state_idx % SEA_STATES.len()];
+                items.push(MenuItem::sep("---Global Sea Level (LIVE)---"));
+                items.push(MenuItem::slider(
+                    "Sea Level Offset (m)",
+                    format!("{:+.1} m", self.sea_level_offset),
+                    Action::AdjustSeaLevelOffset,
+                    "Adjust global ocean & water quad height (-50.0 m .. +120.0 m, auto-restores on Reset/Unload)",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Ocean Wave / Sea State",
+                    wave_lbl.into(),
+                    Action::CycleWaterSeaState,
+                    "Override live ocean wave simulation intensity (-1 Default, 0 Calm .. 12 Hurricane)",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Reset Normal Water & Sea Level",
+                    Action::ResetWaterAndSeaLevel,
+                    "Restores exact snapshotted original water quad heights and default ocean wave state!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Flood & Drain Presets---"));
+                items.push(MenuItem::option("Normal Sea Level (0 m)", Action::SetSeaLevelPreset(0), "Restores baseline sea level (+0.0 m)", true));
+                items.push(MenuItem::option("Ankle Flood (+3 m)", Action::SetSeaLevelPreset(3), "Raises sea level +3.0 m onto low coastal roads", true));
+                items.push(MenuItem::option("Street Flood (+8 m)", Action::SetSeaLevelPreset(8), "Submerges downtown streets & beaches (+8.0 m)", true));
+                items.push(MenuItem::option("Rooftop Flood (+25 m)", Action::SetSeaLevelPreset(25), "Floods multi-story buildings & overpasses (+25.0 m)", true));
+                items.push(MenuItem::option("Atlantis Deep Flood (+60 m)", Action::SetSeaLevelPreset(60), "Extreme city-wide ocean flood (+60.0 m)", true));
+                items.push(MenuItem::option("Drain Ocean (-50 m)", Action::SetSeaLevelPreset(-50), "Drops ocean level -50.0 m to explore the dry seabed!", true));
+                items.push(MenuItem::sep("---Live Water Telemetry---"));
+                items.push(MenuItem::tag(
+                    "Snapshotted Water Quads",
+                    format!("{}", st.water_quad_count),
+                    "Original WaterQuad Z values safely backed up for lossless restore",
+                    true,
+                ));
+            }
+
+            SubmenuId::ZombieApocalypse => {
+                let st = hook::wave2_status();
+                items.push(MenuItem::sep("---Zombie Apocalypse Mode---"));
+                items.push(MenuItem::toggle(
+                    "Zombie Apocalypse Mode",
+                    self.zombie_apocalypse_mode,
+                    Action::ToggleZombieApocalypse,
+                    "Disables cops & turns nearby NPCs into bloodied bare-handed melee zombies chasing you!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Spawn Zombie Horde (5)",
+                    Action::SpawnZombieHorde,
+                    "Spawns a staggered 5-zombie melee horde around you!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Clear Zombie Horde",
+                    Action::ClearZombieHorde,
+                    "Destroys spawned horde zombies and resets conversion tracking",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Live Outbreak Status---"));
+                items.push(MenuItem::tag(
+                    "Spawned Horde / Converted",
+                    format!("{} / {}", st.zombie_horde_count, st.zombie_converted_count),
+                    "Active spawned horde members and converted nearby world NPCs",
+                    true,
+                ));
             }
 
             SubmenuId::WeaponAttachments => {
@@ -5392,6 +5657,8 @@ impl MenyooState {
                 items.push(MenuItem::submenu("HUD Options", SubmenuId::HudOptions, "FPS counter, Speedometer, Analogue Clock, Compass & Bars", true));
                 items.push(MenuItem::submenu("Host Engine Tools", SubmenuId::EngineTools, "Frame Cap, Memory Scanner, RVA Inspector & Capture", true));
                 items.push(MenuItem::sep("---World Physics & Chaos (LIVE)---"));
+                items.push(MenuItem::submenu("Water & Sea Level (Flood World)", SubmenuId::WaterSeaLevel, "Raise or drain global sea level (-50m .. +120m) & override ocean storm waves!", true));
+                items.push(MenuItem::submenu("Zombie Apocalypse Mode", SubmenuId::ZombieApocalypse, "Turns nearby NPCs into bloodied bare-handed melee zombies & spawns hordes (no cops)!", true));
                 items.push(MenuItem::toggle("Mayhem / Aggressive Traffic", self.mayhem_traffic, Action::ToggleMayhemTraffic, "Floors nearby NPC traffic forward at high speed for wild street mayhem!", true));
                 items.push(MenuItem::toggle("Freeze World (Mannequin Photo Mode)", self.freeze_world_photo, Action::ToggleFreezeWorldPhoto, "Freezes nearby NPCs, traffic & world clock mid-action for Photo Cam shots!", true));
                 items.push(MenuItem::option("Orbital Strike At Crosshair", Action::OrbitalStrikeAtCrosshair, "Fires a 5-stage cascading sky-to-ground orbital beam at your crosshair!", true));
@@ -5603,7 +5870,9 @@ impl MenyooState {
 
             // Exact MAFINS `Settings.cpp` layout + Sound Settings, Keybind & Info Bar toggle!
             SubmenuId::Settings => {
+                let ui_style_lbl = if self.cfg.modern_ui { "Modern Revamp" } else { "Classic" };
                 items.push(MenuItem::submenu("Themes", SubmenuId::SettingsThemes, "16 instant themes: Menyoo Classic Cyan, Vice & all 12 MAFINS themes", true));
+                items.push(MenuItem::slider("UI Style", ui_style_lbl.into(), Action::ToggleModernUi, "Switch between Modern Revamp (rounded glass cards & pill highlights) and Classic MenyooSP", true));
                 items.push(MenuItem::submenu("Menu Colours", SubmenuId::SettingsColours, "Customize every RGBA element + live swatch preview & Rainbow Mode", true));
                 items.push(MenuItem::submenu("Menu Fonts", SubmenuId::SettingsFonts, "Switch Pricedown, Comprime, Chalet, HouseScript & Caps fonts", true));
                 items.push(MenuItem::submenu("Menu Position", SubmenuId::SettingsMenuPos, "Reposition menu freely anywhere on screen", true));
@@ -5630,6 +5899,8 @@ impl MenyooState {
             }
 
             SubmenuId::SettingsThemes => {
+                let ui_style_lbl = if self.cfg.modern_ui { "Modern Revamp" } else { "Classic" };
+                items.push(MenuItem::slider("UI Style", ui_style_lbl.into(), Action::ToggleModernUi, "Switch between Modern Revamp (rounded glass cards & pill highlights) and Classic MenyooSP", true));
                 items.push(MenuItem::option("Save Current Theme As... (.ini)", Action::OpenTextPrompt(TextPromptKind::SaveCustomTheme), "Export your custom colours & fonts to menyooStuff/Themes/", true));
                 if !self.custom_themes.is_empty() {
                     items.push(MenuItem::sep("---Saved Custom Themes---"));
@@ -8696,6 +8967,183 @@ impl MenyooState {
                     );
                 }
             }
+            Action::AdjustSeaLevelOffset => {
+                let step = if step_dir == 0 { 2.0 } else { (step_dir as f32) * 2.0 };
+                self.sea_level_offset = (self.sea_level_offset + step).clamp(-50.0, 120.0);
+                let _ = hook::enqueue(MainThreadCmd::SetSeaLevelOffset(self.sea_level_offset));
+            }
+            Action::SetSeaLevelPreset(m) => {
+                self.sea_level_offset = (m as f32).clamp(-50.0, 120.0);
+                if m == 0 {
+                    let _ = hook::enqueue(MainThreadCmd::ResetWaterAndSeaLevel);
+                } else {
+                    let _ = hook::enqueue(MainThreadCmd::SetSeaLevelOffset(self.sea_level_offset));
+                }
+                self.push_toast(
+                    "Water & Sea Level",
+                    &format!("Sea Level {:+.0} m", self.sea_level_offset),
+                    "Applied global water height offset (auto-restores on Reset or unload).",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::CycleWaterSeaState => {
+                const STATES: [(&str, i32); 6] = [
+                    ("Default", -1),
+                    ("Calm", 0),
+                    ("Light", 2),
+                    ("Choppy", 5),
+                    ("Storm", 8),
+                    ("Hurricane", 12),
+                ];
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.water_sea_state_idx =
+                    ((self.water_sea_state_idx as i32 + d).rem_euclid(STATES.len() as i32))
+                        as usize;
+                let (lbl, val) = STATES[self.water_sea_state_idx];
+                let _ = hook::enqueue(MainThreadCmd::SetWaterSeaState(val));
+                self.push_toast(
+                    "Water & Sea Level",
+                    &format!("Waves: {lbl}"),
+                    &format!("Ocean sea-state override = {val}"),
+                    Duration::from_secs(2),
+                    false,
+                );
+            }
+            Action::ResetWaterAndSeaLevel => {
+                self.sea_level_offset = 0.0;
+                self.water_sea_state_idx = 0;
+                let _ = hook::enqueue(MainThreadCmd::ResetWaterAndSeaLevel);
+                self.push_toast(
+                    "Water & Sea Level",
+                    "Water Restored",
+                    "Restored original water quad heights and default ocean wave state!",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::ToggleGravityGun => {
+                self.gravity_gun_mode = !self.gravity_gun_mode;
+                hook::set_gravity_gun_params(
+                    self.gravity_gun_dist,
+                    self.gravity_gun_force,
+                    self.gravity_gun_include_props,
+                );
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Gravity Gun",
+                    if self.gravity_gun_mode { "Gravity Gun ON" } else { "Gravity Gun OFF" },
+                    if self.gravity_gun_mode {
+                        "Hold Aim (RMB/LT) to levitate targets; press Fire (LMB/RT) to blast!"
+                    } else {
+                        "Gravity Gun disabled."
+                    },
+                    Duration::from_secs(3),
+                    self.gravity_gun_mode,
+                );
+            }
+            Action::AdjustGravityGunDist => {
+                let d = if step_dir == 0 { 1.0 } else { step_dir as f32 };
+                self.gravity_gun_dist = (self.gravity_gun_dist + d * 0.5).clamp(4.0, 25.0);
+                self.cfg.gravity_gun_dist = self.gravity_gun_dist;
+                hook::set_gravity_gun_params(
+                    self.gravity_gun_dist,
+                    self.gravity_gun_force,
+                    self.gravity_gun_include_props,
+                );
+            }
+            Action::AdjustGravityGunForce => {
+                let d = if step_dir == 0 { 1.0 } else { step_dir as f32 };
+                self.gravity_gun_force = (self.gravity_gun_force + d * 5.0).clamp(25.0, 150.0);
+                self.cfg.gravity_gun_force = self.gravity_gun_force;
+                hook::set_gravity_gun_params(
+                    self.gravity_gun_dist,
+                    self.gravity_gun_force,
+                    self.gravity_gun_include_props,
+                );
+            }
+            Action::ToggleGravityGunProps => {
+                self.gravity_gun_include_props = !self.gravity_gun_include_props;
+                self.cfg.gravity_gun_include_props = self.gravity_gun_include_props;
+                hook::set_gravity_gun_params(
+                    self.gravity_gun_dist,
+                    self.gravity_gun_force,
+                    self.gravity_gun_include_props,
+                );
+            }
+            Action::ToggleCarLaunchGun => {
+                self.car_launch_gun_mode = !self.car_launch_gun_mode;
+                hook::set_car_launch_params(self.car_launch_speed, self.car_launch_random, 0);
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Vehicle Launch Gun",
+                    if self.car_launch_gun_mode { "Car Launch Gun ON" } else { "Car Launch Gun OFF" },
+                    if self.car_launch_gun_mode {
+                        "Fire (LMB/RT) on foot to blast vehicles along your aim ray (max 10 ring)!"
+                    } else {
+                        "Vehicle Launch Gun disabled."
+                    },
+                    Duration::from_secs(3),
+                    self.car_launch_gun_mode,
+                );
+            }
+            Action::AdjustCarLaunchSpeed => {
+                let d = if step_dir == 0 { 1.0 } else { step_dir as f32 };
+                self.car_launch_speed = (self.car_launch_speed + d * 5.0).clamp(40.0, 150.0);
+                self.cfg.car_launch_speed = self.car_launch_speed;
+                hook::set_car_launch_params(self.car_launch_speed, self.car_launch_random, 0);
+            }
+            Action::ToggleCarLaunchRandom => {
+                self.car_launch_random = !self.car_launch_random;
+                self.cfg.car_launch_random = self.car_launch_random;
+                hook::set_car_launch_params(self.car_launch_speed, self.car_launch_random, 0);
+            }
+            Action::ClearLaunchedVehicles => {
+                let _ = hook::enqueue(MainThreadCmd::ClearLaunchedVehicles);
+                self.push_toast(
+                    "Vehicle Launch Gun",
+                    "Cleared Launched Cars",
+                    "Destroyed all tracked vehicles in the launcher FIFO ring.",
+                    Duration::from_secs(2),
+                    false,
+                );
+            }
+            Action::ToggleZombieApocalypse => {
+                self.zombie_apocalypse_mode = !self.zombie_apocalypse_mode;
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Zombie Apocalypse",
+                    if self.zombie_apocalypse_mode { "ZOMBIE OUTBREAK ON!" } else { "Zombie Mode OFF" },
+                    if self.zombie_apocalypse_mode {
+                        "Cops disabled — nearby NPCs are turning into hostile bare-handed zombies!"
+                    } else {
+                        "Outbreak halted and normal police behavior restored."
+                    },
+                    Duration::from_secs(3),
+                    self.zombie_apocalypse_mode,
+                );
+            }
+            Action::SpawnZombieHorde => {
+                if hook::enqueue(MainThreadCmd::SpawnZombieHorde(5)) {
+                    self.push_toast(
+                        "Zombie Apocalypse",
+                        "Zombie Horde (5)",
+                        "Spawning 5 hostile bare-handed melee zombies around you!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::ClearZombieHorde => {
+                let _ = hook::enqueue(MainThreadCmd::ClearZombieHorde);
+                self.push_toast(
+                    "Zombie Apocalypse",
+                    "Cleared Zombie Horde",
+                    "Removed spawned horde zombies and reset conversion tracking.",
+                    Duration::from_secs(2),
+                    false,
+                );
+            }
             Action::RestrainNearestPed => {
                 if hook::enqueue(MainThreadCmd::RestrainNearestPed) {
                     self.push_toast("Tactical Actions", "Restrained NPC", "Forced nearest NPC into surrender & locked in place!", Duration::from_secs(3), true);
@@ -9270,6 +9718,20 @@ impl MenyooState {
             Action::ResetMenuPos => {
                 self.cfg.menu_pos_x = 0.0;
                 self.cfg.menu_pos_y = 0.0;
+            }
+            Action::ToggleModernUi => {
+                self.cfg.modern_ui = !self.cfg.modern_ui;
+                self.push_toast(
+                    "Menyoo Display",
+                    if self.cfg.modern_ui { "Modern Revamp UI" } else { "Classic UI" },
+                    if self.cfg.modern_ui {
+                        "Switched to Modern Revamp rounded-glass UI across all 16 themes!"
+                    } else {
+                        "Switched to Classic MenyooSP sharp-rectangle UI."
+                    },
+                    Duration::from_secs(2),
+                    false,
+                );
             }
             Action::ToggleGradients => self.cfg.gradients = !self.cfg.gradients,
             Action::ToggleTitleboxGlobe => self.cfg.titlebox_globe = !self.cfg.titlebox_globe,

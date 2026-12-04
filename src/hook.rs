@@ -9,10 +9,10 @@
 //!   thread (with valid engine TLS), handles async model-streaming vehicle spawn retries,
 //!   and runs all active trainer loops with ~10 ns idle overhead.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -120,6 +120,9 @@ pub const LOOP_EX_DISABLE_TRAFFIC: u64 = 1 << 29;
 pub const LOOP_EX_LOCK_PHYSIQUE: u64 = 1 << 30;
 pub const LOOP_EX_AUTO_TP_WAYPOINT: u64 = 1 << 31;
 pub const LOOP_EX_STRIP_WORLD_NPCS: u64 = 1 << 32;
+pub const LOOP_EX_GRAVITY_GUN: u64 = 1 << 33;
+pub const LOOP_EX_CAR_LAUNCH_GUN: u64 = 1 << 34;
+pub const LOOP_EX_ZOMBIE_MODE: u64 = 1 << 35;
 
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
@@ -409,6 +412,26 @@ pub enum MainThreadCmd {
     RestoreDefaultOutfit,
     StripNearbyNpcsClothes,
     TeleportToNearestPoiBlip,
+    // Wave 2: Water & Sea Level, Vehicle Launch Gun cleanup, Zombie Apocalypse Horde
+    SetSeaLevelOffset(f32),
+    SetWaterSeaState(i32),
+    ResetWaterAndSeaLevel,
+    ClearLaunchedVehicles,
+    SpawnZombieHorde(u8),
+    ClearZombieHorde,
+}
+
+/// Live telemetry snapshot for Wave 2 features (Water/Sea Level, Gravity Gun, Launch Car Gun, Zombies).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wave2Status {
+    pub sea_level_offset: f32,
+    pub water_sea_state: i32,
+    pub water_quad_count: usize,
+    pub grav_held_kind: u8, // 0=None, 1=Vehicle, 2=NPC, 3=Prop
+    pub grav_held_ptr: u64,
+    pub launched_veh_count: usize,
+    pub zombie_horde_count: usize,
+    pub zombie_converted_count: usize,
 }
 
 /// Live Object Spooner HUD telemetry read by `render.rs` without stalling gameplay.
@@ -489,12 +512,21 @@ struct ActiveCamHook {
 unsafe impl Send for ActiveCamHook {}
 
 #[derive(Clone, Copy, Debug)]
+struct CarLaunchSpec {
+    pos: [f32; 3],
+    right: [f32; 3],
+    fwd: [f32; 3],
+    vel: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug)]
 struct PendingSpawn {
     hash64: u64,
     token: u32,
     prev_handle: u32,
     keep_prev: bool,
     warp_inside: bool,
+    launch: Option<CarLaunchSpec>,
     retries_left: u32,
 }
 
@@ -503,6 +535,7 @@ struct PendingVehDrop {
     prev_handle: u32,
     keep_prev: bool,
     warp_inside: bool,
+    launch: Option<CarLaunchSpec>,
     ticks_left: u32,
 }
 
@@ -731,6 +764,58 @@ pub fn nudge_detached_cam(dx: f32, dy: f32, dz: f32) -> bool {
     DETACHED_CAM_Z_BITS.store(nz.to_bits(), Ordering::Relaxed);
     true
 }
+
+/// Configures live Gravity Gun parameters atomically (clamped to safe bounds).
+pub fn set_gravity_gun_params(dist: f32, force: f32, include_props: bool) {
+    GRAV_GUN_DIST_BITS.store(dist.clamp(4.0, 25.0).to_bits(), Ordering::Relaxed);
+    GRAV_GUN_FORCE_BITS.store(force.clamp(25.0, 150.0).to_bits(), Ordering::Relaxed);
+    GRAV_GUN_INCLUDE_PROPS.store(include_props, Ordering::Relaxed);
+}
+
+/// Configures live Vehicle Launch Gun speed, randomization, and selected vehicle hash64.
+pub fn set_car_launch_params(speed: f32, randomize: bool, selected_hash64: u64) {
+    CAR_LAUNCH_SPEED_BITS.store(speed.clamp(40.0, 150.0).to_bits(), Ordering::Relaxed);
+    CAR_LAUNCH_RANDOM.store(randomize, Ordering::Relaxed);
+    if selected_hash64 != 0 {
+        CAR_LAUNCH_SELECTED_HASH64.store(selected_hash64, Ordering::Relaxed);
+    }
+}
+
+/// Seeds the candidate road-vehicle model pool used by Vehicle Launch Gun randomization.
+pub fn update_launch_vehicle_pool(hashes: &[u64]) {
+    if hashes.is_empty() {
+        return;
+    }
+    if let Ok(mut pool) = LAUNCH_VEH_POOL.lock() {
+        pool.clear();
+        pool.extend(hashes.iter().copied().filter(|&h| h != 0).take(512));
+    }
+}
+
+/// Seeds humanoid NPC hashes used as fallback when spawning a Zombie Horde.
+pub fn update_humanoid_ped_pool(hashes: &[u64]) {
+    if hashes.is_empty() {
+        return;
+    }
+    if let Ok(mut pool) = HUMANOID_PED_POOL.lock() {
+        pool.clear();
+        pool.extend(hashes.iter().copied().filter(|&h| h != 0).take(512));
+    }
+}
+
+/// Returns a lock-free telemetry snapshot for Wave 2 UI readbacks and automated verification.
+pub fn wave2_status() -> Wave2Status {
+    Wave2Status {
+        sea_level_offset: f32::from_bits(SEA_LEVEL_OFFSET_BITS.load(Ordering::Relaxed)),
+        water_sea_state: WATER_SEA_STATE.load(Ordering::Relaxed),
+        water_quad_count: WATER_QUAD_SNAP_COUNT.load(Ordering::Relaxed),
+        grav_held_kind: GRAV_GUN_HELD_KIND.load(Ordering::Relaxed) as u8,
+        grav_held_ptr: GRAV_GUN_HELD_PTR.load(Ordering::Relaxed),
+        launched_veh_count: LAUNCHED_VEH_COUNT.load(Ordering::Relaxed),
+        zombie_horde_count: ZOMBIE_HORDE_COUNT.load(Ordering::Relaxed),
+        zombie_converted_count: ZOMBIE_CONVERTED_COUNT.load(Ordering::Relaxed),
+    }
+}
 static CMD_QUEUE: Mutex<VecDeque<MainThreadCmd>> = Mutex::new(VecDeque::new());
 static PENDING_SPAWN: Mutex<Option<PendingSpawn>> = Mutex::new(None);
 static PENDING_VEH_DROP: Mutex<Option<PendingVehDrop>> = Mutex::new(None);
@@ -746,6 +831,49 @@ static PENDING_ESCORT: Mutex<Option<PendingEscortConvoy>> = Mutex::new(None);
 static HAS_PENDING_ESCORT: AtomicBool = AtomicBool::new(false);
 static BODYGUARDS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static ATTACKERS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+// Wave 2 state: Water & Sea Level, Gravity Gun, Vehicle Launch Gun, Zombie Apocalypse Mode
+static SEA_LEVEL_OFFSET_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static WATER_SEA_STATE: AtomicI32 = AtomicI32::new(-1);
+static WATER_QUAD_ORIG: Mutex<Vec<(u64, f32)>> = Mutex::new(Vec::new());
+static WATER_GRID_ORIG: Mutex<Vec<(u64, f32, f32)>> = Mutex::new(Vec::new());
+static WATER_QUAD_WM_PTR: AtomicU64 = AtomicU64::new(0);
+static WATER_QUAD_BASE_PTR: AtomicU64 = AtomicU64::new(0);
+static WATER_QUAD_BASE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static WATER_QUAD_SNAP_COUNT: AtomicUsize = AtomicUsize::new(0);
+static GRAV_GUN_DIST_BITS: AtomicU32 = AtomicU32::new(8.5f32.to_bits());
+static GRAV_GUN_FORCE_BITS: AtomicU32 = AtomicU32::new(65.0f32.to_bits());
+static GRAV_GUN_INCLUDE_PROPS: AtomicBool = AtomicBool::new(true);
+static GRAV_GUN_HELD_PTR: AtomicU64 = AtomicU64::new(0);
+static GRAV_GUN_HELD_KIND: AtomicU32 = AtomicU32::new(0); // 0=None, 1=Vehicle, 2=NPC, 3=Prop
+static GRAV_GUN_PREV_FIRE: AtomicBool = AtomicBool::new(false);
+static GRAV_GUN_LAST_WEP_PTR: AtomicU64 = AtomicU64::new(0);
+static GRAV_GUN_LAST_SHOT_MS: AtomicU32 = AtomicU32::new(0);
+static GRAV_GUN_COOLDOWN: AtomicU32 = AtomicU32::new(0);
+static GRAV_GUN_HOLD_TICKS: AtomicU32 = AtomicU32::new(0);
+static GRAV_GUN_GRAB_X_BITS: AtomicU32 = AtomicU32::new(0);
+static GRAV_GUN_GRAB_Y_BITS: AtomicU32 = AtomicU32::new(0);
+static GRAV_GUN_GRAB_Z_BITS: AtomicU32 = AtomicU32::new(0);
+static GRAV_GUN_SKIP_PROP_PTR: AtomicU64 = AtomicU64::new(0);
+static GRAV_GUN_SKIP_TICKS: AtomicU32 = AtomicU32::new(0);
+static CAR_LAUNCH_SPEED_BITS: AtomicU32 = AtomicU32::new(85.0f32.to_bits());
+static CAR_LAUNCH_RANDOM: AtomicBool = AtomicBool::new(true);
+static CAR_LAUNCH_SELECTED_HASH64: AtomicU64 = AtomicU64::new(0);
+static CAR_LAUNCH_LAST_WEP_PTR: AtomicU64 = AtomicU64::new(0);
+static CAR_LAUNCH_LAST_SHOT_MS: AtomicU32 = AtomicU32::new(0);
+static CAR_LAUNCH_LAST_SHOT: Mutex<Option<Instant>> = Mutex::new(None);
+static LAUNCH_VEH_POOL: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static LAUNCHED_VEH_RING: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
+static LAUNCHED_VEH_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PENDING_CAR_LAUNCH_IMPULSE: Mutex<Option<(u64, [f32; 3], u8)>> = Mutex::new(None);
+static HAS_CAR_LAUNCH_IMPULSE: AtomicBool = AtomicBool::new(false);
+static HUMANOID_PED_POOL: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static ZOMBIE_HORDE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static ZOMBIE_HORDE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ZOMBIE_CONVERTED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+static ZOMBIE_CONVERTED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ZOMBIE_MODE_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ZOMBIE_ORIG_MAX_WANTED: AtomicI32 = AtomicI32::new(-1);
+static WAVE2_RNG_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 static DEFAULT_PED_WEAPON_HASH: AtomicU32 = AtomicU32::new(0);
 static DEFAULT_PED_MODEL_HASH: AtomicU64 = AtomicU64::new(0);
 static SPOONER_ATTACH_X_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
@@ -2388,6 +2516,30 @@ pub fn uninstall() -> Result<(), &'static str> {
         return Ok(());
     };
     HOOK_INSTALLED.store(false, Ordering::Release);
+    restore_water_quads_snapshot_only();
+    WATER_QUAD_WM_PTR.store(0, Ordering::Relaxed);
+    WATER_QUAD_BASE_PTR.store(0, Ordering::Relaxed);
+    WATER_QUAD_BASE_COUNT.store(0, Ordering::Relaxed);
+    WATER_QUAD_SNAP_COUNT.store(0, Ordering::Relaxed);
+    if let Ok(mut g) = WATER_GRID_ORIG.lock() {
+        g.clear();
+    }
+    let orig_max_w = ZOMBIE_ORIG_MAX_WANTED.swap(-1, Ordering::Relaxed);
+    if orig_max_w > 0 && h.rvas.max_wanted_level != 0 {
+        let _ = trainer::safe_write((h.base + h.rvas.max_wanted_level) as usize, orig_max_w);
+    }
+    GRAV_GUN_HELD_PTR.store(0, Ordering::Relaxed);
+    GRAV_GUN_HELD_KIND.store(0, Ordering::Relaxed);
+    GRAV_GUN_PREV_FIRE.store(false, Ordering::Relaxed);
+    GRAV_GUN_COOLDOWN.store(0, Ordering::Relaxed);
+    GRAV_GUN_HOLD_TICKS.store(0, Ordering::Relaxed);
+    GRAV_GUN_SKIP_PROP_PTR.store(0, Ordering::Relaxed);
+    GRAV_GUN_SKIP_TICKS.store(0, Ordering::Relaxed);
+    HAS_CAR_LAUNCH_IMPULSE.store(false, Ordering::Relaxed);
+    ZOMBIE_MODE_WAS_ACTIVE.store(false, Ordering::Relaxed);
+    if let Ok(mut imp) = PENDING_CAR_LAUNCH_IMPULSE.lock() {
+        *imp = None;
+    }
     HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
     HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
     HAS_PENDING_VEH_WARP.store(false, Ordering::Relaxed);
@@ -2693,7 +2845,10 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let need_ex_teardown = FP_PED_HIDDEN.load(Ordering::Relaxed)
         || DETACHED_CAM_SEEDED.load(Ordering::Relaxed)
         || WORLD_FROZEN_ACTIVE.load(Ordering::Relaxed)
-        || HAS_PENDING_WP_SETTLE.load(Ordering::Relaxed);
+        || HAS_PENDING_WP_SETTLE.load(Ordering::Relaxed)
+        || GRAV_GUN_HELD_PTR.load(Ordering::Relaxed) != 0
+        || HAS_CAR_LAUNCH_IMPULSE.load(Ordering::Relaxed)
+        || ZOMBIE_MODE_WAS_ACTIVE.load(Ordering::Relaxed);
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
 
@@ -3693,6 +3848,10 @@ fn step_extra_powers_and_photo_freeze(
     if (loops_ex & LOOP_EX_STRIP_WORLD_NPCS) != 0 && tick % 30 == 0 {
         apply_strip_nearby_npcs(base, rvas, 75.0, 6);
     }
+    if HAS_CAR_LAUNCH_IMPULSE.load(Ordering::Relaxed) {
+        step_car_launch_impulse(base, rvas);
+    }
+    step_zombie_apocalypse(base, rvas, (loops_ex & LOOP_EX_ZOMBIE_MODE) != 0, tick);
     if (loops_ex & LOOP_EX_MAYHEM_TRAFFIC) != 0 && tick % 2 == 0 {
         if let Some(ped) = read_local_ped(base, rvas)
             && let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
@@ -3722,7 +3881,14 @@ fn step_extra_powers_and_photo_freeze(
     }
 
     if menu_open {
+        release_gravity_gun_target();
         return;
+    }
+
+    // Wave 2: Dedicated Gravity Gun (Aim to levitate, Fire to blast!) & Vehicle Launch Gun!
+    step_gravity_gun(base, rvas, (loops_ex & LOOP_EX_GRAVITY_GUN) != 0);
+    if (loops_ex & LOOP_EX_CAR_LAUNCH_GUN) != 0 {
+        step_car_launch_gun(base, rvas);
     }
 
     // 3. Hulk Ground Slam Hotkey Loop (`E` on foot with Space/airborne, or `LB + X` on controller)!
@@ -3964,6 +4130,7 @@ fn try_complete_veh_drop(
     prev_handle: u32,
     keep_prev: bool,
     warp_inside: bool,
+    launch: Option<CarLaunchSpec>,
 ) -> bool {
     if rvas.cheat_vehicle_handle == 0 {
         return false;
@@ -3981,9 +4148,13 @@ fn try_complete_veh_drop(
         let veh = get_ent(after_handle);
         if veh > 0x10000 {
             DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Relaxed);
-            drop_vehicle_in_front_of_player(base, rvas, veh, warp_inside);
-            if warp_inside {
-                let _ = warp_local_ped_into_vehicle_reliable(base, rvas, veh, 0);
+            if let Some(spec) = launch {
+                apply_launched_vehicle_blast(base, rvas, veh, spec);
+            } else {
+                drop_vehicle_in_front_of_player(base, rvas, veh, warp_inside);
+                if warp_inside {
+                    let _ = warp_local_ped_into_vehicle_reliable(base, rvas, veh, 0);
+                }
             }
         }
     }
@@ -3998,6 +4169,7 @@ fn finish_vehicle_spawn_now(
     prev_handle: u32,
     keep_prev: bool,
     warp_inside: bool,
+    launch: Option<CarLaunchSpec>,
 ) -> bool {
     if keep_prev {
         let _ = trainer::detach_last_spawned_vehicle(base, rvas);
@@ -4030,7 +4202,7 @@ fn finish_vehicle_spawn_now(
         SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
         return true;
     }
-    if try_complete_veh_drop(base, rvas, prev_handle, keep_prev, warp_inside) {
+    if try_complete_veh_drop(base, rvas, prev_handle, keep_prev, warp_inside, launch) {
         return true;
     }
     // `spawn_cheat_vehicle` spawns asynchronously via completion callback; poll up to 60 ticks
@@ -4040,6 +4212,7 @@ fn finish_vehicle_spawn_now(
             prev_handle,
             keep_prev,
             warp_inside,
+            launch,
             ticks_left: 120,
         });
         HAS_PENDING_VEH_DROP.store(true, Ordering::Release);
@@ -4058,7 +4231,14 @@ fn step_pending_veh_drop(base: u64, rvas: &RvaTable) {
         },
         Err(_) => return,
     };
-    if try_complete_veh_drop(base, rvas, job.prev_handle, job.keep_prev, job.warp_inside) {
+    if try_complete_veh_drop(
+        base,
+        rvas,
+        job.prev_handle,
+        job.keep_prev,
+        job.warp_inside,
+        job.launch,
+    ) {
         HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
         return;
     }
@@ -4081,8 +4261,22 @@ fn start_vehicle_spawn(
     keep_prev: bool,
     warp_inside: bool,
 ) {
+    start_vehicle_spawn_ex(base, rvas, hash64, keep_prev, warp_inside, None);
+}
+
+fn start_vehicle_spawn_ex(
+    base: u64,
+    rvas: &RvaTable,
+    hash64: u64,
+    keep_prev: bool,
+    warp_inside: bool,
+    launch: Option<CarLaunchSpec>,
+) {
     if rvas.fn_spawn_cheat_vehicle == 0 || hash64 == 0 {
         return;
+    }
+    if launch.is_none() {
+        CAR_LAUNCH_SELECTED_HASH64.store(hash64, Ordering::Relaxed);
     }
     // Release any prior pending streaming request token before starting a new one!
     if let Ok(mut p) = PENDING_SPAWN.try_lock()
@@ -4115,7 +4309,15 @@ fn start_vehicle_spawn(
         || rvas.fn_request_model_by_id == 0
         || rvas.fn_has_model_loaded == 0
     {
-        let _ = finish_vehicle_spawn_now(base, rvas, hash64, prev_handle, keep_prev, warp_inside);
+        let _ = finish_vehicle_spawn_now(
+            base,
+            rvas,
+            hash64,
+            prev_handle,
+            keep_prev,
+            warp_inside,
+            launch,
+        );
         return;
     }
 
@@ -4129,7 +4331,15 @@ fn start_vehicle_spawn(
     let loaded = has_loaded(&token);
     DIAG_LAST_VEH_LOADED.store(u32::from(loaded), Ordering::Relaxed);
     if loaded != 0 {
-        let _ = finish_vehicle_spawn_now(base, rvas, hash64, prev_handle, keep_prev, warp_inside);
+        let _ = finish_vehicle_spawn_now(
+            base,
+            rvas,
+            hash64,
+            prev_handle,
+            keep_prev,
+            warp_inside,
+            launch,
+        );
         release_str_request(base, rvas, &mut token);
     } else if let Ok(mut p) = PENDING_SPAWN.try_lock() {
         *p = Some(PendingSpawn {
@@ -4138,6 +4348,7 @@ fn start_vehicle_spawn(
             prev_handle,
             keep_prev,
             warp_inside,
+            launch,
             retries_left: 240,
         });
         HAS_PENDING_SPAWN.store(true, Ordering::Release);
@@ -4176,6 +4387,7 @@ fn step_pending_vehicle_spawn(base: u64, rvas: &RvaTable) {
             job.prev_handle,
             job.keep_prev,
             job.warp_inside,
+            job.launch,
         );
         release_str_request(base, rvas, &mut job.token);
         HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
@@ -4893,6 +5105,24 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::TeleportToNearestPoiBlip => {
             apply_teleport_to_nearest_poi_blip(base, rvas);
+        }
+        MainThreadCmd::SetSeaLevelOffset(off) => {
+            apply_set_sea_level_offset(base, rvas, off);
+        }
+        MainThreadCmd::SetWaterSeaState(state) => {
+            apply_set_water_sea_state(base, rvas, state);
+        }
+        MainThreadCmd::ResetWaterAndSeaLevel => {
+            apply_reset_water_and_sea_level(base, rvas);
+        }
+        MainThreadCmd::ClearLaunchedVehicles => {
+            apply_clear_launched_vehicles(base, rvas);
+        }
+        MainThreadCmd::SpawnZombieHorde(count) => {
+            apply_spawn_zombie_horde(base, rvas, count);
+        }
+        MainThreadCmd::ClearZombieHorde => {
+            apply_clear_zombie_horde(base, rvas);
         }
     }
 }
@@ -9315,6 +9545,19 @@ fn configure_ped_role(
         }
         return;
     }
+    if role == 6 {
+        // Wave 2: Hostile bare-handed Zombie Horde member (never armed with guns!).
+        call_damage_proof(base, rvas, npc, invincible);
+        if let Ok(mut horde) = ZOMBIE_HORDE.try_lock() {
+            horde.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
+            if !horde.contains(&npc) && horde.len() < 32 {
+                horde.push(npc);
+            }
+            ZOMBIE_HORDE_COUNT.store(horde.len(), Ordering::Relaxed);
+        }
+        convert_ped_to_zombie(base, rvas, npc, player);
+        return;
+    }
 
     // Combat-readiness flags for both Defenders and Attackers
     set_ped_config_flag(base, rvas, npc, 150, false); // PCF_DisableShootingAt = false
@@ -10229,13 +10472,11 @@ fn restore_player_greetings_and_taunts(base: u64, rvas: &RvaTable, saved_protag_
     }
 }
 
-/// Drops the local player cleanly into a natural relaxed ragdoll collapse (`CTaskNMRelax`) via
-/// verified native `fn_give_ped_nm_message` (zero fake upward launch!).
-fn apply_force_player_ragdoll(base: u64, rvas: &RvaTable) {
-    let Some(ped) = read_local_ped(base, rvas) else {
+/// Triggers a natural relaxed NM ragdoll (`CTaskNMRelax`) on any live `CPed*` (zero fake launch!).
+fn trigger_ped_nm_ragdoll(base: u64, rvas: &RvaTable, ped: u64, min_ms: i32, max_ms: i32) {
+    if ped < 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped) {
         return;
-    };
-    apply_ped_no_ragdoll(base, rvas, false);
+    }
     if rvas.fn_set_ped_can_ragdoll != 0
         && let Some(ped_h) = get_entity_script_handle(base, rvas, ped)
     {
@@ -10248,13 +10489,23 @@ fn apply_force_player_ragdoll(base: u64, rvas: &RvaTable) {
         struct NmRagdollParams([u8; 0x90]);
         let mut params = NmRagdollParams([0u8; 0x90]);
         params.0[0..4].copy_from_slice(&rvas.nm_relax_task_hash.to_le_bytes());
-        params.0[4..8].copy_from_slice(&4000i32.to_le_bytes());
-        params.0[8..12].copy_from_slice(&6000i32.to_le_bytes());
+        params.0[4..8].copy_from_slice(&min_ms.to_le_bytes());
+        params.0[8..12].copy_from_slice(&max_ms.to_le_bytes());
         // SAFETY: verified 2-arg `GIVE_PED_NM_MESSAGE(CPed*, *const NmRagdollParams) -> u8`.
         let give_nm: extern "system" fn(u64, *const u8) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_give_ped_nm_message) as usize) };
         let _ = give_nm(ped, params.0.as_ptr());
     }
+}
+
+/// Drops the local player cleanly into a natural relaxed ragdoll collapse (`CTaskNMRelax`) via
+/// verified native `fn_give_ped_nm_message` (zero fake upward launch!).
+fn apply_force_player_ragdoll(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    apply_ped_no_ragdoll(base, rvas, false);
+    trigger_ped_nm_ragdoll(base, rvas, ped, 4000, 6000);
 }
 
 fn apply_clear_player_tasks(base: u64, rvas: &RvaTable) {
@@ -14923,6 +15174,1121 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
     }
 }
 
+// -----------------------------------------------------------------------------
+// Wave 2: Water & Sea Level, Gravity Gun, Vehicle Launch Gun, Zombie Apocalypse
+// -----------------------------------------------------------------------------
+
+const MAX_LAUNCHED_VEHICLES: usize = 10;
+
+fn next_wave2_rng() -> u64 {
+    let mut x = WAVE2_RNG_STATE.load(Ordering::Relaxed);
+    if x == 0 {
+        x = 0x9E37_79B9_7F4A_7C15;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    WAVE2_RNG_STATE.store(x, Ordering::Relaxed);
+    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+/// Computes damped spring velocity clamped to `max_spd` with gentle gravity-cancel Z lift.
+fn clamp_spring_vel(delta: [f32; 3], gain: f32, max_spd: f32, z_lift: f32) -> [f32; 3] {
+    let mut vx = delta[0] * gain;
+    let mut vy = delta[1] * gain;
+    let mut vz = delta[2] * gain + z_lift;
+    let spd = (vx * vx + vy * vy + vz * vz).sqrt();
+    if spd > max_spd && spd > 1e-4 {
+        let s = max_spd / spd;
+        vx *= s;
+        vy *= s;
+        vz *= s;
+    }
+    [vx, vy, vz]
+}
+
+/// Pushes a newly launched vehicle pointer into a bounded FIFO ring and returns any evicted oldest entry.
+fn push_launched_veh_ring_pure(
+    ring: &mut VecDeque<u64>,
+    new_veh: u64,
+    max_len: usize,
+) -> Option<u64> {
+    if new_veh == 0 || max_len == 0 {
+        return None;
+    }
+    ring.retain(|&v| v != new_veh);
+    ring.push_back(new_veh);
+    if ring.len() > max_len {
+        ring.pop_front()
+    } else {
+        None
+    }
+}
+
+fn release_gravity_gun_target() {
+    GRAV_GUN_HELD_PTR.store(0, Ordering::Relaxed);
+    GRAV_GUN_HELD_KIND.store(0, Ordering::Relaxed);
+    GRAV_GUN_PREV_FIRE.store(false, Ordering::Relaxed);
+    GRAV_GUN_HOLD_TICKS.store(0, Ordering::Relaxed);
+}
+
+/// Checks native player aiming (mouse RMB + controller LT + engine free-aim state).
+fn is_player_aiming_live(base: u64, rvas: &RvaTable, ped: u64) -> bool {
+    if input_aim_held() {
+        return true;
+    }
+    if rvas.fn_is_player_free_aiming != 0 {
+        let is_aim: extern "system" fn(i32) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_is_player_free_aiming) as usize) };
+        if is_aim(0) != 0 {
+            return true;
+        }
+    }
+    if rvas.fn_get_player_comp != 0
+        && let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+    {
+        let get_pc: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_player_comp) as usize) };
+        let comp = get_pc(ent_id);
+        if comp > 0x10000
+            && let Some(tgt) = trainer::safe_read::<u64>((comp + 0x10b0) as usize)
+            && tgt > 0x10000
+            && (trainer::safe_read::<u8>((tgt + 0x15fa) as usize).unwrap_or(0) & 1) != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Zero-latency rising-edge shot-fired detector via live `CWeapon` cooldown timestamp
+/// (`+0x30c` current_ms, `+0x310` next_shot_ms); works for Mouse LMB, Controller RT & Infinite Clip.
+fn detect_weapon_shot_rising_edge(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    last_wep: &AtomicU64,
+    last_next_ms: &AtomicU32,
+) -> bool {
+    if rvas.fn_get_ped_weapons == 0 || rvas.fn_get_current_weapon == 0 {
+        return false;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return false;
+    };
+    let get_weps: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_weapons) as usize) };
+    let weapons = get_weps(ent_id);
+    if weapons <= 0x10000 {
+        return false;
+    }
+    let get_cur: extern "system" fn(u64, u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_current_weapon) as usize) };
+    let w = get_cur(weapons + 0x1410, 0);
+    if w <= 0x10000 {
+        last_wep.store(0, Ordering::Relaxed);
+        return false;
+    }
+    let cur_ms = trainer::safe_read::<u32>((w + 0x30c) as usize).unwrap_or(0);
+    let next_ms = trainer::safe_read::<u32>((w + 0x310) as usize).unwrap_or(0);
+    let prev_w = last_wep.swap(w, Ordering::Relaxed);
+    let prev_next = last_next_ms.swap(next_ms, Ordering::Relaxed);
+    prev_w == w && next_ms != prev_next && next_ms > cur_ms
+}
+
+/// Reads the player's currently aimed/targeted entity directly from `CPlayerPedTargeting`
+/// (`+0xf80` free-aim, `+0x4e0` lock-on, `+0xf70` soft-reticle), validated against live pools.
+fn read_native_aimed_entity(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    exclude: &[u64],
+    include_props: bool,
+) -> Option<(u8, u64)> {
+    if rvas.fn_get_player_comp == 0 {
+        return None;
+    }
+    let ent_id = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)?;
+    let get_pc: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_player_comp) as usize) };
+    let comp = get_pc(ent_id);
+    if comp <= 0x10000 {
+        return None;
+    }
+    let tgt = trainer::safe_read::<u64>((comp + 0x10b0) as usize)?;
+    if tgt <= 0x10000 {
+        return None;
+    }
+    for off in [0xf80u64, 0x4e0u64, 0xf70u64] {
+        let Some(ent) = trainer::safe_read::<u64>((tgt + off) as usize) else {
+            continue;
+        };
+        if ent <= 0x10000 || exclude.contains(&ent) {
+            continue;
+        }
+        if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, ent) {
+            return Some((1, ent));
+        }
+        if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ent) {
+            return Some((2, ent));
+        }
+        if include_props && trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, ent) {
+            return Some((3, ent));
+        }
+    }
+    None
+}
+
+/// Safely wakes sleeping physics on a dynamic prop, vehicle, or ped (rejects immovable map geometry).
+fn wake_entity_physics(base: u64, rvas: &RvaTable, ent: u64) {
+    if ent <= 0x10000 {
+        return;
+    }
+    if rvas.fn_activate_physics != 0
+        && let Some(h) = get_entity_script_handle(base, rvas, ent)
+    {
+        // SAFETY: verified 1-arg `ACTIVATE_PHYSICS(*const ScriptHandle)` with internal static guard.
+        let act: extern "system" fn(*const trainer::ScriptHandle) =
+            unsafe { std::mem::transmute((base + rvas.fn_activate_physics) as usize) };
+        act(&h);
+    }
+    if rvas.fn_phys_unfreeze != 0 {
+        let unfreeze: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+        unfreeze(ent);
+    }
+}
+
+/// Wave 2 Dedicated Gravity Gun:
+/// - Hold Aim (RMB / LT): locks onto the aimed or closest live vehicle, NPC, or (optionally) prop
+///   along the camera aim ray (up to 40m), wakes/unfreezes physics, and smoothly levitates it via
+///   damped spring velocity.
+/// - Press Fire (LMB / RT or weapon shot rising edge) while holding: triggers real NM ragdoll
+///   (if NPC) and blasts it forward!
+/// - Release Aim: drops cleanly under natural gravity.
+fn step_gravity_gun(base: u64, rvas: &RvaTable, active: bool) {
+    if !active || read_current_vehicle(base, rvas).is_some() {
+        release_gravity_gun_target();
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        release_gravity_gun_target();
+        return;
+    };
+    let Some((_pr, pfwd, _pu, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let (cp, cf) = if let Some((_cr, cf, _cu, cp)) = trainer::read_camera_mat34(base, rvas) {
+        (cp, cf)
+    } else {
+        let len = pfwd[0].hypot(pfwd[1]).max(0.001);
+        (
+            [ppos[0], ppos[1], ppos[2] + 0.65],
+            [pfwd[0] / len, pfwd[1] / len, 0.0],
+        )
+    };
+
+    let cd = GRAV_GUN_COOLDOWN.load(Ordering::Relaxed);
+    if cd > 0 {
+        GRAV_GUN_COOLDOWN.store(cd - 1, Ordering::Relaxed);
+    }
+    let skip_t = GRAV_GUN_SKIP_TICKS.load(Ordering::Relaxed);
+    if skip_t > 0 {
+        if skip_t == 1 {
+            GRAV_GUN_SKIP_PROP_PTR.store(0, Ordering::Relaxed);
+        }
+        GRAV_GUN_SKIP_TICKS.store(skip_t - 1, Ordering::Relaxed);
+    }
+
+    let aiming = is_player_aiming_live(base, rvas, ped);
+    let firing = input_fire_held();
+    let input_fire_edge = firing && !GRAV_GUN_PREV_FIRE.swap(firing, Ordering::Relaxed);
+    let native_shot_edge = detect_weapon_shot_rising_edge(
+        base,
+        rvas,
+        ped,
+        &GRAV_GUN_LAST_WEP_PTR,
+        &GRAV_GUN_LAST_SHOT_MS,
+    );
+    let just_fired = input_fire_edge || native_shot_edge;
+
+    if !aiming {
+        if GRAV_GUN_HELD_PTR.load(Ordering::Relaxed) != 0 {
+            GRAV_GUN_HELD_PTR.store(0, Ordering::Relaxed);
+            GRAV_GUN_HELD_KIND.store(0, Ordering::Relaxed);
+            GRAV_GUN_HOLD_TICKS.store(0, Ordering::Relaxed);
+        }
+        return;
+    }
+
+    let mut held = GRAV_GUN_HELD_PTR.load(Ordering::Relaxed);
+    let mut held_kind = GRAV_GUN_HELD_KIND.load(Ordering::Relaxed) as u8;
+
+    // Acquire dynamic Vehicles & Peds FIRST (starting the camera ray PAST the player ped so
+    // doorway/porch props behind the player never hijack the ray!), falling back to Props only
+    // when no vehicle or ped matched the aim cone!
+    if held == 0 && cd == 0 {
+        let mut exclude = vec![ped];
+        if let Some(cur_v) = read_current_vehicle(base, rvas) {
+            exclude.push(cur_v);
+        }
+        let skip_prop = GRAV_GUN_SKIP_PROP_PTR.load(Ordering::Relaxed);
+        if skip_prop > 0x10000 && GRAV_GUN_SKIP_TICKS.load(Ordering::Relaxed) > 0 {
+            exclude.push(skip_prop);
+        }
+        let include_props = GRAV_GUN_INCLUDE_PROPS.load(Ordering::Relaxed);
+        // Start fallback ray past the player ped (`min_t = dot(ppos - cp, cf).max(0) + 0.5`) so
+        // walls/doors between the 3rd-person camera and player never block targets ahead!
+        let min_t = ((ppos[0] - cp[0]) * cf[0]
+            + (ppos[1] - cp[1]) * cf[1]
+            + (ppos[2] - cp[2]) * cf[2])
+            .max(0.0)
+            + 0.5;
+        let ray_start = [
+            cp[0] + cf[0] * min_t,
+            cp[1] + cf[1] * min_t,
+            cp[2] + cf[2] * min_t,
+        ];
+        let native_pick = read_native_aimed_entity(base, rvas, ped, &exclude, include_props);
+        let picked = native_pick
+            .filter(|&(k, _)| k == 1 || k == 2)
+            .or_else(|| {
+                // Pass 1: Vehicles & Peds strictly prioritized ahead of props.
+                let mut best: Option<(f32, u8, u64)> = None;
+                for (kind, pool_rva) in [(1u8, rvas.vehicle_pool), (2u8, rvas.ped_pool)] {
+                    if pool_rva == 0 {
+                        continue;
+                    }
+                    if let Some((score, ent)) = trainer::find_entity_along_ray(
+                        base, rvas, pool_rva, ray_start, cf, 40.0, 2.6, &exclude,
+                    ) && best.is_none_or(|(b_score, _, _)| score < b_score)
+                    {
+                        best = Some((score, kind, ent));
+                    }
+                }
+                best.map(|(_, k, e)| (k, e))
+            })
+            .or_else(|| native_pick.filter(|&(k, _)| k == 3))
+            .or_else(|| {
+                // Pass 2: Dynamic Props only when no Vehicle or Ped matched.
+                if !include_props || rvas.object_pool == 0 {
+                    return None;
+                }
+                trainer::find_entity_along_ray(
+                    base,
+                    rvas,
+                    rvas.object_pool,
+                    ray_start,
+                    cf,
+                    36.0,
+                    2.0,
+                    &exclude,
+                )
+                .map(|(_, e)| (3u8, e))
+            });
+        if let Some((kind, ent)) = picked {
+            held = ent;
+            held_kind = kind;
+            GRAV_GUN_HELD_PTR.store(ent, Ordering::Relaxed);
+            GRAV_GUN_HELD_KIND.store(u32::from(kind), Ordering::Relaxed);
+            GRAV_GUN_HOLD_TICKS.store(0, Ordering::Relaxed);
+            if let Some((_, _, _, epos)) = trainer::read_entity_basis_and_pos(ent, rvas) {
+                GRAV_GUN_GRAB_X_BITS.store(epos[0].to_bits(), Ordering::Relaxed);
+                GRAV_GUN_GRAB_Y_BITS.store(epos[1].to_bits(), Ordering::Relaxed);
+                GRAV_GUN_GRAB_Z_BITS.store(epos[2].to_bits(), Ordering::Relaxed);
+            }
+            wake_entity_physics(base, rvas, ent);
+            if kind == 2 {
+                // Put grabbed NPC into relaxed ragdoll so damped velocity levitates smoothly!
+                trigger_ped_nm_ragdoll(base, rvas, ent, 2500, 4000);
+            }
+        }
+    }
+
+    if held < 0x10000 {
+        return;
+    }
+    let expected_pool = match held_kind {
+        1 => rvas.vehicle_pool,
+        2 => rvas.ped_pool,
+        3 => rvas.object_pool,
+        _ => 0,
+    };
+    if expected_pool == 0 || !trainer::is_entity_live_in_pool(base, rvas, expected_pool, held) {
+        GRAV_GUN_HELD_PTR.store(0, Ordering::Relaxed);
+        GRAV_GUN_HELD_KIND.store(0, Ordering::Relaxed);
+        GRAV_GUN_HOLD_TICKS.store(0, Ordering::Relaxed);
+        return;
+    }
+
+    if just_fired {
+        let force = f32::from_bits(GRAV_GUN_FORCE_BITS.load(Ordering::Relaxed)).clamp(25.0, 150.0);
+        if held_kind == 2 {
+            trigger_ped_nm_ragdoll(base, rvas, held, 3500, 5500);
+        }
+        wake_entity_physics(base, rvas, held);
+        set_entity_velocity_native(
+            base,
+            rvas,
+            held,
+            [
+                cf[0] * force,
+                cf[1] * force,
+                (cf[2] * force + 4.0).clamp(-45.0, force),
+            ],
+        );
+        GRAV_GUN_HELD_PTR.store(0, Ordering::Relaxed);
+        GRAV_GUN_HELD_KIND.store(0, Ordering::Relaxed);
+        GRAV_GUN_HOLD_TICKS.store(0, Ordering::Relaxed);
+        GRAV_GUN_COOLDOWN.store(18, Ordering::Relaxed);
+        return;
+    }
+
+    // Hold smoothly at `cp + cf * hold_dist` via damped spring velocity!
+    let hold_dist = f32::from_bits(GRAV_GUN_DIST_BITS.load(Ordering::Relaxed)).clamp(4.0, 25.0);
+    let target = [
+        cp[0] + cf[0] * hold_dist,
+        cp[1] + cf[1] * hold_dist,
+        (cp[2] + cf[2] * hold_dist).max(ppos[2] + 0.5),
+    ];
+    if let Some((_er, _ef, _eu, epos)) = trainer::read_entity_basis_and_pos(held, rvas) {
+        let delta = [target[0] - epos[0], target[1] - epos[1], target[2] - epos[2]];
+        let ticks = GRAV_GUN_HOLD_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+        // Immovable static-prop guard: if a grabbed prop hasn't budged (< 0.05m) after 12 ticks
+        // while far from target, release & briefly skip it so static world props never jam the gun!
+        if held_kind == 3 && ticks >= 12 {
+            let gx = f32::from_bits(GRAV_GUN_GRAB_X_BITS.load(Ordering::Relaxed));
+            let gy = f32::from_bits(GRAV_GUN_GRAB_Y_BITS.load(Ordering::Relaxed));
+            let gz = f32::from_bits(GRAV_GUN_GRAB_Z_BITS.load(Ordering::Relaxed));
+            let moved = ((epos[0] - gx).powi(2) + (epos[1] - gy).powi(2) + (epos[2] - gz).powi(2)).sqrt();
+            let dist_to_tgt = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+            if moved < 0.05 && dist_to_tgt > 0.4 {
+                GRAV_GUN_HELD_PTR.store(0, Ordering::Relaxed);
+                GRAV_GUN_HELD_KIND.store(0, Ordering::Relaxed);
+                GRAV_GUN_HOLD_TICKS.store(0, Ordering::Relaxed);
+                GRAV_GUN_SKIP_PROP_PTR.store(held, Ordering::Relaxed);
+                GRAV_GUN_SKIP_TICKS.store(45, Ordering::Relaxed);
+                return;
+            }
+        }
+        let vel = clamp_spring_vel(delta, 12.0, 42.0, 0.35);
+        set_entity_velocity_native(base, rvas, held, vel);
+    }
+}
+
+fn pick_car_launch_hash(base: u64, rvas: &RvaTable) -> Option<u64> {
+    let randomize = CAR_LAUNCH_RANDOM.load(Ordering::Relaxed);
+    let selected = CAR_LAUNCH_SELECTED_HASH64.load(Ordering::Relaxed);
+    if !randomize && selected != 0 {
+        return Some(selected);
+    }
+    if let Ok(pool) = LAUNCH_VEH_POOL.try_lock()
+        && !pool.is_empty()
+    {
+        if !randomize {
+            return Some(pool[0]);
+        }
+        let n = pool.len();
+        let start = (next_wave2_rng() as usize) % n;
+        // Prefer an already-resident road model for instant zero-latency launches!
+        if rvas.fn_request_model_by_id != 0 && rvas.fn_has_model_loaded != 0 {
+            let has_loaded: extern "system" fn(*const u32) -> u8 =
+                unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
+            let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
+                unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
+            let probes = n.min(8);
+            for i in 0..probes {
+                let h = pool[(start + i) % n];
+                let mid = resolve_model_id_any(base, rvas, h);
+                if (mid & 0x3F_FFFF) != 0x3F_FFFF {
+                    let mut tok = 0u32;
+                    req(&mut tok, mid);
+                    let resident = has_loaded(&tok) != 0;
+                    release_str_request(base, rvas, &mut tok);
+                    if resident {
+                        return Some(h);
+                    }
+                }
+            }
+        }
+        return Some(pool[start]);
+    }
+    if selected != 0 {
+        return Some(selected);
+    }
+    // Fallback when Vehicle Spawner hasn't been scanned yet: copy nearest live road vehicle model!
+    if let Some(ped) = read_local_ped(base, rvas)
+        && let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+    {
+        let vehs =
+            trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, ppos, 180.0, &[], 8);
+        for (_d, v) in vehs {
+            if let Some(mi) = trainer::safe_read::<u64>((v + 0x20) as usize)
+                && mi > 0x10000
+                && let Some(h64) = trainer::safe_read::<u64>((mi + 0x60) as usize)
+                && h64 != 0
+            {
+                return Some(h64);
+            }
+        }
+    }
+    rvas.builtin_vehicles.first().map(|v| v.hash64)
+}
+
+fn apply_launched_vehicle_blast(base: u64, rvas: &RvaTable, veh: u64, spec: CarLaunchSpec) {
+    if veh < 0x10000 {
+        return;
+    }
+    let evicted = if let Ok(mut ring) = LAUNCHED_VEH_RING.try_lock() {
+        ring.retain(|&v| trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v));
+        let ev = push_launched_veh_ring_pure(&mut ring, veh, MAX_LAUNCHED_VEHICLES);
+        LAUNCHED_VEH_COUNT.store(ring.len(), Ordering::Relaxed);
+        ev
+    } else {
+        None
+    };
+    if let Some(old) = evicted
+        && old != veh
+        && read_current_vehicle(base, rvas) != Some(old)
+        && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, old)
+        && rvas.fn_destroy_entity != 0
+    {
+        let destroy: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+        destroy(old, 0);
+    }
+
+    let _ = teleport_entity_native(
+        base,
+        rvas,
+        veh,
+        spec.pos,
+        Some((spec.right, spec.fwd)),
+        false,
+    );
+    if rvas.fn_phys_unfreeze != 0 {
+        let unfreeze: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+        unfreeze(veh);
+    }
+    set_entity_velocity_native(base, rvas, veh, spec.vel);
+    if let Ok(mut imp) = PENDING_CAR_LAUNCH_IMPULSE.try_lock() {
+        *imp = Some((veh, spec.vel, 2));
+        HAS_CAR_LAUNCH_IMPULSE.store(true, Ordering::Release);
+    }
+}
+
+fn step_car_launch_impulse(base: u64, rvas: &RvaTable) {
+    let job = match PENDING_CAR_LAUNCH_IMPULSE.try_lock() {
+        Ok(mut g) => match g.take() {
+            Some((veh, vel, ticks_left)) => {
+                if ticks_left > 1 {
+                    *g = Some((veh, vel, ticks_left - 1));
+                } else {
+                    HAS_CAR_LAUNCH_IMPULSE.store(false, Ordering::Relaxed);
+                }
+                Some((veh, vel))
+            }
+            None => {
+                HAS_CAR_LAUNCH_IMPULSE.store(false, Ordering::Relaxed);
+                None
+            }
+        },
+        Err(_) => None,
+    };
+    if let Some((veh, vel)) = job
+        && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
+    {
+        set_entity_velocity_native(base, rvas, veh, vel);
+    }
+}
+
+fn step_car_launch_gun(base: u64, rvas: &RvaTable) {
+    if read_current_vehicle(base, rvas).is_some() {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let native_shot = detect_weapon_shot_rising_edge(
+        base,
+        rvas,
+        ped,
+        &CAR_LAUNCH_LAST_WEP_PTR,
+        &CAR_LAUNCH_LAST_SHOT_MS,
+    );
+    if !input_fire_held() && !native_shot {
+        return;
+    }
+    // Enforce clean ~300 ms fire cooldown regardless of framerate.
+    let now = Instant::now();
+    if let Ok(mut last) = CAR_LAUNCH_LAST_SHOT.try_lock() {
+        if let Some(prev) = *last
+            && now.duration_since(prev) < Duration::from_millis(300)
+        {
+            return;
+        }
+        *last = Some(now);
+    } else {
+        return;
+    }
+    let Some((pr, pf, _pu, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let (cr, cf, cp) = if let Some((cr, cf, _cu, cp)) = trainer::read_camera_mat34(base, rvas) {
+        (cr, cf, cp)
+    } else {
+        (pr, pf, [ppos[0], ppos[1], ppos[2] + 0.65])
+    };
+    let Some(hash64) = pick_car_launch_hash(base, rvas) else {
+        return;
+    };
+    let speed = f32::from_bits(CAR_LAUNCH_SPEED_BITS.load(Ordering::Relaxed)).clamp(40.0, 150.0);
+    let flen = cf[0].hypot(cf[1]).max(0.001);
+    let rlen = cr[0].hypot(cr[1]).max(0.001);
+    let spec = CarLaunchSpec {
+        pos: [
+            cp[0] + cf[0] * 6.5,
+            cp[1] + cf[1] * 6.5,
+            (cp[2] + cf[2] * 6.5).max(ppos[2] + 0.6),
+        ],
+        right: [cr[0] / rlen, cr[1] / rlen, 0.0],
+        fwd: [cf[0] / flen, cf[1] / flen, 0.0],
+        vel: [cf[0] * speed, cf[1] * speed, cf[2] * speed + 2.0],
+    };
+    start_vehicle_spawn_ex(base, rvas, hash64, true, false, Some(spec));
+}
+
+fn apply_clear_launched_vehicles(base: u64, rvas: &RvaTable) {
+    let cur_v = read_current_vehicle(base, rvas);
+    let vehs: Vec<u64> = LAUNCHED_VEH_RING
+        .try_lock()
+        .map(|mut ring| ring.drain(..).collect())
+        .unwrap_or_default();
+    LAUNCHED_VEH_COUNT.store(0, Ordering::Relaxed);
+    if rvas.fn_destroy_entity == 0 {
+        return;
+    }
+    let destroy: extern "system" fn(u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+    for v in vehs {
+        if Some(v) != cur_v && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v) {
+            destroy(v, 0);
+        }
+    }
+}
+
+fn remove_ped_weapons_any(base: u64, rvas: &RvaTable, ped: u64) {
+    if ped < 0x10000 || rvas.fn_remove_all_ped_weapons == 0 {
+        return;
+    }
+    // SAFETY: verified 1-arg `RemoveAllPedWeapons(CPed*)`.
+    let rem: extern "system" fn(u64) =
+        unsafe { std::mem::transmute((base + rvas.fn_remove_all_ped_weapons) as usize) };
+    rem(ped);
+}
+
+/// Applies guaranteed-valid per-ped mauled/blood wound damage packs resolved dynamically via the
+/// 3-stage read-only VFX lookup chain (`mi+0x288 -> lookup_1 -> lookup_2 -> damage_events`).
+fn apply_zombie_visuals_to_ped(base: u64, rvas: &RvaTable, ped: u64) {
+    if ped <= 0x10000
+        || rvas.fn_apply_ped_damage_pack == 0
+        || rvas.fn_vfx_ped_lookup_1 == 0
+        || rvas.fn_vfx_ped_lookup_2 == 0
+        || rvas.fn_vfx_ped_damage_events == 0
+    {
+        return;
+    }
+    let Some(mi) = trainer::safe_read::<u64>((ped + 0x20) as usize) else {
+        return;
+    };
+    if mi <= 0x10000 {
+        return;
+    }
+    let Some(id1) = trainer::safe_read::<u32>((mi + 0x288) as usize) else {
+        return;
+    };
+    let lookup1: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_vfx_ped_lookup_1) as usize) };
+    let e1 = lookup1(id1);
+    if e1 <= 0x10000 {
+        return;
+    }
+    let Some(id2) = trainer::safe_read::<u32>(e1 as usize) else {
+        return;
+    };
+    let lookup2: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_vfx_ped_lookup_2) as usize) };
+    let e2 = lookup2(id2);
+    if e2 <= 0x10000 {
+        return;
+    }
+    let Some(id3) = trainer::safe_read::<u32>((e2 + 0x0c) as usize) else {
+        return;
+    };
+    let get_ev: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_vfx_ped_damage_events) as usize) };
+    let ev = get_ev(id3);
+    if ev <= 0x10000 {
+        return;
+    }
+    // SAFETY: verified 4-arg `APPLY_PED_DAMAGE_PACK(CPed*, pack_hash: u32, damage: f32, mult: f32)`.
+    let apply_pack: extern "system" fn(u64, u32, f32, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_apply_ped_damage_pack) as usize) };
+    let mut applied = [0u32; 3];
+    let mut count = 0usize;
+    // `+0x74` scavengedHeavy (mauled/bitten gore), `+0x1c` vehDriverKilled,
+    // `+0x38` vehPassengerInjuredHigh, `+0x64/+0x68` bruised/battered fists.
+    for off in [0x74u64, 0x1cu64, 0x38u64, 0x64u64, 0x68u64] {
+        if count >= applied.len() {
+            break;
+        }
+        let Some(pack_hash) = trainer::safe_read::<u32>((ev + off) as usize) else {
+            continue;
+        };
+        if pack_hash == 0 || applied[..count].contains(&pack_hash) {
+            continue;
+        }
+        apply_pack(ped, pack_hash, 0.0, 1.0);
+        applied[count] = pack_hash;
+        count += 1;
+    }
+}
+
+fn convert_ped_to_zombie(base: u64, rvas: &RvaTable, npc: u64, player: u64) {
+    if npc < 0x10000 || npc == player {
+        return;
+    }
+    remove_ped_weapons_any(base, rvas, npc);
+    apply_zombie_visuals_to_ped(base, rvas, npc);
+    set_ped_config_flag(base, rvas, npc, 183, true); // PCF_PedIsEnemyToPlayer
+    set_ped_config_flag(base, rvas, npc, 77, true); // PCF_CanAttackNonWantedPlayerAsLaw
+    set_ped_config_flag(base, rvas, npc, 193, false); // PCF_DontAttackPlayerWithoutWantedLevel = false
+    set_ped_config_flag(base, rvas, npc, 232, true); // PCF_TreatDislikeAsHateWhenInCombat
+    set_ped_config_flag(base, rvas, npc, 233, true); // PCF_TreatNonFriendlyAsHateWhenInCombat
+    set_ped_config_flag(base, rvas, npc, 33, true); // PCF_CanAttackFriendly
+    set_ped_config_flag(base, rvas, npc, 347, true); // PCF_AllowDoorBargingUnderCombat
+    if rvas.fn_set_ped_combat_attributes != 0 {
+        // Attr 23 = `CanFightArmedPedsWhenNotArmed` so unarmed zombies charge armed players!
+        let set_attr: extern "system" fn(u64, u32, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_ped_combat_attributes) as usize) };
+        set_attr(npc, 23, 1);
+    }
+    if let Some(h) = get_entity_script_handle(base, rvas, npc) {
+        let zombie_grp = if rvas.rel_group_zombie != 0 {
+            rvas.rel_group_zombie
+        } else {
+            rvas.rel_group_hates_player
+        };
+        if zombie_grp != 0 {
+            if rvas.fn_set_ped_rel_group_hash != 0 {
+                let set_rel: extern "system" fn(*const trainer::ScriptHandle, u32) = unsafe {
+                    std::mem::transmute((base + rvas.fn_set_ped_rel_group_hash) as usize)
+                };
+                set_rel(&h, zombie_grp);
+            }
+            if rvas.fn_set_ped_rel_group_default != 0 {
+                let set_def: extern "system" fn(*const trainer::ScriptHandle, u32) = unsafe {
+                    std::mem::transmute((base + rvas.fn_set_ped_rel_group_default) as usize)
+                };
+                set_def(&h, zombie_grp);
+            }
+        }
+        if rvas.fn_set_ped_combat_movement != 0 {
+            // `2 = CM_WillAdvance`: relentlessly advance on the player in melee!
+            let set_mv: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_ped_combat_movement) as usize) };
+            set_mv(&h, 2);
+        }
+    }
+    let _ = issue_task_combat_ped(base, rvas, npc, player);
+}
+
+fn step_zombie_apocalypse(base: u64, rvas: &RvaTable, active: bool, tick: u64) {
+    if !active {
+        if ZOMBIE_MODE_WAS_ACTIVE.swap(false, Ordering::AcqRel) {
+            // Restore original max wanted level cleanly!
+            let orig_max = ZOMBIE_ORIG_MAX_WANTED.swap(-1, Ordering::Relaxed);
+            if orig_max > 0 && rvas.max_wanted_level != 0 {
+                let _ = trainer::safe_write((base + rvas.max_wanted_level) as usize, orig_max);
+            }
+            // Restore normal police/wanted behavior cleanly unless user's own toggles are ON!
+            let loops = LOOP_MASK.load(Ordering::Relaxed);
+            if (loops & (LOOP_NEVER_WANTED | LOOP_IGNORED_BY_ALL)) == 0 {
+                let np = resolve_local_net_player(base, rvas);
+                if np > 0x10000 && rvas.fn_set_police_ignore_player != 0 {
+                    let f: extern "system" fn(u64, u8) = unsafe {
+                        std::mem::transmute((base + rvas.fn_set_police_ignore_player) as usize)
+                    };
+                    f(np, 0);
+                }
+                if let Some(ped) = read_local_ped(base, rvas) {
+                    set_ped_config_flag(base, rvas, ped, 7, false);
+                    set_ped_config_flag(base, rvas, ped, 96, false);
+                    set_ped_config_flag(base, rvas, ped, 97, false);
+                    set_ped_config_flag(base, rvas, ped, 113, false);
+                }
+            }
+        }
+        return;
+    }
+
+    let first_tick = !ZOMBIE_MODE_WAS_ACTIVE.swap(true, Ordering::AcqRel);
+    let Some(player) = read_local_ped(base, rvas) else {
+        return;
+    };
+
+    // Suppress wanted level & police dispatch cleanly while Zombie Apocalypse Mode is ON.
+    if first_tick || tick % 8 == 0 {
+        if rvas.max_wanted_level != 0 {
+            let max_addr = (base + rvas.max_wanted_level) as usize;
+            if ZOMBIE_ORIG_MAX_WANTED.load(Ordering::Relaxed) < 0 {
+                let cur_max = trainer::safe_read::<i32>(max_addr).unwrap_or(5);
+                if cur_max > 0 {
+                    ZOMBIE_ORIG_MAX_WANTED.store(cur_max, Ordering::Relaxed);
+                }
+            }
+            let _ = trainer::safe_write(max_addr, 0i32);
+        }
+        let np = resolve_local_net_player(base, rvas);
+        if np > 0x10000 && rvas.fn_set_police_ignore_player != 0 {
+            let f: extern "system" fn(u64, u8) = unsafe {
+                std::mem::transmute((base + rvas.fn_set_police_ignore_player) as usize)
+            };
+            f(np, 1);
+        }
+        set_ped_config_flag(base, rvas, player, 7, true); // DontInfluenceWantedLevel
+        set_ped_config_flag(base, rvas, player, 96, true); // DontBehaveLikeLaw
+        set_ped_config_flag(base, rvas, player, 97, true); // DisablePoliceInvestigatingBody
+        set_ped_config_flag(base, rvas, player, 113, true); // CantWitnessCrimes
+        if rvas.fn_set_wanted_level != 0 {
+            let set_w: extern "system" fn(u64, i32, u8, u8, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_wanted_level) as usize) };
+            set_w(player, 0, 1, 1, 1);
+        }
+    }
+
+    // Throttled conversion pass (every 18 ticks, max 4 newly converted NPCs per burst -> 0 FPS tax).
+    if !first_tick && tick % 18 != 0 {
+        return;
+    }
+    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(player, rvas) else {
+        return;
+    };
+    let mut exclude = vec![player];
+    if let Ok(bgs) = BODYGUARDS.try_lock() {
+        exclude.extend(bgs.iter().copied());
+    }
+    let nearby =
+        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 70.0, &exclude, 24);
+    let mut to_convert = Vec::<u64>::with_capacity(4);
+    let mut to_refresh = Vec::<u64>::with_capacity(4);
+    if let Ok(mut guard) = ZOMBIE_CONVERTED.try_lock() {
+        let set = guard.get_or_insert_with(HashSet::new);
+        if set.len() > 256 || tick % 180 == 0 {
+            set.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
+        }
+        for &(_d, npc) in &nearby {
+            if !set.contains(&npc) {
+                if to_convert.len() < 4 {
+                    set.insert(npc);
+                    to_convert.push(npc);
+                }
+            } else if tick % 72 == 0 && to_refresh.len() < 4 {
+                to_refresh.push(npc);
+            }
+        }
+        ZOMBIE_CONVERTED_COUNT.store(set.len(), Ordering::Relaxed);
+    }
+    for npc in to_convert {
+        convert_ped_to_zombie(base, rvas, npc, player);
+    }
+    for npc in to_refresh {
+        let _ = issue_task_combat_ped(base, rvas, npc, player);
+    }
+}
+
+fn pick_zombie_model_hash(base: u64, rvas: &RvaTable, idx: usize) -> Option<u64> {
+    let builtin: Vec<u64> = [
+        rvas.zombie_ped_hash_1,
+        rvas.zombie_ped_hash_2,
+        rvas.zombie_ped_hash_3,
+    ]
+    .into_iter()
+    .filter(|&h| h != 0)
+    .collect();
+    if !builtin.is_empty() {
+        return Some(builtin[idx % builtin.len()]);
+    }
+    if let Ok(pool) = HUMANOID_PED_POOL.try_lock()
+        && !pool.is_empty()
+    {
+        let pick = ((next_wave2_rng() as usize).wrapping_add(idx)) % pool.len();
+        return Some(pool[pick]);
+    }
+    // Fallback: clone a nearby live world NPC's model hash (or local player hash if alone).
+    if let Some(player) = read_local_ped(base, rvas) {
+        if let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(player, rvas) {
+            let nearby = trainer::find_nearby_entities_in_pool(
+                base,
+                rvas,
+                rvas.ped_pool,
+                ppos,
+                100.0,
+                &[player],
+                8,
+            );
+            if !nearby.is_empty() {
+                let (_, npc) = nearby[idx % nearby.len()];
+                if let Some(mi) = trainer::safe_read::<u64>((npc + 0x20) as usize)
+                    && mi > 0x10000
+                    && let Some(h64) = trainer::safe_read::<u64>((mi + 0x60) as usize)
+                    && h64 != 0
+                {
+                    return Some(h64);
+                }
+            }
+        }
+        if let Some(mi) = trainer::safe_read::<u64>((player + 0x20) as usize)
+            && mi > 0x10000
+            && let Some(h64) = trainer::safe_read::<u64>((mi + 0x60) as usize)
+            && h64 != 0
+        {
+            return Some(h64);
+        }
+    }
+    None
+}
+
+fn apply_spawn_zombie_horde(base: u64, rvas: &RvaTable, count: u8) {
+    let n = count.clamp(1, 12) as usize;
+    let Some(player) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((right, fwd, _up, _ppos)) = trainer::read_entity_basis_and_pos(player, rvas) else {
+        return;
+    };
+    let flen = fwd[0].hypot(fwd[1]).max(0.001);
+    let rlen = right[0].hypot(right[1]).max(0.001);
+    let fx = fwd[0] / flen;
+    let fy = fwd[1] / flen;
+    let rx = right[0] / rlen;
+    let ry = right[1] / rlen;
+
+    if let Ok(mut q) = PED_SPAWN_QUEUE.try_lock() {
+        for i in 0..n {
+            let Some(hash64) = pick_zombie_model_hash(base, rvas, i) else {
+                continue;
+            };
+            // Fan zombies in a clean semi-circle 12..18m in front & around the player.
+            let angle = -1.1 + (i as f32) * (2.2 / (n.saturating_sub(1).max(1) as f32));
+            let dist = 13.0 + ((i % 3) as f32) * 2.5;
+            let (sa, ca) = angle.sin_cos();
+            let dx = (fx * ca + rx * sa) * dist;
+            let dy = (fy * ca + ry * sa) * dist;
+            q.push_back(QueuedPedSpawn {
+                hash64,
+                role: 6, // Hostile bare-handed Zombie Horde
+                weapon_hash32: 0,
+                invincible: false,
+                add_to_spooner: false,
+                offset_override: Some([dx, dy, 0.25]),
+                escort_seat: None,
+            });
+        }
+        if !q.is_empty() {
+            HAS_PED_SPAWN_QUEUE.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn apply_clear_zombie_horde(base: u64, rvas: &RvaTable) {
+    let horde: Vec<u64> = ZOMBIE_HORDE
+        .try_lock()
+        .map(|mut v| v.drain(..).collect())
+        .unwrap_or_default();
+    ZOMBIE_HORDE_COUNT.store(0, Ordering::Relaxed);
+    if let Ok(mut guard) = ZOMBIE_CONVERTED.try_lock()
+        && let Some(set) = guard.as_mut()
+    {
+        set.clear();
+    }
+    ZOMBIE_CONVERTED_COUNT.store(0, Ordering::Relaxed);
+    if rvas.fn_destroy_entity == 0 {
+        return;
+    }
+    let destroy: extern "system" fn(u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+    for p in horde {
+        if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p) {
+            destroy(p, 0);
+        }
+    }
+}
+
+const WATER_QUAD_STRIDE: usize = 0x2c;
+const WATER_GRID_OFFSET: u64 = 0x138;
+const WATER_GRID_CELLS: usize = 60 * 68; // 4,080 spatial culling cells
+const WATER_GRID_CELL_STRIDE: usize = 0x0c; // +0x00 min_z, +0x04 max_z, +0x08 i16 quad_count, +0x0a i16 first_idx
+
+/// Snapshots every live `WaterQuad.z` (`stride = 0x2c`, `z` at `+0x18`) AND every active spatial
+/// culling grid cell `(min_z, max_z)` (`wm + 0x138`, `4,080 × 12B`) using ONLY two bulk VM range
+/// validations (`< 0.05 ms` total — zero per-quad `VirtualQuery` syscalls!).
+fn ensure_water_quads_snapshotted(base: u64, rvas: &RvaTable) -> Option<(u64, u64, usize)> {
+    if rvas.water_manager == 0 {
+        return None;
+    }
+    let wm = trainer::safe_read::<u64>((base + rvas.water_manager) as usize)?;
+    if wm <= 0x10000 {
+        return None;
+    }
+    let is_loaded = trainer::safe_read::<u8>((wm + 0x130) as usize).unwrap_or(0) != 0;
+    if !is_loaded {
+        return None;
+    }
+    let quads_ptr = trainer::safe_read::<u64>(wm as usize)?;
+    let quad_count = trainer::safe_read::<u16>((wm + 0x08) as usize)? as usize;
+    if quads_ptr <= 0x10000 || quad_count == 0 || quad_count > 0x1c40 {
+        return None;
+    }
+    let quads_bytes = quad_count * WATER_QUAD_STRIDE;
+    if !trainer::is_writable_range(quads_ptr as usize, quads_bytes) {
+        return None;
+    }
+    let grid_ptr = wm + WATER_GRID_OFFSET;
+    let grid_bytes = WATER_GRID_CELLS * WATER_GRID_CELL_STRIDE;
+    let grid_ok = trainer::is_writable_range(grid_ptr as usize, grid_bytes);
+
+    WATER_QUAD_WM_PTR.store(wm, Ordering::Relaxed);
+    let prev_ptr = WATER_QUAD_BASE_PTR.load(Ordering::Relaxed);
+    let prev_cnt = WATER_QUAD_BASE_COUNT.load(Ordering::Relaxed);
+    if prev_ptr != quads_ptr || prev_cnt != quad_count {
+        let mut snap = Vec::with_capacity(quad_count);
+        for i in 0..quad_count {
+            let z_addr = quads_ptr + (i * WATER_QUAD_STRIDE) as u64 + 0x18;
+            // SAFETY: `[quads_ptr .. quads_ptr + quad_count * 0x2c)` validated writable above.
+            let orig_z = unsafe { std::ptr::read_unaligned(z_addr as *const f32) };
+            if orig_z.is_finite() {
+                snap.push((z_addr, orig_z));
+            }
+        }
+        let mut grid_snap = Vec::with_capacity(if grid_ok { 1024 } else { 0 });
+        if grid_ok {
+            for c in 0..WATER_GRID_CELLS {
+                let cell_addr = grid_ptr + (c * WATER_GRID_CELL_STRIDE) as u64;
+                // SAFETY: `[grid_ptr .. grid_ptr + 4080 * 12)` validated writable above.
+                let cell_quads = unsafe { std::ptr::read_unaligned((cell_addr + 0x08) as *const i16) };
+                if cell_quads > 0 {
+                    let min_z = unsafe { std::ptr::read_unaligned(cell_addr as *const f32) };
+                    let max_z = unsafe { std::ptr::read_unaligned((cell_addr + 0x04) as *const f32) };
+                    if min_z.is_finite() && max_z.is_finite() {
+                        grid_snap.push((cell_addr, min_z, max_z));
+                    }
+                }
+            }
+        }
+        WATER_QUAD_BASE_PTR.store(quads_ptr, Ordering::Relaxed);
+        WATER_QUAD_BASE_COUNT.store(quad_count, Ordering::Relaxed);
+        WATER_QUAD_SNAP_COUNT.store(snap.len(), Ordering::Relaxed);
+        if let Ok(mut g) = WATER_QUAD_ORIG.lock() {
+            *g = snap;
+        }
+        if let Ok(mut gg) = WATER_GRID_ORIG.lock() {
+            *gg = grid_snap;
+        }
+    }
+    Some((wm, quads_ptr, quad_count))
+}
+
+fn restore_water_quads_snapshot_only() {
+    let quads_ptr = WATER_QUAD_BASE_PTR.load(Ordering::Relaxed);
+    let quad_count = WATER_QUAD_BASE_COUNT.load(Ordering::Relaxed);
+    if quads_ptr > 0x10000
+        && quad_count > 0
+        && quad_count <= 0x1c40
+        && trainer::is_writable_range(quads_ptr as usize, quad_count * WATER_QUAD_STRIDE)
+        && let Ok(snap) = WATER_QUAD_ORIG.lock()
+    {
+        for &(addr, orig_z) in snap.iter() {
+            // SAFETY: entire `[quads_ptr .. + quad_count * 0x2c)` validated writable in 1 call.
+            unsafe { std::ptr::write_unaligned(addr as *mut f32, orig_z) };
+        }
+    }
+    let wm = WATER_QUAD_WM_PTR.load(Ordering::Relaxed);
+    if wm > 0x10000 {
+        let grid_ptr = wm + WATER_GRID_OFFSET;
+        if trainer::is_writable_range(grid_ptr as usize, WATER_GRID_CELLS * WATER_GRID_CELL_STRIDE)
+            && let Ok(gsnap) = WATER_GRID_ORIG.lock()
+        {
+            for &(cell_addr, orig_min, orig_max) in gsnap.iter() {
+                // SAFETY: entire spatial grid validated writable in 1 call.
+                unsafe {
+                    std::ptr::write_unaligned(cell_addr as *mut f32, orig_min);
+                    std::ptr::write_unaligned((cell_addr + 0x04) as *mut f32, orig_max);
+                }
+            }
+        }
+        // Trigger sloped/angled GPU quad buffer re-upload next frame cleanly.
+        let _ = trainer::safe_write((wm + 0xc150) as usize, 0u8);
+    }
+    SEA_LEVEL_OFFSET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+}
+
+fn apply_set_sea_level_offset(base: u64, rvas: &RvaTable, offset: f32) {
+    let clamped = offset.clamp(-50.0, 120.0);
+    SEA_LEVEL_OFFSET_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    let Some((wm, quads_ptr, quad_count)) = ensure_water_quads_snapshotted(base, rvas) else {
+        return;
+    };
+    if trainer::is_writable_range(quads_ptr as usize, quad_count * WATER_QUAD_STRIDE)
+        && let Ok(snap) = WATER_QUAD_ORIG.lock()
+    {
+        for &(addr, orig_z) in snap.iter() {
+            // SAFETY: entire `WaterQuad` array validated writable in 1 bulk VM check (`< 0.05 ms`).
+            unsafe { std::ptr::write_unaligned(addr as *mut f32, orig_z + clamped) };
+        }
+    }
+    // Keep the 60x68 spatial culling grid cell `(min_z, max_z)` AABBs synced with shifted quads so
+    // raised water is never frustum-culled!
+    let grid_ptr = wm + WATER_GRID_OFFSET;
+    if trainer::is_writable_range(grid_ptr as usize, WATER_GRID_CELLS * WATER_GRID_CELL_STRIDE)
+        && let Ok(gsnap) = WATER_GRID_ORIG.lock()
+    {
+        for &(cell_addr, orig_min, orig_max) in gsnap.iter() {
+            // SAFETY: entire spatial grid validated writable in 1 bulk VM check.
+            unsafe {
+                std::ptr::write_unaligned(cell_addr as *mut f32, orig_min + clamped);
+                std::ptr::write_unaligned((cell_addr + 0x04) as *mut f32, orig_max + clamped);
+            }
+        }
+    }
+    // Clear `gpu_quads_uploaded` (`wm + 0xc150 = 0`) so GPU sloped quads re-upload next frame,
+    // and keep `g_water_height_offset = 0.0` to avoid 2x buoyancy/culling double-counting!
+    let _ = trainer::safe_write((wm + 0xc150) as usize, 0u8);
+    if rvas.water_height_offset != 0 {
+        let _ = trainer::safe_write((base + rvas.water_height_offset) as usize, 0.0f32);
+    }
+}
+
+fn apply_set_water_sea_state(base: u64, rvas: &RvaTable, state: i32) {
+    let clamped = if state < 0 { -1 } else { state.clamp(0, 12) };
+    WATER_SEA_STATE.store(clamped, Ordering::Relaxed);
+    if rvas.fn_set_water_sea_state != 0 {
+        // SAFETY: verified 1-arg `SET_SEA_STATE(state: i32)` (`-1` reset, `0..=12` calm..hurricane).
+        let set_state: extern "system" fn(i32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_water_sea_state) as usize) };
+        set_state(clamped);
+    }
+}
+
+fn apply_reset_water_and_sea_level(base: u64, rvas: &RvaTable) {
+    restore_water_quads_snapshot_only();
+    if rvas.water_height_offset != 0 {
+        let _ = trainer::safe_write((base + rvas.water_height_offset) as usize, 0.0f32);
+    }
+    apply_set_water_sea_state(base, rvas, -1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15029,5 +16395,34 @@ mod tests {
             );
         }
         assert!(!vehicle_supports_road_mods(None));
+    }
+
+    #[test]
+    fn gravity_gun_spring_velocity_clamps_and_lifts() {
+        // Zero delta applies only the gentle gravity-cancel Z lift
+        let hover = clamp_spring_vel([0.0, 0.0, 0.0], 12.0, 42.0, 0.35);
+        assert!(hover[0].abs() < 1e-6 && hover[1].abs() < 1e-6);
+        assert!((hover[2] - 0.35).abs() < 1e-6);
+
+        // Huge delta must clamp magnitude cleanly to <= max_spd (42.0 m/s)
+        let fast = clamp_spring_vel([100.0, -50.0, 25.0], 12.0, 42.0, 0.35);
+        let mag = (fast[0] * fast[0] + fast[1] * fast[1] + fast[2] * fast[2]).sqrt();
+        assert!((mag - 42.0).abs() < 1e-3);
+        assert!(fast[0] > 0.0 && fast[1] < 0.0 && fast[2] > 0.0);
+    }
+
+    #[test]
+    fn launched_vehicle_fifo_ring_bounds_at_ten() {
+        let mut ring = VecDeque::new();
+        for i in 1u64..=10 {
+            assert_eq!(push_launched_veh_ring_pure(&mut ring, i * 0x10000, MAX_LAUNCHED_VEHICLES), None);
+        }
+        assert_eq!(ring.len(), 10);
+        // 11th launch must evict oldest (1 * 0x10000) and keep exact length 10!
+        let evicted = push_launched_veh_ring_pure(&mut ring, 11 * 0x10000, MAX_LAUNCHED_VEHICLES);
+        assert_eq!(evicted, Some(0x10000));
+        assert_eq!(ring.len(), 10);
+        assert_eq!(ring.front().copied(), Some(2 * 0x10000));
+        assert_eq!(ring.back().copied(), Some(11 * 0x10000));
     }
 }

@@ -7,6 +7,7 @@
 //! and "NATIVE DIRECTX 12 FOR GTA" visual styling.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
@@ -21,7 +22,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::core::PCWSTR;
 
 use super::config::{MenuFont, Rgba};
-use super::menu::{ItemRight, MENU_BETOP, MENU_MAXOP, MENU_SCROLLOP, MenuItem, MenyooState, SubmenuId};
+use super::menu::{
+    Action, ItemRight, MENU_BETOP, MENU_MAXOP, MENU_SCROLLOP, MenuItem, MenyooState, SubmenuId,
+    TextPromptKind,
+};
 use super::postfx::{PostFxParams, apply_cpu_postfx};
 use super::previews::{PREVIEW_H, PREVIEW_W, PreviewCache, PreviewSpec};
 
@@ -808,12 +812,1255 @@ impl Canvas {
             ),
         }
     }
+
+    /// Anti-aliased SDF rounded rectangle with equal corner radius `r`.
+    pub fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, c: Rgba) {
+        self.fill_rounded_rect_corners(x, y, w, h, r, r, r, r, c);
+    }
+
+    /// Anti-aliased SDF rounded rectangle with independent corner radii `(tl, tr, br, bl)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rounded_rect_corners(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        tl: f32,
+        tr: f32,
+        br: f32,
+        bl: f32,
+        c: Rgba,
+    ) {
+        if c.a == 0 || w <= 0 || h <= 0 {
+            return;
+        }
+        let max_r = (w.min(h) as f32) * 0.5;
+        let tl = tl.clamp(0.0, max_r);
+        let tr = tr.clamp(0.0, max_r);
+        let br = br.clamp(0.0, max_r);
+        let bl = bl.clamp(0.0, max_r);
+
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(CANVAS_W as i32);
+        let y1 = (y + h).min(CANVAS_H as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let top_band = y + tl.max(tr).ceil() as i32 + 1;
+        let bot_band = (y + h) - bl.max(br).ceil() as i32 - 1;
+        let fx = x as f32;
+        let fy = y as f32;
+        let fw = w as f32;
+        let fh = h as f32;
+        let opaque = pack_premul(c.r, c.g, c.b, 255);
+
+        for py in y0..y1 {
+            if py >= top_band && py < bot_band {
+                let row = &mut self.pixels[py as usize * CANVAS_W + x0 as usize..py as usize * CANVAS_W + x1 as usize];
+                if c.a == 255 {
+                    row.fill(opaque);
+                } else {
+                    for px in row {
+                        *px = blend_premul(*px, c.r, c.g, c.b, c.a);
+                    }
+                }
+                continue;
+            }
+            let pfy = py as f32 + 0.5;
+            let row_off = py as usize * CANVAS_W;
+            for px in x0..x1 {
+                let sdf = rounded_box_sdf(px as f32 + 0.5, pfy, fx, fy, fw, fh, tl, tr, br, bl);
+                let cov = (0.5 - sdf).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let a = (f32::from(c.a) * cov + 0.5) as u8;
+                let idx = row_off + px as usize;
+                self.pixels[idx] = blend_premul(self.pixels[idx], c.r, c.g, c.b, a);
+            }
+        }
+    }
+
+    /// Smooth vertical or diagonal gradient clipped to an anti-aliased SDF rounded rectangle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rounded_gradient(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        tl: f32,
+        tr: f32,
+        br: f32,
+        bl: f32,
+        c0: Rgba,
+        c1: Rgba,
+        diagonal: bool,
+    ) {
+        if (c0.a == 0 && c1.a == 0) || w <= 0 || h <= 0 {
+            return;
+        }
+        let max_r = (w.min(h) as f32) * 0.5;
+        let tl = tl.clamp(0.0, max_r);
+        let tr = tr.clamp(0.0, max_r);
+        let br = br.clamp(0.0, max_r);
+        let bl = bl.clamp(0.0, max_r);
+
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(CANVAS_W as i32);
+        let y1 = (y + h).min(CANVAS_H as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let fx = x as f32;
+        let fy = y as f32;
+        let fw = w as f32;
+        let fh = h as f32;
+        let top_band = y + tl.max(tr).ceil() as i32 + 1;
+        let bot_band = (y + h) - bl.max(br).ceil() as i32 - 1;
+
+        for py in y0..y1 {
+            let pfy = py as f32 + 0.5;
+            let v = ((pfy - fy) / fh).clamp(0.0, 1.0);
+            let row_off = py as usize * CANVAS_W;
+            let interior_row = py >= top_band && py < bot_band;
+            for px in x0..x1 {
+                let cov = if interior_row {
+                    1.0
+                } else {
+                    let sdf = rounded_box_sdf(px as f32 + 0.5, pfy, fx, fy, fw, fh, tl, tr, br, bl);
+                    (0.5 - sdf).clamp(0.0, 1.0)
+                };
+                if cov <= 0.0 {
+                    continue;
+                }
+                let t = if diagonal {
+                    let u = ((px as f32 + 0.5 - fx) / fw).clamp(0.0, 1.0);
+                    (u * 0.36 + v * 0.64).clamp(0.0, 1.0)
+                } else {
+                    v
+                };
+                let r = lerp_u8(c0.r, c1.r, t);
+                let g = lerp_u8(c0.g, c1.g, t);
+                let b = lerp_u8(c0.b, c1.b, t);
+                let base_a = lerp_u8(c0.a, c1.a, t);
+                let a = (f32::from(base_a) * cov + 0.5) as u8;
+                let idx = row_off + px as usize;
+                self.pixels[idx] = blend_premul(self.pixels[idx], r, g, b, a);
+            }
+        }
+    }
+
+    /// Anti-aliased SDF rounded border stroke inset inside `(x, y, w, h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_rounded_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        tl: f32,
+        tr: f32,
+        br: f32,
+        bl: f32,
+        thickness: f32,
+        c: Rgba,
+    ) {
+        if c.a == 0 || w <= 0 || h <= 0 || thickness <= 0.0 {
+            return;
+        }
+        let max_r = (w.min(h) as f32) * 0.5;
+        let tl = tl.clamp(0.0, max_r);
+        let tr = tr.clamp(0.0, max_r);
+        let br = br.clamp(0.0, max_r);
+        let bl = bl.clamp(0.0, max_r);
+
+        let x0 = (x - 1).max(0);
+        let y0 = (y - 1).max(0);
+        let x1 = (x + w + 1).min(CANVAS_W as i32);
+        let y1 = (y + h + 1).min(CANVAS_H as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let fx = x as f32;
+        let fy = y as f32;
+        let fw = w as f32;
+        let fh = h as f32;
+        let half_t = thickness * 0.5;
+        let inset_skip_y0 = y + tl.max(tr).ceil() as i32 + thickness.ceil() as i32 + 2;
+        let inset_skip_y1 = (y + h) - bl.max(br).ceil() as i32 - thickness.ceil() as i32 - 2;
+        let skip_x0 = x + thickness.ceil() as i32 + 2;
+        let skip_x1 = (x + w) - thickness.ceil() as i32 - 2;
+
+        for py in y0..y1 {
+            let pfy = py as f32 + 0.5;
+            let row_off = py as usize * CANVAS_W;
+            let can_skip_mid = py >= inset_skip_y0 && py < inset_skip_y1 && skip_x0 < skip_x1;
+            let mut px = x0;
+            while px < x1 {
+                if can_skip_mid && px == skip_x0 {
+                    px = skip_x1;
+                    continue;
+                }
+                let sdf = rounded_box_sdf(px as f32 + 0.5, pfy, fx, fy, fw, fh, tl, tr, br, bl);
+                let ring = (sdf + half_t).abs() - half_t;
+                let cov = (0.5 - ring).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let a = (f32::from(c.a) * cov + 0.5) as u8;
+                    let idx = row_off + px as usize;
+                    self.pixels[idx] = blend_premul(self.pixels[idx], c.r, c.g, c.b, a);
+                }
+                px += 1;
+            }
+        }
+    }
+
+    /// Soft ambient Gaussian-like drop shadow behind a rounded card (only shades exterior fringe).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_soft_shadow(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        r: f32,
+        dx: i32,
+        dy: i32,
+        blur: f32,
+        max_alpha: u8,
+    ) {
+        if max_alpha == 0 || w <= 0 || h <= 0 || blur <= 0.5 {
+            return;
+        }
+        let sx = x + dx;
+        let sy = y + dy;
+        let pad = blur.ceil() as i32 + 2;
+        let x0 = (sx - pad).max(0);
+        let y0 = (sy - pad).max(0);
+        let x1 = (sx + w + pad).min(CANVAS_W as i32);
+        let y1 = (sy + h + pad).min(CANVAS_H as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let fx = sx as f32;
+        let fy = sy as f32;
+        let fw = w as f32;
+        let fh = h as f32;
+        let rc = r.clamp(0.0, (w.min(h) as f32) * 0.5);
+        // Fast skip rectangle inside the card itself (the card body covers it right after).
+        let card_in_x0 = x + rc.ceil() as i32 + 2;
+        let card_in_x1 = x + w - rc.ceil() as i32 - 2;
+        let card_in_y0 = y + rc.ceil() as i32 + 2;
+        let card_in_y1 = y + h - rc.ceil() as i32 - 2;
+
+        for py in y0..y1 {
+            let pfy = py as f32 + 0.5;
+            let row_off = py as usize * CANVAS_W;
+            let skip_row = py >= card_in_y0 && py < card_in_y1 && card_in_x0 < card_in_x1;
+            let mut px = x0;
+            while px < x1 {
+                if skip_row && px == card_in_x0 {
+                    px = card_in_x1;
+                    continue;
+                }
+                let sdf = rounded_box_sdf(px as f32 + 0.5, pfy, fx, fy, fw, fh, rc, rc, rc, rc);
+                if sdf < blur {
+                    let t = (sdf.max(0.0)) / blur;
+                    let falloff = (1.0 - t) * (1.0 - t);
+                    let a = (f32::from(max_alpha) * falloff * 0.85) as u8;
+                    if a > 0 {
+                        let idx = row_off + px as usize;
+                        self.pixels[idx] = blend_premul(self.pixels[idx], 0, 0, 0, a);
+                    }
+                }
+                px += 1;
+            }
+        }
+    }
+
+    /// Rounded-corner opaque blit for 320x180 preview card PNG artwork.
+    pub fn blit_argb_rounded(&mut self, x: i32, y: i32, w: usize, h: usize, r: f32, src: &[u32]) {
+        if w == 0 || h == 0 || src.len() < w * h {
+            return;
+        }
+        let fx = x as f32;
+        let fy = y as f32;
+        let fw = w as f32;
+        let fh = h as f32;
+        let rc = r.clamp(0.0, fw.min(fh) * 0.5);
+        let rc_i = rc.ceil() as usize + 1;
+        for sy in 0..h {
+            let dy = y + sy as i32;
+            if dy < 0 || dy >= CANVAS_H as i32 {
+                continue;
+            }
+            let src_row = sy * w;
+            let dst_row = dy as usize * CANVAS_W;
+            let corner_row = sy < rc_i || sy + rc_i >= h;
+            let pfy = dy as f32 + 0.5;
+            for sx in 0..w {
+                let dx = x + sx as i32;
+                if dx < 0 || dx >= CANVAS_W as i32 {
+                    continue;
+                }
+                let px = src[src_row + sx];
+                if !corner_row || (sx >= rc_i && sx + rc_i < w) {
+                    self.pixels[dst_row + dx as usize] = px | 0xFF00_0000;
+                } else {
+                    let sdf = rounded_box_sdf(dx as f32 + 0.5, pfy, fx, fy, fw, fh, rc, rc, rc, rc);
+                    let cov = (0.5 - sdf).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let pr = ((px >> 16) & 0xFF) as u8;
+                        let pg = ((px >> 8) & 0xFF) as u8;
+                        let pb = (px & 0xFF) as u8;
+                        let a = (255.0 * cov + 0.5) as u8;
+                        let idx = dst_row + dx as usize;
+                        self.pixels[idx] = blend_premul(self.pixels[idx], pr, pg, pb, a);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Subtle animated glare & wireframe globe clipped cleanly to a top-rounded header card.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_titlebox_glare_rounded(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        tl: f32,
+        tr: f32,
+        phase: f32,
+    ) {
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(CANVAS_W as i32);
+        let y1 = (y + h).min(CANVAS_H as i32);
+        let fx = x as f32;
+        let fy = y as f32;
+        let wf = w.max(1) as f32;
+        let hf = h.max(1) as f32;
+
+        let gx = fx + wf * 0.82;
+        let gy = fy + hf * 0.48;
+        let gr = hf * 0.62;
+        let half_stroke = (hf * 0.022).max(1.1);
+        let spin = phase * 0.22;
+        let meridians: Vec<f32> = (0..6)
+            .map(|k| spin + k as f32 * std::f32::consts::FRAC_PI_3)
+            .filter(|lon| lon.cos() > 0.0)
+            .map(f32::sin)
+            .collect();
+
+        for py in y0..y1 {
+            let pfy = py as f32 + 0.5;
+            let v = (pfy - fy) / hf;
+            let dy = pfy - gy;
+            let chord = (gr * gr - dy * dy).max(0.0).sqrt();
+            for px in x0..x1 {
+                let pfx = px as f32 + 0.5;
+                let clip = (0.5 - rounded_box_sdf(pfx, pfy, fx, fy, wf, hf, tl, tr, 0.0, 0.0)).clamp(0.0, 1.0);
+                if clip <= 0.0 {
+                    continue;
+                }
+                let u = (pfx - fx) / wf;
+                let top = (1.0 - v).powi(3) * 0.14;
+                let diag = u * 0.75 + v * 0.65 - 0.48;
+                let sheen = (-diag * diag * 6.5).exp() * 0.10;
+                let light = (top + sheen) * clip;
+                if light > 0.01 {
+                    self.blend_px(px, py, 255, 255, 255, (light * 255.0) as u8);
+                }
+
+                let dx = pfx - gx;
+                let d = dx.hypot(dy);
+                if d > gr + half_stroke + 1.0 {
+                    continue;
+                }
+                let mut dist = (d - gr).abs();
+                if d < gr {
+                    dist = dist.min(dy.abs());
+                    dist = dist.min((dy.abs() - gr * 0.5).abs());
+                    for s in &meridians {
+                        dist = dist.min((dx - s * chord).abs());
+                    }
+                }
+                let cov = (half_stroke + 0.5 - dist).clamp(0.0, 1.0) * clip;
+                if cov > 0.0 {
+                    self.blend_px(px, py, 0, 0, 0, (cov * 26.0) as u8);
+                }
+            }
+        }
+    }
+
+    /// Sleek modern glowing emerald indicator for ON (`#10B981` + subtle halo) and clean muted ring for OFF.
+    pub fn draw_modern_toggle(&mut self, cx: f32, cy: f32, on: bool, light_surface: bool) {
+        if on {
+            // Soft outer emerald glow halo
+            let halo_a = if light_surface { 55 } else { 68 };
+            self.fill_circle(cx, cy, 9.2, Rgba::new(16, 185, 129, halo_a));
+            // Crisp emerald core (`#10B981` / `#00E676` blend)
+            self.fill_circle(cx, cy, 5.6, Rgba::new(16, 208, 128, 255));
+            // Subtle inner specular highlight
+            self.fill_circle(cx - 1.2, cy - 1.3, 2.1, Rgba::new(167, 243, 208, 145));
+        } else {
+            // Muted hollow ring / recessed dot for OFF
+            let fill = if light_surface {
+                Rgba::new(203, 213, 225, 210)
+            } else {
+                Rgba::new(18, 26, 40, 220)
+            };
+            let rim = if light_surface {
+                Rgba::new(100, 116, 139, 230)
+            } else {
+                Rgba::new(100, 116, 139, 175)
+            };
+            self.fill_circle(cx, cy, 5.4, rim);
+            self.fill_circle(cx, cy, 3.8, fill);
+        }
+    }
+
+    /// Blits a square `size x size` alpha-coverage mask tinted with `c` centered at `(cx, cy)`.
+    pub fn blit_alpha_mask(&mut self, cx: i32, cy: i32, size: usize, mask: &[u8], c: Rgba) {
+        if c.a == 0 || size == 0 || mask.len() < size * size {
+            return;
+        }
+        let ox = cx - (size as i32) / 2;
+        let oy = cy - (size as i32) / 2;
+        let ca = u32::from(c.a);
+        for sy in 0..size {
+            let py = oy + sy as i32;
+            if py < 0 || py >= CANVAS_H as i32 {
+                continue;
+            }
+            let row_off = sy * size;
+            for sx in 0..size {
+                let m = mask[row_off + sx];
+                if m == 0 {
+                    continue;
+                }
+                let px = ox + sx as i32;
+                if px < 0 || px >= CANVAS_W as i32 {
+                    continue;
+                }
+                let a = ((u32::from(m) * ca + 127) / 255) as u8;
+                if a > 0 {
+                    self.blend_px(px, py, c.r, c.g, c.b, a);
+                }
+            }
+        }
+    }
+}
+
+/// Exact Inigo Quilez SDF for a rounded rectangle with independent corner radii `(tl, tr, br, bl)`.
+#[inline(always)]
+fn rounded_box_sdf(
+    px: f32,
+    py: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    tl: f32,
+    tr: f32,
+    br: f32,
+    bl: f32,
+) -> f32 {
+    let hx = w * 0.5;
+    let hy = h * 0.5;
+    let rx = px - (x + hx);
+    let ry = py - (y + hy);
+    let r = if rx < 0.0 {
+        if ry < 0.0 { tl } else { bl }
+    } else if ry < 0.0 {
+        tr
+    } else {
+        br
+    };
+    let qx = rx.abs() - hx + r;
+    let qy = ry.abs() - hy + r;
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+#[inline(always)]
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    (f32::from(a) + (f32::from(b) - f32::from(a)) * t + 0.5).clamp(0.0, 255.0) as u8
+}
+
+#[inline(always)]
+fn color_luma(c: Rgba) -> f32 {
+    0.299 * f32::from(c.r) + 0.587 * f32::from(c.g) + 0.114 * f32::from(c.b)
+}
+
+#[inline(always)]
+fn mix_rgba(a: Rgba, b: Rgba, t: f32, alpha: u8) -> Rgba {
+    Rgba::new(
+        lerp_u8(a.r, b.r, t),
+        lerp_u8(a.g, b.g, t),
+        lerp_u8(a.b, b.b, t),
+        alpha,
+    )
+}
+
+/// Derived Modern Revamp palette computed harmoniously from any of the 16 built-in themes.
+#[derive(Clone, Copy, Debug)]
+struct ModernPalette {
+    head_top: Rgba,
+    head_bot: Rgba,
+    foot_top: Rgba,
+    foot_bot: Rgba,
+    foot_text: Rgba,
+    body_bg: Rgba,
+    border: Rgba,
+    sel_bg: Rgba,
+    sel_text: Rgba,
+    sel_is_light: bool,
+    row_text: Rgba,
+    row_muted: Rgba,
+    break_text: Rgba,
+    break_line: Rgba,
+}
+
+fn derive_modern_palette(cfg: &super::config::MenyooConfig) -> ModernPalette {
+    let tb = cfg.titlebox;
+    let ac = cfg.accent;
+    let tb_luma = color_luma(tb);
+    let tb_is_dark = tb_luma < 28.0;
+    let tb_is_white = tb.r > 235 && tb.g > 235 && tb.b > 235;
+
+    // Pick signature glow color for outer border & subtle glass tint.
+    let sig = if tb_is_dark || tb_is_white { ac } else { tb };
+    let border = Rgba::new(sig.r, sig.g, sig.b, 185);
+
+    // Header diagonal gradient (`hero.svg`: bright top-left -> slightly richer bottom-right).
+    let (head_top, head_bot) = if tb_is_dark {
+        (
+            mix_rgba(Rgba::new(14, 20, 32, 248), ac, 0.14, 248),
+            mix_rgba(Rgba::new(7, 11, 19, 248), ac, 0.06, 248),
+        )
+    } else if tb_is_white {
+        (
+            Rgba::new(252, 254, 255, 250),
+            mix_rgba(Rgba::new(224, 232, 244, 250), ac, 0.08, 250),
+        )
+    } else {
+        let lifted = mix_rgba(tb, Rgba::new(255, 255, 255, 255), 0.10, 248);
+        let shaded = Rgba::new(
+            (f32::from(tb.r) * 0.70) as u8,
+            (f32::from(tb.g) * 0.70) as u8,
+            (f32::from(tb.b) * 0.76) as u8,
+            248,
+        );
+        let blended_bot = mix_rgba(shaded, ac, 0.18, 248);
+        (lifted, blended_bot)
+    };
+
+    // Footer bar gradient & auto-contrasted crisp footer text.
+    let foot_top = mix_rgba(head_top, head_bot, 0.25, 248);
+    let foot_bot = head_bot;
+    let foot_luma = 0.5 * (color_luma(foot_top) + color_luma(foot_bot));
+    let foot_text = if tb_is_dark {
+        Rgba::new(cfg.optioncount.r, cfg.optioncount.g, cfg.optioncount.b, 255)
+    } else if foot_luma > 122.0 {
+        Rgba::new(4, 16, 28, 255)
+    } else {
+        Rgba::new(245, 249, 255, 255)
+    };
+
+    // Deep midnight-glass body (~92% alpha), honoring colored theme backgrounds (e.g. Halloween).
+    let bg_chroma = cfg.bg.r.max(cfg.bg.g).max(cfg.bg.b) - cfg.bg.r.min(cfg.bg.g).min(cfg.bg.b);
+    let body_bg = if bg_chroma > 35 {
+        mix_rgba(Rgba::new(8, 10, 18, 235), cfg.bg, 0.42, 235)
+    } else {
+        mix_rgba(Rgba::new(6, 10, 18, 235), sig, 0.05, 235)
+    };
+
+    // Selection pill: crisp #F1F5F9 on classic/white highlights, rich tinted pill on colored themes.
+    let sel_luma = color_luma(cfg.selectionhi);
+    let sel_chroma = cfg.selectionhi.r.max(cfg.selectionhi.g).max(cfg.selectionhi.b)
+        - cfg.selectionhi.r.min(cfg.selectionhi.g).min(cfg.selectionhi.b);
+    let sel_bg = if sel_chroma < 28 && sel_luma > 180.0 {
+        Rgba::new(241, 245, 249, 248)
+    } else {
+        Rgba::new(
+            cfg.selectionhi.r,
+            cfg.selectionhi.g,
+            cfg.selectionhi.b,
+            cfg.selectionhi.a.max(232),
+        )
+    };
+    let sel_is_light = color_luma(sel_bg) > 135.0;
+    let sel_text = if sel_is_light {
+        Rgba::new(7, 12, 22, 255)
+    } else {
+        Rgba::new(248, 250, 252, 255)
+    };
+
+    // Option text: preserve colored text themes (e.g. Black & Green/Red/Yellow), refine pure white to #E2E8F0.
+    let opt_chroma = cfg.optiontext.r.max(cfg.optiontext.g).max(cfg.optiontext.b)
+        - cfg.optiontext.r.min(cfg.optiontext.g).min(cfg.optiontext.b);
+    let row_text = if opt_chroma < 20 && cfg.optiontext.r > 230 {
+        Rgba::new(226, 232, 240, 248)
+    } else {
+        cfg.optiontext
+    };
+    let row_muted = mix_rgba(row_text, Rgba::new(100, 116, 139, 255), 0.42, 220);
+    let break_text = mix_rgba(sig, Rgba::new(226, 232, 240, 255), 0.35, 225);
+    let break_line = Rgba::new(sig.r, sig.g, sig.b, 64);
+
+    ModernPalette {
+        head_top,
+        head_bot,
+        foot_top,
+        foot_bot,
+        foot_text,
+        body_bg,
+        border,
+        sel_bg,
+        sel_text,
+        sel_is_light,
+        row_text,
+        row_muted,
+        break_text,
+        break_line,
+    }
+}
+
+/// Square raster dimension (`18x18`, `15px` optical glyph + `1.5px` AA margin) for Modern UI mini-icons.
+const ICON_SZ: usize = 18;
+
+/// Built-in 100% original cleanroom vector/SDF icons for Modern Revamp mode.
+/// Users can optionally drop custom monochrome/transparent PNG overrides at
+/// `<stuff_dir>/icons/<slot>.png` without bundling any external assets in git or releases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MenuIcon {
+    Player,
+    Players,
+    Vehicle,
+    Weapon,
+    Teleport,
+    Wardrobe,
+    Spooner,
+    Weather,
+    Time,
+    Water,
+    Zombie,
+    Search,
+    Settings,
+    Vision,
+    Anims,
+    Stats,
+    Missions,
+    Misc,
+}
+
+impl MenuIcon {
+    #[cfg(test)]
+    const ALL: [Self; 18] = [
+        Self::Player,
+        Self::Players,
+        Self::Vehicle,
+        Self::Weapon,
+        Self::Teleport,
+        Self::Wardrobe,
+        Self::Spooner,
+        Self::Weather,
+        Self::Time,
+        Self::Water,
+        Self::Zombie,
+        Self::Search,
+        Self::Settings,
+        Self::Vision,
+        Self::Anims,
+        Self::Stats,
+        Self::Missions,
+        Self::Misc,
+    ];
+
+    const fn slot_name(self) -> &'static str {
+        match self {
+            Self::Player => "player",
+            Self::Players => "peds",
+            Self::Vehicle => "vehicle",
+            Self::Weapon => "weapons",
+            Self::Teleport => "teleport",
+            Self::Wardrobe => "wardrobe",
+            Self::Spooner => "spooner",
+            Self::Weather => "world",
+            Self::Time => "time",
+            Self::Water => "water",
+            Self::Zombie => "zombie",
+            Self::Search => "search",
+            Self::Settings => "settings",
+            Self::Vision => "vision",
+            Self::Anims => "anims",
+            Self::Stats => "stats",
+            Self::Missions => "missions",
+            Self::Misc => "misc",
+        }
+    }
+}
+
+/// Maps a Modern Revamp menu row to its geometric icon (main menu categories,
+/// submenu category links, and search prompts).
+fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon> {
+    if item.is_break {
+        return None;
+    }
+    match item.action {
+        Action::OpenSub(target) => Some(match target {
+            SubmenuId::Players | SubmenuId::PedSpawner => MenuIcon::Players,
+            SubmenuId::PlayerOptions
+            | SubmenuId::PlayerModelChanger
+            | SubmenuId::PlayerBodyPhysique
+            | SubmenuId::PlayerProofs => MenuIcon::Player,
+            SubmenuId::WardrobeOutfits => MenuIcon::Wardrobe,
+            SubmenuId::PlayerAnimations => MenuIcon::Anims,
+            SubmenuId::SurvivalCores
+            | SubmenuId::CashEditor
+            | SubmenuId::HudOptions
+            | SubmenuId::MemoryScanner
+            | SubmenuId::RvaInspector => MenuIcon::Stats,
+            SubmenuId::PlayerControls | SubmenuId::VisionHax | SubmenuId::StudioPresets => {
+                MenuIcon::Vision
+            }
+            SubmenuId::VehicleOptions
+            | SubmenuId::VehicleTechSystems
+            | SubmenuId::VehicleSpawner
+            | SubmenuId::VehicleCustoms
+            | SubmenuId::VehicleExtras
+            | SubmenuId::VehicleDoors
+            | SubmenuId::SavedVehicles => MenuIcon::Vehicle,
+            SubmenuId::TeleportOptions
+            | SubmenuId::WaypointManager
+            | SubmenuId::WaypointLandmarks
+            | SubmenuId::WaypointFavourites
+            | SubmenuId::TeleportMetro
+            | SubmenuId::TeleportCustomCoords
+            | SubmenuId::TeleportFavourites => MenuIcon::Teleport,
+            SubmenuId::WeaponOptions
+            | SubmenuId::WeaponAttachments
+            | SubmenuId::GravityGun
+            | SubmenuId::VehicleLaunchGun => MenuIcon::Weapon,
+            SubmenuId::WeatherLighting | SubmenuId::WeatherTint => MenuIcon::Weather,
+            SubmenuId::TimeOptions => MenuIcon::Time,
+            SubmenuId::ObjectSpooner
+            | SubmenuId::SpoonerDatabase
+            | SubmenuId::SpoonerScenes
+            | SubmenuId::SpoonerSettings => MenuIcon::Spooner,
+            SubmenuId::WaterSeaLevel => MenuIcon::Water,
+            SubmenuId::ZombieApocalypse => MenuIcon::Zombie,
+            SubmenuId::MiscOptions | SubmenuId::EngineTools => MenuIcon::Misc,
+            SubmenuId::Settings
+            | SubmenuId::SettingsThemes
+            | SubmenuId::SettingsColours
+            | SubmenuId::SettingsColourEdit(_)
+            | SubmenuId::SettingsFonts
+            | SubmenuId::SettingsFontEdit(_)
+            | SubmenuId::SettingsMenuPos
+            | SubmenuId::SettingsSound
+            | SubmenuId::SettingsFreeCamBinds => MenuIcon::Settings,
+            SubmenuId::MainMenu => MenuIcon::Misc,
+        }),
+        Action::OpenTextPrompt(
+            TextPromptKind::VehicleSearch
+            | TextPromptKind::WeaponSearch
+            | TextPromptKind::PropSearch
+            | TextPromptKind::PedSearch
+            | TextPromptKind::OutfitSearch
+            | TextPromptKind::SkinSearch,
+        ) => Some(MenuIcon::Search),
+        _ => {
+            let low = item.label.to_ascii_lowercase();
+            if low.starts_with("search ") || low.contains("search...") {
+                Some(MenuIcon::Search)
+            } else if low.contains("mission") {
+                Some(MenuIcon::Missions)
+            } else if current_sub == SubmenuId::MainMenu {
+                Some(MenuIcon::Misc)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn sd_circle(x: f32, y: f32, cx: f32, cy: f32, r: f32) -> f32 {
+    (x - cx).hypot(y - cy) - r
+}
+
+#[inline(always)]
+fn sd_ring(x: f32, y: f32, cx: f32, cy: f32, r: f32, half_t: f32) -> f32 {
+    ((x - cx).hypot(y - cy) - r).abs() - half_t
+}
+
+#[inline(always)]
+fn sd_seg(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32, r: f32) -> f32 {
+    let pax = x - ax;
+    let pay = y - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let h = ((pax * bax + pay * bay) / (bax * bax + bay * bay).max(1e-5)).clamp(0.0, 1.0);
+    (pax - bax * h).hypot(pay - bay * h) - r
+}
+
+#[inline(always)]
+fn sd_round_box(x: f32, y: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (x - cx).abs() - hx + r;
+    let qy = (y - cy).abs() - hy + r;
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+#[inline(always)]
+fn sd_ellipse(x: f32, y: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {
+    (((x - cx) / rx).hypot((y - cy) / ry) - 1.0) * rx.min(ry)
+}
+
+#[inline(always)]
+fn sd_tri(x: f32, y: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+    let e0 = (b.0 - a.0, b.1 - a.1);
+    let e1 = (c.0 - b.0, c.1 - b.1);
+    let e2 = (a.0 - c.0, a.1 - c.1);
+    let v0 = (x - a.0, y - a.1);
+    let v1 = (x - b.0, y - b.1);
+    let v2 = (x - c.0, y - c.1);
+    let p = |v: (f32, f32), e: (f32, f32)| -> f32 {
+        let t = ((v.0 * e.0 + v.1 * e.1) / (e.0 * e.0 + e.1 * e.1).max(1e-5)).clamp(0.0, 1.0);
+        let dx = v.0 - e.0 * t;
+        let dy = v.1 - e.1 * t;
+        dx * dx + dy * dy
+    };
+    let s = (e0.0 * e2.1 - e0.1 * e2.0).signum();
+    let d0 = p(v0, e0);
+    let d1 = p(v1, e1);
+    let d2 = p(v2, e2);
+    let c0 = s * (v0.0 * e0.1 - v0.1 * e0.0);
+    let c1 = s * (v1.0 * e1.1 - v1.1 * e1.0);
+    let c2 = s * (v2.0 * e2.1 - v2.1 * e2.0);
+    let dist = d0.min(d1).min(d2).sqrt();
+    if c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0 {
+        -dist
+    } else {
+        dist
+    }
+}
+
+/// Evaluates the signed distance (pixels; `< 0` inside) for our built-in geometric icon at `(x, y)`.
+fn eval_icon_sdf(icon: MenuIcon, x: f32, y: f32) -> f32 {
+    match icon {
+        MenuIcon::Player => {
+            let head = sd_circle(x, y, 0.0, -3.5, 2.45);
+            let body = sd_ellipse(x, y, 0.0, 4.9, 5.2, 4.4).max(y - 5.9);
+            head.min(body)
+        }
+        MenuIcon::Players => {
+            let h1 = sd_circle(x, y, -1.5, -3.1, 2.05);
+            let b1 = sd_ellipse(x, y, -1.5, 4.8, 4.1, 3.7).max(y - 5.9);
+            let front = h1.min(b1);
+            let h2 = sd_circle(x, y, 3.2, -2.3, 1.65);
+            let b2 = sd_ellipse(x, y, 3.3, 4.7, 3.1, 3.0).max(y - 5.6);
+            let back = h2.min(b2).max(-(front - 0.85));
+            front.min(back)
+        }
+        MenuIcon::Vehicle => {
+            let lower = sd_round_box(x, y, 0.0, 1.25, 6.2, 1.65, 1.0);
+            let cabin = sd_round_box(x, y, -0.35, -1.3, 3.55, 1.65, 1.35);
+            let win = sd_round_box(x, y, -0.35, -1.1, 2.25, 0.85, 0.55);
+            let arch_l = sd_circle(x, y, -3.5, 3.15, 2.15);
+            let arch_r = sd_circle(x, y, 3.5, 3.15, 2.15);
+            let shell = lower.min(cabin).max(-win).max(-arch_l).max(-arch_r);
+            let wl = sd_ring(x, y, -3.5, 3.15, 1.25, 0.65);
+            let wr = sd_ring(x, y, 3.5, 3.15, 1.25, 0.65);
+            shell.min(wl).min(wr)
+        }
+        MenuIcon::Weapon => {
+            let ring = sd_ring(x, y, 0.0, 0.0, 4.25, 0.72);
+            let t0 = sd_seg(x, y, 0.0, -6.5, 0.0, -2.55, 0.72);
+            let t1 = sd_seg(x, y, 0.0, 2.55, 0.0, 6.5, 0.72);
+            let t2 = sd_seg(x, y, -6.5, 0.0, -2.55, 0.0, 0.72);
+            let t3 = sd_seg(x, y, 2.55, 0.0, 6.5, 0.0, 0.72);
+            let dot = sd_circle(x, y, 0.0, 0.0, 1.05);
+            ring.min(t0).min(t1).min(t2).min(t3).min(dot)
+        }
+        MenuIcon::Teleport => {
+            let head = sd_circle(x, y, 0.0, -1.85, 4.35);
+            let tip = sd_tri(x, y, (-3.85, -0.25), (3.85, -0.25), (0.0, 6.35)) - 0.3;
+            let hole = sd_circle(x, y, 0.0, -1.85, 1.75);
+            head.min(tip).max(-hole)
+        }
+        MenuIcon::Wardrobe => {
+            let hook_ring = sd_ring(x, y, 0.0, -4.0, 1.55, 0.70);
+            let hook_open = hook_ring.max(if x < -0.25 && y > -3.55 { 2.0 } else { -10.0 });
+            let stem = sd_seg(x, y, 0.0, -2.45, 0.0, -1.0, 0.70);
+            let sl = sd_seg(x, y, 0.0, -1.1, -6.0, 3.6, 0.74);
+            let sr = sd_seg(x, y, 0.0, -1.1, 6.0, 3.6, 0.74);
+            let sb = sd_seg(x, y, -6.0, 3.6, 6.0, 3.6, 0.74);
+            hook_open.min(stem).min(sl).min(sr).min(sb)
+        }
+        MenuIcon::Spooner => {
+            let top = (0.0, -6.15);
+            let tr = (5.35, -3.05);
+            let br = (5.35, 3.05);
+            let bot = (0.0, 6.15);
+            let bl = (-5.35, 3.05);
+            let tl = (-5.35, -3.05);
+            let c = (0.0, 0.0);
+            let r = 0.68;
+            let mut d = sd_seg(x, y, top.0, top.1, tr.0, tr.1, r);
+            for (a, b) in [
+                (tr, br),
+                (br, bot),
+                (bot, bl),
+                (bl, tl),
+                (tl, top),
+                (c, tl),
+                (c, tr),
+                (c, bot),
+            ] {
+                d = d.min(sd_seg(x, y, a.0, a.1, b.0, b.1, r));
+            }
+            d
+        }
+        MenuIcon::Weather => {
+            let mut d = sd_circle(x, y, 0.0, 0.0, 2.75);
+            for k in 0..8 {
+                let ang = (k as f32) * std::f32::consts::FRAC_PI_4;
+                let (s, c) = ang.sin_cos();
+                d = d.min(sd_seg(x, y, c * 4.45, s * 4.45, c * 6.3, s * 6.3, 0.68));
+            }
+            d
+        }
+        MenuIcon::Time => {
+            let rim = sd_ring(x, y, 0.0, 0.0, 5.55, 0.76);
+            let hub = sd_circle(x, y, 0.0, 0.0, 0.85);
+            let min_h = sd_seg(x, y, 0.0, 0.0, 0.0, -3.4, 0.70);
+            let hr_h = sd_seg(x, y, 0.0, 0.0, 2.75, 1.5, 0.70);
+            rim.min(hub).min(min_h).min(hr_h)
+        }
+        MenuIcon::Water => {
+            let mut d = 100.0f32;
+            let pts: [(f32, f32); 7] = [
+                (-6.0, 0.4),
+                (-4.0, -1.2),
+                (-2.0, 0.4),
+                (0.0, 1.3),
+                (2.0, 0.4),
+                (4.0, -1.2),
+                (6.0, 0.4),
+            ];
+            for row_y in [-2.3f32, 2.3f32] {
+                for w in pts.windows(2) {
+                    d = d.min(sd_seg(
+                        x,
+                        y,
+                        w[0].0,
+                        w[0].1 + row_y,
+                        w[1].0,
+                        w[1].1 + row_y,
+                        0.80,
+                    ));
+                }
+            }
+            d
+        }
+        MenuIcon::Zombie => {
+            let cran = sd_circle(x, y, 0.0, -1.4, 4.75);
+            let jaw = sd_round_box(x, y, 0.0, 3.65, 2.75, 1.85, 0.85);
+            let eye_l = sd_circle(x, y, -1.9, -0.8, 1.32);
+            let eye_r = sd_circle(x, y, 1.9, -0.8, 1.32);
+            let nose = sd_circle(x, y, 0.0, 1.35, 0.70);
+            let t0 = sd_seg(x, y, -0.95, 3.85, -0.95, 5.9, 0.40);
+            let t1 = sd_seg(x, y, 0.95, 3.85, 0.95, 5.9, 0.40);
+            cran.min(jaw)
+                .max(-eye_l)
+                .max(-eye_r)
+                .max(-nose)
+                .max(-t0)
+                .max(-t1)
+        }
+        MenuIcon::Search => {
+            let lens = sd_ring(x, y, -1.35, -1.35, 3.75, 0.82);
+            let handle = sd_seg(x, y, 1.55, 1.55, 5.65, 5.65, 0.98);
+            lens.min(handle)
+        }
+        MenuIcon::Settings => {
+            let mut d = sd_circle(x, y, 0.0, 0.0, 4.15);
+            for k in 0..8 {
+                let ang = (k as f32) * std::f32::consts::FRAC_PI_4;
+                let (s, c) = ang.sin_cos();
+                d = d.min(sd_seg(x, y, c * 3.4, s * 3.4, c * 5.45, s * 5.45, 1.05));
+            }
+            d.max(-sd_circle(x, y, 0.0, 0.0, 2.0))
+        }
+        MenuIcon::Vision => {
+            let top_c = sd_circle(x, y, 0.0, 5.6, 8.5);
+            let bot_c = sd_circle(x, y, 0.0, -5.6, 8.5);
+            let outline = top_c.max(bot_c).abs() - 0.76;
+            let pupil = sd_circle(x, y, 0.0, 0.0, 2.05);
+            outline.min(pupil)
+        }
+        MenuIcon::Anims => {
+            let head = sd_circle(x, y, 1.55, -4.6, 1.5);
+            let torso = sd_seg(x, y, 1.0, -2.4, -0.5, 1.35, 0.88);
+            let arm_f = sd_seg(x, y, 0.8, -1.55, 4.3, -0.35, 0.70);
+            let arm_b = sd_seg(x, y, 0.6, -1.55, -3.5, -0.35, 0.70);
+            let leg_f = sd_seg(x, y, -0.4, 1.35, 3.65, 5.45, 0.76);
+            let leg_b = sd_seg(x, y, -0.5, 1.35, -4.25, 5.05, 0.76);
+            head.min(torso).min(arm_f).min(arm_b).min(leg_f).min(leg_b)
+        }
+        MenuIcon::Stats => {
+            let b0 = sd_round_box(x, y, -4.15, 2.55, 1.22, 2.75, 0.55);
+            let b1 = sd_round_box(x, y, 0.0, -0.15, 1.22, 5.45, 0.55);
+            let b2 = sd_round_box(x, y, 4.15, 1.15, 1.22, 4.15, 0.55);
+            b0.min(b1).min(b2)
+        }
+        MenuIcon::Missions => {
+            let mut d = 100.0f32;
+            let r_out = 6.2f32;
+            let r_in = 2.55f32;
+            for k in 0..5 {
+                let a0 = -std::f32::consts::FRAC_PI_2 + (k as f32) * std::f32::consts::TAU / 5.0;
+                let a1 = a0 + std::f32::consts::TAU / 10.0;
+                let a2 = a0 - std::f32::consts::TAU / 10.0;
+                let tip = (a0.cos() * r_out, a0.sin() * r_out);
+                let r_pt = (a1.cos() * r_in, a1.sin() * r_in);
+                let l_pt = (a2.cos() * r_in, a2.sin() * r_in);
+                d = d.min(sd_tri(x, y, (0.0, 0.0), l_pt, tip));
+                d = d.min(sd_tri(x, y, (0.0, 0.0), tip, r_pt));
+            }
+            d
+        }
+        MenuIcon::Misc => {
+            let l0 = sd_seg(x, y, -5.6, -4.0, 5.6, -4.0, 0.58);
+            let l1 = sd_seg(x, y, -5.6, 0.0, 5.6, 0.0, 0.58);
+            let l2 = sd_seg(x, y, -5.6, 4.0, 5.6, 4.0, 0.58);
+            let k0 = sd_circle(x, y, -2.2, -4.0, 1.45);
+            let k1 = sd_circle(x, y, 2.4, 0.0, 1.45);
+            let k2 = sd_circle(x, y, -0.9, 4.0, 1.45);
+            l0.min(l1).min(l2).min(k0).min(k1).min(k2)
+        }
+    }
+}
+
+/// Rasterizes a built-in geometric icon into a crisp `18x18` analytical-SDF alpha mask.
+fn render_sdf_icon(icon: MenuIcon) -> [u8; ICON_SZ * ICON_SZ] {
+    let mut mask = [0u8; ICON_SZ * ICON_SZ];
+    let half = (ICON_SZ as f32) * 0.5;
+    for py in 0..ICON_SZ {
+        let y = py as f32 + 0.5 - half;
+        for px in 0..ICON_SZ {
+            let x = px as f32 + 0.5 - half;
+            let d = eval_icon_sdf(icon, x, y);
+            let cov = (0.55 - d).clamp(0.0, 1.0);
+            mask[py * ICON_SZ + px] = (cov * 255.0 + 0.5) as u8;
+        }
+    }
+    mask
+}
+
+/// Decodes an optional user-provided 8-bit PNG icon (`<stuff_dir>/icons/<slot>.png`)
+/// into a bilinearly downsampled `18x18` alpha mask (`1px` AA margin around `16x16` glyph).
+fn load_user_icon_png(path: &Path) -> Option<[u8; ICON_SZ * ICON_SZ]> {
+    let data = std::fs::read(path).ok()?;
+    if data.len() < 33 || &data[..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let mut pos = 8usize;
+    let mut src_w = 0usize;
+    let mut src_h = 0usize;
+    let mut bit_depth = 0u8;
+    let mut color_type = 0u8;
+    let mut idat = Vec::new();
+    while pos + 12 <= data.len() {
+        let len = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
+        let kind = &data[pos + 4..pos + 8];
+        let payload_start = pos + 8;
+        let payload_end = payload_start.checked_add(len)?;
+        if payload_end + 4 > data.len() {
+            break;
+        }
+        let payload = &data[payload_start..payload_end];
+        match kind {
+            b"IHDR" if payload.len() >= 13 => {
+                src_w = u32::from_be_bytes(payload[0..4].try_into().ok()?) as usize;
+                src_h = u32::from_be_bytes(payload[4..8].try_into().ok()?) as usize;
+                bit_depth = payload[8];
+                color_type = payload[9];
+            }
+            b"IDAT" => idat.extend_from_slice(payload),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = payload_end + 4;
+    }
+    let bpp = match color_type {
+        0 => 1usize, // Gray
+        2 => 3usize, // RGB
+        4 => 2usize, // GrayA
+        6 => 4usize, // RGBA
+        _ => return None,
+    };
+    if src_w == 0 || src_h == 0 || src_w > 1024 || src_h > 1024 || bit_depth != 8 {
+        return None;
+    }
+    let stride = src_w.checked_mul(bpp)?;
+    let expected = (stride + 1).checked_mul(src_h)?;
+    let mut raw = vec![0u8; expected];
+    let mut inflate = zlib_rs::Inflate::new(true, 15);
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    loop {
+        match inflate.decompress(
+            &idat[in_pos..],
+            &mut raw[out_pos..],
+            zlib_rs::InflateFlush::NoFlush,
+        ) {
+            Ok(zlib_rs::Status::StreamEnd) => {
+                out_pos = inflate.total_out() as usize;
+                break;
+            }
+            Ok(zlib_rs::Status::Ok) => {
+                let ni = inflate.total_in() as usize;
+                let no = inflate.total_out() as usize;
+                if ni == in_pos && no == out_pos {
+                    return None;
+                }
+                in_pos = ni;
+                out_pos = no;
+            }
+            _ => return None,
+        }
+    }
+    if out_pos < expected {
+        return None;
+    }
+
+    let mut pixels = vec![0u8; src_h * stride];
+    for y in 0..src_h {
+        let f = raw[y * (stride + 1)];
+        let src_row = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
+        let row_off = y * stride;
+        for i in 0..stride {
+            let x = src_row[i];
+            let a = if i >= bpp { pixels[row_off + i - bpp] } else { 0 };
+            let b = if y > 0 { pixels[row_off - stride + i] } else { 0 };
+            let c = if y > 0 && i >= bpp {
+                pixels[row_off - stride + i - bpp]
+            } else {
+                0
+            };
+            let recon = match f {
+                0 => x,
+                1 => x.wrapping_add(a),
+                2 => x.wrapping_add(b),
+                3 => x.wrapping_add(((u16::from(a) + u16::from(b)) / 2) as u8),
+                4 => {
+                    let p = i32::from(a) + i32::from(b) - i32::from(c);
+                    let pa = (p - i32::from(a)).abs();
+                    let pb = (p - i32::from(b)).abs();
+                    let pc = (p - i32::from(c)).abs();
+                    let pr = if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    };
+                    x.wrapping_add(pr)
+                }
+                _ => return None,
+            };
+            pixels[row_off + i] = recon;
+        }
+    }
+
+    // Extract single-channel coverage (alpha if transparent PNG, else luminance).
+    let has_alpha_var = (color_type == 4 || color_type == 6)
+        && (0..src_w * src_h).any(|i| pixels[i * bpp + (bpp - 1)] < 250);
+    let mut src_mask = vec![0u8; src_w * src_h];
+    for i in 0..src_w * src_h {
+        let off = i * bpp;
+        src_mask[i] = if has_alpha_var {
+            pixels[off + (bpp - 1)]
+        } else if color_type == 0 || color_type == 4 {
+            pixels[off]
+        } else {
+            ((u32::from(pixels[off]) * 77
+                + u32::from(pixels[off + 1]) * 150
+                + u32::from(pixels[off + 2]) * 29)
+                >> 8) as u8
+        };
+    }
+
+    // Bilinearly downsample into inner 16x16 box of the 18x18 icon mask.
+    let mut out = [0u8; ICON_SZ * ICON_SZ];
+    let inner = ICON_SZ - 2;
+    let sx_scale = src_w as f32 / inner as f32;
+    let sy_scale = src_h as f32 / inner as f32;
+    for y in 0..inner {
+        let fy = (y as f32 + 0.5) * sy_scale - 0.5;
+        let y0 = (fy.floor() as isize).clamp(0, src_h as isize - 1) as usize;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let wy = (fy - fy.floor()).clamp(0.0, 1.0);
+        for x in 0..inner {
+            let fx = (x as f32 + 0.5) * sx_scale - 0.5;
+            let x0 = (fx.floor() as isize).clamp(0, src_w as isize - 1) as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let wx = (fx - fx.floor()).clamp(0.0, 1.0);
+            let m00 = f32::from(src_mask[y0 * src_w + x0]);
+            let m10 = f32::from(src_mask[y0 * src_w + x1]);
+            let m01 = f32::from(src_mask[y1 * src_w + x0]);
+            let m11 = f32::from(src_mask[y1 * src_w + x1]);
+            let top = m00 + (m10 - m00) * wx;
+            let bot = m01 + (m11 - m01) * wx;
+            out[(y + 1) * ICON_SZ + (x + 1)] = (top + (bot - top) * wy + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    }
+    Some(out)
+}
+
+/// Lazily caches 18x18 alpha masks: checks optional `<stuff_dir>/icons/<slot>.png` once
+/// per slot and falls back to the 100% built-in cleanroom SDF vector glyphs (zero per-frame I/O).
+#[derive(Default)]
+struct IconPackCache {
+    masks: HashMap<MenuIcon, [u8; ICON_SZ * ICON_SZ]>,
+}
+
+impl IconPackCache {
+    fn clear(&mut self) {
+        self.masks.clear();
+    }
+
+    fn resolve(&mut self, stuff_dir: &Path, icon: MenuIcon) -> &[u8; ICON_SZ * ICON_SZ] {
+        self.masks.entry(icon).or_insert_with(|| {
+            let custom = stuff_dir
+                .join("icons")
+                .join(format!("{}.png", icon.slot_name()));
+            if custom.is_file()
+                && let Some(mask) = load_user_icon_png(&custom)
+            {
+                return mask;
+            }
+            render_sdf_icon(icon)
+        })
+    }
 }
 
 pub struct MenyooRenderer {
     pub canvas: Canvas,
     text: TextRasterizer,
     previews: PreviewCache,
+    icons: IconPackCache,
 }
 
 impl MenyooRenderer {
@@ -824,17 +2071,20 @@ impl MenyooRenderer {
             canvas: Canvas::new(),
             text: TextRasterizer::new(),
             previews: PreviewCache::default(),
+            icons: IconPackCache::default(),
         }
     }
 
     pub fn clear_preview_cache(&mut self) {
         self.previews.clear();
+        self.icons.clear();
     }
 
     /// Renders the complete Menyoo PC (Revamped for GTA) frame into `self.canvas`.
     pub fn render(&mut self, state: &MenyooState) {
         if super::gpu::take_preview_cache_stale() {
             self.previews.clear();
+            self.icons.clear();
         }
         self.canvas.clear();
         let now = Instant::now();
@@ -888,7 +2138,7 @@ impl MenyooRenderer {
 
         // 5. In-Menu Keyboard Search / Text Input Modal (on top of menu!).
         if let Some(ref prompt) = state.text_prompt {
-            self.draw_text_prompt(prompt, &state.cfg, phase);
+            self.draw_text_prompt(prompt, &state.cfg, &state.stuff_dir, phase);
         }
 
         // 6. Classic GTA Bottom-Left Feed Notifications (`PrintBottomLeft`).
@@ -898,6 +2148,10 @@ impl MenyooRenderer {
     }
 
     fn draw_menu_panel(&mut self, state: &MenyooState, phase: f32) {
+        if state.cfg.modern_ui {
+            self.draw_menu_panel_modern(state, phase);
+            return;
+        }
         let cfg = &state.cfg;
         let items = state.build_items();
         let total = items.len();
@@ -1297,6 +2551,628 @@ impl MenyooRenderer {
         }
     }
 
+    /// Modern Revamp rounded glass card renderer (`cfg.modern_ui == true`).
+    /// Preserves exact `(menu_x, list_y, menu_w=384, row_h=38)` row hit-testing coordinates
+    /// while rendering an anti-aliased SDF rounded card with soft ambient drop shadow,
+    /// diagonal theme gradient header/footer, inset rounded selection pill, glowing emerald
+    /// toggles, and crisp theme-tinted outer border glow across all 16 built-in themes.
+    fn draw_menu_panel_modern(&mut self, state: &MenyooState, phase: f32) {
+        let cfg = &state.cfg;
+        let pal = derive_modern_palette(cfg);
+        let items = state.build_items();
+        let total = items.len();
+        let visible_rows = total.min(MENU_MAXOP);
+
+        // Exact mouse hit-testing geometry (`menu.rs:3335`):
+        let menu_w = 384i32;
+        let menu_x = ((0.06 + cfg.menu_pos_x) * CANVAS_W as f32).round() as i32;
+        let list_y = ((0.159 + cfg.menu_pos_y) * CANVAS_H as f32).round() as i32;
+        let row_h = 38i32;
+        let list_h = (visible_rows as i32) * row_h;
+
+        let card_r = 14.0f32;
+        let pad_v = 8i32;
+        let banner_h = 84i32;
+        let footer_h = 38i32;
+
+        let body_y = list_y - pad_v;
+        let body_h = list_h + pad_v * 2;
+        let header_y = body_y - banner_h;
+        let footer_y = body_y + body_h;
+        let card_h = (footer_y + footer_h) - header_y;
+
+        // 1. Soft ambient drop shadow behind the entire rounded card.
+        self.canvas
+            .draw_soft_shadow(menu_x, header_y, menu_w, card_h, card_r, 0, 10, 18.0, 155);
+
+        // 2. Translucent midnight-glass rounded outer card body.
+        self.canvas
+            .fill_rounded_rect(menu_x, header_y, menu_w, card_h, card_r, pal.body_bg);
+
+        // 3. Top-rounded theme gradient header banner.
+        let shop_sub_badge: Option<&str> = if cfg.category_banners && !cfg.rainbow_mode {
+            match state.current_sub {
+                SubmenuId::WeaponOptions | SubmenuId::WeaponAttachments => Some("ARMORY  •  LOADOUTS"),
+                SubmenuId::VehicleCustoms
+                | SubmenuId::VehicleExtras
+                | SubmenuId::VehicleDoors
+                | SubmenuId::SavedVehicles
+                | SubmenuId::VehicleTechSystems => Some("CUSTOMS  •  TUNING"),
+                SubmenuId::VehicleSpawner => Some("GARAGE  •  SPAWNER"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if cfg.gradients {
+            self.canvas.fill_rounded_gradient(
+                menu_x,
+                header_y,
+                menu_w,
+                banner_h,
+                card_r,
+                card_r,
+                0.0,
+                0.0,
+                pal.head_top,
+                pal.head_bot,
+                true,
+            );
+        } else {
+            self.canvas.fill_rounded_rect_corners(
+                menu_x,
+                header_y,
+                menu_w,
+                banner_h,
+                card_r,
+                card_r,
+                0.0,
+                0.0,
+                pal.head_top,
+            );
+        }
+        if cfg.titlebox_globe {
+            self.canvas
+                .draw_titlebox_glare_rounded(menu_x, header_y, menu_w, banner_h, card_r, card_r, phase);
+        }
+        // Subtle 1px highlight rule along header bottom edge for depth separation.
+        self.canvas.fill_rect(
+            menu_x + 2,
+            header_y + banner_h - 1,
+            menu_w - 4,
+            1,
+            Rgba::new(255, 255, 255, 48),
+        );
+
+        // Crisp title text (auto-fit horizontally so long titles never clip).
+        let title = state.current_title();
+        let mut title_px = if title.len() < 13 {
+            42
+        } else if title.len() < 17 {
+            35
+        } else if title.len() < 22 {
+            28
+        } else {
+            23
+        };
+        let (mut tw, mut th) = self.text.measure(&title, cfg.font_title, title_px, true);
+        while tw > menu_w - 30 && title_px > 18 {
+            title_px -= 2;
+            let (nw, nh) = self.text.measure(&title, cfg.font_title, title_px, true);
+            tw = nw;
+            th = nh;
+        }
+        let tx = if cfg.centre_title {
+            menu_x + (menu_w - tw) / 2
+        } else {
+            menu_x + 16
+        };
+        let title_shift_y = if shop_sub_badge.is_some() { -6 } else { 2 };
+        let ty = header_y + (banner_h - th) / 2 + title_shift_y;
+        let head_luma = 0.5 * (color_luma(pal.head_top) + color_luma(pal.head_bot));
+        let title_outline = if color_luma(cfg.titletext) > 160.0 {
+            Some((Rgba::new(4, 14, 26, 235), if title_px >= 34 { 2 } else { 1 }))
+        } else if head_luma < 80.0 {
+            Some((Rgba::new(0, 0, 0, 200), 1))
+        } else {
+            None
+        };
+        self.text.draw(
+            &mut self.canvas,
+            &title,
+            tx,
+            ty,
+            cfg.font_title,
+            title_px,
+            true,
+            cfg.titletext,
+            title_outline,
+        );
+        if let Some(sub_lbl) = shop_sub_badge {
+            let (sw, sh) = self.text.measure(sub_lbl, MenuFont::Arial, 11, true);
+            let pill_w = sw + 18;
+            let pill_h = (sh + 4).max(16);
+            let px = menu_x + (menu_w - pill_w) / 2;
+            let py = header_y + banner_h - pill_h - 6;
+            self.canvas
+                .fill_rounded_rect(px, py, pill_w, pill_h, (pill_h as f32) * 0.5, Rgba::new(6, 12, 24, 155));
+            self.text.draw(
+                &mut self.canvas,
+                sub_lbl,
+                px + 9,
+                py + (pill_h - sh) / 2,
+                MenuFont::Arial,
+                11,
+                true,
+                Rgba::new(240, 248, 255, 245),
+                None,
+            );
+        }
+
+        // 4. Scroll window & option rows.
+        let cur_1 = state.current_op + 1;
+        let start_idx = if total <= MENU_MAXOP || cur_1 < MENU_SCROLLOP {
+            0
+        } else if cur_1 > total.saturating_sub(MENU_BETOP) {
+            total.saturating_sub(MENU_MAXOP)
+        } else {
+            cur_1 - MENU_SCROLLOP
+        };
+        let end_idx = (start_idx + MENU_MAXOP).min(total);
+
+        let mut selected_item: Option<&MenuItem> = None;
+        let mut selected_row_y = list_y;
+
+        for (vis_i, idx) in (start_idx..end_idx).enumerate() {
+            let item = &items[idx];
+            let ry = list_y + (vis_i as i32) * row_h;
+            let is_sel = idx == state.current_op && !item.is_break;
+
+            if item.is_break {
+                let clean_lbl = item.label.trim().trim_matches('-').trim();
+                let show = if clean_lbl.is_empty() {
+                    item.label.trim()
+                } else {
+                    clean_lbl
+                };
+                let mut brk_px = 12i32;
+                let (mut bw, mut bh) = self.text.measure(show, MenuFont::Caps, brk_px, true);
+                while bw > menu_w - 56 && brk_px > 10 {
+                    brk_px -= 1;
+                    let (nw, nh) = self.text.measure(show, MenuFont::Caps, brk_px, true);
+                    bw = nw;
+                    bh = nh;
+                }
+                let bx = if cfg.centre_breaks {
+                    menu_x + (menu_w - bw) / 2
+                } else {
+                    menu_x + 18
+                };
+                let mid_y = ry + row_h / 2;
+                if cfg.centre_breaks {
+                    let left_w = (bx - (menu_x + 16) - 8).max(0);
+                    if left_w > 4 {
+                        self.canvas
+                            .fill_rect(menu_x + 16, mid_y, left_w, 1, pal.break_line);
+                    }
+                    let right_x = bx + bw + 8;
+                    let right_w = ((menu_x + menu_w - 16) - right_x).max(0);
+                    if right_w > 4 {
+                        self.canvas
+                            .fill_rect(right_x, mid_y, right_w, 1, pal.break_line);
+                    }
+                } else {
+                    let right_x = bx + bw + 10;
+                    let right_w = ((menu_x + menu_w - 16) - right_x).max(0);
+                    if right_w > 4 {
+                        self.canvas
+                            .fill_rect(right_x, mid_y, right_w, 1, pal.break_line);
+                    }
+                }
+                self.text.draw(
+                    &mut self.canvas,
+                    show,
+                    bx,
+                    ry + (row_h - bh) / 2,
+                    MenuFont::Caps,
+                    brk_px,
+                    true,
+                    pal.break_text,
+                    None,
+                );
+                continue;
+            }
+
+            if is_sel {
+                selected_item = Some(item);
+                selected_row_y = ry;
+                let px = menu_x + 10;
+                let py = ry + 2;
+                let pw = menu_w - 20;
+                let ph = row_h - 4;
+                self.canvas.fill_rounded_rect(px, py, pw, ph, 8.0, pal.sel_bg);
+                if pal.sel_is_light {
+                    // Subtle specular top lip on the bright pill
+                    self.canvas.fill_rounded_rect_corners(
+                        px + 2,
+                        py,
+                        pw - 4,
+                        2,
+                        4.0,
+                        4.0,
+                        0.0,
+                        0.0,
+                        Rgba::new(255, 255, 255, 95),
+                    );
+                }
+            }
+
+            // Use sleek modern sans (`Segoe UI` / `Chalet London`) when user keeps default Impact font;
+            // honor any explicit custom font pick (`Italic`, `Caps`, `Pricedown`, `Arial`).
+            let raw_font = if is_sel { cfg.font_selection } else { cfg.font_options };
+            let row_font = if matches!(raw_font, MenuFont::Impact) {
+                MenuFont::Arial
+            } else {
+                raw_font
+            };
+            let opt_px = match row_font {
+                MenuFont::Arial => 17,
+                MenuFont::Caps => 15,
+                MenuFont::Pricedown => 20,
+                _ => 19,
+            };
+            let text_col = if is_sel { pal.sel_text } else { pal.row_text };
+            let right_edge = menu_x + menu_w - 16;
+            let cy = ry as f32 + row_h as f32 * 0.5;
+
+            // Reserve exact horizontal space for right-side control so labels never collide.
+            let right_reserved = match &item.right {
+                ItemRight::None => 0,
+                ItemRight::SubmenuArrow => 20,
+                ItemRight::ToggleGlobe(_) => 32,
+                ItemRight::Tick(_) => 26,
+                ItemRight::Slider { text, adjustable } => {
+                    let (vw, _) = self.text.measure(text, MenuFont::Arial, 15, is_sel);
+                    vw + if is_sel && *adjustable { 36 } else { 22 }
+                }
+                ItemRight::Tag(tag) => {
+                    let (vw, _) = self.text.measure(tag, MenuFont::Arial, 14, true);
+                    vw + 22
+                }
+            };
+
+            let row_icon = detect_menu_icon(item, state.current_sub);
+            let lx_base = if row_icon.is_some() && !cfg.centre_options {
+                menu_x + 44
+            } else {
+                menu_x + 20
+            };
+            let max_label_w = (right_edge - lx_base - right_reserved - 6).max(60);
+            let label_shown = fit_text_ellipsis(
+                &mut self.text,
+                &item.label,
+                row_font,
+                opt_px,
+                is_sel,
+                max_label_w,
+            );
+            let (lw, lh) = self.text.measure(&label_shown, row_font, opt_px, is_sel);
+            let lx = if cfg.centre_options {
+                let shift = if row_icon.is_some() { 11 } else { 0 };
+                menu_x + (menu_w - lw) / 2 + shift
+            } else {
+                lx_base
+            };
+            let ly = ry + (row_h - lh) / 2;
+
+            if let Some(icon) = row_icon {
+                let icon_col = if is_sel {
+                    pal.sel_text
+                } else if color_luma(pal.border) > 64.0 {
+                    mix_rgba(pal.row_text, pal.border, 0.34, 236)
+                } else {
+                    pal.row_text
+                };
+                let icon_cx = if cfg.centre_options {
+                    lx - 15
+                } else {
+                    menu_x + 26
+                };
+                let mask = *self.icons.resolve(&state.stuff_dir, icon);
+                self.canvas
+                    .blit_alpha_mask(icon_cx, ry + row_h / 2, ICON_SZ, &mask, icon_col);
+            }
+
+            self.text.draw(
+                &mut self.canvas,
+                &label_shown,
+                lx,
+                ly,
+                row_font,
+                opt_px,
+                is_sel,
+                text_col,
+                None,
+            );
+
+            // Right-side indicator (modern right-aligned `▸` chevron, glowing emerald toggle, clean slider/tag).
+            match &item.right {
+                ItemRight::None => {}
+                ItemRight::SubmenuArrow => {
+                    let chev_x = (right_edge - 9) as f32;
+                    let chev_col = if is_sel {
+                        pal.sel_text
+                    } else {
+                        pal.row_muted
+                    };
+                    self.canvas.draw_chevron(chev_x, cy + 0.5, 4.4, 3, chev_col);
+                }
+                ItemRight::ToggleGlobe(on) => {
+                    self.canvas.draw_modern_toggle(
+                        (right_edge - 10) as f32,
+                        cy,
+                        *on,
+                        is_sel && pal.sel_is_light,
+                    );
+                }
+                ItemRight::Tick(active) => {
+                    if *active {
+                        let tick_col = if is_sel && pal.sel_is_light {
+                            Rgba::new(5, 150, 105, 255)
+                        } else {
+                            Rgba::new(16, 208, 128, 255)
+                        };
+                        self.canvas.draw_tick((right_edge - 10) as f32, cy, 8.5, tick_col);
+                    }
+                }
+                ItemRight::Slider { text, adjustable } => {
+                    let (vw, vh) = self.text.measure(text, MenuFont::Arial, 15, is_sel);
+                    let vy = ry + (row_h - vh) / 2;
+                    if is_sel && *adjustable {
+                        let vx = right_edge - vw - 16;
+                        self.canvas.draw_chevron((vx - 9) as f32, cy, 4.8, 2, text_col);
+                        self.text.draw(
+                            &mut self.canvas,
+                            text,
+                            vx,
+                            vy,
+                            MenuFont::Arial,
+                            15,
+                            true,
+                            text_col,
+                            None,
+                        );
+                        self.canvas.draw_chevron((right_edge - 5) as f32, cy, 4.8, 3, text_col);
+                    } else {
+                        let pill_w = vw + 14;
+                        let pill_h = 22;
+                        let px = right_edge - pill_w;
+                        let py = ry + (row_h - pill_h) / 2;
+                        let pill_bg = if is_sel && pal.sel_is_light {
+                            Rgba::new(7, 12, 22, 22)
+                        } else {
+                            Rgba::new(255, 255, 255, 18)
+                        };
+                        self.canvas.fill_rounded_rect(px, py, pill_w, pill_h, 6.0, pill_bg);
+                        self.text.draw(
+                            &mut self.canvas,
+                            text,
+                            px + 7,
+                            vy,
+                            MenuFont::Arial,
+                            15,
+                            false,
+                            text_col,
+                            None,
+                        );
+                    }
+                }
+                ItemRight::Tag(tag) => {
+                    let (vw, vh) = self.text.measure(tag, MenuFont::Arial, 14, true);
+                    let pill_w = vw + 14;
+                    let pill_h = 22;
+                    let px = right_edge - pill_w;
+                    let py = ry + (row_h - pill_h) / 2;
+                    let pill_bg = if is_sel && pal.sel_is_light {
+                        Rgba::new(7, 12, 22, 24)
+                    } else {
+                        Rgba::new(255, 255, 255, 20)
+                    };
+                    self.canvas.fill_rounded_rect(px, py, pill_w, pill_h, 6.0, pill_bg);
+                    self.text.draw(
+                        &mut self.canvas,
+                        tag,
+                        px + 7,
+                        ry + (row_h - vh) / 2,
+                        MenuFont::Arial,
+                        14,
+                        true,
+                        text_col,
+                        None,
+                    );
+                }
+            }
+        }
+
+        // 5. Bottom-rounded theme-gradient footer bar (`<KEY> TOGGLE • DX12` left, `<idx> / <total>` right).
+        if cfg.gradients {
+            self.canvas.fill_rounded_gradient(
+                menu_x,
+                footer_y,
+                menu_w,
+                footer_h,
+                0.0,
+                0.0,
+                card_r,
+                card_r,
+                pal.foot_top,
+                pal.foot_bot,
+                true,
+            );
+        } else {
+            self.canvas.fill_rounded_rect_corners(
+                menu_x,
+                footer_y,
+                menu_w,
+                footer_h,
+                0.0,
+                0.0,
+                card_r,
+                card_r,
+                pal.foot_top,
+            );
+        }
+        // Subtle 1px top highlight rule separating glass body and footer bar.
+        self.canvas.fill_rect(
+            menu_x + 2,
+            footer_y,
+            menu_w - 4,
+            1,
+            Rgba::new(255, 255, 255, 52),
+        );
+
+        let key_lbl = super::config::vk_name(cfg.open_key_vk).to_uppercase();
+        let left_badge = format!("{key_lbl} TOGGLE  •  DX12");
+        let (_, lh) = self.text.measure(&left_badge, MenuFont::Arial, 13, true);
+        self.text.draw(
+            &mut self.canvas,
+            &left_badge,
+            menu_x + 16,
+            footer_y + (footer_h - lh) / 2,
+            MenuFont::Arial,
+            13,
+            true,
+            pal.foot_text,
+            None,
+        );
+
+        if total > MENU_MAXOP {
+            let fcx = (menu_x + menu_w / 2 + 12) as f32;
+            let fcy = footer_y as f32 + footer_h as f32 * 0.5;
+            self.canvas.draw_scroll_arrows(fcx, fcy, pal.foot_text);
+        }
+
+        let count_str = format!("{} / {}", state.current_op + 1, total);
+        let (cw, ch) = self.text.measure(&count_str, MenuFont::Arial, 14, true);
+        self.text.draw(
+            &mut self.canvas,
+            &count_str,
+            menu_x + menu_w - cw - 16,
+            footer_y + (footer_h - ch) / 2,
+            MenuFont::Arial,
+            14,
+            true,
+            pal.foot_text,
+            None,
+        );
+
+        // 6. Crisp 1.5px theme-tinted outer glow border tying the entire rounded card together.
+        self.canvas.stroke_rounded_rect(
+            menu_x,
+            header_y,
+            menu_w,
+            card_h,
+            card_r,
+            card_r,
+            card_r,
+            card_r,
+            1.5,
+            pal.border,
+        );
+
+        // 7. Matching rounded Description Bar below footer (when enabled).
+        if cfg.show_description_bar
+            && let Some(sel) = selected_item
+            && !sel.description.is_empty()
+        {
+            let desc_y = footer_y + footer_h + 8;
+            let max_desc_w = menu_w - 30;
+            let lines = wrap_text(&mut self.text, &sel.description, MenuFont::Arial, 15, max_desc_w);
+            let desc_h = 16 + (lines.len() as i32) * 19;
+            self.canvas
+                .draw_soft_shadow(menu_x, desc_y, menu_w, desc_h, 10.0, 0, 6, 12.0, 120);
+            self.canvas
+                .fill_rounded_rect(menu_x, desc_y, menu_w, desc_h, 10.0, pal.body_bg);
+            self.canvas.fill_rounded_rect(
+                menu_x + 8,
+                desc_y + 8,
+                3,
+                desc_h - 16,
+                1.5,
+                pal.border,
+            );
+            self.canvas.stroke_rounded_rect(
+                menu_x,
+                desc_y,
+                menu_w,
+                desc_h,
+                10.0,
+                10.0,
+                10.0,
+                10.0,
+                1.2,
+                Rgba::new(pal.border.r, pal.border.g, pal.border.b, 130),
+            );
+            for (li, line) in lines.iter().enumerate() {
+                self.text.draw(
+                    &mut self.canvas,
+                    line,
+                    menu_x + 18,
+                    desc_y + 8 + (li as i32) * 19,
+                    MenuFont::Arial,
+                    15,
+                    false,
+                    Rgba::new(226, 234, 244, 245),
+                    None,
+                );
+            }
+        }
+
+        // 8. Matching rounded Colour Preview Swatch OR Studio Preview Card beside the menu.
+        if let Some(sel) = selected_item
+            && let Some(prev) = sel.preview_colour
+        {
+            let sw = 192i32;
+            let sh = 96i32;
+            let sx = if menu_x + menu_w + sw + 32 < CANVAS_W as i32 {
+                menu_x + menu_w + 20
+            } else {
+                (menu_x - sw - 20).max(12)
+            };
+            let sy = selected_row_y.clamp(header_y, CANVAS_H as i32 - sh - 24);
+            self.canvas
+                .draw_soft_shadow(sx - 6, sy - 6, sw + 12, sh + 12, 12.0, 0, 8, 14.0, 135);
+            self.canvas
+                .fill_rounded_rect(sx - 6, sy - 6, sw + 12, sh + 12, 12.0, pal.body_bg);
+            self.canvas.fill_rounded_rect(
+                sx,
+                sy,
+                sw,
+                sh,
+                8.0,
+                Rgba::new(prev.r, prev.g, prev.b, 255),
+            );
+            self.canvas.stroke_rounded_rect(
+                sx - 6,
+                sy - 6,
+                sw + 12,
+                sh + 12,
+                12.0,
+                12.0,
+                12.0,
+                12.0,
+                1.4,
+                pal.border,
+            );
+        } else if cfg.show_previews
+            && let Some(sel) = selected_item
+            && let Some(spec) = sel.preview_spec.as_ref()
+        {
+            self.draw_preview_card(state, spec, menu_x, header_y, menu_w);
+        }
+    }
+
     /// Floating studio / live-snapshot PNG preview card beside the main menu panel
     /// for Vehicles, Weapons, Peds, Props, and Weathers (`menyooStuff/Previews/*/*.png`).
     fn draw_preview_card(
@@ -1316,6 +3192,165 @@ impl MenyooRenderer {
             (menu_x - card_w - 18).max(12)
         };
         let cy = header_y.clamp(24, CANVAS_H as i32 - card_h - 68);
+
+        if cfg.modern_ui {
+            let pal = derive_modern_palette(cfg);
+            let r = 12.0f32;
+            let card_h = card_h + 6;
+            let cy = header_y.clamp(24, CANVAS_H as i32 - card_h - 68);
+            self.canvas
+                .draw_soft_shadow(cx, cy, card_w, card_h, r, 0, 10, 16.0, 150);
+            self.canvas
+                .fill_rounded_rect(cx, cy, card_w, card_h, r, pal.body_bg);
+            // Subtle top-rounded tinted glass header band flush with the 12px card radius
+            let hdr_h = 34i32;
+            let hdr_top = mix_rgba(pal.body_bg, pal.head_top, 0.24, 240);
+            let hdr_bot = mix_rgba(pal.body_bg, pal.head_bot, 0.10, 238);
+            self.canvas.fill_rounded_gradient(
+                cx, cy, card_w, hdr_h, r, r, 0.0, 0.0, hdr_top, hdr_bot, true,
+            );
+            self.canvas.fill_rect(
+                cx + 2,
+                cy + hdr_h - 1,
+                card_w - 4,
+                1,
+                Rgba::new(255, 255, 255, 34),
+            );
+
+            // Header bar: kind label left + rounded category badge pill right
+            let hdr = spec.kind.header_label();
+            let (_, hh) = self.text.measure(hdr, MenuFont::Arial, 12, true);
+            self.text.draw(
+                &mut self.canvas,
+                hdr,
+                cx + 12,
+                cy + (hdr_h - hh) / 2,
+                MenuFont::Arial,
+                12,
+                true,
+                pal.break_text,
+                None,
+            );
+            if !spec.badge.is_empty() {
+                let (bw, bh) = self.text.measure(&spec.badge, MenuFont::Arial, 11, true);
+                let pill_w = (bw + 14).min(134);
+                let pill_h = (bh + 6).max(18);
+                let px = cx + card_w - pill_w - 10;
+                let py = cy + (hdr_h - pill_h) / 2;
+                self.canvas.fill_rounded_rect(
+                    px,
+                    py,
+                    pill_w,
+                    pill_h,
+                    (pill_h as f32) * 0.5,
+                    Rgba::new(255, 255, 255, 22),
+                );
+                self.canvas.stroke_rounded_rect(
+                    px,
+                    py,
+                    pill_w,
+                    pill_h,
+                    (pill_h as f32) * 0.5,
+                    (pill_h as f32) * 0.5,
+                    (pill_h as f32) * 0.5,
+                    (pill_h as f32) * 0.5,
+                    1.0,
+                    Rgba::new(pal.border.r, pal.border.g, pal.border.b, 145),
+                );
+                self.text.draw(
+                    &mut self.canvas,
+                    &spec.badge,
+                    px + 7,
+                    py + (pill_h - bh) / 2,
+                    MenuFont::Arial,
+                    11,
+                    true,
+                    Rgba::new(245, 250, 255, 250),
+                    None,
+                );
+            }
+
+            // Rounded 320x180 PNG artwork frame
+            let ix = cx + 10;
+            let iy = cy + 42;
+            if let Some(px) = self.previews.resolve(&state.stuff_dir, spec) {
+                self.canvas
+                    .blit_argb_rounded(ix, iy, PREVIEW_W, PREVIEW_H, 8.0, px);
+            } else {
+                self.canvas.fill_rounded_gradient(
+                    ix,
+                    iy,
+                    PREVIEW_W as i32,
+                    PREVIEW_H as i32,
+                    8.0,
+                    8.0,
+                    8.0,
+                    8.0,
+                    Rgba::new(26, 34, 52, 255),
+                    Rgba::new(14, 19, 32, 255),
+                    true,
+                );
+            }
+            self.canvas.stroke_rounded_rect(
+                ix,
+                iy,
+                PREVIEW_W as i32,
+                PREVIEW_H as i32,
+                8.0,
+                8.0,
+                8.0,
+                8.0,
+                1.0,
+                Rgba::new(255, 255, 255, 45),
+            );
+
+            // Bottom caption strip: clean modern typography
+            let max_text_w = card_w - 24;
+            let title = fit_text_ellipsis(
+                &mut self.text,
+                &spec.title,
+                MenuFont::Arial,
+                18,
+                true,
+                max_text_w,
+            );
+            self.text.draw(
+                &mut self.canvas,
+                &title,
+                cx + 12,
+                iy + PREVIEW_H as i32 + 6,
+                MenuFont::Arial,
+                18,
+                true,
+                Rgba::new(248, 250, 252, 255),
+                None,
+            );
+            let sub = fit_text_ellipsis(
+                &mut self.text,
+                &spec.subtitle,
+                MenuFont::Arial,
+                13,
+                false,
+                max_text_w,
+            );
+            self.text.draw(
+                &mut self.canvas,
+                &sub,
+                cx + 12,
+                iy + PREVIEW_H as i32 + 28,
+                MenuFont::Arial,
+                13,
+                false,
+                pal.break_text,
+                None,
+            );
+
+            // Outer glowing theme border
+            self.canvas.stroke_rounded_rect(
+                cx, cy, card_w, card_h, r, r, r, r, 1.5, pal.border,
+            );
+            return;
+        }
 
         // Outer soft shadow & translucent dark glass frame
         self.canvas
@@ -1439,7 +3474,14 @@ impl MenyooRenderer {
             let a_bg = (182.0 * alpha) as u8;
             let a_fg = (255.0 * alpha) as u8;
 
-            let lines = wrap_text(&mut self.text, &toast.body, MenuFont::Arial, 16, card_w - 22);
+            let text_pad_x = if state.cfg.modern_ui { 18 } else { 11 };
+            let lines = wrap_text(
+                &mut self.text,
+                &toast.body,
+                MenuFont::Arial,
+                16,
+                card_w - text_pad_x - 12,
+            );
             let has_header = !toast.sender.is_empty();
             let card_h = if has_header {
                 34 + (lines.len() as i32) * 19
@@ -1448,17 +3490,68 @@ impl MenyooRenderer {
             };
             let top_y = cur_y - card_h;
 
-            // Authentic GTA V THEFEED dark translucent charcoal card (zero neon sidebars!)
-            self.canvas
-                .fill_rect(base_x, top_y, card_w, card_h, Rgba::new(0, 0, 0, a_bg));
-            self.canvas
-                .fill_rect(base_x, top_y, card_w, 1, Rgba::new(255, 255, 255, (32.0 * alpha) as u8));
+            if state.cfg.modern_ui {
+                let pal = derive_modern_palette(&state.cfg);
+                let glass = Rgba::new(
+                    pal.body_bg.r,
+                    pal.body_bg.g,
+                    pal.body_bg.b,
+                    (f32::from(pal.body_bg.a) * alpha) as u8,
+                );
+                let accent_bar = Rgba::new(
+                    pal.border.r,
+                    pal.border.g,
+                    pal.border.b,
+                    (235.0 * alpha) as u8,
+                );
+                let rim = Rgba::new(
+                    pal.border.r,
+                    pal.border.g,
+                    pal.border.b,
+                    (130.0 * alpha) as u8,
+                );
+                self.canvas.draw_soft_shadow(
+                    base_x,
+                    top_y,
+                    card_w,
+                    card_h,
+                    10.0,
+                    0,
+                    6,
+                    12.0,
+                    (125.0 * alpha) as u8,
+                );
+                self.canvas
+                    .fill_rounded_rect(base_x, top_y, card_w, card_h, 10.0, glass);
+                self.canvas.fill_rounded_rect(
+                    base_x + 8,
+                    top_y + 8,
+                    3,
+                    card_h - 16,
+                    1.5,
+                    accent_bar,
+                );
+                self.canvas.stroke_rounded_rect(
+                    base_x, top_y, card_w, card_h, 10.0, 10.0, 10.0, 10.0, 1.2, rim,
+                );
+            } else {
+                // Authentic GTA V THEFEED dark translucent charcoal card (zero neon sidebars!)
+                self.canvas
+                    .fill_rect(base_x, top_y, card_w, card_h, Rgba::new(0, 0, 0, a_bg));
+                self.canvas.fill_rect(
+                    base_x,
+                    top_y,
+                    card_w,
+                    1,
+                    Rgba::new(255, 255, 255, (32.0 * alpha) as u8),
+                );
+            }
 
             let body_y = if has_header {
                 self.text.draw(
                     &mut self.canvas,
                     &toast.sender,
-                    base_x + 11,
+                    base_x + text_pad_x,
                     top_y + 7,
                     MenuFont::Arial,
                     16,
@@ -1471,7 +3564,7 @@ impl MenyooRenderer {
                     self.text.draw(
                         &mut self.canvas,
                         &toast.subtitle,
-                        base_x + 18 + sw,
+                        base_x + text_pad_x + 7 + sw,
                         top_y + 8,
                         MenuFont::Arial,
                         14,
@@ -1489,7 +3582,7 @@ impl MenyooRenderer {
                 self.text.draw(
                     &mut self.canvas,
                     line,
-                    base_x + 11,
+                    base_x + text_pad_x,
                     body_y + (li as i32) * 19,
                     MenuFont::Arial,
                     16,
@@ -1498,7 +3591,7 @@ impl MenyooRenderer {
                     None,
                 );
             }
-            cur_y = top_y - 6;
+            cur_y = top_y - 8;
         }
     }
 
@@ -1547,9 +3640,29 @@ impl MenyooRenderer {
 
         // Offset cleanly left of GTA's native bottom-right `PHONE [+]` / `TV [X]` prompts!
         let bar_x = CANVAS_W as i32 - total_w - 220;
-        // Exact `Menu.cpp` line 829: `RGBA(0, 0, 0, 80)` subtle dark strip!
-        self.canvas
-            .fill_rect(bar_x, bar_y, total_w, bar_h, Rgba::new(0, 0, 0, 108));
+        if state.cfg.modern_ui {
+            let pal = derive_modern_palette(&state.cfg);
+            self.canvas
+                .draw_soft_shadow(bar_x, bar_y, total_w, bar_h, 10.0, 0, 5, 10.0, 110);
+            self.canvas
+                .fill_rounded_rect(bar_x, bar_y, total_w, bar_h, 10.0, pal.body_bg);
+            self.canvas.stroke_rounded_rect(
+                bar_x,
+                bar_y,
+                total_w,
+                bar_h,
+                10.0,
+                10.0,
+                10.0,
+                10.0,
+                1.2,
+                Rgba::new(pal.border.r, pal.border.g, pal.border.b, 135),
+            );
+        } else {
+            // Exact `Menu.cpp` line 829: `RGBA(0, 0, 0, 80)` subtle dark strip!
+            self.canvas
+                .fill_rect(bar_x, bar_y, total_w, bar_h, Rgba::new(0, 0, 0, 108));
+        }
 
         let mut cx = bar_x + 12;
         for (lbl, key, circle) in pairs {
@@ -1586,13 +3699,24 @@ impl MenyooRenderer {
             } else {
                 let (kw, kh) = self.text.measure(key, MenuFont::Caps, 13, true);
                 let bw = kw + 12;
-                self.canvas.fill_rect(
-                    cx,
-                    bar_y + 6,
-                    bw,
-                    bar_h - 12,
-                    Rgba::new(242, 242, 242, 235),
-                );
+                if state.cfg.modern_ui {
+                    self.canvas.fill_rounded_rect(
+                        cx,
+                        bar_y + 6,
+                        bw,
+                        bar_h - 12,
+                        5.0,
+                        Rgba::new(241, 245, 249, 240),
+                    );
+                } else {
+                    self.canvas.fill_rect(
+                        cx,
+                        bar_y + 6,
+                        bw,
+                        bar_h - 12,
+                        Rgba::new(242, 242, 242, 235),
+                    );
+                }
                 self.text.draw(
                     &mut self.canvas,
                     key,
@@ -2045,12 +4169,137 @@ impl MenyooRenderer {
         &mut self,
         prompt: &super::menu::TextPrompt,
         cfg: &super::config::MenyooConfig,
+        stuff_dir: &Path,
         phase: f32,
     ) {
         let mw = 560i32;
-        let mh = 172i32;
+        let mh = 178i32;
         let mx = (CANVAS_W as i32 - mw) / 2;
         let my = (CANVAS_H as i32 - mh) / 2;
+
+        if cfg.modern_ui {
+            let pal = derive_modern_palette(cfg);
+            let r = 14.0f32;
+            let bar_h = 46i32;
+            self.canvas.fill_rect(
+                0,
+                0,
+                CANVAS_W as i32,
+                CANVAS_H as i32,
+                Rgba::new(2, 5, 12, 135),
+            );
+            self.canvas
+                .draw_soft_shadow(mx, my, mw, mh, r, 0, 14, 24.0, 190);
+            self.canvas
+                .fill_rounded_rect(mx, my, mw, mh, r, pal.body_bg);
+            self.canvas.fill_rounded_gradient(
+                mx,
+                my,
+                mw,
+                bar_h,
+                r,
+                r,
+                0.0,
+                0.0,
+                pal.head_top,
+                pal.head_bot,
+                true,
+            );
+            self.canvas.fill_rect(
+                mx + 2,
+                my + bar_h - 1,
+                mw - 4,
+                1,
+                Rgba::new(255, 255, 255, 52),
+            );
+
+            let is_search = matches!(
+                prompt.kind,
+                TextPromptKind::VehicleSearch
+                    | TextPromptKind::WeaponSearch
+                    | TextPromptKind::PropSearch
+                    | TextPromptKind::PedSearch
+                    | TextPromptKind::OutfitSearch
+                    | TextPromptKind::SkinSearch
+            );
+            let title_x = if is_search {
+                let mask = *self.icons.resolve(stuff_dir, MenuIcon::Search);
+                self.canvas
+                    .blit_alpha_mask(mx + 26, my + bar_h / 2, ICON_SZ, &mask, pal.foot_text);
+                mx + 44
+            } else {
+                mx + 18
+            };
+            let (_, th) = self.text.measure(&prompt.title, MenuFont::Arial, 17, true);
+            self.text.draw(
+                &mut self.canvas,
+                &prompt.title,
+                title_x,
+                my + (bar_h - th) / 2,
+                MenuFont::Arial,
+                17,
+                true,
+                pal.foot_text,
+                None,
+            );
+
+            // Recessed rounded input well with theme accent focus ring
+            let ix = mx + 18;
+            let iy = my + 60;
+            let iw = mw - 36;
+            let ih = 44;
+            self.canvas
+                .fill_rounded_rect(ix, iy, iw, ih, 8.0, Rgba::new(4, 7, 14, 248));
+            self.canvas.stroke_rounded_rect(
+                ix, iy, iw, ih, 8.0, 8.0, 8.0, 8.0, 1.5, pal.border,
+            );
+
+            let blink = ((phase * 2.5) as u32) % 2 == 0;
+            let shown = if blink {
+                format!("{}|", prompt.buffer)
+            } else {
+                prompt.buffer.clone()
+            };
+            let (_, vh) = self.text.measure(&shown, MenuFont::Arial, 21, true);
+            self.text.draw(
+                &mut self.canvas,
+                &shown,
+                ix + 14,
+                iy + (ih - vh) / 2,
+                MenuFont::Arial,
+                21,
+                true,
+                Rgba::new(248, 250, 252, 255),
+                None,
+            );
+
+            self.text.draw(
+                &mut self.canvas,
+                &prompt.hint,
+                mx + 18,
+                my + 114,
+                MenuFont::Arial,
+                15,
+                false,
+                Rgba::new(196, 208, 224, 235),
+                None,
+            );
+            self.text.draw(
+                &mut self.canvas,
+                "ENTER = Confirm   •   BKSP = Delete   •   ESC = Cancel",
+                mx + 18,
+                my + 144,
+                MenuFont::Arial,
+                13,
+                true,
+                pal.break_text,
+                None,
+            );
+
+            self.canvas
+                .stroke_rounded_rect(mx, my, mw, mh, r, r, r, r, 1.5, pal.border);
+            return;
+        }
 
         // Soft fullscreen scrim so modal pops clearly
         self.canvas.fill_rect(0, 0, CANVAS_W as i32, CANVAS_H as i32, Rgba::new(0, 0, 0, 110));
@@ -2285,6 +4534,29 @@ impl MenyooRenderer {
     }
 }
 
+/// Truncates `text` cleanly on UTF-8 char boundaries with `"..."` if wider than `max_w`.
+fn fit_text_ellipsis(
+    text_rast: &mut TextRasterizer,
+    text: &str,
+    style: MenuFont,
+    px_h: i32,
+    bold: bool,
+    max_w: i32,
+) -> String {
+    if text_rast.measure(text, style, px_h, bold).0 <= max_w {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().collect();
+    while out.chars().count() > 2 {
+        out.pop();
+        let candidate = format!("{}...", out.trim_end());
+        if text_rast.measure(&candidate, style, px_h, bold).0 <= max_w {
+            return candidate;
+        }
+    }
+    out
+}
+
 /// Word-wraps `text` into at most 2 clean lines fitting within `max_w` pixels.
 fn wrap_text(
     text_rast: &mut TextRasterizer,
@@ -2418,5 +4690,79 @@ mod tests {
             assert!(!text.font(style, 20, false).is_invalid());
             assert!(text.measure("Menyoo", style, 20, false).0 > 0);
         }
+    }
+
+    #[test]
+    fn modern_sdf_primitives_and_icons_render_cleanly() {
+        let mut canvas = Canvas::new();
+        canvas.fill_rounded_rect(100, 100, 200, 80, 14.0, Rgba::new(10, 20, 35, 240));
+        // Center pixel is filled; outer corner pixel outside radius stays transparent.
+        assert_ne!(canvas.pixels[140 * CANVAS_W + 200], 0);
+        assert_eq!(canvas.pixels[100 * CANVAS_W + 100], 0);
+
+        canvas.stroke_rounded_rect(
+            100,
+            100,
+            200,
+            80,
+            14.0,
+            14.0,
+            14.0,
+            14.0,
+            1.5,
+            Rgba::new(0, 217, 245, 220),
+        );
+        // Top-center border edge has visible cyan pixels.
+        assert_ne!(canvas.pixels[100 * CANVAS_W + 200], 0);
+
+        // Every built-in cleanroom SDF vector icon produces crisp non-empty coverage and stays inside margin.
+        for icon in MenuIcon::ALL {
+            let mask = render_sdf_icon(icon);
+            let lit = mask.iter().filter(|&&a| a > 128).count();
+            assert!(lit >= 18, "icon {:?} had too few lit pixels ({lit})", icon);
+            assert!(lit <= 260, "icon {:?} overfilled box ({lit})", icon);
+            // Outer corners of the 18x18 box remain clean transparent margin.
+            assert_eq!(mask[0], 0, "icon {:?} clipped top-left corner", icon);
+            assert_eq!(mask[ICON_SZ - 1], 0, "icon {:?} clipped top-right corner", icon);
+        }
+    }
+
+    #[test]
+    fn modern_palette_maintains_legible_contrast_across_all_16_themes() {
+        for theme in super::super::config::THEMES {
+            let mut cfg = super::super::config::MenyooConfig::default();
+            cfg.apply_theme(theme);
+            let pal = derive_modern_palette(&cfg);
+            let foot_bg_luma = 0.5 * (color_luma(pal.foot_top) + color_luma(pal.foot_bot));
+            let foot_fg_luma = color_luma(pal.foot_text);
+            assert!(
+                (foot_bg_luma - foot_fg_luma).abs() >= 70.0,
+                "theme '{}' footer contrast too low: bg={foot_bg_luma:.1} fg={foot_fg_luma:.1}",
+                theme.name
+            );
+            let sel_bg_luma = color_luma(pal.sel_bg);
+            let sel_fg_luma = color_luma(pal.sel_text);
+            assert!(
+                (sel_bg_luma - sel_fg_luma).abs() >= 85.0,
+                "theme '{}' selection pill contrast too low: bg={sel_bg_luma:.1} fg={sel_fg_luma:.1}",
+                theme.name
+            );
+        }
+    }
+
+    #[test]
+    fn modern_and_classic_render_without_panics() {
+        let mut renderer = MenyooRenderer::new();
+        let mut state = MenyooState::new();
+        state.is_open = true;
+        state.cfg.modern_ui = true;
+        renderer.render(&state);
+        let modern_non_zero = renderer.canvas.pixels.iter().filter(|&&p| p != 0).count();
+        assert!(modern_non_zero > 50_000, "modern menu rendered empty");
+
+        state.cfg.modern_ui = false;
+        renderer.render(&state);
+        let classic_non_zero = renderer.canvas.pixels.iter().filter(|&&p| p != 0).count();
+        assert!(classic_non_zero > 50_000, "classic menu rendered empty");
     }
 }

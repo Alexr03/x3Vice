@@ -2,6 +2,28 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v2.2.0 — Modern UI Revamp, Sea Level Flood, Gravity & Vehicle Launch Guns, Zombie Mode
+
+### New Features
+- **Modern Revamp Rounded Glass UI + 18 Cleanroom SDF Vector Icons (`src/render.rs`, `src/config.rs`, `src/menu.rs`):**
+  - Default-ON **Modern Revamp** UI (`Settings → UI Style: Modern Revamp / Classic`, persisted as `modern_ui = true` in `menyooConfig.ini`) featuring an anti-aliased SDF rounded glass card (`r = 14px`) with soft ambient drop shadow, midnight-glass body, diagonal theme-gradient header & `<KEY> TOGGLE • DX12` footer with auto-contrasted dark/light ink across all 16 built-in themes + Rainbow mode, crisp `1.5px` theme outer border glow, inset rounded selection pill (`r = 8px`), glowing emerald ON / muted hollow OFF toggles, translucent slider/tag pills, and clean hairline section dividers — while keeping `0.00 ms` closed-menu overhead and exact mouse hit-testing geometry.
+  - Matching rounded glass chrome for the **Description Bar**, **Colour Swatch**, **Studio Preview Card** (with rounded artwork corners), **Search / Text Prompt Modal**, **Toast Feed**, and **Instructional Buttons** bar.
+  - **18 Built-In Analytical SDF Vector Mini-Icons** (`player`, `peds`, `vehicle`, `weapons`, `teleport`, `wardrobe`, `spooner`, `world`, `time`, `water`, `zombie`, `search`, `settings`, `vision`, `anims`, `stats`, `missions`, `misc`) tinted to row text / theme accent with zero per-frame I/O, plus optional local user icon-pack PNG overrides at `menyooStuff/icons/<slot>.png`.
+  - **1-Click Classic Fallback:** Switch `UI Style` to **`Classic`** anytime for the untouched authentic MAFINS layout (sharp rectangles, green/red rank globes, zero icons).
+- **Water & Sea Level — Flood World (`Misc Options → Water & Sea Level (Flood World)`):**
+  - Live **Sea Level Offset** (`-50m` Drain Ocean to `+120m` Skyscraper Flood) with instant presets (**Drain `-30m`**, **Normal `0m`**, **Flood Streets `+8m`**, **Rooftop Flood `+25m`**, **Skyscraper Flood `+60m`**), **Ocean Wave Intensity / Storm Preset** (`Auto`, `Calm`, `Choppy`, `Rough`, `Storm`, `Tsunami`), and 1-click **Reset Water To Normal**.
+  - High-speed bulk VM-validated snapshot, shift, and clean restore of **both** world water quads (`7,216` quads) **and** active spatial-grid frustum-culling `(min_z, max_z)` cells (`4,080` cells) in `< 0.1 ms` per update with zero main-thread stutter and automatic restore on unload.
+- **Gravity Gun (`Weapon Options → Gravity Gun (Aim & Launch)`):**
+  - Aim (`RMB` / `LT`) to smoothly levitate live **Vehicles**, **Peds/NPCs**, and optional **World Props** along your aim vector with spring-damped physics (`Hold Distance`, `Launch Force`, `Include World Props` toggle persisted in `menyooConfig.ini`); tap Fire (`LMB` / `RT`) to launch the held target violently forward!
+  - Ray starts cleanly past the player ped, prioritizes live Vehicles & Peds before Props, and auto-releases immovable static map props so doorways/poles never jam the gun.
+- **Vehicle Launch Gun (`Weapon Options → Vehicle Launch Gun`):**
+  - Fires live vehicles nose-first along your crosshair on trigger pull (`Vehicle Class` picker, `Launch Speed` `25..180 m/s`, `Auto-Cleanup Ring` bounded FIFO cap `1..10` vehicles so RAM/VRAM never spikes, plus 1-click **Clear Launched Vehicles**).
+- **Zombie Apocalypse Mode (`Misc Options → Zombie Apocalypse Mode`):**
+  - Turns nearby ambient NPCs into bloodied, disarmed, bare-handed melee hostiles with suppressed wanted level (cleanly restored when disabled), tunable **Aggro Radius**, **Zombie Speed**, and **Spawn Horde** (`+4` hostile melee horde with optional themed model slots when present in the live catalog, bounded cap, and 1-click **Clear Spawned Horde**).
+- **Schema v15 (`403` Keys):** Expanded `config/rvas.example.json` and external release schema to Schema v15 (`95` globals, `46` offsets, `17` hooks, `245` functions) and refreshed external `names.json` (`1,848` verified entries).
+
+---
+
 ## v2.1.0 — Real Catalog Names, Input Isolation, Engine & Crash Fixes
 
 ### New Features

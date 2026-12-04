@@ -509,6 +509,15 @@ pub struct MenyooConfig {
     pub ped_density: f32,
     pub veh_density: f32,
     pub proxy_log_enabled: bool,
+    /// Modern rounded-glass Revamp UI (true, default) vs Classic sharp-rect MenyooSP UI (false).
+    pub modern_ui: bool,
+
+    // Persisted Gravity Gun & Vehicle Launch Gun tuning (clamped on load/save).
+    pub gravity_gun_dist: f32,
+    pub gravity_gun_force: f32,
+    pub gravity_gun_include_props: bool,
+    pub car_launch_speed: f32,
+    pub car_launch_random: bool,
 }
 
 /// Ordered list of common Win32 VK codes for Left/Right cycling FreeCam keybinds.
@@ -736,6 +745,12 @@ impl Default for MenyooConfig {
             ped_density: 1.0,
             veh_density: 1.0,
             proxy_log_enabled: true,
+            modern_ui: true,
+            gravity_gun_dist: 8.5,
+            gravity_gun_force: 65.0,
+            gravity_gun_include_props: true,
+            car_launch_speed: 85.0,
+            car_launch_random: true,
         }
     }
 }
@@ -990,6 +1005,9 @@ impl MenyooConfig {
                 | ("settings", "proxy_log")
                 | ("debug", "proxy_log_enabled")
                 | ("", "proxy_log_enabled") => cfg.proxy_log_enabled = b(),
+                ("settings", "modern_ui")
+                | ("colours", "modern_ui")
+                | ("", "modern_ui") => cfg.modern_ui = b(),
                 ("world", "disable_all_npcs")
                 | ("population", "disable_all_npcs")
                 | ("settings", "disable_all_npcs")
@@ -1018,6 +1036,34 @@ impl MenyooConfig {
                         cfg.veh_density = val.clamp(0.0, 3.0);
                     }
                 }
+                ("weapons", "gravity_gun_dist") | ("settings", "gravity_gun_dist") => {
+                    if let Ok(val) = v.parse::<f32>()
+                        && val.is_finite()
+                    {
+                        cfg.gravity_gun_dist = val.clamp(4.0, 25.0);
+                    }
+                }
+                ("weapons", "gravity_gun_force") | ("settings", "gravity_gun_force") => {
+                    if let Ok(val) = v.parse::<f32>()
+                        && val.is_finite()
+                    {
+                        cfg.gravity_gun_force = val.clamp(25.0, 150.0);
+                    }
+                }
+                ("weapons", "gravity_gun_include_props")
+                | ("settings", "gravity_gun_include_props") => {
+                    cfg.gravity_gun_include_props = b();
+                }
+                ("weapons", "car_launch_speed") | ("settings", "car_launch_speed") => {
+                    if let Ok(val) = v.parse::<f32>()
+                        && val.is_finite()
+                    {
+                        cfg.car_launch_speed = val.clamp(40.0, 150.0);
+                    }
+                }
+                ("weapons", "car_launch_random") | ("settings", "car_launch_random") => {
+                    cfg.car_launch_random = b();
+                }
                 _ => {}
             }
         }
@@ -1043,7 +1089,8 @@ impl MenyooConfig {
              quick_hotkeys = {}\n\
              keep_spawned_vehicles = {}\n\
              spawn_inside_vehicle = {}\n\
-             proxy_log_enabled = {}\n\n\
+             proxy_log_enabled = {}\n\
+             modern_ui = {}\n\n\
              [colours]\n\
              gradients = {}\n\
              rainbow_mode = {}\n\
@@ -1120,7 +1167,13 @@ impl MenyooConfig {
              disable_all_npcs = {}\n\
              disable_all_traffic = {}\n\
              ped_density = {:.2}\n\
-             veh_density = {:.2}\n",
+             veh_density = {:.2}\n\n\
+             [weapons]\n\
+             gravity_gun_dist = {:.1}\n\
+             gravity_gun_force = {:.1}\n\
+             gravity_gun_include_props = {}\n\
+             car_launch_speed = {:.1}\n\
+             car_launch_random = {}\n",
             b(self.sync_with_config),
             self.open_key_vk,
             self.menu_pos_x,
@@ -1136,6 +1189,7 @@ impl MenyooConfig {
             b(self.keep_spawned_vehicles),
             b(self.spawn_inside_vehicle),
             b(self.proxy_log_enabled),
+            b(self.modern_ui),
             b(self.gradients),
             b(self.rainbow_mode),
             b(self.thin_line_over_footer),
@@ -1207,6 +1261,11 @@ impl MenyooConfig {
             b(self.disable_all_traffic),
             self.ped_density.clamp(0.0, 3.0),
             self.veh_density.clamp(0.0, 3.0),
+            self.gravity_gun_dist.clamp(4.0, 25.0),
+            self.gravity_gun_force.clamp(25.0, 150.0),
+            b(self.gravity_gun_include_props),
+            self.car_launch_speed.clamp(40.0, 150.0),
+            b(self.car_launch_random),
         )
     }
 
@@ -1286,5 +1345,32 @@ mod tests {
         let parsed = MenyooConfig::parse_ini(ini);
         assert!((parsed.ped_density - 3.0).abs() < 1e-6);
         assert!((parsed.veh_density - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wave2_weapon_settings_round_trip_and_clamp() {
+        let mut cfg = MenyooConfig::default();
+        assert!(cfg.modern_ui);
+        cfg.modern_ui = false;
+        cfg.gravity_gun_dist = 14.0;
+        cfg.gravity_gun_force = 110.0;
+        cfg.gravity_gun_include_props = false;
+        cfg.car_launch_speed = 125.0;
+        cfg.car_launch_random = false;
+
+        let parsed = MenyooConfig::parse_ini(&cfg.format_ini());
+        assert!(!parsed.modern_ui);
+        assert!((parsed.gravity_gun_dist - 14.0).abs() < 1e-3);
+        assert!((parsed.gravity_gun_force - 110.0).abs() < 1e-3);
+        assert!(!parsed.gravity_gun_include_props);
+        assert!((parsed.car_launch_speed - 125.0).abs() < 1e-3);
+        assert!(!parsed.car_launch_random);
+
+        let clamped = MenyooConfig::parse_ini(
+            "[weapons]\ngravity_gun_dist = 999.0\ngravity_gun_force = 1.0\ncar_launch_speed = -50.0\n",
+        );
+        assert!((clamped.gravity_gun_dist - 25.0).abs() < 1e-6);
+        assert!((clamped.gravity_gun_force - 25.0).abs() < 1e-6);
+        assert!((clamped.car_launch_speed - 40.0).abs() < 1e-6);
     }
 }
