@@ -31,6 +31,20 @@ pub const MENU_SCROLLOP: usize = 8;
 pub const MENU_BETOP: usize = 6;
 pub const MENU_MAXOP: usize = 14;
 
+/// Truncates a long browser row label cleanly with ASCII `...` so it stays inside the menu column.
+fn truncate_menu_label(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = text.chars().take(keep).collect();
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push_str("...");
+    out
+}
+
 /// Global live controls read on hot paths by `ambient.rs`, `host.rs`, `perfmon.rs`,
 /// `gameinput.rs`, and `pc_kbm.rs` with zero lock contention.
 pub struct LiveBridge {
@@ -105,6 +119,10 @@ pub struct LiveBridge {
     pub fc_toggle_vk: AtomicU32,
     /// True while `<Press Key...>` FreeCam rebind capture is active (swallows all keys from game!).
     pub awaiting_rebind: AtomicBool,
+    /// True while an in-menu keyboard text prompt (Search / Hash / Coords / Name) is open.
+    pub text_prompt_active: AtomicBool,
+    /// Mirrors `menyooConfig.ini` `[settings] proxy_log_enabled` lock-free for `dxgi.dll`.
+    pub proxy_log_enabled: AtomicBool,
 }
 
 impl LiveBridge {
@@ -163,6 +181,8 @@ impl LiveBridge {
             fc_turbo_vk: AtomicU32::new(0x10),
             fc_toggle_vk: AtomicU32::new(0x00),
             awaiting_rebind: AtomicBool::new(false),
+            text_prompt_active: AtomicBool::new(false),
+            proxy_log_enabled: AtomicBool::new(true),
         }
     }
 }
@@ -304,6 +324,7 @@ pub enum TextPromptKind {
     SaveOutfit,
     CustomPlate,
     ApplyOutfitById,
+    OutfitSearch,
     SkinSearch,
     CustomSkinHash,
     WaypointCoords,
@@ -719,6 +740,14 @@ pub enum Action {
     ScanLiveOutfits,
     ApplyLiveOutfit(usize),
     CycleLiveOutfit,
+    ClearOutfitSearch,
+    CyclePedFilter,
+    StripPlayerClothes,
+    ApplyPlayerUnderwearPreset,
+    RestoreDefaultOutfit,
+    StripNearbyNpcsClothes,
+    ToggleStripWorldNpcs,
+    TeleportNearestPoiBlip,
     // Schema v13: Skin Changer, Body Fat/Muscle, LOD Scale, Disable NPCs/Traffic
     BecomePlayerSkin(usize),
     RestoreOriginalSkin,
@@ -778,6 +807,7 @@ pub enum Action {
     TestSound(MenuSound),
     ReloadCustomSounds,
     ToggleSyncConfig,
+    ToggleProxyLog,
     SaveConfigNow,
     ResetMenuSettings,
 }
@@ -1129,6 +1159,14 @@ pub const PED_SPAWN_ROLES: &[&str] = &[
     "Armed Attacker",
 ];
 
+pub const PED_CATEGORY_FILTERS: &[&str] = &[
+    "All",
+    "Named Only",
+    "Story / Players",
+    "NPCs",
+    "Animals",
+];
+
 pub const METRO_LOCATIONS: &[(&str, [f32; 3])] = &[
     ("Coastal Harbor Pier", [-2432.8, -5869.0, 4.6]),
     ("Oceanfront Boardwalk", [1420.0, -1840.0, 12.0]),
@@ -1161,6 +1199,10 @@ pub const METRO_LOCATIONS: &[(&str, [f32; 3])] = &[
     ("Island Chain Skydive (800m)", [-2432.8, -5869.0, 800.0]),
     ("Mountain Peak Jump (900m)", [780.0, 4680.0, 900.0]),
     ("Open Ocean Offshore", [2650.0, -2200.0, 15.0]),
+    ("Beachside Club Strip", [1585.0, -1690.0, 10.0]),
+    ("Downtown Nightclub Plaza", [740.0, -980.0, 22.0]),
+    ("Midtown Neon Club Lounge", [920.0, -1420.0, 18.0]),
+    ("Harbor District Nightclub", [-1180.0, -2420.0, 12.0]),
 ];
 
 pub const VEHICLE_CATEGORIES: &[&str] = &[
@@ -1487,6 +1529,16 @@ pub struct MenyooState {
     pub auto_tp_waypoint: bool,
     pub waypoint_hotkey_f6: bool,
     pub seen_auto_wp_count: u64,
+    // Wardrobe / World NPC continuous clothing strip
+    pub strip_world_npcs: bool,
+    // Cached search & category filter indices (rebuilt only on catalog scan or search/filter change!)
+    pub outfit_search: String,
+    pub ped_filter_idx: usize,
+    pub filtered_skin_indices: Vec<usize>,
+    pub filtered_ped_indices: Vec<usize>,
+    pub filtered_veh_indices: Vec<usize>,
+    pub filtered_wep_indices: Vec<usize>,
+    pub filtered_outfit_indices: Vec<usize>,
 }
 
 impl MenyooState {
@@ -1527,6 +1579,21 @@ impl MenyooState {
             .clamp(0.0, 0.5);
         let mouse_invert_y =
             std::env::var_os("MENYOO_DX12_MOUSE_INVERT_Y").is_some_and(|v| v == "1");
+
+        let disable_all_npcs = cfg.disable_all_npcs;
+        let disable_all_traffic = cfg.disable_all_traffic;
+        let ped_density = if disable_all_npcs {
+            0.0
+        } else {
+            cfg.ped_density.clamp(0.0, 3.0)
+        };
+        let veh_density = if disable_all_traffic {
+            0.0
+        } else {
+            cfg.veh_density.clamp(0.0, 3.0)
+        };
+        let decrease_peds = disable_all_npcs || ped_density < 0.5;
+        let decrease_vehs = disable_all_traffic || veh_density < 0.5;
 
         let mut state = Self {
             stuff_dir,
@@ -1673,10 +1740,10 @@ impl MenyooState {
             spooner_dynamic: true,
             spooner_invincible: true,
             spooner_box: true,
-            decrease_peds: false,
-            decrease_vehs: false,
-            ped_density: 1.0,
-            veh_density: 1.0,
+            decrease_peds,
+            decrease_vehs,
+            ped_density,
+            veh_density,
             jump_around: false,
             meteor_shower: false,
             black_hole_mode: false,
@@ -1762,8 +1829,8 @@ impl MenyooState {
             hulk_slam_loop: false,
             grapple_pull_mode: false,
             freeze_world_photo: false,
-            disable_all_npcs: false,
-            disable_all_traffic: false,
+            disable_all_npcs,
+            disable_all_traffic,
             lod_scale: 1.0,
             body_fat: 0.0,
             body_muscle: 0.0,
@@ -1777,8 +1844,18 @@ impl MenyooState {
             auto_tp_waypoint: false,
             waypoint_hotkey_f6: true,
             seen_auto_wp_count: 0,
+            strip_world_npcs: false,
+            outfit_search: String::new(),
+            ped_filter_idx: 0,
+            filtered_skin_indices: Vec::new(),
+            filtered_ped_indices: Vec::new(),
+            filtered_veh_indices: Vec::new(),
+            filtered_wep_indices: Vec::new(),
+            filtered_outfit_indices: Vec::new(),
         };
+        hook::set_initial_population(state.ped_density, state.veh_density);
         state.sync_bridge();
+        state.sync_hook_loops();
         // Authentic Routine.cpp:94 compact Sandbox bottom-left load ticker (with a Sandbox Engine wink!)
         let key = state.cfg.open_key_short().to_owned();
         state.push_toast(
@@ -1805,6 +1882,8 @@ impl MenyooState {
         BRIDGE.fc_turbo_vk.store(u32::from(self.cfg.freecam_turbo_vk), Ordering::Relaxed);
         BRIDGE.fc_toggle_vk.store(u32::from(self.cfg.freecam_toggle_vk), Ordering::Relaxed);
         BRIDGE.awaiting_rebind.store(self.pending_rebind.is_some(), Ordering::Relaxed);
+        BRIDGE.text_prompt_active.store(self.text_prompt.is_some(), Ordering::Release);
+        BRIDGE.proxy_log_enabled.store(self.cfg.proxy_log_enabled, Ordering::Relaxed);
         BRIDGE
             .ambient_level_bits
             .store(self.ambient_level.to_bits(), Ordering::Relaxed);
@@ -1915,6 +1994,21 @@ impl MenyooState {
     pub fn hot_reload_all(&mut self) {
         self.cfg = MenyooConfig::load(&self.stuff_dir);
         self.rvas = RvaTable::load(&self.stuff_dir);
+        self.disable_all_npcs = self.cfg.disable_all_npcs;
+        self.disable_all_traffic = self.cfg.disable_all_traffic;
+        self.ped_density = if self.disable_all_npcs {
+            0.0
+        } else {
+            self.cfg.ped_density.clamp(0.0, 3.0)
+        };
+        self.veh_density = if self.disable_all_traffic {
+            0.0
+        } else {
+            self.cfg.veh_density.clamp(0.0, 3.0)
+        };
+        self.decrease_peds = self.disable_all_npcs || self.ped_density < 0.5;
+        self.decrease_vehs = self.disable_all_traffic || self.veh_density < 0.5;
+        hook::set_initial_population(self.ped_density, self.veh_density);
         hook::refresh_rvas(&self.rvas);
         if !hook::is_installed()
             && self.rvas.loaded
@@ -1930,6 +2024,7 @@ impl MenyooState {
         self.live_weapons_scanned = false;
         self.live_weapons_named = false;
         self.live_attachments_scanned = false;
+        self.live_outfits_scanned = false;
         self.live_weathers_scanned = false;
         self.favourite_coords = trainer::load_favourites(&self.stuff_dir);
         self.custom_themes = trainer::list_custom_themes(&self.stuff_dir);
@@ -1942,10 +2037,12 @@ impl MenyooState {
         self.sync_bridge();
         self.sync_hook_loops();
         let n = self.rvas.populated_count();
+        let (np, nv, nw, no) = crate::names::stats();
+        let names_tot = np + nv + nw + no;
         self.push_toast(
             "Menyoo Hot-Reload",
             "Ctrl+F7 Live Reload",
-            &format!("Reloaded INI, Favourites, Themes & {n} RVAs."),
+            &format!("Reloaded INI, Favourites, {n} RVAs & {names_tot} Names."),
             Duration::from_secs(4),
             true,
         );
@@ -2045,6 +2142,7 @@ impl MenyooState {
         if self.disable_all_traffic { mask_ex |= hook::LOOP_EX_DISABLE_TRAFFIC; }
         if self.lock_body_physique { mask_ex |= hook::LOOP_EX_LOCK_PHYSIQUE; }
         if self.auto_tp_waypoint { mask_ex |= hook::LOOP_EX_AUTO_TP_WAYPOINT; }
+        if self.strip_world_npcs { mask_ex |= hook::LOOP_EX_STRIP_WORLD_NPCS; }
         hook::set_loop_mask_ex(mask_ex);
         hook::set_first_person_params(
             self.fp_eye_z,
@@ -2127,6 +2225,7 @@ impl MenyooState {
                 super::with_state_mut(|s| {
                     s.live_outfits = scanned;
                     s.live_outfits_scanned = n > 0;
+                    s.rebuild_outfit_filter();
                     if !silent {
                         s.push_toast(
                             "Wardrobe",
@@ -2167,9 +2266,104 @@ impl MenyooState {
         if wep_hash != 0 {
             hook::set_default_ped_weapon(wep_hash);
         }
-        if let Some(p) = self.live_peds.first() {
+        let default_ped = self
+            .live_peds
+            .iter()
+            .find(|p| p.is_loaded && p.category == crate::names::PedCatalogCategory::Npc)
+            .or_else(|| {
+                self.live_peds
+                    .iter()
+                    .find(|p| p.category == crate::names::PedCatalogCategory::Npc)
+            })
+            .or_else(|| self.live_peds.first());
+        if let Some(p) = default_ped {
             hook::set_default_ped_model(p.hash64);
         }
+    }
+
+    pub fn rebuild_skin_filter(&mut self) {
+        self.filtered_skin_indices =
+            filter_ped_indices(&self.live_peds, self.skin_filter_idx, &self.skin_search);
+    }
+
+    pub fn rebuild_ped_filter(&mut self) {
+        self.filtered_ped_indices =
+            filter_ped_indices(&self.live_peds, self.ped_filter_idx, &self.ped_search);
+    }
+
+    pub fn rebuild_veh_filter(&mut self) {
+        let needle = self.vehicle_search.trim().to_ascii_lowercase();
+        let hex_needle = needle.strip_prefix("0x").unwrap_or(&needle);
+        let cat_lbl = VEHICLE_CATEGORIES[self.veh_category_idx % VEHICLE_CATEGORIES.len()];
+        let show_all = self.veh_category_idx == 0;
+        let mut out = Vec::with_capacity(self.live_vehicles.len());
+        if cat_lbl != "Built-In Cheats" {
+            for (idx, v) in self.live_vehicles.iter().enumerate() {
+                if !show_all && v.category != cat_lbl {
+                    continue;
+                }
+                if !needle.is_empty()
+                    && !v.name.to_ascii_lowercase().contains(&needle)
+                    && (v.model_name.is_empty()
+                        || !v.model_name.to_ascii_lowercase().contains(&needle))
+                    && !v.category.to_ascii_lowercase().contains(&needle)
+                    && (hex_needle.is_empty()
+                        || !format!("{:016x}", v.hash64).contains(hex_needle))
+                {
+                    continue;
+                }
+                out.push(idx);
+            }
+        }
+        self.filtered_veh_indices = out;
+    }
+
+    pub fn rebuild_wep_filter(&mut self) {
+        let needle = self.weapon_search.trim().to_ascii_lowercase();
+        let hex_needle = needle.strip_prefix("0x").unwrap_or(&needle);
+        let wcat_lbl = WEAPON_CATEGORIES[self.wep_category_idx % WEAPON_CATEGORIES.len()];
+        let show_all = self.wep_category_idx == 0;
+        let mut out = Vec::with_capacity(self.live_weapons.len());
+        for (idx, w) in self.live_weapons.iter().enumerate() {
+            if !show_all && w.category != wcat_lbl {
+                continue;
+            }
+            if !needle.is_empty()
+                && !w.name.to_ascii_lowercase().contains(&needle)
+                && (w.model_name.is_empty()
+                    || !w.model_name.to_ascii_lowercase().contains(&needle))
+                && !w.category.to_ascii_lowercase().contains(&needle)
+                && (hex_needle.is_empty() || !format!("{:08x}", w.hash32).contains(hex_needle))
+            {
+                continue;
+            }
+            out.push(idx);
+        }
+        self.filtered_wep_indices = out;
+    }
+
+    pub fn rebuild_outfit_filter(&mut self) {
+        let needle = self.outfit_search.trim().to_ascii_lowercase();
+        let hex_needle = needle.strip_prefix("0x").unwrap_or(&needle);
+        let num_needle = needle.strip_prefix('#').unwrap_or(&needle);
+        let mut out = Vec::with_capacity(self.live_outfits.len());
+        for (idx, o) in self.live_outfits.iter().enumerate() {
+            if !needle.is_empty() {
+                let idx_str = format!("{idx:03}");
+                let idx_short = idx.to_string();
+                let matches = o.name.to_ascii_lowercase().contains(&needle)
+                    || (!o.model_name.is_empty()
+                        && o.model_name.to_ascii_lowercase().contains(&needle))
+                    || (!hex_needle.is_empty() && format!("{:08x}", o.handle).contains(hex_needle))
+                    || (!num_needle.is_empty()
+                        && (idx_str.contains(num_needle) || idx_short == num_needle));
+                if !matches {
+                    continue;
+                }
+            }
+            out.push(idx);
+        }
+        self.filtered_outfit_indices = out;
     }
 
     fn rescan_live_weathers(&mut self, silent: bool) {
@@ -2219,6 +2413,8 @@ impl MenyooState {
                 super::with_state_mut(|s| {
                     s.live_peds = scanned;
                     s.live_peds_scanned = n > 0;
+                    s.rebuild_skin_filter();
+                    s.rebuild_ped_filter();
                     s.sync_default_ped_gear();
                     if !silent {
                         s.push_toast(
@@ -2306,10 +2502,11 @@ impl MenyooState {
                 };
                 WEP_SCAN_IN_FLIGHT.store(false, Ordering::Release);
                 super::with_state_mut(|s| {
-                    let named = scanned.iter().any(|w| !w.name.contains("[0x"));
+                    let named = scanned.iter().any(|w| w.has_display_name);
                     s.live_weapons = scanned;
                     s.live_weapons_scanned = n > 0;
                     s.live_weapons_named = named;
+                    s.rebuild_wep_filter();
                     s.sync_default_ped_gear();
                     if give_all_after && !items.is_empty() {
                         if hook::enqueue_give_weapon_list(&items) {
@@ -2362,19 +2559,21 @@ impl MenyooState {
         peds: Vec<PedCatalogEntry>,
     ) {
         if !vehs.is_empty() {
-            self.live_vehicles_named = vehs.iter().any(|v| !v.name.contains("[0x"));
+            self.live_vehicles_named = vehs.iter().any(|v| v.has_display_name);
             self.live_vehicles = vehs;
             self.live_vehicles_scanned = true;
             self.sync_builtin_vehicle_names();
+            self.rebuild_veh_filter();
         }
         if !props.is_empty() {
             self.live_props = props;
             self.live_props_scanned = true;
         }
         if !weps.is_empty() {
-            self.live_weapons_named = weps.iter().any(|w| !w.name.contains("[0x"));
+            self.live_weapons_named = weps.iter().any(|w| w.has_display_name);
             self.live_weapons = weps;
             self.live_weapons_scanned = true;
+            self.rebuild_wep_filter();
         }
         if !weathers.is_empty() {
             self.live_weathers = weathers;
@@ -2383,6 +2582,8 @@ impl MenyooState {
         if !peds.is_empty() {
             self.live_peds = peds;
             self.live_peds_scanned = true;
+            self.rebuild_skin_filter();
+            self.rebuild_ped_filter();
         }
         self.sync_default_ped_gear();
         self.dirty = true;
@@ -2410,11 +2611,12 @@ impl MenyooState {
                 let n = scanned.len();
                 SCAN_IN_FLIGHT.store(false, Ordering::Release);
                 super::with_state_mut(|s| {
-                    let named = scanned.iter().any(|v| !v.name.contains("[0x"));
+                    let named = scanned.iter().any(|v| v.has_display_name);
                     s.live_vehicles = scanned;
                     s.live_vehicles_scanned = n > 0;
                     s.live_vehicles_named = named;
                     s.sync_builtin_vehicle_names();
+                    s.rebuild_veh_filter();
                     if !silent {
                         s.push_toast(
                             "Vehicle Spawner",
@@ -2504,6 +2706,11 @@ impl MenyooState {
                 "Enter outfit index (e.g. 15 or #60), hex hash (0x9859C3DD), or name",
                 format!("{}", self.active_outfit_idx),
             ),
+            TextPromptKind::OutfitSearch => (
+                "Search Wardrobe Outfits",
+                "Filter outfits by name, index (#15), or hex hash (Enter = Apply)",
+                self.outfit_search.clone(),
+            ),
             TextPromptKind::SkinSearch => (
                 "Search Playable Ped Skins",
                 "Filter skins by name or hex hash (leave empty to show all)",
@@ -2534,6 +2741,7 @@ impl MenyooState {
             hint: hint.into(),
             buffer: initial,
         });
+        BRIDGE.text_prompt_active.store(true, Ordering::Release);
         BRIDGE.overlay_active.store(true, Ordering::Release);
         self.dirty = true;
     }
@@ -2548,12 +2756,14 @@ impl MenyooState {
     ) {
         if cancel {
             self.text_prompt = None;
+            BRIDGE.text_prompt_active.store(false, Ordering::Release);
             sound::play(MenuSound::Back);
             self.dirty = true;
             return;
         }
         if confirm {
             if let Some(prompt) = self.text_prompt.take() {
+                BRIDGE.text_prompt_active.store(false, Ordering::Release);
                 self.commit_text_prompt(prompt);
                 self.dirty = true;
             }
@@ -2580,6 +2790,7 @@ impl MenyooState {
         match prompt.kind {
             TextPromptKind::VehicleSearch => {
                 self.vehicle_search = val.to_owned();
+                self.rebuild_veh_filter();
                 self.current_op = 0;
                 self.clamp_selection(true);
                 sound::play(MenuSound::Select);
@@ -2593,6 +2804,7 @@ impl MenyooState {
             }
             TextPromptKind::WeaponSearch => {
                 self.weapon_search = val.to_owned();
+                self.rebuild_wep_filter();
                 self.current_op = 0;
                 self.clamp_selection(true);
                 sound::play(MenuSound::Select);
@@ -2619,6 +2831,7 @@ impl MenyooState {
             }
             TextPromptKind::PedSearch => {
                 self.ped_search = val.to_owned();
+                self.rebuild_ped_filter();
                 self.current_op = 0;
                 self.clamp_selection(true);
                 sound::play(MenuSound::Select);
@@ -2832,8 +3045,23 @@ impl MenyooState {
                     );
                 }
             }
+            TextPromptKind::OutfitSearch => {
+                self.outfit_search = val.to_owned();
+                self.rebuild_outfit_filter();
+                self.current_op = 0;
+                self.clamp_selection(true);
+                sound::play(MenuSound::Select);
+                self.push_toast(
+                    "Outfit Search",
+                    "Filter Updated",
+                    if val.is_empty() { "Showing all outfits." } else { val },
+                    Duration::from_secs(3),
+                    false,
+                );
+            }
             TextPromptKind::SkinSearch => {
                 self.skin_search = val.to_owned();
+                self.rebuild_skin_filter();
                 self.current_op = 0;
                 self.clamp_selection(true);
                 sound::play(MenuSound::Select);
@@ -2846,7 +3074,12 @@ impl MenyooState {
                     let lo = s.to_ascii_lowercase();
                     self.live_peds
                         .iter()
-                        .find(|p| p.name.to_ascii_lowercase().contains(&lo))
+                        .find(|p| {
+                            p.display_name.to_ascii_lowercase().contains(&lo)
+                                || (!p.model_name.is_empty()
+                                    && p.model_name.to_ascii_lowercase().contains(&lo))
+                                || p.name.to_ascii_lowercase().contains(&lo)
+                        })
                         .map(|p| (p.hash64, p.name.clone()))
                 };
                 if let Some((hash64, label)) = resolved
@@ -3678,6 +3911,38 @@ impl MenyooState {
                     hash_hex: String::new(),
                     category_slug: "metro_npc".into(),
                 };
+                items.push(MenuItem::sep("---Quick Strip & Base Presets (LIVE)---"));
+                items.push(MenuItem::option(
+                    "Strip All Clothes (Player)",
+                    Action::StripPlayerClothes,
+                    "Dynamically removes all wearable MetaPed layers on BOTH protagonists & custom skins (keeps base body)!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Underwear Only Preset (Player)",
+                    Action::ApplyPlayerUnderwearPreset,
+                    "Applies the shared minimal underwear-only MetaPed preset for both protagonists!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Restore Default Outfit (Player)",
+                    Action::RestoreDefaultOutfit,
+                    "Restores default outfit preset (#000) cleanly!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Strip Clothes (Nearby World NPCs)",
+                    Action::StripNearbyNpcsClothes,
+                    "Strips removable wearable clothing off all nearby world NPCs within 80m via MetaPed batch strip!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Continuous Strip World NPCs",
+                    self.strip_world_npcs,
+                    Action::ToggleStripWorldNpcs,
+                    "Continuously strips wearable clothing off nearby world NPCs cleanly with zero frame hitch!",
+                    true,
+                ));
                 items.push(MenuItem::sep(&format!("---Story Mode Outfits ({} Live)---", self.live_outfits.len())));
                 let active_h = hook::active_outfit_handle();
                 let active_id_lbl = if let Some(pos) =
@@ -3705,6 +3970,25 @@ impl MenyooState {
                     format!("Rescan Story Outfits ({} Found)", self.live_outfits.len())
                 };
                 items.push(MenuItem::option(&scan_o_lbl, Action::ScanLiveOutfits, "Walks g_MetaPedOutfitStore to list all real outfits for your active character skin!", true));
+                let osearch_lbl = if self.outfit_search.is_empty() {
+                    "Search Outfits...".into()
+                } else {
+                    format!("Search: \"{}\"", self.outfit_search)
+                };
+                items.push(MenuItem::option(
+                    &osearch_lbl,
+                    Action::OpenTextPrompt(TextPromptKind::OutfitSearch),
+                    "Filter live outfits by name, index (#15), or hex hash",
+                    true,
+                ));
+                if !self.outfit_search.is_empty() {
+                    items.push(MenuItem::option(
+                        "Clear Outfit Search",
+                        Action::ClearOutfitSearch,
+                        "Show all scanned outfits",
+                        true,
+                    ));
+                }
                 if !self.live_outfits.is_empty() {
                     let cur_idx = self.active_outfit_idx % self.live_outfits.len();
                     let cur_o = &self.live_outfits[cur_idx];
@@ -3715,11 +3999,39 @@ impl MenyooState {
                         "Left/Right steps exact numeric outfit ID (#0..#N-1) & applies immediately live!",
                         true,
                     ));
-                    for (idx, o) in self.live_outfits.iter().enumerate() {
+                    let matched = self.filtered_outfit_indices.len();
+                    if matched != self.live_outfits.len() {
+                        items.push(MenuItem::sep(&format!(
+                            "---Matched Outfits ({matched} / {})---",
+                            self.live_outfits.len()
+                        )));
+                    }
+                    for &idx in &self.filtered_outfit_indices {
+                        let o = &self.live_outfits[idx];
+                        let desc = if o.model_name.is_empty() {
+                            format!(
+                                "Apply live MetaPed outfit ID #{idx} (hash 0x{:08X}, preset #{})",
+                                o.handle, o.preset_idx
+                            )
+                        } else {
+                            format!(
+                                "Apply {} [{}] (hash 0x{:08X}, preset #{})",
+                                o.name, o.model_name, o.handle, o.preset_idx
+                            )
+                        };
+                        let row_label = truncate_menu_label(&format!("#{idx:03} — {}", o.name), 36);
                         items.push(MenuItem::option(
-                            &format!("#{idx:03} — {} [0x{:08X}]", o.name, o.handle),
+                            &row_label,
                             Action::ApplyLiveOutfit(idx),
-                            &format!("Apply live MetaPed outfit ID #{idx} (hash 0x{:08X}, preset #{})", o.handle, o.preset_idx),
+                            &desc,
+                            true,
+                        ));
+                    }
+                    if matched == 0 {
+                        items.push(MenuItem::tag(
+                            "No Outfits Match Search",
+                            "0 Found".into(),
+                            "Clear Outfit Search above to show all outfits.",
                             true,
                         ));
                     }
@@ -3754,13 +4066,7 @@ impl MenyooState {
             }
 
             SubmenuId::PlayerModelChanger => {
-                const SKIN_FILTERS: &[&str] = &[
-                    "All Live Skins",
-                    "Story & Player Skins",
-                    "NPCs & Civilians",
-                    "Animals & Wildlife",
-                ];
-                let filter_lbl = SKIN_FILTERS[self.skin_filter_idx % SKIN_FILTERS.len()];
+                let filter_lbl = PED_CATEGORY_FILTERS[self.skin_filter_idx % PED_CATEGORY_FILTERS.len()];
                 items.push(MenuItem::sep("---Active Player Skin---"));
                 items.push(MenuItem::tag("Active Skin", self.active_skin_label.clone(), "Currently active playable ped model", true));
                 if hook::orig_player_skin_hash64() != 0 {
@@ -3778,22 +4084,22 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::sep("---Browse & Swap Playable Skins---"));
+                let search_lbl = if self.skin_search.is_empty() {
+                    "Search Skins...".into()
+                } else {
+                    format!("Search: \"{}\"", self.skin_search)
+                };
+                items.push(MenuItem::option(&search_lbl, Action::OpenTextPrompt(TextPromptKind::SkinSearch), "Filter playable skins by display name, model name, or hex hash", true));
+                if !self.skin_search.is_empty() {
+                    items.push(MenuItem::option("Clear Skin Search", Action::ClearSkinSearch, "Show all scanned skins", true));
+                }
+                items.push(MenuItem::slider("Category Filter", filter_lbl.into(), Action::CycleSkinFilter, "Filter: All -> Named Only -> Story / Players -> NPCs -> Animals", true));
                 let scan_lbl = if self.live_peds.is_empty() {
                     "Scan Live Playable Ped Skins".into()
                 } else {
                     format!("Rescan Live Skins ({} Found)", self.live_peds.len())
                 };
                 items.push(MenuItem::option(&scan_lbl, Action::ScanLivePeds, "Scans all live ped models from the engine's model catalog!", true));
-                items.push(MenuItem::slider("Skin Category Filter", filter_lbl.into(), Action::CycleSkinFilter, "Filter between Story/Player skins, NPCs/Civilians, Animals, or All", true));
-                let search_lbl = if self.skin_search.is_empty() {
-                    "Search Skins...".into()
-                } else {
-                    format!("Search: \"{}\"", self.skin_search)
-                };
-                items.push(MenuItem::option(&search_lbl, Action::OpenTextPrompt(TextPromptKind::SkinSearch), "Filter playable skins by name or hex hash", true));
-                if !self.skin_search.is_empty() {
-                    items.push(MenuItem::option("Clear Skin Search", Action::ClearSkinSearch, "Show all scanned skins", true));
-                }
                 items.push(MenuItem::option(
                     "Become Skin by Hash / Name...",
                     Action::OpenTextPrompt(TextPromptKind::CustomSkinHash),
@@ -3801,39 +4107,41 @@ impl MenyooState {
                     true,
                 ));
                 if !self.live_peds.is_empty() {
-                    let needle = self.skin_search.to_ascii_lowercase();
-                    let fidx = self.skin_filter_idx % SKIN_FILTERS.len();
-                    let mut shown = 0usize;
-                    items.push(MenuItem::sep(&format!("---Playable Skins ({})---", self.live_peds.len())));
-                    for (idx, p) in self.live_peds.iter().enumerate() {
-                        let nlo = p.name.to_ascii_lowercase();
-                        let is_player = nlo.contains("player");
-                        let is_animal = nlo.contains("animal") || nlo.contains("bird") || nlo.contains("dog") || nlo.contains("cat") || nlo.contains("fish") || nlo.contains("gator") || nlo.contains("deer") || nlo.contains("shark");
-                        let cat_ok = match fidx {
-                            1 => is_player,
-                            2 => !is_player && !is_animal,
-                            3 => is_animal,
-                            _ => true,
+                    let shown = self.filtered_skin_indices.len();
+                    let header = if shown == self.live_peds.len() {
+                        format!("---Playable Skins ({shown})---")
+                    } else {
+                        format!("---Playable Skins ({shown} / {})---", self.live_peds.len())
+                    };
+                    items.push(MenuItem::sep(&header));
+                    for &idx in &self.filtered_skin_indices {
+                        let p = &self.live_peds[idx];
+                        let desc = if p.model_name.is_empty() {
+                            format!(
+                                "LIVE ChangePlayerPed swap into {} [{}] (0x{:016X})",
+                                p.display_name,
+                                p.category.label(),
+                                p.hash64
+                            )
+                        } else {
+                            format!(
+                                "LIVE swap -> {} ({}, {}, 0x{:016X})",
+                                p.display_name,
+                                p.model_name,
+                                p.category.label(),
+                                p.hash64
+                            )
                         };
-                        if !cat_ok {
-                            continue;
-                        }
-                        if !needle.is_empty()
-                            && !nlo.contains(&needle)
-                            && !format!("{:016x}", p.hash64).contains(&needle)
-                        {
-                            continue;
-                        }
-                        shown += 1;
+                        let row_label = truncate_menu_label(&format!("Become: {}", p.name), 36);
                         items.push(MenuItem::option(
-                            &format!("Become: {}", p.name),
+                            &row_label,
                             Action::BecomePlayerSkin(idx),
-                            &format!("LIVE ChangePlayerPed swap into {} (0x{:016X}) with full camera & wardrobe support!", p.name, p.hash64),
+                            &desc,
                             true,
                         ));
                     }
                     if shown == 0 {
-                        items.push(MenuItem::tag("No Skins Match Filter", "0 Found".into(), "Clear search or switch Skin Category Filter above.", true));
+                        items.push(MenuItem::tag("No Skins Match Filter", "0 Found".into(), "Clear search or switch Category Filter above.", true));
                     }
                 }
             }
@@ -3894,17 +4202,19 @@ impl MenyooState {
 
             SubmenuId::PlayerAnimations => {
                 let carry_on = (hook::active_loop_mask_ex() & hook::LOOP_EX_CARRY_PED) != 0;
-                items.push(MenuItem::sep("---World Scenarios & Emotes---"));
-                items.push(MenuItem::option("Use Nearest World Scenario", Action::PlayerEmoteAction(0), "Native TASK_USE_NEAREST_SCENARIO_TO_POS (sit, lean, ATM, prop)!", true));
-                items.push(MenuItem::option("Hands Up / Surrender", Action::PlayerEmoteAction(1), "Native TASK_HANDS_UP on local player ped!", true));
-                items.push(MenuItem::option("Guard / Watch Stance", Action::PlayerEmoteAction(2), "Native TASK_GUARD_CURRENT_POSITION stance!", true));
-                items.push(MenuItem::option("Stealth / Crouch Stance", Action::PlayerEmoteAction(3), "Engages low-profile crouch stealth stance!", true));
-                items.push(MenuItem::option("Prone / Low Crawl", Action::PlayerEmoteAction(4), "Drops into Sandbox Engine tactical low-crawl posture!", true));
-                items.push(MenuItem::option("Play Dead / Ragdoll Drop", Action::PlayerEmoteAction(5), "Drops into instant ragdoll play-dead flop!", true));
-                items.push(MenuItem::option("Clear Tasks / Stand Up", Action::PlayerEmoteAction(6), "Cancels active animation/stance immediately!", true));
-                items.push(MenuItem::sep("---Sandbox Engine Tactical Ped Actions---"));
-                items.push(MenuItem::option("Restrain / Zip-Tie Nearest Ped", Action::RestrainNearestPed, "Forces nearest NPC within 14m into surrender & locks them in place!", true));
-                items.push(MenuItem::toggle("Body Carry Nearest Ped", carry_on, Action::ToggleCarryNearestPed, "Picks up / drops nearest NPC onto your shoulder (Sandbox Engine Body Carry)!", true));
+                items.push(MenuItem::sep("---World Scenarios & Emotes (LIVE)---"));
+                items.push(MenuItem::option("Use Nearest World Scenario", Action::PlayerEmoteAction(0), "Native TASK_USE_NEAREST_SCENARIO_TO_POS with enter anim (sit, lean, ATM, prop)!", true));
+                items.push(MenuItem::option("Hands Up / Surrender", Action::PlayerEmoteAction(1), "Native TASK_HANDS_UP (clean NULL facing + surrender pose)!", true));
+                items.push(MenuItem::option("Alert / Guard Stance", Action::PlayerEmoteAction(2), "Native SET_PED_STANCE(Alert) tactical combat readiness posture!", true));
+                items.push(MenuItem::option("Crouch Stance", Action::PlayerEmoteAction(3), "Native SET_PED_STANCE(Crouch) immediate crouch posture!", true));
+                items.push(MenuItem::option("Low Stealth Crouch", Action::PlayerEmoteAction(7), "Native SET_PED_STANCE(LowStealth) low-profile stealth stance!", true));
+                items.push(MenuItem::option("Prone / Low Crawl", Action::PlayerEmoteAction(4), "Native SET_PED_STANCE(Prone) authentic prone tactical crawl!", true));
+                items.push(MenuItem::option("Cower / Take Cover", Action::PlayerEmoteAction(8), "Native TASK_COWER defensive crouch/duck animation!", true));
+                items.push(MenuItem::option("Play Dead / Ragdoll Drop", Action::PlayerEmoteAction(5), "Native GIVE_PED_NM_MESSAGE relaxed ragdoll collapse in place!", true));
+                items.push(MenuItem::option("Clear Tasks / Stand Up", Action::PlayerEmoteAction(6), "Resets stance to Standing & clears active tasks immediately!", true));
+                items.push(MenuItem::sep("---Tactical Ped Actions (LIVE)---"));
+                items.push(MenuItem::option("Restrain / Handcuff Nearest Ped", Action::RestrainNearestPed, "Hands up + native handcuffs + bound ankles on nearest NPC within 14m!", true));
+                items.push(MenuItem::toggle("Body Carry Nearest Ped", carry_on, Action::ToggleCarryNearestPed, "Picks up / drops nearest NPC onto your shoulder!", true));
             }
 
             SubmenuId::PlayerProofs => {
@@ -3930,6 +4240,8 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Play As Any Ped (Skin Changer)", SubmenuId::PlayerModelChanger, "Become any live ped skin/model from the game catalog instead of spawning an NPC!", true));
                 items.push(MenuItem::toggle("Disable All NPCs (Ghost Town)", self.disable_all_npcs, Action::ToggleDisableAllNpcs, "Zeroes all 6 ped density globals AND clears nearby roaming NPCs continuously!", true));
                 items.push(MenuItem::slider("Ped Density Multiplier", format!("{:.2}x", self.ped_density), Action::AdjustPedDensity, "LIVE pedestrian crowd density across all 6 globals (0.00x Ghost Town - 3.00x Packed)", true));
+                items.push(MenuItem::option("Strip Clothes (Nearby World NPCs)", Action::StripNearbyNpcsClothes, "Strips removable wearable clothing off nearby world NPCs within 80m!", true));
+                items.push(MenuItem::toggle("Continuous Strip World NPCs", self.strip_world_npcs, Action::ToggleStripWorldNpcs, "Continuously strips wearable clothing off nearby world NPCs cleanly!", true));
                 items.push(MenuItem::sep("---Armed Squad & Combat AI (LIVE)---"));
                 items.push(MenuItem::tag("Active Defenders", format!("{}", hook::bodyguard_count()), "Armed bodyguards in your squad protecting you & fighting threats", true));
                 items.push(MenuItem::tag("Active Attackers", format!("{}", hook::attacker_count()), "Armed hostile hitmen actively hunting you & your defenders", true));
@@ -3957,45 +4269,62 @@ impl MenyooState {
                 items.push(MenuItem::option("Dismiss All Attackers", Action::ClearAttackers, "Safely removes all spawned hostile Attackers via DestroyEntity", true));
                 items.push(MenuItem::option("Dismiss All Defenders", Action::ClearBodyguards, "Safely removes all spawned Defending Bodyguards via DestroyEntity", true));
                 items.push(MenuItem::sep("---Ped Model Catalog---"));
+                let pfilter_lbl = PED_CATEGORY_FILTERS[self.ped_filter_idx % PED_CATEGORY_FILTERS.len()];
+                let filter_lbl = if self.ped_search.is_empty() {
+                    "Search Peds...".into()
+                } else {
+                    format!("Search: \"{}\"", self.ped_search)
+                };
+                items.push(MenuItem::option(&filter_lbl, Action::OpenTextPrompt(TextPromptKind::PedSearch), "Type to filter ped models by name, model name, or hex hash", true));
+                if !self.ped_search.is_empty() {
+                    items.push(MenuItem::option("Clear Ped Search", Action::ClearPedSearch, "Show full ped catalog", true));
+                }
+                items.push(MenuItem::slider("Ped Category Filter", pfilter_lbl.into(), Action::CyclePedFilter, "Filter: All -> Named Only -> Story / Players -> NPCs -> Animals", true));
                 let scan_lbl = if self.live_peds.is_empty() {
                     "Scan Live Sandbox Engine Ped Table".into()
                 } else {
                     format!("Rescan Live Peds ({} Found)", self.live_peds.len())
                 };
                 items.push(MenuItem::option(&scan_lbl, Action::ScanLivePeds, "Walks g_PedPool & g_ModelInfoHashTable for live MI_TYPE_PED models!", true));
-                let filter_lbl = if self.ped_search.is_empty() {
-                    "Search Peds...".into()
-                } else {
-                    format!("Search: \"{}\"", self.ped_search)
-                };
-                items.push(MenuItem::option(&filter_lbl, Action::OpenTextPrompt(TextPromptKind::PedSearch), "Type to filter ped models by name or hash", true));
-                if !self.ped_search.is_empty() {
-                    items.push(MenuItem::option("Clear Ped Search", Action::ClearPedSearch, "Show full ped catalog", true));
-                }
                 if !self.live_peds.is_empty() {
-                    items.push(MenuItem::sep(&format!("---Live Ped Models ({})---", self.live_peds.len())));
-                    let needle = self.ped_search.to_ascii_lowercase();
-                    for (idx, p) in self.live_peds.iter().enumerate() {
-                        if !needle.is_empty()
-                            && !p.name.to_ascii_lowercase().contains(&needle)
-                            && !format!("{:016x}", p.hash64).contains(&needle)
-                        {
-                            continue;
-                        }
+                    let shown = self.filtered_ped_indices.len();
+                    let header = if shown == self.live_peds.len() {
+                        format!("---Live Ped Models ({shown})---")
+                    } else {
+                        format!("---Live Ped Models ({shown} / {})---", self.live_peds.len())
+                    };
+                    items.push(MenuItem::sep(&header));
+                    for &idx in &self.filtered_ped_indices {
+                        let p = &self.live_peds[idx];
+                        let desc = if p.model_name.is_empty() {
+                            format!(
+                                "Spawn {} as {} armed with {} (0x{:016X})",
+                                p.display_name, role_lbl, wep_name, p.hash64
+                            )
+                        } else {
+                            format!(
+                                "Spawn {} ({}) as {} armed with {} (0x{:016X})",
+                                p.display_name, p.model_name, role_lbl, wep_name, p.hash64
+                            )
+                        };
+                        let row_label = truncate_menu_label(&p.name, 36);
                         items.push(MenuItem::option(
-                            &p.name,
+                            &row_label,
                             Action::SpawnLivePed { idx, bodyguard: self.ped_spawn_role == 1 },
-                            &format!("Spawn {} as {} armed with {} (0x{:016X})", p.name, role_lbl, wep_name, p.hash64),
+                            &desc,
                             true,
                         ).with_preview_spec(PreviewSpec {
                             kind: PreviewKind::Ped,
                             title: p.name.clone(),
-                            subtitle: format!("Hash 0x{:016X}  •  {}", p.hash64, role_lbl),
+                            subtitle: format!("{}  •  0x{:016X}  •  {}", p.category.label(), p.hash64, role_lbl),
                             badge: "PED".into(),
-                            exact_slug: slugify(&p.name),
+                            exact_slug: slugify(&p.display_name),
                             hash_hex: format!("{:016x}", p.hash64),
                             category_slug: "metro_npc".into(),
                         }));
+                    }
+                    if shown == 0 {
+                        items.push(MenuItem::tag("No Peds Match Filter", "0 Found".into(), "Clear search or switch Ped Category Filter above.", true));
                     }
                 }
             }
@@ -4177,30 +4506,27 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Spawn Inside Vehicle", self.cfg.spawn_inside_vehicle, Action::ToggleSpawnInsideVehicle, "Automatically warps player into the driver's seat right after spawn!", true));
                 items.push(MenuItem::toggle("Keep Previous Spawned Cars", self.cfg.keep_spawned_vehicles, Action::ToggleKeepSpawnedVehicles, "Detaches previous cheat vehicle handle so spawning doesn't delete your last car", true));
 
-                let needle = self.vehicle_search.to_ascii_lowercase();
+                let needle = self.vehicle_search.trim().to_ascii_lowercase();
                 let show_all = self.veh_category_idx == 0;
                 if !self.live_vehicles.is_empty() && cat_lbl != "Built-In Cheats" {
                     let mut last_cat = "";
-                    for (idx, v) in self.live_vehicles.iter().enumerate() {
-                        if !show_all && v.category != cat_lbl {
-                            continue;
-                        }
-                        if !needle.is_empty()
-                            && !v.name.to_ascii_lowercase().contains(&needle)
-                            && !v.category.to_ascii_lowercase().contains(&needle)
-                            && !format!("{:016x}", v.hash64).contains(&needle)
-                        {
-                            continue;
-                        }
+                    for &idx in &self.filtered_veh_indices {
+                        let v = &self.live_vehicles[idx];
                         if v.category != last_cat {
                             items.push(MenuItem::sep(&format!("---{}---", v.category)));
                             last_cat = v.category.as_str();
                         }
                         let cat_slug = vehicle_category_slug(&v.category, &v.name);
+                        let desc = if v.model_name.is_empty() {
+                            format!("LIVE {} (0x{:016X}) — auto-streams & spawns in-game!", v.category, v.hash64)
+                        } else {
+                            format!("LIVE {} [{}] (0x{:016X}) — auto-streams & spawns in-game!", v.category, v.model_name, v.hash64)
+                        };
+                        let row_label = truncate_menu_label(&v.name, 36);
                         items.push(MenuItem::option(
-                            &v.name,
+                            &row_label,
                             Action::SpawnLiveVehicle(idx),
-                            &format!("LIVE {} (0x{:016X}) — auto-streams & spawns in-game!", v.category, v.hash64),
+                            &desc,
                             true,
                         ).with_preview_spec(PreviewSpec {
                             kind: PreviewKind::Vehicle,
@@ -4211,6 +4537,9 @@ impl MenyooState {
                             hash_hex: format!("{:016x}", v.hash64),
                             category_slug: cat_slug.into(),
                         }));
+                    }
+                    if self.filtered_veh_indices.is_empty() {
+                        items.push(MenuItem::tag("No Vehicles Match Filter", "0 Found".into(), "Clear Search Filter or change Vehicle Category above.", true));
                     }
                 } else if self.live_vehicles.is_empty() && cat_lbl != "Built-In Cheats" {
                     items.push(MenuItem::sep("---Metro Classics (Launch Game to Scan All)---"));
@@ -4436,11 +4765,12 @@ impl MenyooState {
                 items.push(MenuItem::option("Teleport To Waypoint [F6]", Action::TeleportWaypoint, &wp_dist_str, true));
                 items.push(MenuItem::toggle("Auto-Teleport To Waypoint", self.auto_tp_waypoint, Action::ToggleAutoTpWaypoint, "Automatically warps you (and your car!) onto solid ground the instant you place a new map pin!", true));
                 items.push(MenuItem::submenu("Waypoint Manager [Shift+F6]", SubmenuId::WaypointManager, "Full Waypoint Menu: Drop pins by X/Y, Landmark, Favourite, Ahead, Auto-Pilot & F6 Hotkey!", true));
+                items.push(MenuItem::option("Teleport To Nearest Map POI / Club Blip", Action::TeleportNearestPoiBlip, "Scans live g_BlipPool for the nearest map venue/POI blip & warps safely onto solid ground!", true));
                 items.push(MenuItem::option("Forward (+5m)", Action::TeleportForward, "Warp 5 metres ahead along your live 3D heading (+ vehicle!)", true));
                 items.push(MenuItem::option("Into Nearest Vehicle", Action::TeleportNearestVehicle, "Finds closest live CVehicle* and warps you straight into the driver's seat!", true));
                 items.push(MenuItem::toggle("Display Coords (XYZH)", self.cfg.display_xyzh, Action::ToggleDisplayXyzh, "Show live X / Y / Z / Heading HUD in top-right", true));
                 items.push(MenuItem::sep("---Ready To Go---"));
-                items.push(MenuItem::submenu("Metro Landmarks (31 Spots)", SubmenuId::TeleportMetro, "31 Sandbox Engine Metro landmarks: Oceanfront Beach, Coastal Harbor, Little Cuba, Prison, Clubs & North Ridge!", true));
+                items.push(MenuItem::submenu(&format!("Metro Landmarks ({} Spots)", METRO_LOCATIONS.len()), SubmenuId::TeleportMetro, "Metro landmarks, beaches, harbor, clubs, nightlife districts, airstrips & skydive launches!", true));
                 items.push(MenuItem::sep("---Custom---"));
                 items.push(MenuItem::submenu("Custom Coordinates", SubmenuId::TeleportCustomCoords, "Dial exact X / Y / Z world coordinates", true));
                 items.push(MenuItem::submenu("Favourites", SubmenuId::TeleportFavourites, "Save and recall custom locations", true));
@@ -4506,9 +4836,9 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::submenu(
-                    "Drop Waypoint At Landmark (31)",
+                    &format!("Drop Waypoint At Landmark ({})", METRO_LOCATIONS.len()),
                     SubmenuId::WaypointLandmarks,
-                    "Pick any of the 31 Metro landmarks to plot a live purple GPS route & map pin!",
+                    "Pick any Metro landmark or club district to plot a live GPS route & map pin!",
                     true,
                 ));
                 items.push(MenuItem::submenu(
@@ -4674,25 +5004,26 @@ impl MenyooState {
                     items.push(MenuItem::option("Clear Weapon Search", Action::ClearWeaponSearch, "Show full uncapped weapon catalog", true));
                 }
                 if !self.live_weapons.is_empty() {
-                    let needle = self.weapon_search.to_ascii_lowercase();
-                    let show_all = self.wep_category_idx == 0;
-                    items.push(MenuItem::sep(&format!("---All Discovered Weapons ({})---", self.live_weapons.len())));
-                    for (idx, w) in self.live_weapons.iter().enumerate() {
-                        if !show_all && w.category != wcat_lbl {
-                            continue;
-                        }
-                        if !needle.is_empty()
-                            && !w.name.to_ascii_lowercase().contains(&needle)
-                            && !w.category.to_ascii_lowercase().contains(&needle)
-                            && !format!("{:08x}", w.hash32).contains(&needle)
-                        {
-                            continue;
-                        }
+                    let shown = self.filtered_wep_indices.len();
+                    let header = if shown == self.live_weapons.len() {
+                        format!("---All Discovered Weapons ({shown})---")
+                    } else {
+                        format!("---Discovered Weapons ({shown} / {})---", self.live_weapons.len())
+                    };
+                    items.push(MenuItem::sep(&header));
+                    for &idx in &self.filtered_wep_indices {
+                        let w = &self.live_weapons[idx];
                         let w_slug = weapon_category_slug(&w.category);
+                        let desc = if w.model_name.is_empty() {
+                            format!("Give & equip [{}] 0x{:08X} (ammo_types={}) via CPedInventory", w.category, w.hash32, w.ammo_types)
+                        } else {
+                            format!("Give & equip [{}] {} (0x{:08X}, ammo_types={}) via CPedInventory", w.category, w.model_name, w.hash32, w.ammo_types)
+                        };
+                        let row_label = truncate_menu_label(&w.name, 36);
                         items.push(MenuItem::option(
-                            &w.name,
+                            &row_label,
                             Action::GiveLiveWeapon(idx),
-                            &format!("Give & equip [{}] 0x{:08X} (ammo_types={}) via CPedInventory", w.category, w.hash32, w.ammo_types),
+                            &desc,
                             true,
                         ).with_preview_spec(PreviewSpec {
                             kind: PreviewKind::Weapon,
@@ -4703,6 +5034,9 @@ impl MenyooState {
                             hash_hex: format!("{:08x}", w.hash32),
                             category_slug: w_slug.into(),
                         }));
+                    }
+                    if shown == 0 {
+                        items.push(MenuItem::tag("No Weapons Match Filter", "0 Found".into(), "Clear Weapon Search or change Weapon Category above.", true));
                     }
                 }
             }
@@ -5090,6 +5424,8 @@ impl MenyooState {
                 }
                 items.push(MenuItem::toggle("Disable All NPCs (Ghost Town)", self.disable_all_npcs, Action::ToggleDisableAllNpcs, "Zeroes all 6 ped density globals AND clears nearby roaming NPCs continuously!", true));
                 items.push(MenuItem::slider("Ped Density Multiplier", format!("{:.2}x", self.ped_density), Action::AdjustPedDensity, "LIVE pedestrian crowd density across all 6 globals (0.00x Ghost Town - 3.00x Packed)", true));
+                items.push(MenuItem::option("Strip Clothes (Nearby World NPCs)", Action::StripNearbyNpcsClothes, "Strips removable wearable clothing off nearby world NPCs within 80m!", true));
+                items.push(MenuItem::toggle("Continuous Strip World NPCs", self.strip_world_npcs, Action::ToggleStripWorldNpcs, "Continuously strips wearable clothing off nearby world NPCs cleanly!", true));
                 items.push(MenuItem::toggle("Decreased Ped Population (0.15x)", self.decrease_peds, Action::ToggleDecreasePeds, "Quick shortcut setting all 6 ped density globals to 0.15x (restores 1.00x OFF)", true));
                 items.push(MenuItem::toggle("Disable All Traffic (Empty Roads)", self.disable_all_traffic, Action::ToggleDisableAllTraffic, "Zeroes vehicle traffic density globals AND clears nearby NPC cars continuously!", true));
                 items.push(MenuItem::slider("Traffic Density Multiplier", format!("{:.2}x", self.veh_density), Action::AdjustVehDensity, "LIVE street traffic density (0.00x Empty - 3.00x Rush Hour)", true));
@@ -5288,6 +5624,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Show Description Bar", self.cfg.show_description_bar, Action::ToggleShowDescriptionBar, "Optional tooltip box beneath footer (OFF = pure 1:1 Menyoo)", true));
                 items.push(MenuItem::toggle("Quick Hotkeys (Alt+H/B/V/T)", self.cfg.quick_hotkeys, Action::ToggleQuickHotkeys, "Alt+H Heal, Alt+B Bullet Time, Alt+V Vision Hax, Alt+T Warp Forward", true));
                 items.push(MenuItem::toggle("Sync Menyoo With Config File", self.cfg.sync_with_config, Action::ToggleSyncConfig, "Auto-save settings to menyooStuff/menyooConfig.ini every 30s", true));
+                items.push(MenuItem::toggle("Proxy Diagnostic Log", self.cfg.proxy_log_enabled, Action::ToggleProxyLog, "Write startup & hook diagnostics to menyooStuff/menyoo_proxy.log", true));
                 items.push(MenuItem::option("Save Config Now", Action::SaveConfigNow, "Write menyooStuff/menyooConfig.ini immediately", true));
                 items.push(MenuItem::option("Reset Menu Settings", Action::ResetMenuSettings, "Restore exact 1:1 Menyoo Classic Cyan defaults", true));
             }
@@ -5845,7 +6182,14 @@ impl MenyooState {
             }
             Action::ClearPedSearch => {
                 self.ped_search.clear();
+                self.rebuild_ped_filter();
                 self.current_op = 0;
+                self.clamp_selection(true);
+            }
+            Action::CyclePedFilter => {
+                self.ped_filter_idx = ((self.ped_filter_idx as i32 + step_dir)
+                    .rem_euclid(PED_CATEGORY_FILTERS.len() as i32)) as usize;
+                self.rebuild_ped_filter();
                 self.clamp_selection(true);
             }
             Action::SpawnLivePed { idx, bodyguard } => {
@@ -6039,6 +6383,7 @@ impl MenyooState {
             Action::CycleVehicleCategory => {
                 self.veh_category_idx = ((self.veh_category_idx as i32 + step_dir)
                     .rem_euclid(VEHICLE_CATEGORIES.len() as i32)) as usize;
+                self.rebuild_veh_filter();
                 self.clamp_selection(true);
             }
             Action::ToggleKeepSpawnedVehicles => {
@@ -6065,6 +6410,7 @@ impl MenyooState {
             }
             Action::ClearVehicleSearch => {
                 self.vehicle_search.clear();
+                self.rebuild_veh_filter();
                 self.current_op = 0;
                 self.clamp_selection(true);
             }
@@ -6556,10 +6902,12 @@ impl MenyooState {
             Action::CycleWeaponCategory => {
                 self.wep_category_idx = ((self.wep_category_idx as i32 + step_dir)
                     .rem_euclid(WEAPON_CATEGORIES.len() as i32)) as usize;
+                self.rebuild_wep_filter();
                 self.clamp_selection(true);
             }
             Action::ClearWeaponSearch => {
                 self.weapon_search.clear();
+                self.rebuild_wep_filter();
                 self.current_op = 0;
                 self.clamp_selection(true);
             }
@@ -7503,6 +7851,10 @@ impl MenyooState {
             Action::ToggleDecreasePeds => {
                 self.decrease_peds = !self.decrease_peds;
                 self.ped_density = if self.decrease_peds { 0.15 } else { 1.0 };
+                self.disable_all_npcs = false;
+                self.cfg.disable_all_npcs = false;
+                self.cfg.ped_density = self.ped_density;
+                self.sync_hook_loops();
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                 if !hook::enqueue(MainThreadCmd::SetPedDensity(self.ped_density)) {
                     let _ = trainer::direct_set_ped_density(base, &self.rvas, self.ped_density);
@@ -7518,6 +7870,10 @@ impl MenyooState {
             Action::ToggleDecreaseVehs => {
                 self.decrease_vehs = !self.decrease_vehs;
                 self.veh_density = if self.decrease_vehs { 0.15 } else { 1.0 };
+                self.disable_all_traffic = false;
+                self.cfg.disable_all_traffic = false;
+                self.cfg.veh_density = self.veh_density;
+                self.sync_hook_loops();
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                 if !hook::enqueue(MainThreadCmd::SetVehDensity(self.veh_density)) {
                     let _ = trainer::direct_set_veh_density(base, &self.rvas, self.veh_density);
@@ -7538,6 +7894,8 @@ impl MenyooState {
                     self.disable_all_npcs = false;
                     self.sync_hook_loops();
                 }
+                self.cfg.disable_all_npcs = self.disable_all_npcs;
+                self.cfg.ped_density = self.ped_density;
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                 if !hook::enqueue(MainThreadCmd::SetPedDensity(self.ped_density)) {
                     let _ = trainer::direct_set_ped_density(base, &self.rvas, self.ped_density);
@@ -7551,6 +7909,8 @@ impl MenyooState {
                     self.disable_all_traffic = false;
                     self.sync_hook_loops();
                 }
+                self.cfg.disable_all_traffic = self.disable_all_traffic;
+                self.cfg.veh_density = self.veh_density;
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                 if !hook::enqueue(MainThreadCmd::SetVehDensity(self.veh_density)) {
                     let _ = trainer::direct_set_veh_density(base, &self.rvas, self.veh_density);
@@ -8255,13 +8615,85 @@ impl MenyooState {
                     let lbl = match kind {
                         0 => "Using nearest world scenario!",
                         1 => "Hands Up / Surrender pose!",
-                        2 => "Guard / Watch stance!",
-                        3 => "Stealth / Crouch stance engaged!",
+                        2 => "Alert / Guard stance engaged!",
+                        3 => "Crouch stance engaged!",
                         4 => "Prone / Low Crawl engaged!",
-                        5 => "Play Dead / Ragdoll drop!",
+                        5 => "Play Dead / Ragdoll collapse!",
+                        7 => "Low Stealth Crouch engaged!",
+                        8 => "Cower / Take Cover pose!",
                         _ => "Cleared tasks & stood up cleanly.",
                     };
                     self.push_toast("Animations & Stances", "LIVE Action", lbl, Duration::from_secs(3), true);
+                }
+            }
+            Action::StripPlayerClothes => {
+                if hook::enqueue(MainThreadCmd::StripPlayerClothes) {
+                    self.push_toast(
+                        "Wardrobe",
+                        "Stripped Player Clothes",
+                        "Removed wearable MetaPed layers cleanly (base body preserved)!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::ApplyPlayerUnderwearPreset => {
+                if hook::enqueue(MainThreadCmd::ApplyPlayerUnderwearPreset) {
+                    self.push_toast(
+                        "Wardrobe",
+                        "Underwear Preset",
+                        "Applied shared minimal underwear preset!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::RestoreDefaultOutfit => {
+                if hook::enqueue(MainThreadCmd::RestoreDefaultOutfit) {
+                    self.push_toast(
+                        "Wardrobe",
+                        "Default Outfit",
+                        "Restored default protagonist outfit (#000)!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::StripNearbyNpcsClothes => {
+                if hook::enqueue(MainThreadCmd::StripNearbyNpcsClothes) {
+                    self.push_toast(
+                        "Wardrobe (World)",
+                        "Stripped Nearby NPCs",
+                        "Removed wearable clothing layers from nearby NPCs (80m)!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::ToggleStripWorldNpcs => {
+                self.strip_world_npcs = !self.strip_world_npcs;
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Wardrobe (World)",
+                    if self.strip_world_npcs { "World Strip ON" } else { "World Strip OFF" },
+                    if self.strip_world_npcs {
+                        "Continuously stripping wearable layers from nearby NPCs!"
+                    } else {
+                        "Stopped continuous world NPC stripping."
+                    },
+                    Duration::from_secs(3),
+                    self.strip_world_npcs,
+                );
+            }
+            Action::TeleportNearestPoiBlip => {
+                if hook::enqueue(MainThreadCmd::TeleportToNearestPoiBlip) {
+                    self.push_toast(
+                        "Menyoo Teleport",
+                        "Nearest Map POI",
+                        "Warping safely to nearest live Map POI / Venue blip!",
+                        Duration::from_secs(3),
+                        true,
+                    );
                 }
             }
             Action::RestrainNearestPed => {
@@ -8525,6 +8957,12 @@ impl MenyooState {
                     let _ = hook::enqueue(MainThreadCmd::ApplyPedOutfitHandle(o.handle));
                 }
             }
+            Action::ClearOutfitSearch => {
+                self.outfit_search.clear();
+                self.rebuild_outfit_filter();
+                self.current_op = 0;
+                self.clamp_selection(true);
+            }
             Action::BecomePlayerSkin(idx) => {
                 if let Some(p) = self.live_peds.get(idx).cloned() {
                     if hook::enqueue(MainThreadCmd::SetPlayerSkinHash64(p.hash64)) {
@@ -8552,10 +8990,14 @@ impl MenyooState {
                 }
             }
             Action::CycleSkinFilter => {
-                self.skin_filter_idx = ((self.skin_filter_idx as i32 + step_dir).rem_euclid(4)) as usize;
+                self.skin_filter_idx = ((self.skin_filter_idx as i32 + step_dir)
+                    .rem_euclid(PED_CATEGORY_FILTERS.len() as i32)) as usize;
+                self.rebuild_skin_filter();
+                self.clamp_selection(true);
             }
             Action::ClearSkinSearch => {
                 self.skin_search.clear();
+                self.rebuild_skin_filter();
                 self.current_op = 0;
                 self.clamp_selection(true);
             }
@@ -8643,6 +9085,8 @@ impl MenyooState {
                 self.disable_all_npcs = !self.disable_all_npcs;
                 self.ped_density = if self.disable_all_npcs { 0.0 } else { 1.0 };
                 self.decrease_peds = self.disable_all_npcs;
+                self.cfg.disable_all_npcs = self.disable_all_npcs;
+                self.cfg.ped_density = self.ped_density;
                 self.sync_hook_loops();
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                 if !hook::enqueue(MainThreadCmd::SetPedDensity(self.ped_density)) {
@@ -8664,6 +9108,8 @@ impl MenyooState {
                 self.disable_all_traffic = !self.disable_all_traffic;
                 self.veh_density = if self.disable_all_traffic { 0.0 } else { 1.0 };
                 self.decrease_vehs = self.disable_all_traffic;
+                self.cfg.disable_all_traffic = self.disable_all_traffic;
+                self.cfg.veh_density = self.veh_density;
                 self.sync_hook_loops();
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                 if !hook::enqueue(MainThreadCmd::SetVehDensity(self.veh_density)) {
@@ -9177,6 +9623,11 @@ impl MenyooState {
                 self.cfg.sync_with_config = !self.cfg.sync_with_config;
                 let _ = self.cfg.save(&self.stuff_dir);
             }
+            Action::ToggleProxyLog => {
+                self.cfg.proxy_log_enabled = !self.cfg.proxy_log_enabled;
+                self.sync_bridge();
+                let _ = self.cfg.save(&self.stuff_dir);
+            }
             Action::SaveConfigNow => match self.cfg.save(&self.stuff_dir) {
                 Ok(_) => self.push_toast(
                     "",
@@ -9197,12 +9648,20 @@ impl MenyooState {
         }
     }
     fn pick_humanoid_ped_hash(&self, skip: usize) -> u64 {
-        let humanoids: Vec<u64> = self
+        let mut humanoids: Vec<u64> = self
             .live_peds
             .iter()
-            .filter(|p| !p.name.contains("Wildlife / Animal"))
+            .filter(|p| p.is_loaded && p.category == crate::names::PedCatalogCategory::Npc)
             .map(|p| p.hash64)
             .collect();
+        if humanoids.is_empty() {
+            humanoids = self
+                .live_peds
+                .iter()
+                .filter(|p| p.category != crate::names::PedCatalogCategory::Animal)
+                .map(|p| p.hash64)
+                .collect();
+        }
         if !humanoids.is_empty() {
             return humanoids[skip % humanoids.len()];
         }
@@ -9289,4 +9748,86 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
         ((g + m) * 255.0).round() as u8,
         ((b + m) * 255.0).round() as u8,
     )
+}
+
+fn filter_ped_indices(peds: &[PedCatalogEntry], filter_idx: usize, search: &str) -> Vec<usize> {
+    let needle = search.trim().to_ascii_lowercase();
+    let hex_needle = needle.strip_prefix("0x").unwrap_or(&needle);
+    let fidx = filter_idx % PED_CATEGORY_FILTERS.len();
+    let mut out = Vec::with_capacity(peds.len());
+    for (idx, p) in peds.iter().enumerate() {
+        let cat_ok = match fidx {
+            1 => p.has_display_name,
+            2 => p.category == crate::names::PedCatalogCategory::Player,
+            3 => p.category == crate::names::PedCatalogCategory::Npc,
+            4 => p.category == crate::names::PedCatalogCategory::Animal,
+            _ => true,
+        };
+        if !cat_ok {
+            continue;
+        }
+        if !needle.is_empty() {
+            let matches = p.name.to_ascii_lowercase().contains(&needle)
+                || p.display_name.to_ascii_lowercase().contains(&needle)
+                || (!p.model_name.is_empty()
+                    && p.model_name.to_ascii_lowercase().contains(&needle))
+                || (!hex_needle.is_empty() && format!("{:016x}", p.hash64).contains(hex_needle));
+            if !matches {
+                continue;
+            }
+        }
+        out.push(idx);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::names::PedCatalogCategory;
+
+    #[test]
+    fn ped_filter_categories_and_search() {
+        let peds = vec![
+            PedCatalogEntry {
+                name: "Hero One [Player] [Loaded]".into(),
+                display_name: "Hero One".into(),
+                model_name: "player_one".into(),
+                category: PedCatalogCategory::Player,
+                has_display_name: true,
+                is_loaded: true,
+                is_law: false,
+                hash64: 0x1111_2222_3333_4444,
+            },
+            PedCatalogEntry {
+                name: "Shepherd [Animal]".into(),
+                display_name: "Shepherd".into(),
+                model_name: "a_c_shepherd".into(),
+                category: PedCatalogCategory::Animal,
+                has_display_name: true,
+                is_loaded: false,
+                is_law: false,
+                hash64: 0xAAAA_BBBB_CCCC_DDDD,
+            },
+            PedCatalogEntry {
+                name: "Ped #003 [0xDEAD0001]".into(),
+                display_name: "Ped #003 [0xDEAD0001]".into(),
+                model_name: String::new(),
+                category: PedCatalogCategory::Npc,
+                has_display_name: false,
+                is_loaded: false,
+                is_law: false,
+                hash64: 0xDEAD_0001_0000_0002,
+            },
+        ];
+
+        assert_eq!(filter_ped_indices(&peds, 0, ""), vec![0, 1, 2]);
+        assert_eq!(filter_ped_indices(&peds, 1, ""), vec![0, 1]);
+        assert_eq!(filter_ped_indices(&peds, 2, ""), vec![0]);
+        assert_eq!(filter_ped_indices(&peds, 3, ""), vec![2]);
+        assert_eq!(filter_ped_indices(&peds, 4, ""), vec![1]);
+        assert_eq!(filter_ped_indices(&peds, 0, "a_c_shep"), vec![1]);
+        assert_eq!(filter_ped_indices(&peds, 0, "0xdead0001"), vec![2]);
+        assert_eq!(filter_ped_indices(&peds, 0, "HERO"), vec![0]);
+    }
 }

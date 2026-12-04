@@ -16,11 +16,13 @@ use windows_sys::Win32::System::Memory::{
 use super::config::MenyooConfig;
 use super::menu::SavedCoord;
 
-/// Named vehicle entry loaded dynamically from `rvas.json` (kept strictly outside git).
+/// Named vehicle entry loaded dynamically from `rvas.json` or live RAM (kept strictly outside git).
 #[derive(Clone, Debug)]
 pub struct CheatVehicleEntry {
     pub name: String,
+    pub model_name: String,
     pub category: String,
+    pub has_display_name: bool,
     pub hash64: u64,
 }
 
@@ -35,6 +37,12 @@ pub struct PropCatalogEntry {
 #[derive(Clone, Debug)]
 pub struct PedCatalogEntry {
     pub name: String,
+    pub display_name: String,
+    pub model_name: String,
+    pub category: crate::names::PedCatalogCategory,
+    pub has_display_name: bool,
+    pub is_loaded: bool,
+    pub is_law: bool,
     pub hash64: u64,
 }
 
@@ -104,6 +112,8 @@ pub struct WeaponAttachmentEntry {
 #[derive(Clone, Debug)]
 pub struct OutfitCatalogEntry {
     pub name: String,
+    pub model_name: String,
+    pub has_display_name: bool,
     pub handle: u32,
     pub preset_idx: u16,
     pub is_extended: bool,
@@ -129,7 +139,9 @@ pub struct SavedOutfit {
 #[derive(Clone, Debug)]
 pub struct WeaponCatalogEntry {
     pub name: String,
+    pub model_name: String,
     pub category: String,
+    pub has_display_name: bool,
     pub hash32: u32,
     pub award_hash32: u32,
     pub ammo_hash32: u32,
@@ -864,12 +876,46 @@ pub struct RvaTable {
     pub fn_get_ped_anim_owner: u64,
     pub fn_skel_bone_id_to_idx: u64,
     pub fn_get_world_height_at_xy: u64,
+    // Schema v14 globals & functions (Pause Map Pins, Blip Pool, Dynamic MetaPed Strip,
+    // Native Stances/NM Ragdoll/Restrain, Post-Swap Interaction Restore)
+    pub waypoint_pin_active: u64,
+    pub waypoint_pin_pos: u64,
+    pub waypoint_blip_ptr: u64,
+    pub gps_route_slot0: u64,
+    pub gps_route_slot1: u64,
+    pub blip_pool: u64,
+    pub player_interaction_mgr: u64,
+    pub nm_relax_task_hash: u32,
+    pub strip_base_outfit_hash: u32,
+    pub strip_underwear_outfit_hash: u32,
+    pub default_outfit_hash: u32,
+    pub hands_up_clip_dict_hash: u32,
+    pub fn_get_ped_metaped_data: u64,
+    pub fn_is_base_body_cat: u64,
+    pub fn_metaped_remove_categories: u64,
+    pub fn_set_ped_stance: u64,
+    pub fn_give_ped_nm_message: u64,
+    pub fn_set_ped_can_ragdoll: u64,
+    pub fn_set_enable_handcuffs: u64,
+    pub fn_set_enable_bound_ankles: u64,
+    pub fn_task_duck: u64,
+    pub fn_task_cower: u64,
+    pub fn_get_protag_mgr: u64,
+    pub fn_activate_protag_interactions: u64,
+    pub fn_refresh_protag_interactions: u64,
+    pub fn_set_ped_into_vehicle_direct: u64,
+    pub fn_ped_detach_from_vehicle: u64,
+    pub fn_get_veh_seat_mgr: u64,
+    pub fn_request_clip_dict_by_hash: u64,
+    pub fn_is_clip_dict_loaded: u64,
+    pub fn_release_clip_dict_by_hash: u64,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
     pub builtin_vehicles: Vec<CheatVehicleEntry>,
 }
 
 impl RvaTable {
     pub fn load(stuff_dir: &Path) -> Self {
+        let _ = crate::names::reload(stuff_dir);
         let mut candidates: Vec<std::path::PathBuf> = vec![stuff_dir.join("rvas.json")];
         if let Some(parent) = stuff_dir.parent() {
             candidates.push(parent.join("rvas.json"));
@@ -1311,6 +1357,50 @@ impl RvaTable {
         t.fn_skel_bone_id_to_idx = parse_json_hex(&text, "skel_bone_id_to_idx").unwrap_or(0);
         t.fn_get_world_height_at_xy = parse_json_hex(&text, "get_world_height_at_xy").unwrap_or(0);
 
+        // Schema v14 globals & functions
+        t.waypoint_pin_active = parse_json_hex(&text, "waypoint_pin_active").unwrap_or(0);
+        t.waypoint_pin_pos = parse_json_hex(&text, "waypoint_pin_pos").unwrap_or(0);
+        t.waypoint_blip_ptr = parse_json_hex(&text, "waypoint_blip_ptr").unwrap_or(0);
+        t.gps_route_slot0 = parse_json_hex(&text, "gps_route_slot0").unwrap_or(0);
+        t.gps_route_slot1 = parse_json_hex(&text, "gps_route_slot1").unwrap_or(0);
+        t.blip_pool = parse_json_hex(&text, "blip_pool").unwrap_or(0);
+        t.player_interaction_mgr = parse_json_hex(&text, "player_interaction_mgr").unwrap_or(0);
+        t.nm_relax_task_hash = parse_json_hex(&text, "nm_relax_task_hash").unwrap_or(0) as u32;
+        t.strip_base_outfit_hash =
+            parse_json_hex(&text, "strip_base_outfit_hash").unwrap_or(0) as u32;
+        t.strip_underwear_outfit_hash =
+            parse_json_hex(&text, "strip_underwear_outfit_hash").unwrap_or(0) as u32;
+        t.default_outfit_hash = parse_json_hex(&text, "default_outfit_hash").unwrap_or(0) as u32;
+        t.hands_up_clip_dict_hash =
+            parse_json_hex(&text, "hands_up_clip_dict_hash").unwrap_or(0) as u32;
+        t.fn_get_ped_metaped_data = parse_json_hex(&text, "get_ped_metaped_data").unwrap_or(0);
+        t.fn_is_base_body_cat = parse_json_hex(&text, "is_base_body_cat").unwrap_or(0);
+        t.fn_metaped_remove_categories =
+            parse_json_hex(&text, "metaped_remove_categories").unwrap_or(0);
+        t.fn_set_ped_stance = parse_json_hex(&text, "set_ped_stance").unwrap_or(0);
+        t.fn_give_ped_nm_message = parse_json_hex(&text, "give_ped_nm_message").unwrap_or(0);
+        t.fn_set_ped_can_ragdoll = parse_json_hex(&text, "set_ped_can_ragdoll").unwrap_or(0);
+        t.fn_set_enable_handcuffs = parse_json_hex(&text, "set_enable_handcuffs").unwrap_or(0);
+        t.fn_set_enable_bound_ankles =
+            parse_json_hex(&text, "set_enable_bound_ankles").unwrap_or(0);
+        t.fn_task_duck = parse_json_hex(&text, "task_duck").unwrap_or(0);
+        t.fn_task_cower = parse_json_hex(&text, "task_cower").unwrap_or(0);
+        t.fn_get_protag_mgr = parse_json_hex(&text, "get_protag_mgr").unwrap_or(0);
+        t.fn_activate_protag_interactions =
+            parse_json_hex(&text, "activate_protag_interactions").unwrap_or(0);
+        t.fn_refresh_protag_interactions =
+            parse_json_hex(&text, "refresh_protag_interactions").unwrap_or(0);
+        t.fn_set_ped_into_vehicle_direct =
+            parse_json_hex(&text, "set_ped_into_vehicle_direct").unwrap_or(0);
+        t.fn_ped_detach_from_vehicle =
+            parse_json_hex(&text, "ped_detach_from_vehicle").unwrap_or(0);
+        t.fn_get_veh_seat_mgr = parse_json_hex(&text, "get_veh_seat_mgr").unwrap_or(0);
+        t.fn_request_clip_dict_by_hash =
+            parse_json_hex(&text, "request_clip_dict_by_hash").unwrap_or(0);
+        t.fn_is_clip_dict_loaded = parse_json_hex(&text, "is_clip_dict_loaded").unwrap_or(0);
+        t.fn_release_clip_dict_by_hash =
+            parse_json_hex(&text, "release_clip_dict_by_hash").unwrap_or(0);
+
         t.builtin_vehicles = parse_builtin_vehicles(&text);
         t
     }
@@ -1561,6 +1651,37 @@ impl RvaTable {
             self.fn_get_ped_anim_owner,
             self.fn_skel_bone_id_to_idx,
             self.fn_get_world_height_at_xy,
+            self.waypoint_pin_active,
+            self.waypoint_pin_pos,
+            self.waypoint_blip_ptr,
+            self.gps_route_slot0,
+            self.gps_route_slot1,
+            self.blip_pool,
+            self.player_interaction_mgr,
+            u64::from(self.nm_relax_task_hash),
+            u64::from(self.strip_base_outfit_hash),
+            u64::from(self.strip_underwear_outfit_hash),
+            u64::from(self.default_outfit_hash),
+            u64::from(self.hands_up_clip_dict_hash),
+            self.fn_get_ped_metaped_data,
+            self.fn_is_base_body_cat,
+            self.fn_metaped_remove_categories,
+            self.fn_set_ped_stance,
+            self.fn_give_ped_nm_message,
+            self.fn_set_ped_can_ragdoll,
+            self.fn_set_enable_handcuffs,
+            self.fn_set_enable_bound_ankles,
+            self.fn_task_duck,
+            self.fn_task_cower,
+            self.fn_get_protag_mgr,
+            self.fn_activate_protag_interactions,
+            self.fn_refresh_protag_interactions,
+            self.fn_set_ped_into_vehicle_direct,
+            self.fn_ped_detach_from_vehicle,
+            self.fn_get_veh_seat_mgr,
+            self.fn_request_clip_dict_by_hash,
+            self.fn_is_clip_dict_loaded,
+            self.fn_release_clip_dict_by_hash,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -1601,10 +1722,24 @@ fn parse_builtin_vehicles(text: &str) -> Vec<CheatVehicleEntry> {
     let slice = &rest[open + 1..open + close];
     for entry in slice.split('{').skip(1) {
         let Some(body) = entry.split('}').next() else { continue };
-        let name = extract_json_str(body, "name").unwrap_or_else(|| "Vehicle".into());
+        let raw_name = extract_json_str(body, "name").unwrap_or_else(|| "Vehicle".into());
         let category = extract_json_str(body, "category").unwrap_or_else(|| "Built-In Cheats".into());
         if let Some(hash64) = parse_json_hex(body, "hash64") {
-            out.push(CheatVehicleEntry { name, category, hash64 });
+            let db_name = crate::names::lookup_vehicle(hash64);
+            let name = if raw_name.contains("[0x") || raw_name.eq_ignore_ascii_case("vehicle") {
+                db_name.clone().unwrap_or(raw_name)
+            } else {
+                raw_name
+            };
+            let has_display_name = !name.contains("[0x") && !name.eq_ignore_ascii_case("vehicle");
+            let model_name = db_name.unwrap_or_default();
+            out.push(CheatVehicleEntry {
+                name,
+                model_name,
+                category,
+                has_display_name,
+                hash64,
+            });
         }
     }
     out
@@ -2402,11 +2537,22 @@ pub fn resolve_outfit_id_input(
         return None;
     }
     let h = joaat32_lower(s);
+    if h != 0 {
+        if let Some(idx) = outfits.iter().position(|o| o.handle == h) {
+            return Some((Some(idx), h));
+        }
+    }
+    let lo = s.to_ascii_lowercase();
+    if let Some((idx, o)) = outfits.iter().enumerate().find(|(_, o)| {
+        o.name.to_ascii_lowercase().contains(&lo)
+            || (!o.model_name.is_empty() && o.model_name.to_ascii_lowercase().contains(&lo))
+    }) {
+        return Some((Some(idx), o.handle));
+    }
     if h == 0 {
         return None;
     }
-    let idx = outfits.iter().position(|o| o.handle == h);
-    Some((idx, h))
+    Some((None, h))
 }
 
 /// Reads all active `(key64, f32)` entries from a live ped's expression map (`slot + 0xa8`).
@@ -2536,7 +2682,7 @@ impl FastSafeReader {
 }
 
 /// Probes a `CVehicleModelInfo` struct safely (read-only) for an inline null-terminated
-/// ASCII vehicle identifier (e.g. `CHEETAH`, `POLICE`, `SEASHARK`), returning a nicely
+/// ASCII vehicle identifier (e.g. `SPORTS01`, `POLICE`, `JETSKI`), returning a nicely
 /// title-cased display name if found.
 fn try_read_inline_vehicle_name(reader: &mut FastSafeReader, mi: u64) -> Option<String> {
     let buf = reader.read::<[u8; 0x140]>((mi + 0x100) as usize)?;
@@ -2596,7 +2742,7 @@ fn title_case_vehicle_name(raw: &str) -> String {
 }
 
 /// Safely reads a null-terminated localized display name from guest memory (up to 64 bytes),
-/// strips RAGE `~...~` color/control tags, and filters out placeholders or printf format strings.
+/// strips engine `~...~` color/control tags, and filters out placeholders or printf format strings.
 pub fn read_clean_cstr_name(ptr: u64) -> Option<String> {
     if ptr < 0x10000 {
         return None;
@@ -2622,7 +2768,7 @@ pub fn read_clean_cstr_name(ptr: u64) -> Option<String> {
         return None;
     }
     let text = std::str::from_utf8(&raw[..len]).ok()?;
-    // Strip RAGE `~x~` / `~HUD_COLOUR_...~` inline formatting tags cleanly.
+    // Strip inline `~x~` / `~HUD_COLOUR_...~` formatting tags cleanly.
     let mut stripped = String::with_capacity(text.len());
     let mut in_tag = false;
     for ch in text.chars() {
@@ -2828,7 +2974,7 @@ pub fn scan_live_vehicle_catalog(base: u64, rvas: &RvaTable) -> Vec<CheatVehicle
 
         for i in 0..cnt as u64 {
             visited += 1;
-            if visited > 250_000 {
+            if visited > 2_000_000 {
                 break;
             }
             let Some(hash64) = reader.read::<u64>((hashes_ptr + i * 8) as usize) else {
@@ -2870,11 +3016,11 @@ pub fn scan_live_vehicle_catalog(base: u64, rvas: &RvaTable) -> Vec<CheatVehicle
                 .read::<u8>((mi + rvas.model_info_veh_type) as usize)
                 .unwrap_or(0);
             raw_vehs.push((mi, hash64, veh_type));
-            if raw_vehs.len() >= 1024 {
+            if raw_vehs.len() >= 4096 {
                 break;
             }
         }
-        if raw_vehs.len() >= 1024 || visited > 250_000 {
+        if raw_vehs.len() >= 4096 || visited > 2_000_000 {
             break;
         }
     }
@@ -2946,14 +3092,22 @@ pub fn scan_live_vehicle_catalog(base: u64, rvas: &RvaTable) -> Vec<CheatVehicle
                 .cloned()
         };
 
-        let name = if let Some(real_name) = live_name {
+        let db_name = crate::names::lookup_vehicle(hash64);
+        let (name, has_display_name) = if let Some(real_name) = live_name {
             named_count += 1;
-            real_name
+            (real_name, true)
+        } else if let Some(db) = db_name.clone() {
+            named_count += 1;
+            (db, true)
         } else if let Some(inline) = try_read_inline_vehicle_name(&mut reader, mi) {
             named_count += 1;
-            inline
+            (inline, true)
         } else if let Some(bname) = builtin_match {
-            bname
+            let named = !bname.contains("[0x");
+            if named {
+                named_count += 1;
+            }
+            (bname, named)
         } else {
             let short = match veh_type {
                 0 => "Car",
@@ -2967,11 +3121,19 @@ pub fn scan_live_vehicle_catalog(base: u64, rvas: &RvaTable) -> Vec<CheatVehicle
                 12..=14 => "Train",
                 _ => "Vehicle",
             };
-            format!("{short} #{:03} [0x{:08X}]", out.len() + 1, (hash64 >> 32) as u32)
+            (
+                format!("{short} #{:03} [0x{:08X}]", out.len() + 1, (hash64 >> 32) as u32),
+                false,
+            )
         };
+        let model_name = db_name
+            .filter(|d| !d.eq_ignore_ascii_case(&name))
+            .unwrap_or_default();
         out.push(CheatVehicleEntry {
             name,
+            model_name,
             category,
+            has_display_name,
             hash64,
         });
     }
@@ -2986,11 +3148,18 @@ pub fn scan_live_vehicle_catalog(base: u64, rvas: &RvaTable) -> Vec<CheatVehicle
         offs_desc.join(",")
     ));
 
-    out.sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.name.cmp(&b.name)));
+    out.sort_by(|a, b| {
+        a.category
+            .cmp(&b.category)
+            .then_with(|| b.has_display_name.cmp(&a.has_display_name))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.hash64.cmp(&b.hash64))
+    });
     out
 }
 
-/// Safely reads the player's active Metro map waypoint (or scripted GPS fallback).
+/// Safely reads the player's active Metro Pause Map Waypoint, Map Pin, GPS route slot,
+/// scripted GPS objective, or live `g_BlipPool` waypoint/GPS-targeted blip.
 /// Returns `(world_xyz, is_player_map_waypoint)`.
 pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], bool)> {
     if base == 0 || !rvas.loaded {
@@ -3004,6 +3173,7 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
             && v[1].abs() < 60_000.0
             && (v[0].abs() + v[1].abs()) > 1.0
     };
+    // 1. Primary Pause Map Waypoint
     if rvas.waypoint_active != 0
         && rvas.waypoint_pos != 0
         && safe_read::<u8>((base + rvas.waypoint_active) as usize).unwrap_or(0) != 0
@@ -3012,6 +3182,37 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
     {
         return Some(([v[0], v[1], v[2]], true));
     }
+    // 2. Pause Map Secondary / User-Placed Pin Route
+    if rvas.waypoint_pin_active != 0
+        && rvas.waypoint_pin_pos != 0
+        && safe_read::<u8>((base + rvas.waypoint_pin_active) as usize).unwrap_or(0) != 0
+        && let Some(v) = safe_read::<[f32; 4]>((base + rvas.waypoint_pin_pos) as usize)
+        && valid_xy(v)
+    {
+        return Some(([v[0], v[1], v[2]], true));
+    }
+    // 3. Active Waypoint Blip Pointer (`[blip + 0x90] = [x, y, z, radius]`)
+    if rvas.waypoint_blip_ptr != 0
+        && let Some(blip) = safe_read::<u64>((base + rvas.waypoint_blip_ptr) as usize)
+        && blip > 0x10000
+        && let Some(v) = safe_read::<[f32; 4]>((blip + 0x90) as usize)
+        && valid_xy(v)
+    {
+        return Some(([v[0], v[1], v[2]], true));
+    }
+    // 4. GPS Route Slots 0 & 1 (`*(u8*)slot == 1` -> `[f32; 4]` at `+0x10`, fallback `+0x20`/`+0x30`)
+    for slot_rva in [rvas.gps_route_slot0, rvas.gps_route_slot1] {
+        if slot_rva != 0 && safe_read::<u8>((base + slot_rva) as usize) == Some(1) {
+            for off in [0x10u64, 0x20, 0x30] {
+                if let Some(v) = safe_read::<[f32; 4]>((base + slot_rva + off) as usize)
+                    && valid_xy(v)
+                {
+                    return Some(([v[0], v[1], v[2]], true));
+                }
+            }
+        }
+    }
+    // 5. Scripted GPS Objective Waypoint
     if rvas.gps_waypoint_active != 0
         && rvas.gps_waypoint_pos != 0
         && safe_read::<u8>((base + rvas.gps_waypoint_active) as usize).unwrap_or(0) != 0
@@ -3020,15 +3221,122 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
     {
         return Some(([v[0], v[1], v[2]], false));
     }
-    // Secondary map-pin GPS slot immediately adjacent to `gps_waypoint_active` (`-0x28` / `-0x18`).
-    if rvas.gps_waypoint_active >= 0x28
-        && safe_read::<u8>((base + rvas.gps_waypoint_active - 0x28) as usize).unwrap_or(0) != 0
-        && let Some(v) = safe_read::<[f32; 4]>((base + rvas.gps_waypoint_active - 0x18) as usize)
-        && valid_xy(v)
+    // 6. Live `g_BlipPool` fallback scan (`kind == 4` waypoint blip OR `flags & 0x400` GPS-routed blip)
+    if rvas.blip_pool != 0
+        && let Some(pool) = safe_read::<u64>((base + rvas.blip_pool) as usize)
+        && pool > 0x10000
     {
-        return Some(([v[0], v[1], v[2]], true));
+        let mut reader = FastSafeReader::new();
+        if let (Some(storage), Some(elem_size), Some(max_count), Some(flags_ptr)) = (
+            reader.read::<u64>((pool + rvas.pool_storage) as usize),
+            reader.read::<u32>((pool + rvas.pool_elem_size) as usize),
+            reader.read::<u32>((pool + rvas.pool_max_count) as usize),
+            reader.read::<u64>((pool + rvas.pool_flags) as usize),
+        ) && storage > 0x10000
+            && flags_ptr > 0x10000
+            && (0xA0..=4096).contains(&elem_size)
+            && (1..=16_384).contains(&max_count)
+        {
+            let valid_mask = reader.read::<u32>((pool + 0x30) as usize).unwrap_or(0);
+            let mut routed_fallback: Option<[f32; 3]> = None;
+            for i in 0..u64::from(max_count) {
+                let Some(fl) = reader.read::<u32>((flags_ptr + i * 4) as usize) else {
+                    break;
+                };
+                if valid_mask != 0 {
+                    if (valid_mask & !fl) != 0 {
+                        continue;
+                    }
+                } else if fl == 0 {
+                    continue;
+                }
+                let blip = storage + i * u64::from(elem_size);
+                let kind = reader.read::<u8>((blip + 0xc1) as usize).unwrap_or(0);
+                let bflags = reader.read::<u16>((blip + 0xb0) as usize).unwrap_or(0);
+                if kind == 4 || (bflags & 0x0400) != 0 {
+                    if let Some(v) = reader.read::<[f32; 4]>((blip + 0x90) as usize)
+                        && valid_xy(v)
+                    {
+                        if kind == 4 {
+                            return Some(([v[0], v[1], v[2]], true));
+                        }
+                        if routed_fallback.is_none() {
+                            routed_fallback = Some([v[0], v[1], v[2]]);
+                        }
+                    }
+                }
+            }
+            if let Some(p) = routed_fallback {
+                return Some((p, false));
+            }
+        }
     }
     None
+}
+
+/// Scans `g_BlipPool` for the nearest active world Map Blip / Venue POI (skipping blips right on
+/// top of the player `< 25m` and waypoint blips `kind == 4`).
+pub fn find_nearest_poi_blip(base: u64, rvas: &RvaTable, origin: [f32; 3]) -> Option<[f32; 3]> {
+    if base == 0 || !rvas.loaded || rvas.blip_pool == 0 {
+        return None;
+    }
+    let pool = safe_read::<u64>((base + rvas.blip_pool) as usize)?;
+    if pool < 0x10000 {
+        return None;
+    }
+    let mut reader = FastSafeReader::new();
+    let (storage, elem_size, max_count, flags_ptr) = (
+        reader.read::<u64>((pool + rvas.pool_storage) as usize)?,
+        reader.read::<u32>((pool + rvas.pool_elem_size) as usize)?,
+        reader.read::<u32>((pool + rvas.pool_max_count) as usize)?,
+        reader.read::<u64>((pool + rvas.pool_flags) as usize)?,
+    );
+    if storage < 0x10000
+        || flags_ptr < 0x10000
+        || !(0xA0..=4096).contains(&elem_size)
+        || !(1..=16_384).contains(&max_count)
+    {
+        return None;
+    }
+    let valid_mask = reader.read::<u32>((pool + 0x30) as usize).unwrap_or(0);
+    let mut best: Option<(f32, [f32; 3])> = None;
+    for i in 0..u64::from(max_count) {
+        let Some(fl) = reader.read::<u32>((flags_ptr + i * 4) as usize) else {
+            break;
+        };
+        if valid_mask != 0 {
+            if (valid_mask & !fl) != 0 {
+                continue;
+            }
+        } else if fl == 0 {
+            continue;
+        }
+        let blip = storage + i * u64::from(elem_size);
+        let kind = reader.read::<u8>((blip + 0xc1) as usize).unwrap_or(0);
+        if kind == 4 {
+            continue;
+        }
+        let Some(v) = reader.read::<[f32; 4]>((blip + 0x90) as usize) else {
+            continue;
+        };
+        if !v[0].is_finite()
+            || !v[1].is_finite()
+            || !v[2].is_finite()
+            || v[0].abs() >= 60_000.0
+            || v[1].abs() >= 60_000.0
+            || (v[0].abs() + v[1].abs()) <= 1.0
+        {
+            continue;
+        }
+        let dist = (v[0] - origin[0]).hypot(v[1] - origin[1]);
+        if dist < 25.0 || dist > 15_000.0 {
+            continue;
+        }
+        if best.is_none_or(|(bd, _)| dist < bd) {
+            best = Some((dist, [v[0], v[1], v[2]]));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 /// Queries the title's lock-free World HeightMap (streamed high-res tile with always-resident
@@ -3717,11 +4025,11 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
                 || (sub > 0x10000
                     && reader.read::<u32>((sub + 0x18c) as usize).unwrap_or(0) != 0);
             if !is_firearm {
-                if sub < 0x10000 {
-                    continue;
-                }
-                let dmg_type = reader.read::<u32>((sub + 0x28) as usize).unwrap_or(0);
-                if dmg_type == 0 || dmg_type > 24 {
+                let valid_dmg = sub > 0x10000
+                    && matches!(reader.read::<u32>((sub + 0x28) as usize).unwrap_or(0), 1..=64);
+                let in_wep_table_and_inv = table_rva == rvas.weapon_info_table
+                    && (cat_direct_ok.contains(&hash32) || award_map.contains_key(&hash32));
+                if !valid_dmg && !in_wep_table_and_inv {
                     continue;
                 }
             }
@@ -3749,11 +4057,11 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
                 cat_direct_ok: direct_ok,
                 has_degradation,
             });
-            if raw_weps.len() >= 256 {
+            if raw_weps.len() >= 2048 {
                 break;
             }
         }
-        if raw_weps.len() >= 256 {
+        if raw_weps.len() >= 2048 {
             break;
         }
     }
@@ -3846,14 +4154,18 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
             live_name = text_map.get(&w.hash32).cloned();
         }
 
-        let name = if let Some(real) = live_name {
+        let db_name = crate::names::lookup_weapon(w.hash32);
+        let (name, has_display_name) = if let Some(real) = live_name {
             named_count += 1;
-            real
+            (real, true)
+        } else if let Some(db) = db_name.clone() {
+            named_count += 1;
+            (db, true)
         } else if let Some(inline) = try_read_inline_weapon_name(&mut reader, w.item_info)
             .or_else(|| try_read_inline_weapon_name(&mut reader, w.wep_ptr))
         {
             named_count += 1;
-            inline
+            (inline, true)
         } else {
             let kind = match (w.cat_direct_ok, w.free_award, w.in_inv_db, w.is_firearm) {
                 (true, _, _, true) => "Gun [Wheel]",
@@ -3865,12 +4177,17 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
                 (false, false, false, true) => "Firearm",
                 (false, false, false, false) => "Weapon",
             };
-            format!("{kind} #{:02} [0x{:08X}]", out.len() + 1, w.hash32)
+            (format!("{kind} #{:02} [0x{:08X}]", out.len() + 1, w.hash32), false)
         };
+        let model_name = db_name
+            .filter(|d| !d.eq_ignore_ascii_case(&name))
+            .unwrap_or_default();
         let category = classify_weapon_category(&name, w.is_firearm).to_owned();
         out.push(WeaponCatalogEntry {
             name,
+            model_name,
             category,
+            has_display_name,
             hash32: w.hash32,
             award_hash32: w.award_hash32,
             ammo_hash32: w.ammo_hash32,
@@ -3898,14 +4215,16 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
         fmt_offs(&wep_offs)
     ));
 
-    // Prioritize directly grantable `CInventoryItemCatalog` firearms FIRST!
+    // Prioritize directly grantable `CInventoryItemCatalog` named firearms FIRST, then unnamed hex at bottom!
     out.sort_by(|a, b| {
         b.cat_direct_ok
             .cmp(&a.cat_direct_ok)
+            .then_with(|| b.has_display_name.cmp(&a.has_display_name))
             .then_with(|| b.is_firearm.cmp(&a.is_firearm))
             .then_with(|| b.free_award.cmp(&a.free_award))
             .then_with(|| b.in_inv_db.cmp(&a.in_inv_db))
-            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.hash32.cmp(&b.hash32))
     });
     out
 }
@@ -4392,7 +4711,7 @@ pub fn scan_live_player_outfits(base: u64, rvas: &RvaTable) -> Vec<OutfitCatalog
     let mask = cap - 1;
     let mut bucket_addr: Option<u64> = None;
     let mut idx = metaped_key & mask;
-    for _ in 0..cap.min(4096) {
+    for _ in 0..cap.min(65_536) {
         let b = buckets + u64::from(idx) * 0x18;
         let Some(k) = reader.read::<u32>(b as usize) else {
             break;
@@ -4423,7 +4742,7 @@ pub fn scan_live_player_outfits(base: u64, rvas: &RvaTable) -> Vec<OutfitCatalog
     // Read all `0x20`-byte outfit records (`+0x00 outfit_hash`, `+0x04 catalog_hash`, `+0x18 selectable`).
     let mut raw: Vec<(u32, u32, u16, bool, u64)> = Vec::new();
     let mut seen = std::collections::HashSet::<u32>::new();
-    for k in 0..count.min(512) {
+    for k in 0..count.min(4096) {
         let entry = arr + u64::from(k) * 0x20;
         let Some(outfit_hash) = reader.read::<u32>(entry as usize) else {
             break;
@@ -4492,7 +4811,7 @@ pub fn scan_live_player_outfits(base: u64, rvas: &RvaTable) -> Vec<OutfitCatalog
         text_map = super::hook::resolve_text_hashes_blocking(&hashes);
     }
 
-    // Put standard selectable presets first, followed by story/special presets.
+    // Put named outfits first (alphabetical), followed by unnamed presets in preset index order.
     let mut out = Vec::with_capacity(raw.len());
     for (outfit_hash, cat_hash, k, is_ext, _entry) in raw {
         let gxt_name = text_map
@@ -4501,21 +4820,45 @@ pub fn scan_live_player_outfits(base: u64, rvas: &RvaTable) -> Vec<OutfitCatalog
             .or_else(|| hash_to_cat_label.get(&outfit_hash).and_then(|h| text_map.get(h)))
             .or_else(|| hash_to_cat_label.get(&cat_hash).and_then(|h| text_map.get(h)))
             .cloned();
-        let name = gxt_name.unwrap_or_else(|| {
-            if is_ext {
-                format!("Story Outfit #{:02} ({outfit_hash:#010X})", k + 1)
-            } else {
-                format!("Wardrobe Outfit #{:02} ({outfit_hash:#010X})", k + 1)
-            }
-        });
+        let db_name = crate::names::lookup_outfit(outfit_hash)
+            .or_else(|| crate::names::lookup_outfit(cat_hash));
+        let (name, has_display_name) = if let Some(real) = gxt_name {
+            (real, true)
+        } else if let Some(db) = db_name.clone() {
+            (db, true)
+        } else if is_ext {
+            (format!("Story Outfit #{:02} ({outfit_hash:#010X})", k + 1), false)
+        } else {
+            (format!("Wardrobe Outfit #{:02} ({outfit_hash:#010X})", k + 1), false)
+        };
+        let model_name = db_name
+            .filter(|d| !d.eq_ignore_ascii_case(&name))
+            .unwrap_or_default();
         out.push(OutfitCatalogEntry {
             name,
+            model_name,
+            has_display_name,
             handle: outfit_hash,
             preset_idx: k,
             is_extended: is_ext,
         });
     }
-    out.sort_by(|a, b| a.is_extended.cmp(&b.is_extended).then_with(|| a.preset_idx.cmp(&b.preset_idx)));
+    out.sort_by(|a, b| {
+        b.has_display_name
+            .cmp(&a.has_display_name)
+            .then_with(|| {
+                if a.has_display_name {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                        .then_with(|| a.preset_idx.cmp(&b.preset_idx))
+                } else {
+                    a.is_extended
+                        .cmp(&b.is_extended)
+                        .then_with(|| a.preset_idx.cmp(&b.preset_idx))
+                }
+            })
+    });
     out
 }
 
@@ -4772,7 +5115,7 @@ pub fn find_nearest_object_in_pool_by_hash(
         let Some(fl) = reader.read::<u32>((flags_ptr + i * 4) as usize) else {
             break;
         };
-        // Verified RAGE 9 `fwBasePool` slot validity (`andn r10d, fl, [pool+0x30]; jne invalid`):
+        // Verified `fwBasePool` slot validity (`andn r10d, fl, [pool+0x30]; jne invalid`):
         // a live slot has every bit of `valid_mask` set!
         if valid_mask != 0 {
             if (fl & valid_mask) != valid_mask {
@@ -5468,7 +5811,7 @@ pub fn scan_live_ped_catalog(base: u64, rvas: &RvaTable) -> Vec<PedCatalogEntry>
             let inline = try_read_inline_vehicle_name(&mut reader, mi);
             let (ext, is_law) = inspect_ped_mi(&mut reader, mi);
             world_raw.push((mi, hash64, true, inline, ext, is_law));
-            if world_raw.len() >= 48 {
+            if world_raw.len() >= 256 {
                 break;
             }
         }
@@ -5506,7 +5849,7 @@ pub fn scan_live_ped_catalog(base: u64, rvas: &RvaTable) -> Vec<PedCatalogEntry>
             }
             for i in 0..cnt as u64 {
                 visited += 1;
-                if visited > 250_000 || table_raw.len() >= 256 {
+                if visited > 2_000_000 || table_raw.len() >= 8192 {
                     break;
                 }
                 let Some(hash64) = reader.read::<u64>((hashes_ptr + i * 8) as usize) else {
@@ -5547,14 +5890,14 @@ pub fn scan_live_ped_catalog(base: u64, rvas: &RvaTable) -> Vec<PedCatalogEntry>
                 let (ext, is_law) = inspect_ped_mi(&mut reader, mi);
                 table_raw.push((mi, hash64, false, inline, ext, is_law));
             }
-            if table_raw.len() >= 256 || visited > 250_000 {
+            if table_raw.len() >= 8192 || visited > 2_000_000 {
                 break;
             }
         }
     }
 
     world_raw.extend(table_raw);
-    world_raw.truncate(256);
+    world_raw.truncate(8192);
 
     // Calibrate any `.gxt2` text hash offsets inside `CPedModelInfo` (`0x260` bytes) + `hash64` halves!
     let mut text_map = std::collections::HashMap::<u32, String>::new();
@@ -5591,6 +5934,7 @@ pub fn scan_live_ped_catalog(base: u64, rvas: &RvaTable) -> Vec<PedCatalogEntry>
         for &off in &cal_offs {
             if let Some(h) = reader.read::<u32>((mi + off as u64) as usize)
                 && let Some(s) = text_map.get(&h)
+                && !crate::names::is_generic_ped_name(s)
             {
                 gxt_name = Some(s.clone());
                 break;
@@ -5600,38 +5944,97 @@ pub fn scan_live_ped_catalog(base: u64, rvas: &RvaTable) -> Vec<PedCatalogEntry>
             gxt_name = text_map
                 .get(&(hash64 as u32))
                 .or_else(|| text_map.get(&((hash64 >> 32) as u32)))
+                .filter(|s| !crate::names::is_generic_ped_name(s))
                 .cloned();
         }
-        let loaded_tag = if is_loaded { " [Loaded]" } else { "" };
-        let law_tag = if is_law { " [Law]" } else { "" };
-        let name = if let Some(real) = gxt_name {
-            ped_named += 1;
-            format!("{real}{law_tag}{loaded_tag}")
-        } else if let Some(n) = inline {
-            ped_named += 1;
-            format!("{n}{law_tag}{loaded_tag}")
-        } else if let Some(e) = ext {
+        let inline_real = inline.filter(|s| !crate::names::is_generic_ped_name(s));
+        let ext_is_animal = ext.is_some_and(|e| {
             let horiz = e[0].max(e[1]);
             let dz = e[2];
-            let cls = if is_law {
-                "Law Officer"
-            } else if dz < 0.85 || (horiz > dz * 1.35 && dz < 1.55) {
-                "Wildlife / Animal"
-            } else if (1.40..=2.35).contains(&dz) {
-                if is_loaded { "Metro NPC" } else { "Metro Civilian" }
+            dz < 0.85 || (horiz > dz * 1.35 && dz < 1.55)
+        });
+
+        let (display_name, model_name, category, has_display_name) =
+            if let Some(entry) = crate::names::lookup_ped(hash64) {
+                ped_named += 1;
+                (entry.name, entry.model, entry.category, true)
+            } else if let Some(real) = gxt_name {
+                ped_named += 1;
+                let mut cat = crate::names::infer_ped_category(&real);
+                if cat == crate::names::PedCatalogCategory::Npc && ext_is_animal {
+                    cat = crate::names::PedCatalogCategory::Animal;
+                }
+                (real, String::new(), cat, true)
+            } else if let Some(n) = inline_real {
+                ped_named += 1;
+                let mut cat = crate::names::infer_ped_category(&n);
+                if cat == crate::names::PedCatalogCategory::Npc && ext_is_animal {
+                    cat = crate::names::PedCatalogCategory::Animal;
+                }
+                (n, String::new(), cat, true)
+            } else if let Some(e) = ext {
+                let dz = e[2];
+                let (cls, cat) = if is_law {
+                    ("Law Officer", crate::names::PedCatalogCategory::Npc)
+                } else if ext_is_animal {
+                    ("Wildlife / Animal", crate::names::PedCatalogCategory::Animal)
+                } else if (1.40..=2.35).contains(&dz) {
+                    (
+                        if is_loaded { "Metro NPC" } else { "Metro Civilian" },
+                        crate::names::PedCatalogCategory::Npc,
+                    )
+                } else {
+                    ("Ped Model", crate::names::PedCatalogCategory::Npc)
+                };
+                (
+                    format!("{cls} #{:03} [0x{:08X}]", idx + 1, (hash64 >> 32) as u32),
+                    String::new(),
+                    cat,
+                    false,
+                )
+            } else if is_loaded {
+                (
+                    format!("Metro NPC #{:03} [0x{:08X}]", idx + 1, (hash64 >> 32) as u32),
+                    String::new(),
+                    crate::names::PedCatalogCategory::Npc,
+                    false,
+                )
             } else {
-                "Ped Model"
+                (
+                    format!("Ped #{:03} [0x{:08X}]", idx + 1, (hash64 >> 32) as u32),
+                    String::new(),
+                    crate::names::PedCatalogCategory::Npc,
+                    false,
+                )
             };
-            format!("{cls} #{:02}{loaded_tag} [0x{:08X}]", idx + 1, (hash64 >> 32) as u32)
-        } else if is_loaded {
-            format!("Metro NPC #{:02}{law_tag} [0x{:08X}]", idx + 1, (hash64 >> 32) as u32)
-        } else {
-            format!("Ped #{:03}{law_tag} [0x{:08X}]", idx + 1, (hash64 >> 32) as u32)
+
+        let dlo = display_name.to_ascii_lowercase();
+        let cat_tag = match category {
+            crate::names::PedCatalogCategory::Player if has_display_name => " [Player]",
+            crate::names::PedCatalogCategory::Animal
+                if !dlo.contains("animal") && !dlo.contains("wildlife") =>
+            {
+                " [Animal]"
+            }
+            _ => "",
         };
-        world_peds.push(PedCatalogEntry { name, hash64 });
+        let law_tag = if is_law && !dlo.contains("law") { " [Law]" } else { "" };
+        let loaded_tag = if is_loaded { " [Loaded]" } else { "" };
+        let name = format!("{display_name}{cat_tag}{law_tag}{loaded_tag}");
+
+        world_peds.push(PedCatalogEntry {
+            name,
+            display_name,
+            model_name,
+            category,
+            has_display_name,
+            is_loaded,
+            is_law,
+            hash64,
+        });
     }
-    // Sort loaded distinct humanoids ahead of local player & Wildlife/Animals so default Bodyguard
-    // spawns pick a real visible NPC (while Clone Player stays its own dedicated option)!
+    // Named-First sort: all named skins alphabetical at the top, followed by unnamed hex entries
+    // prioritized by loaded humanoid NPCs ahead of wildlife/unloaded!
     let local_player_h64 = (rvas.local_player_ped != 0)
         .then(|| reader.read::<u64>((base + rvas.local_player_ped) as usize))
         .flatten()
@@ -5640,21 +6043,33 @@ pub fn scan_live_ped_catalog(base: u64, rvas: &RvaTable) -> Vec<PedCatalogEntry>
         .filter(|&mi| mi > 0x10000)
         .and_then(|mi| reader.read::<u64>((mi + 0x60) as usize))
         .unwrap_or(0);
-    world_peds.sort_by_key(|p| {
-        let is_wildlife = p.name.contains("Wildlife / Animal");
-        let is_loaded = p.name.contains("[Loaded]");
-        let is_law = p.name.contains("[Law]") || p.name.contains("Law Officer");
-        let is_self = local_player_h64 != 0 && p.hash64 == local_player_h64;
-        match (is_loaded, is_wildlife, is_self, is_law) {
-            (true, false, false, true) => 0u8,
-            (true, false, false, false) => 1u8,
-            (true, false, true, _) => 2u8,
-            (false, false, false, true) => 3u8,
-            (false, false, false, false) => 4u8,
-            (false, false, true, _) => 5u8,
-            (true, true, _, _) => 6u8,
-            (false, true, _, _) => 7u8,
-        }
+    world_peds.sort_by(|a, b| {
+        b.has_display_name
+            .cmp(&a.has_display_name)
+            .then_with(|| {
+                if a.has_display_name {
+                    a.display_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.display_name.to_ascii_lowercase())
+                        .then_with(|| a.hash64.cmp(&b.hash64))
+                } else {
+                    let rank = |p: &PedCatalogEntry| -> u8 {
+                        let is_animal = p.category == crate::names::PedCatalogCategory::Animal;
+                        let is_self = local_player_h64 != 0 && p.hash64 == local_player_h64;
+                        match (p.is_loaded, is_animal, is_self, p.is_law) {
+                            (true, false, false, true) => 0,
+                            (true, false, false, false) => 1,
+                            (true, false, true, _) => 2,
+                            (false, false, false, true) => 3,
+                            (false, false, false, false) => 4,
+                            (false, false, true, _) => 5,
+                            (true, true, _, _) => 6,
+                            (false, true, _, _) => 7,
+                        }
+                    };
+                    rank(a).cmp(&rank(b)).then_with(|| a.hash64.cmp(&b.hash64))
+                }
+            })
     });
     append_name_scan_diag(&format!("ped_named={ped_named}/{}", world_peds.len()));
     world_peds
@@ -6255,7 +6670,9 @@ mod tests {
     fn weapon_categories_and_balanced_loadout() {
         let mk = |name: &str, h: u32, firearm: bool| WeaponCatalogEntry {
             name: name.to_owned(),
+            model_name: String::new(),
             category: classify_weapon_category(name, firearm).to_owned(),
+            has_display_name: true,
             hash32: h,
             award_hash32: 0,
             ammo_hash32: 0,
@@ -6402,12 +6819,16 @@ mod tests {
         let outfits = vec![
             OutfitCatalogEntry {
                 name: "Outfit A".into(),
+                model_name: String::new(),
+                has_display_name: true,
                 handle: 0x1111_2222,
                 preset_idx: 0,
                 is_extended: false,
             },
             OutfitCatalogEntry {
                 name: "Outfit B".into(),
+                model_name: String::new(),
+                has_display_name: true,
                 handle: 0x9859_C3DD,
                 preset_idx: 1,
                 is_extended: false,

@@ -502,6 +502,13 @@ pub struct MenyooConfig {
     pub freecam_down_vk: u8,
     pub freecam_turbo_vk: u8,
     pub freecam_toggle_vk: u8,
+
+    // Persisted world population & proxy diagnostic settings.
+    pub disable_all_npcs: bool,
+    pub disable_all_traffic: bool,
+    pub ped_density: f32,
+    pub veh_density: f32,
+    pub proxy_log_enabled: bool,
 }
 
 /// Ordered list of common Win32 VK codes for Left/Right cycling FreeCam keybinds.
@@ -724,6 +731,11 @@ impl Default for MenyooConfig {
             freecam_down_vk: 0x11,   // Ctrl
             freecam_turbo_vk: 0x10,  // Shift
             freecam_toggle_vk: 0x00, // None
+            disable_all_npcs: false,
+            disable_all_traffic: false,
+            ped_density: 1.0,
+            veh_density: 1.0,
+            proxy_log_enabled: true,
         }
     }
 }
@@ -823,11 +835,15 @@ impl MenyooConfig {
     }
 
     pub fn load(dir: &Path) -> Self {
-        let mut cfg = Self::default();
         let path = dir.join("menyooConfig.ini");
         let Ok(text) = std::fs::read_to_string(&path) else {
-            return cfg;
+            return Self::default();
         };
+        Self::parse_ini(&text)
+    }
+
+    pub fn parse_ini(text: &str) -> Self {
+        let mut cfg = Self::default();
         let mut section = String::new();
         for raw in text.lines() {
             let line = raw.trim();
@@ -970,19 +986,48 @@ impl MenyooConfig {
                 ("freecam", "down") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_down_vk = vk; },
                 ("freecam", "turbo") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_turbo_vk = vk; },
                 ("freecam", "toggle") => if let Some(vk) = parse_vk_any(v) { cfg.freecam_toggle_vk = vk; },
+                ("settings", "proxy_log_enabled")
+                | ("settings", "proxy_log")
+                | ("debug", "proxy_log_enabled")
+                | ("", "proxy_log_enabled") => cfg.proxy_log_enabled = b(),
+                ("world", "disable_all_npcs")
+                | ("population", "disable_all_npcs")
+                | ("settings", "disable_all_npcs")
+                | ("", "disable_all_npcs") => cfg.disable_all_npcs = b(),
+                ("world", "disable_all_traffic")
+                | ("population", "disable_all_traffic")
+                | ("settings", "disable_all_traffic")
+                | ("", "disable_all_traffic") => cfg.disable_all_traffic = b(),
+                ("world", "ped_density")
+                | ("population", "ped_density")
+                | ("settings", "ped_density")
+                | ("", "ped_density") => {
+                    if let Ok(val) = v.parse::<f32>()
+                        && val.is_finite()
+                    {
+                        cfg.ped_density = val.clamp(0.0, 3.0);
+                    }
+                }
+                ("world", "veh_density")
+                | ("population", "veh_density")
+                | ("settings", "veh_density")
+                | ("", "veh_density") => {
+                    if let Ok(val) = v.parse::<f32>()
+                        && val.is_finite()
+                    {
+                        cfg.veh_density = val.clamp(0.0, 3.0);
+                    }
+                }
                 _ => {}
             }
         }
         cfg
     }
 
-    pub fn save(&self, dir: &Path) -> std::io::Result<PathBuf> {
-        std::fs::create_dir_all(dir)?;
-        let _ = std::fs::create_dir_all(dir.join("Sounds"));
-        let path = dir.join("menyooConfig.ini");
+    pub fn format_ini(&self) -> String {
         let b = |v: bool| if v { "true" } else { "false" };
-        let content = format!(
-            "; Menyoo DX12 — Native DirectX 12 Overlay for GTA Configuration\n\
+        format!(
+            "; Menyoo DX12 — Native DirectX 12 Overlay Configuration\n\
              [settings]\n\
              sync_with_config_at_intervals = {}\n\
              open_key = {}\n\
@@ -997,7 +1042,8 @@ impl MenyooConfig {
              show_previews = {}\n\
              quick_hotkeys = {}\n\
              keep_spawned_vehicles = {}\n\
-             spawn_inside_vehicle = {}\n\n\
+             spawn_inside_vehicle = {}\n\
+             proxy_log_enabled = {}\n\n\
              [colours]\n\
              gradients = {}\n\
              rainbow_mode = {}\n\
@@ -1069,7 +1115,12 @@ impl MenyooConfig {
              up = {}\n\
              down = {}\n\
              turbo = {}\n\
-             toggle = {}\n",
+             toggle = {}\n\n\
+             [world]\n\
+             disable_all_npcs = {}\n\
+             disable_all_traffic = {}\n\
+             ped_density = {:.2}\n\
+             veh_density = {:.2}\n",
             b(self.sync_with_config),
             self.open_key_vk,
             self.menu_pos_x,
@@ -1084,6 +1135,7 @@ impl MenyooConfig {
             b(self.quick_hotkeys),
             b(self.keep_spawned_vehicles),
             b(self.spawn_inside_vehicle),
+            b(self.proxy_log_enabled),
             b(self.gradients),
             b(self.rainbow_mode),
             b(self.thin_line_over_footer),
@@ -1151,8 +1203,18 @@ impl MenyooConfig {
             vk_name(self.freecam_down_vk),
             vk_name(self.freecam_turbo_vk),
             vk_name(self.freecam_toggle_vk),
-        );
-        std::fs::write(&path, content)?;
+            b(self.disable_all_npcs),
+            b(self.disable_all_traffic),
+            self.ped_density.clamp(0.0, 3.0),
+            self.veh_density.clamp(0.0, 3.0),
+        )
+    }
+
+    pub fn save(&self, dir: &Path) -> std::io::Result<PathBuf> {
+        std::fs::create_dir_all(dir)?;
+        let _ = std::fs::create_dir_all(dir.join("Sounds"));
+        let path = dir.join("menyooConfig.ini");
+        std::fs::write(&path, self.format_ini())?;
         Ok(path)
     }
 }
@@ -1188,4 +1250,41 @@ pub fn resolve_stuff_dir() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("menyooStuff")))
         .unwrap_or_else(|| PathBuf::from("menyooStuff"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn population_and_proxy_log_round_trip() {
+        let mut cfg = MenyooConfig::default();
+        assert!(!cfg.disable_all_npcs);
+        assert!(!cfg.disable_all_traffic);
+        assert!((cfg.ped_density - 1.0).abs() < 1e-6);
+        assert!((cfg.veh_density - 1.0).abs() < 1e-6);
+        assert!(cfg.proxy_log_enabled);
+
+        cfg.disable_all_npcs = true;
+        cfg.disable_all_traffic = true;
+        cfg.ped_density = 2.75;
+        cfg.veh_density = 0.25;
+        cfg.proxy_log_enabled = false;
+
+        let ini = cfg.format_ini();
+        let parsed = MenyooConfig::parse_ini(&ini);
+        assert!(parsed.disable_all_npcs);
+        assert!(parsed.disable_all_traffic);
+        assert!((parsed.ped_density - 2.75).abs() < 1e-3);
+        assert!((parsed.veh_density - 0.25).abs() < 1e-3);
+        assert!(!parsed.proxy_log_enabled);
+    }
+
+    #[test]
+    fn population_density_clamps_safely() {
+        let ini = "[world]\nped_density = 99.5\nveh_density = -4.2\n";
+        let parsed = MenyooConfig::parse_ini(ini);
+        assert!((parsed.ped_density - 3.0).abs() < 1e-6);
+        assert!((parsed.veh_density - 0.0).abs() < 1e-6);
+    }
 }

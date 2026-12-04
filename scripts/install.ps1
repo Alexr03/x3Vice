@@ -115,6 +115,44 @@ function Get-PopulatedRvaCount([string]$Path) {
     }
 }
 
+function Get-PopulatedNamesCount([string]$Path) {
+    if (-not $Path -or (-not (Test-Path -LiteralPath $Path))) { return 0 }
+    try {
+        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop
+        if (-not $raw) { return 0 }
+        try {
+            $j = $raw | ConvertFrom-Json
+            $n = 0
+            foreach ($sec in @("peds", "vehicles", "weapons", "outfits")) {
+                $obj = $j.$sec
+                if ($obj) {
+                    if ($obj -is [System.Array]) {
+                        $n += $obj.Count
+                    } else {
+                        foreach ($p in $obj.PSObject.Properties) {
+                            $k = "$($p.Name)".Trim()
+                            if ($k -and ($k -notmatch '^(0x)?0+$')) {
+                                $n++
+                            }
+                        }
+                    }
+                }
+            }
+            return $n
+        } catch {
+            # Fallback for very large names.json files (>2 MB on Windows PowerShell 5.1).
+            $m = [regex]::Matches($raw, '"0[xX][0-9a-fA-F]{1,16}"\s*:')
+            $n = 0
+            foreach ($hit in $m) {
+                if ($hit.Value -notmatch '"0[xX]0+"') { $n++ }
+            }
+            return $n
+        }
+    } catch {
+        return 0
+    }
+}
+
 function Test-ExeImportsDx12([string]$ExePath) {
     if (-not $ExePath -or (-not (Test-Path -LiteralPath $ExePath -PathType Leaf))) { return $false }
     try {
@@ -392,6 +430,42 @@ function Stage-StuffDir([string]$TargetStuff) {
             }
         } else {
             Write-Host "[Schema] Preserved existing up-to-date rvas.json ($existingCount entries): $rvasDst" -ForegroundColor Yellow
+        }
+    }
+
+    if (Test-Path -LiteralPath "$RepoRoot\config\names.example.json") {
+        Copy-Item -LiteralPath "$RepoRoot\config\names.example.json" -Destination "$TargetStuff\names.example.json" -Force
+    }
+    $bundledNames = @(
+        "$RepoRoot\menyooStuff\names.json",
+        "$RepoRoot\config\names.json"
+    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    $namesDst = "$TargetStuff\names.json"
+    if ($bundledNames) {
+        $bundledNamesCount = Get-PopulatedNamesCount $bundledNames
+        $needInstallNames = -not (Test-Path -LiteralPath $namesDst)
+        $isNamesUpgrade = $false
+        $existingNamesCount = 0
+        if (-not $needInstallNames) {
+            $existingNamesCount = Get-PopulatedNamesCount $namesDst
+            if ($existingNamesCount -eq 0 -and $bundledNamesCount -gt 0) {
+                $needInstallNames = $true
+                Write-Host "[Names] Replacing empty template names.json with Release names.json..." -ForegroundColor Yellow
+            } elseif ($bundledNamesCount -gt $existingNamesCount) {
+                $needInstallNames = $true
+                $isNamesUpgrade = $true
+                Copy-Item -LiteralPath $namesDst -Destination "$namesDst.bak" -Force
+            }
+        }
+        if ($needInstallNames) {
+            Copy-Item -LiteralPath $bundledNames -Destination $namesDst -Force
+            if ($isNamesUpgrade) {
+                Write-Host "[Names] Upgraded names.json ($existingNamesCount -> $bundledNamesCount entries; previous saved to names.json.bak)" -ForegroundColor Green
+            } else {
+                Write-Host "[Names] Installed ready-to-use names.json ($bundledNamesCount entries): $namesDst" -ForegroundColor Green
+            }
+        } else {
+            Write-Host "[Names] Preserved existing up-to-date names.json ($existingNamesCount entries): $namesDst" -ForegroundColor Yellow
         }
     }
 }

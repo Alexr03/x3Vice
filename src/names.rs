@@ -1,0 +1,1321 @@
+//! Cleanroom external catalog name database (`<menyooStuff>/names.json`).
+//!
+//! Zero game-specific names or hashes are embedded in source: all human-readable
+//! labels for peds, vehicles, weapons, and outfits are loaded dynamically (and
+//! hot-reloaded on `Ctrl+F7`) from `<menyooStuff>/names.json`.
+//!
+//! Uses a small self-contained std-only JSON parser so compile times stay fast
+//! and zero extra crate dependencies are required.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+
+/// Broad catalog category used for filtering and badging ped entries in the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PedCatalogCategory {
+    Player,
+    Npc,
+    Animal,
+}
+
+impl PedCatalogCategory {
+    /// Short human-readable label for UI tags and filters.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Player => "Player",
+            Self::Npc => "NPC",
+            Self::Animal => "Animal",
+        }
+    }
+
+    /// Parses a category string from `names.json` (case-insensitive; defaults to `Npc`).
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "player" | "protagonist" | "story" | "main" => Self::Player,
+            "animal" | "wildlife" | "creature" | "pet" | "bird" | "fish" | "reptile" | "mammal"
+            | "amphibian" => Self::Animal,
+            _ => Self::Npc,
+        }
+    }
+}
+
+/// Resolved name metadata for a ped model hash (`hash64`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PedNameEntry {
+    /// Canonical model identifier (e.g. `example_ped_01`), if known.
+    pub model: String,
+    /// Human-readable display name shown in the menu.
+    pub name: String,
+    /// Catalog category (`Player`, `Npc`, or `Animal`).
+    pub category: PedCatalogCategory,
+}
+
+#[derive(Clone, Debug, Default)]
+struct NameTable {
+    peds: HashMap<u64, PedNameEntry>,
+    vehicles: HashMap<u64, String>,
+    weapons: HashMap<u32, String>,
+    outfits: HashMap<u32, String>,
+}
+
+impl NameTable {
+    fn total(&self) -> usize {
+        self.peds.len() + self.vehicles.len() + self.weapons.len() + self.outfits.len()
+    }
+
+    fn parse_json(raw: &str) -> Self {
+        let mut table = Self::default();
+        let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+        let Some(JsonValue::Object(root)) = JsonParser::new(trimmed).parse() else {
+            return table;
+        };
+
+        for (section, value) in root {
+            match section.as_str() {
+                "peds" => parse_peds_section(value, &mut table.peds),
+                "vehicles" => parse_u64_name_section(value, &mut table.vehicles),
+                "weapons" => parse_u32_name_section(value, &mut table.weapons),
+                "outfits" => parse_u32_name_section(value, &mut table.outfits),
+                _ => {}
+            }
+        }
+        table
+    }
+}
+
+static NAME_TABLE: OnceLock<RwLock<NameTable>> = OnceLock::new();
+
+fn global_table() -> &'static RwLock<NameTable> {
+    NAME_TABLE.get_or_init(|| RwLock::new(NameTable::default()))
+}
+
+/// Loads (or hot-reloads) `<dir>/names.json` into the global lookup cache.
+///
+/// Mirrors `RvaTable::load` search fallbacks (`<dir>/names.json`, sibling
+/// `config/names.json`, and executable-relative `menyooStuff/names.json`),
+/// preferring the first candidate containing at least one non-zero entry.
+/// Returns the total number of loaded entries (`peds + vehicles + weapons + outfits`).
+pub fn reload(dir: &Path) -> usize {
+    let mut candidates: Vec<PathBuf> = vec![dir.join("names.json")];
+    if let Some(parent) = dir.parent() {
+        candidates.push(parent.join("names.json"));
+        candidates.push(parent.join("config").join("names.json"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.join("menyooStuff").join("names.json"));
+        candidates.push(exe_dir.join("config").join("names.json"));
+        candidates.push(exe_dir.join("names.json"));
+    }
+
+    let mut chosen = NameTable::default();
+    for cand in candidates {
+        if let Ok(text) = std::fs::read_to_string(&cand) {
+            let parsed = NameTable::parse_json(&text);
+            if parsed.total() > 0 {
+                chosen = parsed;
+                break;
+            }
+        }
+    }
+
+    let total = chosen.total();
+    let mut guard = global_table().write().unwrap_or_else(|e| e.into_inner());
+    *guard = chosen;
+    total
+}
+
+/// Looks up a ped model entry by its 64-bit model hash.
+pub fn lookup_ped(hash64: u64) -> Option<PedNameEntry> {
+    if hash64 == 0 {
+        return None;
+    }
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.peds.get(&hash64).cloned()
+}
+
+/// Looks up a vehicle display name by its 64-bit model hash.
+pub fn lookup_vehicle(hash64: u64) -> Option<String> {
+    if hash64 == 0 {
+        return None;
+    }
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.vehicles.get(&hash64).cloned()
+}
+
+/// Looks up a weapon display name by its 32-bit hash.
+pub fn lookup_weapon(hash32: u32) -> Option<String> {
+    if hash32 == 0 {
+        return None;
+    }
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.weapons.get(&hash32).cloned()
+}
+
+/// Looks up a wardrobe outfit display name by its 32-bit outfit handle/hash.
+pub fn lookup_outfit(hash32: u32) -> Option<String> {
+    if hash32 == 0 {
+        return None;
+    }
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.outfits.get(&hash32).cloned()
+}
+
+/// Returns loaded entry counts as `(peds, vehicles, weapons, outfits)`.
+pub fn stats() -> (usize, usize, usize, usize) {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    (
+        guard.peds.len(),
+        guard.vehicles.len(),
+        guard.weapons.len(),
+        guard.outfits.len(),
+    )
+}
+
+/// Returns `true` when `name` is an unhelpful generic placeholder (such as `"Player"`,
+/// `"Ped"`, `"NPC"`, `"Civilian"`, `"Unknown"`, or a raw hex identifier) rather than
+/// a meaningful character or creature name.
+pub fn is_generic_ped_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if looks_like_bare_hex(trimmed) {
+        return true;
+    }
+
+    // Strip any bracketed tags such as `[Loaded]`, `[Law]`, `[0x12345678]`.
+    let mut cleaned = String::with_capacity(trimmed.len());
+    let mut depth = 0u32;
+    for ch in trimmed.chars() {
+        match ch {
+            '[' => depth = depth.saturating_add(1),
+            ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => cleaned.push(ch),
+            _ => {}
+        }
+    }
+
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() || !cleaned.chars().any(char::is_alphabetic) {
+        return true;
+    }
+
+    // Strip trailing `#123` or bare numeric suffixes (e.g. `"Ped #001"` -> `"ped"`).
+    let core = strip_trailing_index(cleaned).trim();
+    if core.is_empty() || looks_like_bare_hex(core) {
+        return true;
+    }
+
+    let lower = core.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "player"
+            | "local player"
+            | "main player"
+            | "story player"
+            | "protagonist"
+            | "hero"
+            | "avatar"
+            | "ped"
+            | "ped model"
+            | "npc"
+            | "metro npc"
+            | "civilian"
+            | "metro civilian"
+            | "civ"
+            | "citizen"
+            | "bystander"
+            | "crowd"
+            | "ambient"
+            | "animal"
+            | "wildlife"
+            | "wildlife / animal"
+            | "creature"
+            | "character"
+            | "char"
+            | "human"
+            | "person"
+            | "actor"
+            | "model"
+            | "skin"
+            | "body"
+            | "base"
+            | "default"
+            | "unknown"
+            | "unnamed"
+            | "generic"
+            | "placeholder"
+            | "none"
+            | "null"
+            | "nil"
+            | "na"
+            | "n/a"
+            | "test"
+            | "dummy"
+            | "temp"
+            | "male"
+            | "female"
+            | "man"
+            | "woman"
+            | "guy"
+            | "girl"
+            | "boy"
+            | "lady"
+            | "gentleman"
+            | "stranger"
+            | "enemy"
+            | "hostile"
+            | "ally"
+            | "friend"
+            | "companion"
+            | "guard"
+            | "cop"
+            | "police"
+            | "officer"
+            | "law"
+            | "law officer"
+            | "missing"
+            | "invalid"
+            | "error"
+            | "undefined"
+            | "unassigned"
+            | "unlabeled"
+            | "tbd"
+            | "wip"
+    )
+}
+
+/// Infers a ped's catalog category from its model identifier or display name using
+/// generic naming heuristics (`player_` -> `Player`, `a_c_` / animal terms -> `Animal`,
+/// otherwise `Npc`).
+pub fn infer_ped_category(model_or_name: &str) -> PedCatalogCategory {
+    let lower = model_or_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return PedCatalogCategory::Npc;
+    }
+    if lower.starts_with("player_")
+        || lower == "player"
+        || lower.contains("protagonist")
+        || lower.starts_with("mp_m_freemode")
+        || lower.starts_with("mp_f_freemode")
+    {
+        return PedCatalogCategory::Player;
+    }
+    if lower.starts_with("a_c_") {
+        return PedCatalogCategory::Animal;
+    }
+
+    // Whole-token animal keyword check avoids false positives (e.g. "pirate" != "rat").
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.is_empty() {
+            continue;
+        }
+        if is_animal_token(tok) {
+            return PedCatalogCategory::Animal;
+        }
+    }
+    PedCatalogCategory::Npc
+}
+
+fn is_animal_token(tok: &str) -> bool {
+    const EXACT_ANIMALS: &[&str] = &[
+        "animal",
+        "animals",
+        "wildlife",
+        "creature",
+        "dog",
+        "dogs",
+        "puppy",
+        "hound",
+        "terrier",
+        "shepherd",
+        "retriever",
+        "spaniel",
+        "poodle",
+        "pinscher",
+        "doberman",
+        "rottweiler",
+        "husky",
+        "chihuahua",
+        "pug",
+        "bulldog",
+        "pitbull",
+        "dachshund",
+        "beagle",
+        "boxer",
+        "collie",
+        "corgi",
+        "maltese",
+        "dalmatian",
+        "cat",
+        "cats",
+        "kitten",
+        "panther",
+        "cougar",
+        "puma",
+        "bobcat",
+        "lynx",
+        "lion",
+        "tiger",
+        "jaguar",
+        "leopard",
+        "wolf",
+        "coyote",
+        "fox",
+        "bear",
+        "deer",
+        "buck",
+        "doe",
+        "elk",
+        "moose",
+        "boar",
+        "pig",
+        "hog",
+        "cow",
+        "bull",
+        "calf",
+        "horse",
+        "pony",
+        "donkey",
+        "mule",
+        "goat",
+        "sheep",
+        "ram",
+        "lamb",
+        "rabbit",
+        "hare",
+        "squirrel",
+        "raccoon",
+        "opossum",
+        "possum",
+        "skunk",
+        "otter",
+        "beaver",
+        "badger",
+        "armadillo",
+        "bat",
+        "rat",
+        "mouse",
+        "monkey",
+        "chimp",
+        "gorilla",
+        "ape",
+        "bird",
+        "birds",
+        "eagle",
+        "hawk",
+        "falcon",
+        "osprey",
+        "owl",
+        "vulture",
+        "crow",
+        "raven",
+        "pigeon",
+        "dove",
+        "seagull",
+        "gull",
+        "pelican",
+        "heron",
+        "egret",
+        "crane",
+        "stork",
+        "ibis",
+        "flamingo",
+        "duck",
+        "goose",
+        "swan",
+        "chicken",
+        "hen",
+        "rooster",
+        "turkey",
+        "parrot",
+        "macaw",
+        "toucan",
+        "woodpecker",
+        "oriole",
+        "cardinal",
+        "sparrow",
+        "robin",
+        "jay",
+        "finch",
+        "swallow",
+        "cormorant",
+        "anhinga",
+        "spoonbill",
+        "sandpiper",
+        "sanderling",
+        "killdeer",
+        "plover",
+        "tern",
+        "alligator",
+        "gator",
+        "crocodile",
+        "croc",
+        "caiman",
+        "snake",
+        "python",
+        "boa",
+        "viper",
+        "cobra",
+        "rattlesnake",
+        "cottonmouth",
+        "lizard",
+        "iguana",
+        "gecko",
+        "monitor",
+        "anole",
+        "skink",
+        "turtle",
+        "tortoise",
+        "terrapin",
+        "frog",
+        "toad",
+        "salamander",
+        "newt",
+        "fish",
+        "shark",
+        "whale",
+        "orca",
+        "dolphin",
+        "porpoise",
+        "manatee",
+        "seal",
+        "walrus",
+        "stingray",
+        "manta",
+        "ray",
+        "barracuda",
+        "tarpon",
+        "marlin",
+        "sailfish",
+        "tuna",
+        "snapper",
+        "grouper",
+        "bass",
+        "trout",
+        "salmon",
+        "catfish",
+        "gar",
+        "snook",
+        "cobia",
+        "mackerel",
+        "mullet",
+        "perch",
+        "pike",
+        "pickerel",
+        "pickeral",
+        "eel",
+        "crab",
+        "lobster",
+        "shrimp",
+        "crawfish",
+        "octopus",
+        "squid",
+        "jellyfish",
+        "starfish",
+        "clam",
+        "oyster",
+        "insect",
+        "spider",
+        "beetle",
+        "butterfly",
+        "moth",
+        "dragonfly",
+        "bee",
+        "wasp",
+    ];
+    if EXACT_ANIMALS.contains(&tok) {
+        return true;
+    }
+    const COMPOUND_SUFFIXES: &[&str] = &[
+        "fish",
+        "bird",
+        "shark",
+        "snake",
+        "whale",
+        "hound",
+        "terrier",
+        "shepherd",
+        "retriever",
+        "spaniel",
+        "poodle",
+        "pinscher",
+        "gator",
+        "alligator",
+        "crocodile",
+        "turtle",
+        "lizard",
+        "iguana",
+        "frog",
+        "toad",
+        "crab",
+        "duck",
+        "goose",
+        "gull",
+        "hawk",
+        "eagle",
+        "owl",
+        "heron",
+        "egret",
+        "crane",
+        "deer",
+        "rabbit",
+        "squirrel",
+        "panther",
+        "dolphin",
+        "stingray",
+    ];
+    tok.len() >= 6 && COMPOUND_SUFFIXES.iter().any(|suf| tok.ends_with(suf))
+}
+
+fn looks_like_bare_hex(s: &str) -> bool {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    (s.len() == 8 || s.len() == 16) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn strip_trailing_index(s: &str) -> &str {
+    let mut cur = s.trim_end();
+    loop {
+        if let Some(idx) = cur.rfind('#') {
+            let after = cur[idx + 1..].trim();
+            if !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit()) {
+                cur = cur[..idx].trim_end();
+                continue;
+            }
+        }
+        if let Some(idx) = cur.rfind(char::is_whitespace) {
+            let after = cur[idx..].trim();
+            if !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit()) {
+                cur = cur[..idx].trim_end();
+                continue;
+            }
+        }
+        break;
+    }
+    cur
+}
+
+// ---------------------------------------------------------------------------
+// Section decoders (supports both map `{ "0xHASH": ... }` and array `[...]`)
+// ---------------------------------------------------------------------------
+
+fn parse_hex_u64(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let hex = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    u64::from_str_radix(hex, 16).ok().filter(|&v| v != 0)
+}
+
+fn parse_hex_u32(raw: &str) -> Option<u32> {
+    let v = parse_hex_u64(raw)?;
+    u32::try_from(v).ok().filter(|&x| x != 0)
+}
+
+fn parse_peds_section(val: JsonValue, out: &mut HashMap<u64, PedNameEntry>) {
+    match val {
+        JsonValue::Object(entries) => {
+            for (key, entry_val) in entries {
+                let Some(hash) = parse_hex_u64(&key) else {
+                    continue;
+                };
+                if let Some(entry) = decode_ped_entry(entry_val) {
+                    out.insert(hash, entry);
+                }
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                let JsonValue::Object(fields) = item else {
+                    continue;
+                };
+                let mut hash = None;
+                let mut model = String::new();
+                let mut name = String::new();
+                let mut cat_str: Option<String> = None;
+                for (k, v) in fields {
+                    match k.as_str() {
+                        "hash64" | "hash" => {
+                            if let JsonValue::String(s) = v {
+                                hash = parse_hex_u64(&s);
+                            }
+                        }
+                        "model" => {
+                            if let JsonValue::String(s) = v {
+                                model = s;
+                            }
+                        }
+                        "name" | "display_name" => {
+                            if let JsonValue::String(s) = v {
+                                name = s;
+                            }
+                        }
+                        "category" => {
+                            if let JsonValue::String(s) = v {
+                                cat_str = Some(s);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(h) = hash
+                    && let Some(entry) = build_ped_entry(model, name, cat_str)
+                {
+                    out.insert(h, entry);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn decode_ped_entry(val: JsonValue) -> Option<PedNameEntry> {
+    match val {
+        JsonValue::String(s) => {
+            let t = s.trim().to_owned();
+            if t.is_empty() {
+                return None;
+            }
+            let cat = infer_ped_category(&t);
+            Some(PedNameEntry {
+                model: String::new(),
+                name: t,
+                category: cat,
+            })
+        }
+        JsonValue::Object(fields) => {
+            let mut model = String::new();
+            let mut name = String::new();
+            let mut cat_str: Option<String> = None;
+            for (k, v) in fields {
+                match k.as_str() {
+                    "model" => {
+                        if let JsonValue::String(s) = v {
+                            model = s;
+                        }
+                    }
+                    "name" | "display_name" => {
+                        if let JsonValue::String(s) = v {
+                            name = s;
+                        }
+                    }
+                    "category" => {
+                        if let JsonValue::String(s) = v {
+                            cat_str = Some(s);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            build_ped_entry(model, name, cat_str)
+        }
+        _ => None,
+    }
+}
+
+fn build_ped_entry(
+    model: String,
+    name: String,
+    cat_str: Option<String>,
+) -> Option<PedNameEntry> {
+    let model = model.trim().to_owned();
+    let mut name = name.trim().to_owned();
+    if name.is_empty() {
+        if model.is_empty() {
+            return None;
+        }
+        name = model.clone();
+    }
+    let category = match cat_str {
+        Some(c) if !c.trim().is_empty() => PedCatalogCategory::parse(&c),
+        _ => {
+            let probe = if !model.is_empty() { &model } else { &name };
+            let c = infer_ped_category(probe);
+            if c == PedCatalogCategory::Npc && !model.is_empty() && name != model {
+                infer_ped_category(&name)
+            } else {
+                c
+            }
+        }
+    };
+    Some(PedNameEntry {
+        model,
+        name,
+        category,
+    })
+}
+
+fn parse_u64_name_section(val: JsonValue, out: &mut HashMap<u64, String>) {
+    match val {
+        JsonValue::Object(entries) => {
+            for (key, entry_val) in entries {
+                let Some(hash) = parse_hex_u64(&key) else {
+                    continue;
+                };
+                if let Some(name) = extract_display_string(entry_val) {
+                    out.insert(hash, name);
+                }
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                let JsonValue::Object(fields) = item else {
+                    continue;
+                };
+                let mut hash = None;
+                let mut name = None;
+                for (k, v) in fields {
+                    match k.as_str() {
+                        "hash64" | "hash" => {
+                            if let JsonValue::String(s) = v {
+                                hash = parse_hex_u64(&s);
+                            }
+                        }
+                        "name" | "display_name" => {
+                            if let JsonValue::String(s) = v {
+                                let t = s.trim().to_owned();
+                                if !t.is_empty() {
+                                    name = Some(t);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let (Some(h), Some(n)) = (hash, name) {
+                    out.insert(h, n);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_u32_name_section(val: JsonValue, out: &mut HashMap<u32, String>) {
+    match val {
+        JsonValue::Object(entries) => {
+            for (key, entry_val) in entries {
+                let Some(hash) = parse_hex_u32(&key) else {
+                    continue;
+                };
+                if let Some(name) = extract_display_string(entry_val) {
+                    out.insert(hash, name);
+                }
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                let JsonValue::Object(fields) = item else {
+                    continue;
+                };
+                let mut hash = None;
+                let mut name = None;
+                for (k, v) in fields {
+                    match k.as_str() {
+                        "hash32" | "handle" | "hash" => {
+                            if let JsonValue::String(s) = v {
+                                hash = parse_hex_u32(&s);
+                            }
+                        }
+                        "name" | "display_name" => {
+                            if let JsonValue::String(s) = v {
+                                let t = s.trim().to_owned();
+                                if !t.is_empty() {
+                                    name = Some(t);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let (Some(h), Some(n)) = (hash, name) {
+                    out.insert(h, n);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_display_string(val: JsonValue) -> Option<String> {
+    match val {
+        JsonValue::String(s) => {
+            let t = s.trim().to_owned();
+            (!t.is_empty()).then_some(t)
+        }
+        JsonValue::Object(fields) => {
+            let mut fallback = None;
+            for (k, v) in fields {
+                if let JsonValue::String(s) = v {
+                    let t = s.trim().to_owned();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if k == "name" || k == "display_name" {
+                        return Some(t);
+                    }
+                    if k == "model" && fallback.is_none() {
+                        fallback = Some(t);
+                    }
+                }
+            }
+            fallback
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal std-only recursive-descent JSON parser (UTF-8 + \uXXXX safe)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum JsonValue {
+    Null,
+    Bool,
+    Number,
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+struct JsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    const MAX_DEPTH: usize = 32;
+
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn parse(&mut self) -> Option<JsonValue> {
+        self.skip_ws();
+        let val = self.parse_value()?;
+        self.skip_ws();
+        (self.pos == self.bytes.len()).then_some(val)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Option<JsonValue> {
+        self.skip_ws();
+        match self.peek()? {
+            b'{' => self.parse_object(),
+            b'[' => self.parse_array(),
+            b'"' => self.parse_string().map(JsonValue::String),
+            b't' => self.consume_lit(b"true").then_some(JsonValue::Bool),
+            b'f' => self.consume_lit(b"false").then_some(JsonValue::Bool),
+            b'n' => self.consume_lit(b"null").then_some(JsonValue::Null),
+            b'-' | b'0'..=b'9' => self.skip_number().then_some(JsonValue::Number),
+            _ => None,
+        }
+    }
+
+    fn consume_lit(&mut self, lit: &[u8]) -> bool {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_number(&mut self) -> bool {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            self.pos = start;
+            return false;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return false;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn parse_object(&mut self) -> Option<JsonValue> {
+        if self.depth >= Self::MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        self.pos += 1; // '{'
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Some(JsonValue::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return None;
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                }
+                b'}' => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Some(JsonValue::Object(entries));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_array(&mut self) -> Option<JsonValue> {
+        if self.depth >= Self::MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Some(JsonValue::Array(items));
+        }
+        loop {
+            let val = self.parse_value()?;
+            items.push(val);
+            self.skip_ws();
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                }
+                b']' => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Some(JsonValue::Array(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        let mut seg_start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            match b {
+                b'"' => {
+                    out.push_str(&self.src[seg_start..self.pos]);
+                    self.pos += 1;
+                    return Some(out);
+                }
+                b'\\' => {
+                    out.push_str(&self.src[seg_start..self.pos]);
+                    self.pos += 1;
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                // High surrogate: require matching \uXXXX low surrogate.
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return None;
+                                }
+                                self.pos += 2;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                                let cp = 0x10000
+                                    + (((u32::from(code) - 0xD800) << 10)
+                                        | (u32::from(low) - 0xDC00));
+                                out.push(char::from_u32(cp)?);
+                            } else {
+                                out.push(char::from_u32(u32::from(code))?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                    seg_start = self.pos;
+                }
+                0x00..=0x1F => return None,
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let slice = self.src.get(self.pos..self.pos + 4)?;
+        if !slice.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        self.pos += 4;
+        u16::from_str_radix(slice, 16).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static GLOBAL_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn category_parse_and_label() {
+        assert_eq!(PedCatalogCategory::parse("player"), PedCatalogCategory::Player);
+        assert_eq!(PedCatalogCategory::parse("PROTAGONIST"), PedCatalogCategory::Player);
+        assert_eq!(PedCatalogCategory::parse("animal"), PedCatalogCategory::Animal);
+        assert_eq!(PedCatalogCategory::parse("wildlife"), PedCatalogCategory::Animal);
+        assert_eq!(PedCatalogCategory::parse("npc"), PedCatalogCategory::Npc);
+        assert_eq!(PedCatalogCategory::parse("other"), PedCatalogCategory::Npc);
+        assert_eq!(PedCatalogCategory::Player.label(), "Player");
+        assert_eq!(PedCatalogCategory::Npc.label(), "NPC");
+        assert_eq!(PedCatalogCategory::Animal.label(), "Animal");
+    }
+
+    #[test]
+    fn infer_category_heuristics() {
+        assert_eq!(infer_ped_category("player_zero"), PedCatalogCategory::Player);
+        assert_eq!(infer_ped_category("a_c_wolf_01"), PedCatalogCategory::Animal);
+        assert_eq!(infer_ped_category("German Shepherd"), PedCatalogCategory::Animal);
+        assert_eq!(infer_ped_category("Atlantic Sailfish"), PedCatalogCategory::Animal);
+        assert_eq!(infer_ped_category("Patrol Officer"), PedCatalogCategory::Npc);
+        // Must NOT trigger false positives on substrings like "rat" in "pirate" or "cat" in "caterer".
+        assert_eq!(infer_ped_category("Pirate Captain"), PedCatalogCategory::Npc);
+        assert_eq!(infer_ped_category("Event Caterer"), PedCatalogCategory::Npc);
+    }
+
+    #[test]
+    fn generic_ped_name_filter() {
+        for generic in [
+            "",
+            "   ",
+            "Player",
+            "Player [Loaded]",
+            "PED",
+            "NPC",
+            "Civilian",
+            "Animal",
+            "Character",
+            "Human",
+            "Default",
+            "Unknown",
+            "Ped #042 [0x12345678]",
+            "Metro NPC #03 [Loaded]",
+            "Wildlife / Animal #09",
+            "0xDEADBEEF",
+            "0123456789abcdef",
+        ] {
+            assert!(
+                is_generic_ped_name(generic),
+                "expected {generic:?} to be treated as generic"
+            );
+        }
+
+        for real in [
+            "Alex",
+            "M\u{00E9}ndez",
+            "German Shepherd",
+            "Harbor Captain",
+            "Street Musician",
+            "Red Fox",
+        ] {
+            assert!(
+                !is_generic_ped_name(real),
+                "expected {real:?} to be kept as a real name"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_map_schema_with_unicode_and_zero_filtering() {
+        let json = "\u{FEFF}{\n\
+            \"schema_version\": 1,\n\
+            \"notes\": \"template \\\"quoted\\\" text\",\n\
+            \"peds\": {\n\
+                \"0x0\": { \"model\": \"zero\", \"name\": \"Ignored\", \"category\": \"npc\" },\n\
+                \"0x1111222233334444\": { \"model\": \"player_alpha\", \"name\": \"Alpha\", \"category\": \"player\" },\n\
+                \"0x2222333344445555\": { \"model\": \"a_c_wolf_01\", \"name\": \"Gray Wolf\", \"category\": \"animal\" },\n\
+                \"3333444455556666\": { \"model\": \"npc_chef_01\", \"name\": \"M\\u00e9ndez\" }\n\
+            },\n\
+            \"vehicles\": {\n\
+                \"0x0\": \"Ignored\",\n\
+                \"0xaaaa0000bbbb0001\": \"\\u00dcber Touring\"\n\
+            },\n\
+            \"weapons\": {\n\
+                \"0x0\": \"Ignored\",\n\
+                \"0x12345678\": \"Compact Carbine\"\n\
+            },\n\
+            \"outfits\": {\n\
+                \"0x0\": \"Ignored\",\n\
+                \"0x87654321\": \"Beach Casual\"\n\
+            }\n\
+        }";
+
+        let tbl = NameTable::parse_json(json);
+        assert_eq!(tbl.peds.len(), 3);
+        assert_eq!(tbl.vehicles.len(), 1);
+        assert_eq!(tbl.weapons.len(), 1);
+        assert_eq!(tbl.outfits.len(), 1);
+
+        let p1 = tbl.peds.get(&0x1111_2222_3333_4444).expect("p1");
+        assert_eq!(p1.model, "player_alpha");
+        assert_eq!(p1.name, "Alpha");
+        assert_eq!(p1.category, PedCatalogCategory::Player);
+
+        let p2 = tbl.peds.get(&0x2222_3333_4444_5555).expect("p2");
+        assert_eq!(p2.category, PedCatalogCategory::Animal);
+
+        let p3 = tbl.peds.get(&0x3333_4444_5555_6666).expect("p3");
+        assert_eq!(p3.name, "M\u{00E9}ndez");
+        assert_eq!(p3.category, PedCatalogCategory::Npc);
+
+        assert_eq!(
+            tbl.vehicles.get(&0xAAAA_0000_BBBB_0001).map(String::as_str),
+            Some("\u{00DC}ber Touring")
+        );
+        assert_eq!(
+            tbl.weapons.get(&0x1234_5678).map(String::as_str),
+            Some("Compact Carbine")
+        );
+        assert_eq!(
+            tbl.outfits.get(&0x8765_4321).map(String::as_str),
+            Some("Beach Casual")
+        );
+    }
+
+    #[test]
+    fn global_reload_and_lookup_roundtrip() {
+        let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_names_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let payload = r#"{
+            "schema_version": 1,
+            "peds": {
+                "0x00000000000000a1": { "model": "a_c_fox_01", "name": "Red Fox", "category": "animal" }
+            },
+            "vehicles": {
+                "0x00000000000000b2": "Sport Coupe"
+            },
+            "weapons": {
+                "0x000000c3": "Service Pistol"
+            },
+            "outfits": {
+                "0x000000d4": "Evening Suit"
+            }
+        }"#;
+        std::fs::write(dir.join("names.json"), payload).expect("write names.json");
+
+        let count = reload(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(count, 4);
+        assert_eq!(stats(), (1, 1, 1, 1));
+        assert_eq!(
+            lookup_ped(0xA1),
+            Some(PedNameEntry {
+                model: "a_c_fox_01".into(),
+                name: "Red Fox".into(),
+                category: PedCatalogCategory::Animal,
+            })
+        );
+        assert_eq!(lookup_vehicle(0xB2).as_deref(), Some("Sport Coupe"));
+        assert_eq!(lookup_weapon(0xC3).as_deref(), Some("Service Pistol"));
+        assert_eq!(lookup_outfit(0xD4).as_deref(), Some("Evening Suit"));
+        assert_eq!(lookup_ped(0), None);
+        assert_eq!(lookup_vehicle(0), None);
+        assert_eq!(lookup_weapon(0), None);
+        assert_eq!(lookup_outfit(0), None);
+    }
+
+    #[test]
+    fn malformed_json_fails_gracefully() {
+        let tbl = NameTable::parse_json("{ not valid json");
+        assert_eq!(tbl.total(), 0);
+        let deep = "[".repeat(64) + &"]".repeat(64);
+        assert_eq!(NameTable::parse_json(&deep).total(), 0);
+    }
+}

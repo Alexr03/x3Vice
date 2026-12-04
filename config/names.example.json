@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "notes": "Cleanroom external catalog names template (Schema v1). All hashes are intentionally 0x0 — populate with your own target catalog hashes in <MENYOO_DIR>/names.json and press Ctrl+F7 to hot-reload live without restarting.",
+  "peds": {
+    "0x0": {
+      "model": "example_ped_model",
+      "name": "Example Character",
+      "category": "npc"
+    }
+  },
+  "vehicles": {
+    "0x0": "Example Vehicle"
+  },
+  "weapons": {
+    "0x0": "Example Weapon"
+  },
+  "outfits": {
+    "0x0": "Example Outfit"
+  }
+}

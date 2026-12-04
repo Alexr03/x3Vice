@@ -4,7 +4,7 @@
 
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-f74c00?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![DirectX 12](https://img.shields.io/badge/DirectX_12-Universal_Proxy-00d4ff?style=flat-square&logo=windows&logoColor=white)](docs/INSTALL.md)
-[![Schema v12](https://img.shields.io/badge/Schema-v12_(210_RVAs)-ff2e9f?style=flat-square)](config/rvas.example.json)
+[![Schema v14](https://img.shields.io/badge/Schema-v14_(382_RVAs)-ff2e9f?style=flat-square)](config/rvas.example.json)
 [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/P5yrCNCDFT)
 [![MIT](https://img.shields.io/badge/License-MIT-7c4dff?style=flat-square)](LICENSE)
 
@@ -14,7 +14,7 @@
 
 ---
 
-Universal DirectX 12 mod menu overlay & trainer framework in pure Rust. Drop-in **`dxgi.dll`** works on any DX12 game or runner (SDR, HDR10, scRGB FP16, and ReShade/OptiScaler `dxgi.dll.bak` chaining) with `0.00 ms` closed-menu GPU overhead, **First-Person Mode**, **Detached Photo/Drone FreeCam**, customizable **FreeCam Keybinds**, native DX12 Vision Hax filters, studio preview cards, and external JSON offset schema (`Ctrl+F7` hot-reload).
+Universal DirectX 12 mod menu overlay & trainer framework in pure Rust. Drop-in **`dxgi.dll`** works on any DX12 game or runner (SDR, HDR10, scRGB FP16, and ReShade/OptiScaler `dxgi.dll.bak` chaining) with `0.00 ms` closed-menu GPU overhead, **Arrow-Keys-Only / D-Pad-Only game input isolation** + **Search keyboard lock**, external **Real Catalog Names (`names.json`)** with Search & Category filters, **First-Person Mode**, **Detached Photo/Drone FreeCam**, customizable **FreeCam Keybinds**, native DX12 Vision Hax filters, studio preview cards, and external JSON offset schema (`Ctrl+F7` hot-reload).
 
 ## Gallery
 
@@ -31,11 +31,11 @@ Universal DirectX 12 mod menu overlay & trainer framework in pure Rust. Drop-in 
 
 ## Install (3 Steps — All-In-One, No Rust Needed)
 
-1. Download **`Menyoo-DX12-v2.0.3-Windows-x64.zip`** from **[Releases](https://github.com/joeplenty/menyoo-dx12/releases)** and unzip it.
+1. Download **`Menyoo-DX12-v2.1.0-Windows-x64.zip`** from **[Releases](https://github.com/joeplenty/menyoo-dx12/releases)** and unzip it.
 2. Double-click **`Install-Menyoo.cmd`** and press **`1`**.
 3. Pick the folder containing your Windows DirectX 12 **engine / game `.exe`** *(if you use a desktop GUI launcher that unpacks or runs the engine `.exe` in another folder, `Install-Menyoo.cmd` automatically detects the real DirectX 12 engine folder and offers to redirect there!)*, then launch normally and press **`F7`** (or **`RB + D-Pad Left`**).
 
-- **Everything is included** in the Release zip (`dxgi.dll`, `menyooStuff\rvas.json`, `menyooConfig.ini`, 32 studio preview cards, and `Uninstall-Menyoo.cmd`). You can also **drag-and-drop** `dxgi.dll` + `menyooStuff\` straight into your runner/game `.exe` folder manually.
+- **Everything is included** in the Release zip (`dxgi.dll`, `menyooStuff\rvas.json`, `menyooStuff\names.json`, `menyooConfig.ini`, 32 studio preview cards, and `Uninstall-Menyoo.cmd`). You can also **drag-and-drop** `dxgi.dll` + `menyooStuff\` straight into your runner/game `.exe` folder manually.
 - **ReShade / OptiScaler / Special K:** Any existing `dxgi.dll` backed up as `dxgi.dll.bak` (or named `dxgi_chain.dll`) is automatically chain-loaded!
 - **Uninstall:** Double-click `Uninstall-Menyoo.cmd` in your game folder (or delete `dxgi.dll`).
 - **Desktop preview (no game):** Run `Install-Menyoo.cmd` and pick **`2`**.
@@ -48,9 +48,11 @@ See **[docs/INSTALL.md](docs/INSTALL.md)** for CLI flags / Rust crate embedding 
 | Action | Keyboard | Controller |
 | :--- | :--- | :--- |
 | Open / Close | `F7` *(customizable)* | `RB + D-Pad Left` |
-| Navigate | Arrows / Numpad `8 2 4 6` | `D-Pad` |
-| Select / Back | `Enter` / `Backspace` | `A` / `B` |
-| Reload `rvas.json` | `Ctrl + F7` | — |
+| Navigate *(isolated from game)* | Arrows / Numpad `8 2 4 6` | `D-Pad` |
+| Select / Back *(isolated from game)* | `Enter` / `Backspace` | `A` / `B` |
+| Search / Text Prompt | Type normally *(game keyboard locked; `Esc` closes prompt without pausing)* | — |
+| Warp to Waypoint / Manager | `F6` / `Shift + F6` *(works with menu closed)* | — |
+| Reload `rvas.json` & `names.json` | `Ctrl + F7` | — |
 | FreeCam / Photo Cam | `WASD` + `Space`/`Ctrl` *(rebindable in Settings → FreeCam Keybinds)* | Left Stick + Triggers |
 | First-Person Mode | **Player Options → First-Person & Camera** | Same |
 | Fun Gun | `LMB` | `RT` |

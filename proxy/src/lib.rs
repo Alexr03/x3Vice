@@ -41,7 +41,8 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::{
-    DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW,
+    DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleA, GetModuleHandleW,
+    GetProcAddress, LoadLibraryW,
 };
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -51,7 +52,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, GWLP_WNDPROC, SetWindowLongPtrW, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
-    WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_MOUSEWHEEL, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 const NUM_ALLOCS: usize = 4;
@@ -809,6 +810,9 @@ fn proxy_stuff_dir() -> PathBuf {
 }
 
 fn proxy_log(line: &str) {
+    if !menyoo_dx12::proxy_log_enabled() {
+        return;
+    }
     let stuff = proxy_stuff_dir();
     let path = stuff.join("menyoo_proxy.log");
     let _ = std::fs::create_dir_all(&stuff);
@@ -850,6 +854,7 @@ fn boot_menyoo_proxy_once() {
         if !menyoo_dx12::enable_proxy_mode(stuff_dir) {
             return;
         }
+        install_host_input_iat_hooks();
         let open_vk = menyoo_dx12::open_key_vk();
         let stuff = menyoo_dx12::config::resolve_stuff_dir();
         let rvas_init = menyoo_dx12::trainer::RvaTable::load(&stuff);
@@ -1773,11 +1778,11 @@ unsafe extern "system" fn proxy_wndproc(
         }
     }
     if matches!(msg, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP) {
-        if menyoo_dx12::blocks_key((wparam & 0xFF) as u8) {
+        if menyoo_dx12::blocks_game_vk((wparam & 0xFFFF) as u32) {
             return 0;
         }
     }
-    if msg == WM_CHAR && menyoo_dx12::is_open() {
+    if matches!(msg, WM_CHAR | WM_SYSCHAR) && menyoo_dx12::blocks_game_char() {
         return 0;
     }
     let prev = orig_wndprocs()
@@ -1791,4 +1796,880 @@ unsafe extern "system" fn proxy_wndproc(
         return unsafe { CallWindowProcW(Some(f), hwnd, msg, wparam, lparam) };
     }
     0
+}
+
+// ---------------------------------------------------------------------------
+// Crash-Safe Host PE IAT Input Hooks (Arrow Keys + Controller D-Pad Isolation)
+// ---------------------------------------------------------------------------
+
+static INPUT_IAT_HOOKED: Once = Once::new();
+
+static ORIG_GET_ASYNC_KEY_STATE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_KEY_STATE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_KEYBOARD_STATE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_RAW_INPUT_DATA: AtomicUsize = AtomicUsize::new(0);
+static ORIG_XINPUT_1_4: AtomicUsize = AtomicUsize::new(0);
+static ORIG_XINPUT_1_4_EX: AtomicUsize = AtomicUsize::new(0);
+static ORIG_XINPUT_9_1_0: AtomicUsize = AtomicUsize::new(0);
+static ORIG_XINPUT_1_3: AtomicUsize = AtomicUsize::new(0);
+static ORIG_XINPUT_1_3_EX: AtomicUsize = AtomicUsize::new(0);
+
+type GetAsyncKeyStateFn = unsafe extern "system" fn(i32) -> i16;
+type GetKeyStateFn = unsafe extern "system" fn(i32) -> i16;
+type GetKeyboardStateFn = unsafe extern "system" fn(*mut u8) -> i32;
+type GetRawInputDataFn =
+    unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut u32, u32) -> u32;
+type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+
+const RID_INPUT: u32 = 0x1000_0003;
+const RIM_TYPEKEYBOARD: u32 = 1;
+const XINPUT_DPAD_MASK: u16 = 0x000F; // UP(0x1) | DOWN(0x2) | LEFT(0x4) | RIGHT(0x8)
+const XINPUT_DPAD_LEFT: u16 = 0x0004;
+const XINPUT_RB: u16 = 0x0200;
+
+#[repr(C)]
+struct RawInputHeader {
+    dw_type: u32,
+    dw_size: u32,
+    h_device: *mut c_void,
+    w_param: usize,
+}
+
+#[repr(C)]
+struct RawKeyboard {
+    make_code: u16,
+    flags: u16,
+    reserved: u16,
+    vkey: u16,
+    message: u32,
+    extra_information: u32,
+}
+
+#[repr(C)]
+struct RawInputKeyboardPacket {
+    header: RawInputHeader,
+    keyboard: RawKeyboard,
+}
+
+#[repr(C)]
+struct XInputGamepad {
+    w_buttons: u16,
+    b_left_trigger: u8,
+    b_right_trigger: u8,
+    s_thumb_lx: i16,
+    s_thumb_ly: i16,
+    s_thumb_rx: i16,
+    s_thumb_ry: i16,
+}
+
+#[repr(C)]
+struct XInputState {
+    dw_packet_number: u32,
+    gamepad: XInputGamepad,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ImageImportDescriptor {
+    original_first_thunk: u32,
+    time_date_stamp: u32,
+    forwarder_chain: u32,
+    name: u32,
+    first_thunk: u32,
+}
+
+unsafe extern "system" fn hook_get_async_key_state(vk: i32) -> i16 {
+    if vk >= 0 && menyoo_dx12::blocks_game_vk(vk as u32) {
+        return 0;
+    }
+    let orig_ptr = ORIG_GET_ASYNC_KEY_STATE.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: GetAsyncKeyStateFn = unsafe { std::mem::transmute(orig_ptr) };
+    unsafe { orig(vk) }
+}
+
+unsafe extern "system" fn hook_get_key_state(vk: i32) -> i16 {
+    if vk >= 0 && menyoo_dx12::blocks_game_vk(vk as u32) {
+        return 0;
+    }
+    let orig_ptr = ORIG_GET_KEY_STATE.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: GetKeyStateFn = unsafe { std::mem::transmute(orig_ptr) };
+    unsafe { orig(vk) }
+}
+
+unsafe extern "system" fn hook_get_keyboard_state(lp_key_state: *mut u8) -> i32 {
+    let orig_ptr = ORIG_GET_KEYBOARD_STATE.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: GetKeyboardStateFn = unsafe { std::mem::transmute(orig_ptr) };
+    let ok = unsafe { orig(lp_key_state) };
+    if ok != 0 && !lp_key_state.is_null() && menyoo_dx12::enabled() {
+        for vk in 0u32..256u32 {
+            if menyoo_dx12::blocks_game_vk(vk) {
+                unsafe {
+                    *lp_key_state.add(vk as usize) = 0;
+                }
+            }
+        }
+    }
+    ok
+}
+
+unsafe extern "system" fn hook_get_raw_input_data(
+    h_raw_input: *mut c_void,
+    ui_command: u32,
+    p_data: *mut c_void,
+    pcb_size: *mut u32,
+    cb_size_header: u32,
+) -> u32 {
+    let orig_ptr = ORIG_GET_RAW_INPUT_DATA.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return u32::MAX;
+    }
+    let orig: GetRawInputDataFn = unsafe { std::mem::transmute(orig_ptr) };
+    let res = unsafe { orig(h_raw_input, ui_command, p_data, pcb_size, cb_size_header) };
+    // Never alter size-query calls (`p_data == NULL`), errors (`u32::MAX`), or non-RID_INPUT reads.
+    if p_data.is_null()
+        || res == u32::MAX
+        || ui_command != RID_INPUT
+        || cb_size_header as usize != std::mem::size_of::<RawInputHeader>()
+        || (res as usize) < std::mem::size_of::<RawInputKeyboardPacket>()
+        || !menyoo_dx12::enabled()
+    {
+        return res;
+    }
+    let pkt = unsafe { &mut *(p_data as *mut RawInputKeyboardPacket) };
+    if pkt.header.dw_type == RIM_TYPEKEYBOARD {
+        let vkey = u32::from(pkt.keyboard.vkey);
+        let suppress = menyoo_dx12::blocks_game_vk(vkey)
+            || (vkey == 0xFF && menyoo_dx12::blocks_game_char());
+        if suppress {
+            pkt.keyboard.make_code = 0;
+            pkt.keyboard.flags = 0;
+            pkt.keyboard.reserved = 0;
+            pkt.keyboard.vkey = 0;
+            pkt.keyboard.message = 0;
+            pkt.keyboard.extra_information = 0;
+        }
+    }
+    res
+}
+
+#[inline]
+unsafe fn xinput_get_state_filtered(
+    orig_slot: &AtomicUsize,
+    dw_user_index: u32,
+    p_state: *mut XInputState,
+) -> u32 {
+    let orig_ptr = orig_slot.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 1167; // ERROR_DEVICE_NOT_CONNECTED
+    }
+    let orig: XInputGetStateFn = unsafe { std::mem::transmute(orig_ptr) };
+    let res = unsafe { orig(dw_user_index, p_state) };
+    if res == 0 && !p_state.is_null() && menyoo_dx12::enabled() {
+        let gp = unsafe { &mut (*p_state).gamepad };
+        if menyoo_dx12::blocks_game_dpad() {
+            gp.w_buttons &= !XINPUT_DPAD_MASK;
+        } else if (gp.w_buttons & (XINPUT_RB | XINPUT_DPAD_LEFT)) == (XINPUT_RB | XINPUT_DPAD_LEFT) {
+            // Suppress D-Pad Left on the exact toggle-chord frame before the 120 Hz poller wakes.
+            gp.w_buttons &= !XINPUT_DPAD_LEFT;
+        }
+    }
+    res
+}
+
+unsafe extern "system" fn hook_xinput_get_state_1_4(
+    dw_user_index: u32,
+    p_state: *mut XInputState,
+) -> u32 {
+    unsafe { xinput_get_state_filtered(&ORIG_XINPUT_1_4, dw_user_index, p_state) }
+}
+
+unsafe extern "system" fn hook_xinput_get_state_ex_1_4(
+    dw_user_index: u32,
+    p_state: *mut XInputState,
+) -> u32 {
+    unsafe { xinput_get_state_filtered(&ORIG_XINPUT_1_4_EX, dw_user_index, p_state) }
+}
+
+unsafe extern "system" fn hook_xinput_get_state_9_1_0(
+    dw_user_index: u32,
+    p_state: *mut XInputState,
+) -> u32 {
+    unsafe { xinput_get_state_filtered(&ORIG_XINPUT_9_1_0, dw_user_index, p_state) }
+}
+
+unsafe extern "system" fn hook_xinput_get_state_1_3(
+    dw_user_index: u32,
+    p_state: *mut XInputState,
+) -> u32 {
+    unsafe { xinput_get_state_filtered(&ORIG_XINPUT_1_3, dw_user_index, p_state) }
+}
+
+unsafe extern "system" fn hook_xinput_get_state_ex_1_3(
+    dw_user_index: u32,
+    p_state: *mut XInputState,
+) -> u32 {
+    unsafe { xinput_get_state_filtered(&ORIG_XINPUT_1_3_EX, dw_user_index, p_state) }
+}
+
+fn read_pe_cstr(base: usize, rva: usize, image_size: usize, max_len: usize) -> Option<String> {
+    if rva == 0 || rva >= image_size {
+        return None;
+    }
+    let limit = max_len.min(image_size - rva);
+    let mut bytes = Vec::with_capacity(limit.min(64));
+    for i in 0..limit {
+        let b = menyoo_dx12::trainer::safe_read::<u8>(base.checked_add(rva + i)?)?;
+        if b == 0 {
+            break;
+        }
+        bytes.push(b);
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn patch_iat_slot(slot_ptr: *mut usize, hook_fn: usize, orig_slot: &AtomicUsize) -> bool {
+    let Some(prev) = menyoo_dx12::trainer::safe_read::<usize>(slot_ptr as usize) else {
+        return false;
+    };
+    if prev == 0 || prev == hook_fn {
+        return false;
+    }
+    // Publish original target BEFORE overwriting the IAT slot so concurrent host threads
+    // immediately observe a valid function pointer on the very first hooked call.
+    let _ = orig_slot.compare_exchange(0, prev, Ordering::AcqRel, Ordering::Acquire);
+
+    let mut old_prot = 0u32;
+    let ok = unsafe {
+        VirtualProtect(
+            slot_ptr.cast(),
+            std::mem::size_of::<usize>(),
+            PAGE_READWRITE,
+            &mut old_prot,
+        ) != 0
+    };
+    if !ok {
+        return false;
+    }
+    unsafe {
+        AtomicUsize::from_ptr(slot_ptr).store(hook_fn, Ordering::Release);
+        let mut tmp = 0u32;
+        let _ = VirtualProtect(
+            slot_ptr.cast(),
+            std::mem::size_of::<usize>(),
+            old_prot,
+            &mut tmp,
+        );
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+enum IatHookTarget {
+    GetAsyncKeyState,
+    GetKeyState,
+    GetKeyboardState,
+    GetRawInputData,
+    XInput14,
+    XInput14Ex,
+    XInput910,
+    XInput13,
+    XInput13Ex,
+}
+
+impl IatHookTarget {
+    fn spec(self) -> (&'static AtomicUsize, usize, &'static str) {
+        match self {
+            Self::GetAsyncKeyState => (
+                &ORIG_GET_ASYNC_KEY_STATE,
+                hook_get_async_key_state as *const () as usize,
+                "user32.dll!GetAsyncKeyState",
+            ),
+            Self::GetKeyState => (
+                &ORIG_GET_KEY_STATE,
+                hook_get_key_state as *const () as usize,
+                "user32.dll!GetKeyState",
+            ),
+            Self::GetKeyboardState => (
+                &ORIG_GET_KEYBOARD_STATE,
+                hook_get_keyboard_state as *const () as usize,
+                "user32.dll!GetKeyboardState",
+            ),
+            Self::GetRawInputData => (
+                &ORIG_GET_RAW_INPUT_DATA,
+                hook_get_raw_input_data as *const () as usize,
+                "user32.dll!GetRawInputData",
+            ),
+            Self::XInput14 => (
+                &ORIG_XINPUT_1_4,
+                hook_xinput_get_state_1_4 as *const () as usize,
+                "xinput1_4.dll!XInputGetState",
+            ),
+            Self::XInput14Ex => (
+                &ORIG_XINPUT_1_4_EX,
+                hook_xinput_get_state_ex_1_4 as *const () as usize,
+                "xinput1_4.dll!#100",
+            ),
+            Self::XInput910 => (
+                &ORIG_XINPUT_9_1_0,
+                hook_xinput_get_state_9_1_0 as *const () as usize,
+                "xinput9_1_0.dll!XInputGetState",
+            ),
+            Self::XInput13 => (
+                &ORIG_XINPUT_1_3,
+                hook_xinput_get_state_1_3 as *const () as usize,
+                "xinput1_3.dll!XInputGetState",
+            ),
+            Self::XInput13Ex => (
+                &ORIG_XINPUT_1_3_EX,
+                hook_xinput_get_state_ex_1_3 as *const () as usize,
+                "xinput1_3.dll!#100",
+            ),
+        }
+    }
+}
+
+fn match_iat_by_name(dll_lower: &str, fn_name: &str) -> Option<IatHookTarget> {
+    match dll_lower {
+        "user32.dll" => match fn_name {
+            "GetAsyncKeyState" => Some(IatHookTarget::GetAsyncKeyState),
+            "GetKeyState" => Some(IatHookTarget::GetKeyState),
+            "GetKeyboardState" => Some(IatHookTarget::GetKeyboardState),
+            "GetRawInputData" => Some(IatHookTarget::GetRawInputData),
+            _ => None,
+        },
+        "xinput1_4.dll" if fn_name == "XInputGetState" => Some(IatHookTarget::XInput14),
+        "xinput9_1_0.dll" if fn_name == "XInputGetState" => Some(IatHookTarget::XInput910),
+        "xinput1_3.dll" if fn_name == "XInputGetState" => Some(IatHookTarget::XInput13),
+        _ => None,
+    }
+}
+
+fn match_iat_by_ordinal(dll_lower: &str, ordinal: u16) -> Option<IatHookTarget> {
+    match (dll_lower, ordinal) {
+        // Verified System32 export ordinals:
+        // xinput1_4.dll & xinput1_3.dll: #2 = XInputGetState, #100 = XInputGetStateEx
+        // xinput9_1_0.dll:               #4 = XInputGetState (#2 is XInputGetCapabilities!)
+        ("xinput1_4.dll", 2) => Some(IatHookTarget::XInput14),
+        ("xinput1_4.dll", 100) => Some(IatHookTarget::XInput14Ex),
+        ("xinput1_3.dll", 2) => Some(IatHookTarget::XInput13),
+        ("xinput1_3.dll", 100) => Some(IatHookTarget::XInput13Ex),
+        ("xinput9_1_0.dll", 4) => Some(IatHookTarget::XInput910),
+        _ => None,
+    }
+}
+
+fn match_iat_by_resolved_addr(dll_lower: &str, iat_addr: usize) -> Option<IatHookTarget> {
+    let resolve_export = |dll_cstr: &[u8], proc_name: *const u8| -> usize {
+        unsafe {
+            let h = GetModuleHandleA(dll_cstr.as_ptr());
+            if h.is_null() {
+                return 0;
+            }
+            GetProcAddress(h, proc_name).map_or(0, |f| f as usize)
+        }
+    };
+    match dll_lower {
+        "user32.dll" => {
+            for (name, target) in [
+                (b"GetAsyncKeyState\0".as_slice(), IatHookTarget::GetAsyncKeyState),
+                (b"GetKeyState\0".as_slice(), IatHookTarget::GetKeyState),
+                (b"GetKeyboardState\0".as_slice(), IatHookTarget::GetKeyboardState),
+                (b"GetRawInputData\0".as_slice(), IatHookTarget::GetRawInputData),
+            ] {
+                if resolve_export(b"user32.dll\0", name.as_ptr()) == iat_addr {
+                    return Some(target);
+                }
+            }
+            None
+        }
+        "xinput1_4.dll" => {
+            if resolve_export(b"xinput1_4.dll\0", b"XInputGetState\0".as_ptr()) == iat_addr {
+                return Some(IatHookTarget::XInput14);
+            }
+            if resolve_export(b"xinput1_4.dll\0", 100usize as *const u8) == iat_addr {
+                return Some(IatHookTarget::XInput14Ex);
+            }
+            None
+        }
+        "xinput9_1_0.dll" => {
+            if resolve_export(b"xinput9_1_0.dll\0", b"XInputGetState\0".as_ptr()) == iat_addr {
+                return Some(IatHookTarget::XInput910);
+            }
+            None
+        }
+        "xinput1_3.dll" => {
+            if resolve_export(b"xinput1_3.dll\0", b"XInputGetState\0".as_ptr()) == iat_addr {
+                return Some(IatHookTarget::XInput13);
+            }
+            if resolve_export(b"xinput1_3.dll\0", 100usize as *const u8) == iat_addr {
+                return Some(IatHookTarget::XInput13Ex);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Parses the host executable (`GetModuleHandleW(NULL)`) PE32+ Import Directory and patches
+/// selected keyboard (`user32.dll`) and controller (`xinput*.dll`) IAT slots so Menyoo's
+/// Arrow-Key / D-Pad / text-prompt suppression applies cleanly even when the host polls
+/// Win32 / RawInput / XInput directly outside `WndProc`.
+fn install_host_input_iat_hooks() {
+    INPUT_IAT_HOOKED.call_once(|| {
+        let base = unsafe { GetModuleHandleW(std::ptr::null()) as usize };
+        if base < 0x10000 {
+            proxy_log("[Menyoo DX12] Input IAT hook skipped: null host module base.");
+            return;
+        }
+        let hooked = hook_module_input_iat(base);
+        if hooked.is_empty() {
+            proxy_log("[Menyoo DX12] Input IAT scan complete: 0 matching host input imports found.");
+        } else {
+            proxy_log(&format!(
+                "[Menyoo DX12] Input IAT hooks installed ({}): {}",
+                hooked.len(),
+                hooked.join(", ")
+            ));
+        }
+    });
+}
+
+fn hook_module_input_iat(base: usize) -> Vec<&'static str> {
+    let mut hooked = Vec::new();
+    // 1. Validate DOS header (`MZ`) and `e_lfanew`.
+    if menyoo_dx12::trainer::safe_read::<u16>(base) != Some(0x5A4D) {
+        return hooked;
+    }
+    let Some(e_lfanew) = menyoo_dx12::trainer::safe_read::<u32>(base + 0x3C) else {
+        return hooked;
+    };
+    if !(0x40..0x10000).contains(&e_lfanew) {
+        return hooked;
+    }
+    // 2. Validate NT64 signature (`PE\0\0`) and PE32+ optional header magic (`0x020B`).
+    let Some(nt) = base.checked_add(e_lfanew as usize) else {
+        return hooked;
+    };
+    if menyoo_dx12::trainer::safe_read::<u32>(nt) != Some(0x0000_4550) {
+        return hooked;
+    }
+    let opt = nt + 0x18;
+    if menyoo_dx12::trainer::safe_read::<u16>(opt) != Some(0x020B) {
+        return hooked;
+    }
+    let Some(size_of_image) = menyoo_dx12::trainer::safe_read::<u32>(opt + 0x38).map(|v| v as usize)
+    else {
+        return hooked;
+    };
+    if size_of_image < 0x1000 {
+        return hooked;
+    }
+    let Some(num_dirs) = menyoo_dx12::trainer::safe_read::<u32>(opt + 0x6C) else {
+        return hooked;
+    };
+    if num_dirs <= 1 {
+        return hooked;
+    }
+    // DataDirectory[1] = IMAGE_DIRECTORY_ENTRY_IMPORT (offset +0x78 from OptionalHeader).
+    let Some(import_rva) = menyoo_dx12::trainer::safe_read::<u32>(opt + 0x78).map(|v| v as usize)
+    else {
+        return hooked;
+    };
+    if import_rva == 0 || import_rva + std::mem::size_of::<ImageImportDescriptor>() > size_of_image
+    {
+        return hooked;
+    }
+
+    // 3. Walk IMAGE_IMPORT_DESCRIPTOR table with strict bounds checks.
+    const DESC_SIZE: usize = std::mem::size_of::<ImageImportDescriptor>();
+    for desc_idx in 0..1024usize {
+        let Some(desc_rva) = import_rva.checked_add(desc_idx * DESC_SIZE) else {
+            break;
+        };
+        if desc_rva + DESC_SIZE > size_of_image {
+            break;
+        }
+        let Some(desc) =
+            menyoo_dx12::trainer::safe_read::<ImageImportDescriptor>(base + desc_rva)
+        else {
+            break;
+        };
+        if desc.original_first_thunk == 0 && desc.name == 0 && desc.first_thunk == 0 {
+            break;
+        }
+        if desc.name == 0 || desc.first_thunk == 0 {
+            continue;
+        }
+        let Some(dll_raw) = read_pe_cstr(base, desc.name as usize, size_of_image, 256) else {
+            continue;
+        };
+        let dll_base = dll_raw
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&dll_raw)
+            .to_ascii_lowercase();
+        if !matches!(
+            dll_base.as_str(),
+            "user32.dll" | "xinput1_4.dll" | "xinput9_1_0.dll" | "xinput1_3.dll"
+        ) {
+            continue;
+        }
+
+        let iat_base_rva = desc.first_thunk as usize;
+        let ilt_base_rva = desc.original_first_thunk as usize;
+        for thunk_idx in 0..8192usize {
+            let Some(iat_rva) = iat_base_rva.checked_add(thunk_idx * 8) else {
+                break;
+            };
+            if iat_rva + 8 > size_of_image {
+                break;
+            }
+            let Some(iat_val) = menyoo_dx12::trainer::safe_read::<u64>(base + iat_rva) else {
+                break;
+            };
+            if iat_val == 0 {
+                break;
+            }
+
+            let target = if ilt_base_rva != 0 {
+                let Some(ilt_rva) = ilt_base_rva.checked_add(thunk_idx * 8) else {
+                    break;
+                };
+                if ilt_rva + 8 > size_of_image {
+                    break;
+                }
+                let Some(ilt_val) = menyoo_dx12::trainer::safe_read::<u64>(base + ilt_rva) else {
+                    break;
+                };
+                if ilt_val == 0 {
+                    break;
+                }
+                if (ilt_val & (1u64 << 63)) != 0 {
+                    match_iat_by_ordinal(&dll_base, (ilt_val & 0xFFFF) as u16)
+                } else {
+                    let name_rva = (ilt_val as usize).saturating_add(2);
+                    read_pe_cstr(base, name_rva, size_of_image, 128)
+                        .and_then(|fn_name| match_iat_by_name(&dll_base, &fn_name))
+                }
+            } else {
+                match_iat_by_resolved_addr(&dll_base, iat_val as usize)
+            };
+
+            if let Some(t) = target {
+                let (orig_slot, hook_fn, label) = t.spec();
+                if patch_iat_slot((base + iat_rva) as *mut usize, hook_fn, orig_slot) {
+                    hooked.push(label);
+                }
+            }
+        }
+    }
+    hooked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_input_and_xinput_struct_layouts_match_win64_abi() {
+        assert_eq!(std::mem::size_of::<RawInputHeader>(), 24);
+        assert_eq!(std::mem::size_of::<RawKeyboard>(), 16);
+        assert_eq!(std::mem::size_of::<RawInputKeyboardPacket>(), 40);
+        assert_eq!(std::mem::size_of::<XInputGamepad>(), 12);
+        assert_eq!(std::mem::size_of::<XInputState>(), 16);
+        assert_eq!(std::mem::size_of::<ImageImportDescriptor>(), 20);
+    }
+
+    #[test]
+    fn iat_matcher_maps_exact_dll_names_and_ordinals() {
+        assert!(matches!(
+            match_iat_by_name("user32.dll", "GetAsyncKeyState"),
+            Some(IatHookTarget::GetAsyncKeyState)
+        ));
+        assert!(matches!(
+            match_iat_by_name("user32.dll", "GetKeyState"),
+            Some(IatHookTarget::GetKeyState)
+        ));
+        assert!(matches!(
+            match_iat_by_name("user32.dll", "GetKeyboardState"),
+            Some(IatHookTarget::GetKeyboardState)
+        ));
+        assert!(matches!(
+            match_iat_by_name("user32.dll", "GetRawInputData"),
+            Some(IatHookTarget::GetRawInputData)
+        ));
+        assert!(match_iat_by_name("user32.dll", "GetMessageW").is_none());
+
+        assert!(matches!(
+            match_iat_by_name("xinput1_4.dll", "XInputGetState"),
+            Some(IatHookTarget::XInput14)
+        ));
+        assert!(matches!(
+            match_iat_by_ordinal("xinput1_4.dll", 2),
+            Some(IatHookTarget::XInput14)
+        ));
+        assert!(matches!(
+            match_iat_by_ordinal("xinput1_4.dll", 100),
+            Some(IatHookTarget::XInput14Ex)
+        ));
+        // Critical safety check: ordinal #2 on xinput9_1_0.dll is XInputGetCapabilities, NOT XInputGetState (#4)!
+        assert!(match_iat_by_ordinal("xinput9_1_0.dll", 2).is_none());
+        assert!(matches!(
+            match_iat_by_ordinal("xinput9_1_0.dll", 4),
+            Some(IatHookTarget::XInput910)
+        ));
+        assert!(matches!(
+            match_iat_by_ordinal("xinput1_3.dll", 2),
+            Some(IatHookTarget::XInput13)
+        ));
+    }
+
+    #[test]
+    fn hooks_suppress_only_arrows_dpad_and_open_key_while_open() {
+        unsafe extern "system" fn mock_get_async(vk: i32) -> i16 {
+            let _ = vk;
+            -32768i16 // 0x8000 (key held)
+        }
+        unsafe extern "system" fn mock_get_kbd_state(buf: *mut u8) -> i32 {
+            if !buf.is_null() {
+                unsafe { std::ptr::write_bytes(buf, 0x80, 256) };
+            }
+            1
+        }
+        unsafe extern "system" fn mock_get_raw_input(
+            h_raw: *mut c_void,
+            ui_cmd: u32,
+            p_data: *mut c_void,
+            pcb_size: *mut u32,
+            cb_hdr: u32,
+        ) -> u32 {
+            let _ = (ui_cmd, cb_hdr);
+            let sz = std::mem::size_of::<RawInputKeyboardPacket>() as u32;
+            if p_data.is_null() {
+                if !pcb_size.is_null() {
+                    unsafe { *pcb_size = sz };
+                }
+                return 0;
+            }
+            let vk = (h_raw as usize & 0xFFFF) as u16;
+            let dw_type = ((h_raw as usize >> 16) & 0xFFFF) as u32;
+            let pkt = unsafe { &mut *(p_data as *mut RawInputKeyboardPacket) };
+            pkt.header = RawInputHeader {
+                dw_type,
+                dw_size: sz,
+                h_device: std::ptr::null_mut(),
+                w_param: 0,
+            };
+            pkt.keyboard = RawKeyboard {
+                make_code: 0x48,
+                flags: 0,
+                reserved: 0,
+                vkey: vk,
+                message: WM_KEYDOWN,
+                extra_information: 0x1234,
+            };
+            sz
+        }
+        unsafe extern "system" fn mock_xinput(idx: u32, p_state: *mut XInputState) -> u32 {
+            if p_state.is_null() {
+                return 1167;
+            }
+            unsafe {
+                (*p_state) = XInputState {
+                    dw_packet_number: 7,
+                    gamepad: XInputGamepad {
+                        w_buttons: idx as u16,
+                        b_left_trigger: 200,
+                        b_right_trigger: 150,
+                        s_thumb_lx: 12345,
+                        s_thumb_ly: -23456,
+                        s_thumb_rx: 4321,
+                        s_thumb_ry: -8765,
+                    },
+                };
+            }
+            0
+        }
+
+        let tmp = std::env::temp_dir().join("menyoo_proxy_unit_test_stuff");
+        let _ = std::fs::create_dir_all(&tmp);
+        assert!(menyoo_dx12::enable_proxy_mode(Some(tmp.clone())));
+
+        ORIG_GET_ASYNC_KEY_STATE.store(mock_get_async as *const () as usize, Ordering::Release);
+        ORIG_GET_KEY_STATE.store(mock_get_async as *const () as usize, Ordering::Release);
+        ORIG_GET_KEYBOARD_STATE.store(mock_get_kbd_state as *const () as usize, Ordering::Release);
+        ORIG_GET_RAW_INPUT_DATA.store(mock_get_raw_input as *const () as usize, Ordering::Release);
+        ORIG_XINPUT_1_4.store(mock_xinput as *const () as usize, Ordering::Release);
+
+        const RB_LEFT: u32 = 0x800 | 0x100;
+        // Open menu via controller toggle chord, then release.
+        if !menyoo_dx12::is_open() {
+            assert!(menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true));
+            let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        }
+        assert!(menyoo_dx12::is_open());
+
+        let open_vk = menyoo_dx12::open_key_vk() as i32;
+        // 1. GetAsyncKeyState / GetKeyState: block ONLY arrows + open_vk.
+        for vk in [0x25, 0x26, 0x27, 0x28, open_vk] {
+            assert_eq!(unsafe { hook_get_async_key_state(vk) }, 0);
+            assert_eq!(unsafe { hook_get_key_state(vk) }, 0);
+        }
+        for vk in [0x57, 0x41, 0x53, 0x44, 0x0D, 0x08, 0x20, 0x1B, 0x68] {
+            assert_eq!(unsafe { hook_get_async_key_state(vk) }, -32768);
+            assert_eq!(unsafe { hook_get_key_state(vk) }, -32768);
+        }
+
+        // 2. GetKeyboardState: zeroes ONLY arrows + open_vk.
+        let mut ks = [0u8; 256];
+        assert_eq!(unsafe { hook_get_keyboard_state(ks.as_mut_ptr()) }, 1);
+        for vk in [0x25usize, 0x26, 0x27, 0x28, open_vk as usize] {
+            assert_eq!(ks[vk], 0);
+        }
+        for vk in [0x57usize, 0x41, 0x53, 0x44, 0x0D, 0x08, 0x20, 0x1B] {
+            assert_eq!(ks[vk], 0x80);
+        }
+
+        // 3. GetRawInputData: size query untouched, VK_UP neutralized, W & mouse untouched.
+        let mut qsz = 0u32;
+        let hdr_sz = std::mem::size_of::<RawInputHeader>() as u32;
+        assert_eq!(
+            unsafe {
+                hook_get_raw_input_data(
+                    std::ptr::null_mut(),
+                    RID_INPUT,
+                    std::ptr::null_mut(),
+                    &mut qsz,
+                    hdr_sz,
+                )
+            },
+            0
+        );
+        assert_eq!(qsz, std::mem::size_of::<RawInputKeyboardPacket>() as u32);
+
+        let mut pkt = RawInputKeyboardPacket {
+            header: RawInputHeader {
+                dw_type: 0,
+                dw_size: 0,
+                h_device: std::ptr::null_mut(),
+                w_param: 0,
+            },
+            keyboard: RawKeyboard {
+                make_code: 0,
+                flags: 0,
+                reserved: 0,
+                vkey: 0,
+                message: 0,
+                extra_information: 0,
+            },
+        };
+        let mut psz = qsz;
+        let h_up = ((RIM_TYPEKEYBOARD as usize) << 16) | 0x26;
+        let n = unsafe {
+            hook_get_raw_input_data(
+                h_up as *mut c_void,
+                RID_INPUT,
+                (&mut pkt as *mut RawInputKeyboardPacket).cast(),
+                &mut psz,
+                hdr_sz,
+            )
+        };
+        assert_eq!(n, qsz);
+        assert_eq!(pkt.keyboard.vkey, 0);
+        assert_eq!(pkt.keyboard.make_code, 0);
+        assert_eq!(pkt.keyboard.message, 0);
+
+        let h_w = ((RIM_TYPEKEYBOARD as usize) << 16) | 0x57;
+        let _ = unsafe {
+            hook_get_raw_input_data(
+                h_w as *mut c_void,
+                RID_INPUT,
+                (&mut pkt as *mut RawInputKeyboardPacket).cast(),
+                &mut psz,
+                hdr_sz,
+            )
+        };
+        assert_eq!(pkt.keyboard.vkey, 0x57);
+        assert_eq!(pkt.keyboard.message, WM_KEYDOWN);
+
+        // 4. XInputGetState: while open, clears ONLY 0x000F (D-Pad); preserves A/B/RB/sticks/triggers!
+        let mut xst = XInputState {
+            dw_packet_number: 0,
+            gamepad: XInputGamepad {
+                w_buttons: 0,
+                b_left_trigger: 0,
+                b_right_trigger: 0,
+                s_thumb_lx: 0,
+                s_thumb_ly: 0,
+                s_thumb_rx: 0,
+                s_thumb_ry: 0,
+            },
+        };
+        let btns_all: u32 = 0x1000 | 0x2000 | 0x0200 | 0x000F; // A + B + RB + all 4 D-Pad
+        assert_eq!(unsafe { hook_xinput_get_state_1_4(btns_all, &mut xst) }, 0);
+        assert_eq!(xst.gamepad.w_buttons, 0x3200); // A + B + RB intact, all 4 D-Pad bits masked!
+        assert_eq!(xst.gamepad.b_left_trigger, 200);
+        assert_eq!(xst.gamepad.b_right_trigger, 150);
+        assert_eq!(xst.gamepad.s_thumb_lx, 12345);
+        assert_eq!(xst.gamepad.s_thumb_ly, -23456);
+
+        // 5. While text prompt is active, ENTIRE keyboard (0x08..=0xFE) + WM_CHAR are blocked across ALL hooks!
+        menyoo_dx12::menu::BRIDGE
+            .text_prompt_active
+            .store(true, Ordering::Release);
+        assert!(menyoo_dx12::blocks_game_char());
+        for vk in [0x57, 0x41, 0x53, 0x44, 0x0D, 0x08, 0x20, 0x1B, 0x26] {
+            assert_eq!(unsafe { hook_get_async_key_state(vk) }, 0);
+            assert_eq!(unsafe { hook_get_key_state(vk) }, 0);
+        }
+        let mut ks_prompt = [0u8; 256];
+        assert_eq!(unsafe { hook_get_keyboard_state(ks_prompt.as_mut_ptr()) }, 1);
+        for vk in 0x08usize..=0xFEusize {
+            assert_eq!(ks_prompt[vk], 0, "expected vk {vk:#x} zeroed during text_prompt");
+        }
+        assert_eq!(ks_prompt[0x01], 0x80, "mouse button must remain untouched during text_prompt");
+        let _ = unsafe {
+            hook_get_raw_input_data(
+                h_w as *mut c_void,
+                RID_INPUT,
+                (&mut pkt as *mut RawInputKeyboardPacket).cast(),
+                &mut psz,
+                hdr_sz,
+            )
+        };
+        assert_eq!(pkt.keyboard.vkey, 0);
+        assert_eq!(pkt.keyboard.message, 0);
+        menyoo_dx12::menu::BRIDGE
+            .text_prompt_active
+            .store(false, Ordering::Release);
+        assert!(!menyoo_dx12::blocks_game_char());
+
+        // Close menu cleanly, verify closed D-Pad passes through EXCEPT RB + D-Pad Left chord!
+        assert!(!menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true));
+        let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        assert!(!menyoo_dx12::is_open());
+        assert_eq!(unsafe { hook_xinput_get_state_1_4(0x0001, &mut xst) }, 0);
+        assert_eq!(xst.gamepad.w_buttons, 0x0001); // D-Pad Up untouched while closed!
+        assert_eq!(unsafe { hook_xinput_get_state_1_4(0x0204, &mut xst) }, 0);
+        assert_eq!(xst.gamepad.w_buttons, 0x0200); // RB + D-Pad Left chord strips ONLY D-Pad Left!
+
+        ORIG_GET_ASYNC_KEY_STATE.store(0, Ordering::Release);
+        ORIG_GET_KEY_STATE.store(0, Ordering::Release);
+        ORIG_GET_KEYBOARD_STATE.store(0, Ordering::Release);
+        ORIG_GET_RAW_INPUT_DATA.store(0, Ordering::Release);
+        ORIG_XINPUT_1_4.store(0, Ordering::Release);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

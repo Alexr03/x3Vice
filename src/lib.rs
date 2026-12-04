@@ -23,13 +23,14 @@ pub mod gpu;
 pub mod hook;
 pub mod host_bridge;
 pub mod menu;
+pub mod names;
 pub mod postfx;
 pub mod previews;
 pub mod render;
 pub mod sound;
 pub mod trainer;
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -52,6 +53,98 @@ static HOST_NOTES_PRESENT: AtomicBool = AtomicBool::new(false);
 static HOST_FEEDS_GAMEPAD: AtomicBool = AtomicBool::new(false);
 static PENDING_WHEEL: AtomicI32 = AtomicI32::new(0);
 static START_INSTANT: OnceLock<Instant> = OnceLock::new();
+/// Lock-free mirror of `MenyooState::text_prompt.is_some()` for zero-contention OS input hooks.
+static TEXT_PROMPT_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// True while the `RB + D-Pad Left` controller toggle chord is held (until `D-Pad Left` releases).
+static PAD_TOGGLE_CHORD_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Brief release latch armed when exiting `text_prompt` or `awaiting_rebind` (e.g. `Esc`/`Enter`)
+/// so the closing keypress / trailing `WM_KEYUP` / `WM_CHAR` cannot leak into the host game.
+static CAPTURE_CLOSE_VK: AtomicU32 = AtomicU32::new(0);
+static CAPTURE_CLOSE_MIN_MS: AtomicU64 = AtomicU64::new(0);
+static CAPTURE_CLOSE_MAX_MS: AtomicU64 = AtomicU64::new(0);
+
+const CAPTURE_CLOSE_MIN_GRACE_MS: u64 = 50;
+const CAPTURE_CLOSE_MAX_HOLD_MS: u64 = 500;
+
+#[inline]
+fn monotonic_ms() -> u64 {
+    (START_INSTANT.get_or_init(Instant::now).elapsed().as_millis() as u64).saturating_add(1)
+}
+
+#[inline]
+fn sync_capture_flags(state: &MenyooState) {
+    let active = state.text_prompt.is_some();
+    TEXT_PROMPT_ACTIVE.store(active, Ordering::Release);
+    BRIDGE.text_prompt_active.store(active, Ordering::Release);
+}
+
+fn arm_capture_close_latch(closing_vk: u32) {
+    let now = monotonic_ms();
+    CAPTURE_CLOSE_MIN_MS.store(
+        now.saturating_add(CAPTURE_CLOSE_MIN_GRACE_MS),
+        Ordering::Relaxed,
+    );
+    CAPTURE_CLOSE_MAX_MS.store(
+        now.saturating_add(CAPTURE_CLOSE_MAX_HOLD_MS),
+        Ordering::Relaxed,
+    );
+    CAPTURE_CLOSE_VK.store(closing_vk, Ordering::Release);
+}
+
+fn clear_capture_close_latch() {
+    CAPTURE_CLOSE_VK.store(0, Ordering::Release);
+    CAPTURE_CLOSE_MIN_MS.store(0, Ordering::Relaxed);
+    CAPTURE_CLOSE_MAX_MS.store(0, Ordering::Relaxed);
+}
+
+#[inline]
+fn is_keyboard_vk(vk: u32) -> bool {
+    (0x08..=0xFE).contains(&vk)
+}
+
+fn capture_close_latch_blocks_vk(vk: u32) -> bool {
+    let latch_vk = CAPTURE_CLOSE_VK.load(Ordering::Acquire);
+    if latch_vk == 0 {
+        return false;
+    }
+    let now = monotonic_ms();
+    let max_ms = CAPTURE_CLOSE_MAX_MS.load(Ordering::Relaxed);
+    if now >= max_ms {
+        clear_capture_close_latch();
+        return false;
+    }
+    let min_ms = CAPTURE_CLOSE_MIN_MS.load(Ordering::Relaxed);
+    if now < min_ms {
+        return is_keyboard_vk(vk);
+    }
+    if key_down(latch_vk as i32) {
+        return vk == latch_vk;
+    }
+    clear_capture_close_latch();
+    false
+}
+
+fn capture_close_latch_blocks_char() -> bool {
+    let latch_vk = CAPTURE_CLOSE_VK.load(Ordering::Acquire);
+    if latch_vk == 0 {
+        return false;
+    }
+    let now = monotonic_ms();
+    let max_ms = CAPTURE_CLOSE_MAX_MS.load(Ordering::Relaxed);
+    if now >= max_ms {
+        clear_capture_close_latch();
+        return false;
+    }
+    let min_ms = CAPTURE_CLOSE_MIN_MS.load(Ordering::Relaxed);
+    if now < min_ms {
+        return true;
+    }
+    if key_down(latch_vk as i32) {
+        return true;
+    }
+    clear_capture_close_latch();
+    false
+}
 
 pub(crate) fn push_mouse_wheel(delta: i32) {
     PENDING_WHEEL.fetch_add(delta, Ordering::Relaxed);
@@ -74,6 +167,9 @@ pub fn enable_proxy_mode(stuff_dir: Option<std::path::PathBuf>) -> bool {
             return false;
         }
     }
+    // Pre-resolve genuine unhooked Win32 input exports before any host IAT hooks are installed.
+    let _ = resolve_real_get_async_key_state();
+    let _ = resolve_xinput_get_state();
     PROXY_MODE.store(true, Ordering::Release);
     PREVIEW_FORCED.store(true, Ordering::Release);
     // Load `menyooConfig.ini` immediately so custom `open_key` / `startup_key` takes effect on frame 0.
@@ -369,9 +465,36 @@ fn runtime() -> &'static Mutex<Runtime> {
     })
 }
 
+type GetAsyncKeyStateFn = unsafe extern "system" fn(i32) -> i16;
+
+/// Resolves the genuine unhooked `user32!GetAsyncKeyState` directly via `GetProcAddress`
+/// so Menyoo's own input polling never observes host `.exe` IAT suppression hooks.
+fn resolve_real_get_async_key_state() -> Option<GetAsyncKeyStateFn> {
+    static FN: OnceLock<Option<GetAsyncKeyStateFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetModuleHandleA, GetProcAddress, LoadLibraryA,
+        };
+        let mut h = GetModuleHandleA(b"user32.dll\0".as_ptr());
+        if h.is_null() {
+            h = LoadLibraryA(b"user32.dll\0".as_ptr());
+        }
+        if h.is_null() {
+            return None;
+        }
+        GetProcAddress(h, b"GetAsyncKeyState\0".as_ptr()).map(|p| {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, GetAsyncKeyStateFn>(p)
+        })
+    })
+}
+
 #[inline]
 fn key_down(vk: i32) -> bool {
-    // SAFETY: plain Win32 async key state query.
+    if let Some(f) = resolve_real_get_async_key_state() {
+        // SAFETY: resolved genuine unhooked `user32!GetAsyncKeyState` entrypoint.
+        return unsafe { f(vk) < 0 };
+    }
+    // SAFETY: fallback plain Win32 async key state query.
     unsafe { GetAsyncKeyState(vk) < 0 }
 }
 
@@ -396,11 +519,33 @@ struct XInputState {
 
 type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 
+/// Resolves the genuine unhooked `XInputGetState` export directly from `xinput1_4.dll` /
+/// `xinput9_1_0.dll` / `xinput1_3.dll` via `GetProcAddress`, preferring whichever XInput DLL
+/// is already loaded in the process so Menyoo never reads its own host IAT hook.
 fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
     static FN: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
     *FN.get_or_init(|| unsafe {
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
-        for dll in [b"xinput1_4.dll\0".as_slice(), b"xinput9_1_0.dll\0".as_slice()] {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetModuleHandleA, GetProcAddress, LoadLibraryA,
+        };
+        const DLLS: [&[u8]; 3] = [
+            b"xinput1_4.dll\0",
+            b"xinput9_1_0.dll\0",
+            b"xinput1_3.dll\0",
+        ];
+        // Prefer an XInput module already loaded by the host process.
+        for dll in DLLS {
+            let h = GetModuleHandleA(dll.as_ptr());
+            if !h.is_null()
+                && let Some(p) = GetProcAddress(h, b"XInputGetState\0".as_ptr())
+            {
+                return Some(std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    XInputGetStateFn,
+                >(p));
+            }
+        }
+        for dll in DLLS {
             let h = LoadLibraryA(dll.as_ptr());
             if !h.is_null()
                 && let Some(p) = GetProcAddress(h, b"XInputGetState\0".as_ptr())
@@ -529,16 +674,21 @@ fn poll_keyboard_now() {
             if !key_down(0x0D) && !key_down(0x65) && !key_down(0x01) {
                 WAIT_RELEASE.store(false, Ordering::Relaxed);
             }
+            sync_capture_flags(&rt.state);
             return;
         }
         if key_down(0x1B) {
             WAIT_RELEASE.store(true, Ordering::Relaxed);
+            arm_capture_close_latch(0x1B);
             rt.state.cancel_rebind();
+            sync_capture_flags(&rt.state);
             return;
         }
         if key_down(0x08) {
             WAIT_RELEASE.store(true, Ordering::Relaxed);
+            arm_capture_close_latch(0x08);
             rt.state.finish_rebind(0);
+            sync_capture_flags(&rt.state);
             return;
         }
         // Scan all standard keyboard virtual-key codes (skip mouse buttons 0x01..0x06, Enter, Esc, Backspace).
@@ -553,17 +703,30 @@ fn poll_keyboard_now() {
         for &vk in CANDIDATE_VKS {
             if key_down(i32::from(vk)) {
                 WAIT_RELEASE.store(true, Ordering::Relaxed);
+                arm_capture_close_latch(u32::from(vk));
                 rt.state.finish_rebind(vk);
+                sync_capture_flags(&rt.state);
                 return;
             }
         }
+        sync_capture_flags(&rt.state);
         return;
     }
 
     // 1. If an in-menu keyboard text prompt is open, capture typing cleanly!
+    static PREV_TEXT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
     if rt.state.text_prompt.is_some() {
+        TEXT_PROMPT_ACTIVE.store(true, Ordering::Release);
         static PREV_KEYS: Mutex<[bool; 256]> = Mutex::new([false; 256]);
         let mut prev = PREV_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        if !PREV_TEXT_PROMPT_OPEN.swap(true, Ordering::Relaxed) {
+            // Seed currently held keys (e.g. Enter that opened the prompt) so they don't
+            // instantaneously confirm or inject phantom characters on the opening poll!
+            for (vk, slot) in prev.iter_mut().enumerate() {
+                *slot = key_down(vk as i32);
+            }
+            return;
+        }
         let edge = |vk: usize, p: &mut [bool; 256]| -> bool {
             let down = key_down(vk as i32);
             let fired = down && !p[vk];
@@ -572,9 +735,17 @@ fn poll_keyboard_now() {
         };
         let shift = key_down(0x10);
         if edge(0x1B, &mut prev) {
+            arm_capture_close_latch(0x1B);
             rt.state.handle_text_input(None, false, false, true);
+            PREV_TEXT_PROMPT_OPEN.store(false, Ordering::Relaxed);
+            rt.timer.prev_select = key_down(0x0D) || key_down(0x65);
+            rt.timer.prev_back = key_down(0x08) || key_down(0x60);
         } else if edge(0x0D, &mut prev) {
+            arm_capture_close_latch(0x0D);
             rt.state.handle_text_input(None, false, true, false);
+            PREV_TEXT_PROMPT_OPEN.store(false, Ordering::Relaxed);
+            rt.timer.prev_select = key_down(0x0D) || key_down(0x65);
+            rt.timer.prev_back = key_down(0x08) || key_down(0x60);
         } else if edge(0x08, &mut prev) {
             rt.state.handle_text_input(None, true, false, false);
         } else {
@@ -612,8 +783,11 @@ fn poll_keyboard_now() {
                 }
             }
         }
+        sync_capture_flags(&rt.state);
         return;
     }
+    PREV_TEXT_PROMPT_OPEN.store(false, Ordering::Relaxed);
+    sync_capture_flags(&rt.state);
 
     // 2. Quick Hotkeys when menu is closed (`F6` Waypoint TP, `Shift+F6` Waypoint Manager,
     //    `Alt+H/B/V/T` + optional custom FreeCam Toggle key).
@@ -685,6 +859,7 @@ fn poll_keyboard_now() {
     } else {
         PENDING_WHEEL.store(0, Ordering::Relaxed);
     }
+    sync_capture_flags(state);
 }
 
 // ---------------------------------------------------------------------------
@@ -693,7 +868,9 @@ fn poll_keyboard_now() {
 
 pub(crate) fn with_state_mut<R>(f: impl FnOnce(&mut MenyooState) -> R) -> R {
     let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-    f(&mut rt.state)
+    let out = f(&mut rt.state);
+    sync_capture_flags(&rt.state);
+    out
 }
 
 /// Records the mapped title PE base address for Menyoo's Engine Inspector &
@@ -754,9 +931,15 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
     const RB: u32 = 0x800;
 
     let open = (buttons & RB != 0) && (buttons & LEFT != 0);
+    let left_down = (buttons & LEFT) != 0;
+    if !pad_connected || !left_down {
+        PAD_TOGGLE_CHORD_ACTIVE.store(false, Ordering::Relaxed);
+    } else if open {
+        PAD_TOGGLE_CHORD_ACTIVE.store(true, Ordering::Relaxed);
+    }
     let up = buttons & UP != 0;
     let down = buttons & DOWN != 0;
-    let left = (buttons & LEFT != 0) && (buttons & RB == 0);
+    let left = left_down && (buttons & RB == 0);
     let right = buttons & RIGHT != 0;
     let select = buttons & A != 0;
     let back = buttons & B != 0;
@@ -779,6 +962,7 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
         let mut pt = PAD_TIMER.lock().unwrap_or_else(|e| e.into_inner());
         let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
         pt.step(open, up, down, left, right, select, back, true, &mut rt.state);
+        sync_capture_flags(&rt.state);
     }
     BRIDGE.menu_open.load(Ordering::Relaxed)
 }
@@ -788,24 +972,70 @@ pub fn is_open() -> bool {
     enabled() && BRIDGE.menu_open.load(Ordering::Relaxed)
 }
 
-/// Returns whether a Win32 virtual key belongs to Menyoo navigation while open.
-pub fn blocks_key(vk: u8) -> bool {
+#[inline]
+fn full_keyboard_capture_active() -> bool {
+    TEXT_PROMPT_ACTIVE.load(Ordering::Acquire)
+        || BRIDGE.text_prompt_active.load(Ordering::Acquire)
+        || BRIDGE.awaiting_rebind.load(Ordering::Relaxed)
+}
+
+/// Returns whether `menyooStuff/menyoo_proxy.log` diagnostic logging is enabled in config.
+pub fn proxy_log_enabled() -> bool {
+    BRIDGE.proxy_log_enabled.load(Ordering::Relaxed)
+}
+
+/// Returns whether Win32 virtual key `vk` should be blocked from reaching the host game.
+///
+/// - While a Menyoo `text_prompt` (e.g. Search / Custom Coords) or keybind rebind is active
+///   (plus a brief release latch after closing with `Enter`/`Esc`), blocks the entire keyboard
+///   (`0x08..=0xFE`) so typing never moves the player or opens in-game menus.
+/// - During normal menu navigation: blocks ONLY the configured open toggle key (`open_vk`,
+///   default `F7`) and — while the menu is open — the 4 keyboard Arrow Keys (`VK_LEFT 0x25`,
+///   `VK_UP 0x26`, `VK_RIGHT 0x27`, `VK_DOWN 0x28`).
+/// - Leaves `WASD`, `Enter`, `Backspace`, `Space`, `Esc`, Numpad, mouse buttons, and all other
+///   keys completely untouched for the game during normal menu navigation.
+pub fn blocks_game_vk(vk: u32) -> bool {
     if !enabled() {
         return false;
     }
-    if BRIDGE.awaiting_rebind.load(Ordering::Relaxed) {
+    if full_keyboard_capture_active() {
+        return is_keyboard_vk(vk);
+    }
+    if capture_close_latch_blocks_vk(vk) {
         return true;
     }
-    if u32::from(vk) == BRIDGE.open_vk.load(Ordering::Relaxed) {
+    let open_vk = BRIDGE.open_vk.load(Ordering::Relaxed);
+    if open_vk != 0 && vk == open_vk {
         return true;
     }
     if !BRIDGE.menu_open.load(Ordering::Relaxed) {
         return false;
     }
-    matches!(
-        vk,
-        0x08 | 0x0D | 0x25 | 0x26 | 0x27 | 0x28 | 0x60 | 0x62 | 0x64 | 0x65 | 0x66 | 0x68
-    )
+    matches!(vk, 0x25..=0x28)
+}
+
+/// Returns whether a Win32 virtual key belongs to Menyoo and should be blocked from the game.
+pub fn blocks_key(vk: u32) -> bool {
+    blocks_game_vk(vk)
+}
+
+/// Returns `true` when Controller D-Pad bits (`0x000F`: Up/Down/Left/Right) should be masked
+/// from the host game's `XInputGetState`: while Menyoo is open OR while the `RB + D-Pad Left`
+/// toggle chord is active (until `D-Pad Left` releases).
+pub fn blocks_game_dpad() -> bool {
+    if !enabled() {
+        return false;
+    }
+    BRIDGE.menu_open.load(Ordering::Relaxed) || PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Returns `true` when `WM_CHAR` / `WM_SYSCHAR` should be swallowed from the host game:
+/// ONLY while a Menyoo `text_prompt` or keybind rebind is active (plus its brief close latch).
+pub fn blocks_game_char() -> bool {
+    if !enabled() {
+        return false;
+    }
+    full_keyboard_capture_active() || capture_close_latch_blocks_char()
 }
 
 /// Live PC KB+M overrides set from Menyoo -> Player Options -> Controls & Camera.
@@ -993,6 +1223,7 @@ pub fn record_present_overlay(
     let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     rt.state.tick_animations(now);
+    sync_capture_flags(&rt.state);
     if !rt.state.has_visible_hud() {
         drop(rt);
         if gpu::composited_png_pending() {
@@ -1091,8 +1322,12 @@ pub(crate) fn render_preview_frame() -> Option<Vec<u32>> {
 mod tests {
     use super::*;
 
+    /// Serializes tests that touch global `BRIDGE` / input-capture atomics.
+    static TEST_INPUT_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn renders_menyoo_main_postfx_banners_and_mouse_cleanly() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = MenyooState::new();
         state.open_menu();
         let mut renderer = MenyooRenderer::new();
@@ -1377,22 +1612,40 @@ mod tests {
 
     #[test]
     fn gamepad_rb_dpad_left_toggles_open_and_close_repeatedly() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         PREVIEW_FORCED.store(true, Ordering::Release);
         const RB_LEFT: u32 = 0x800 | 0x100;
+        const LEFT: u32 = 0x100;
         const DOWN: u32 = 0x80;
         // Start closed
         with_state_mut(|s| s.close_menu());
         assert!(!feed_gamepad_buttons_inner(0, true));
+        assert!(!blocks_game_dpad());
+
+        // Plain D-Pad Left while closed must NOT suppress game D-Pad
+        assert!(!feed_gamepad_buttons_inner(LEFT, true));
+        assert!(!blocks_game_dpad());
+        assert!(!feed_gamepad_buttons_inner(0, true));
 
         // Cycle 1: press RB+Left -> opens, release -> stays open, press Down -> stays open
         assert!(feed_gamepad_buttons_inner(RB_LEFT, true));
+        assert!(blocks_game_dpad());
         assert!(feed_gamepad_buttons_inner(0, true));
+        assert!(blocks_game_dpad());
         assert!(feed_gamepad_buttons_inner(DOWN, true));
+        assert!(blocks_game_dpad());
         assert!(feed_gamepad_buttons_inner(0, true));
 
-        // Close with RB+Left, then release (previously stuck prev_open=true forever!)
+        // Close with RB+Left: D-Pad stays suppressed while RB+Left (or trailing Left) is held!
         assert!(!feed_gamepad_buttons_inner(RB_LEFT, true));
+        assert!(blocks_game_dpad(), "D-Pad Left must stay suppressed during closing toggle chord");
+        assert!(!feed_gamepad_buttons_inner(LEFT, true));
+        assert!(
+            blocks_game_dpad(),
+            "D-Pad Left must stay suppressed if RB is released slightly before D-Pad Left"
+        );
         assert!(!feed_gamepad_buttons_inner(0, true));
+        assert!(!blocks_game_dpad());
 
         // Cycle 2: press RB+Left again -> MUST re-open cleanly!
         assert!(feed_gamepad_buttons_inner(RB_LEFT, true));
@@ -1401,6 +1654,100 @@ mod tests {
         // Close cleanly
         assert!(!feed_gamepad_buttons_inner(RB_LEFT, true));
         assert!(!feed_gamepad_buttons_inner(0, true));
+        assert!(!blocks_game_dpad());
+    }
+
+    #[test]
+    fn blocks_game_vk_arrows_open_key_and_text_prompt_isolation() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        PREVIEW_FORCED.store(true, Ordering::Release);
+        clear_capture_close_latch();
+        BRIDGE.awaiting_rebind.store(false, Ordering::Relaxed);
+        BRIDGE.open_vk.store(0x76, Ordering::Relaxed); // VK_F7
+        PAD_TOGGLE_CHORD_ACTIVE.store(false, Ordering::Relaxed);
+
+        // Verify unhooked OS input resolver succeeds on Windows.
+        assert!(resolve_real_get_async_key_state().is_some());
+
+        // 1. Menu CLOSED: only open_vk is blocked; arrows, WASD, Enter, Esc, char & D-Pad pass through.
+        with_state_mut(|s| {
+            s.text_prompt = None;
+            s.pending_rebind = None;
+            s.close_menu();
+        });
+        assert!(blocks_game_vk(0x76));
+        for vk in [0x25u32, 0x26, 0x27, 0x28, 0x57, 0x41, 0x53, 0x44, 0x0D, 0x08, 0x20, 0x1B] {
+            assert!(!blocks_game_vk(vk), "expected vk {vk:#x} unblocked while closed");
+        }
+        assert!(!blocks_game_char());
+        assert!(!blocks_game_dpad());
+
+        // 2. Menu OPEN (normal navigation): ONLY Arrow Keys (0x25..=0x28) + open_vk are blocked!
+        with_state_mut(|s| s.open_menu());
+        for vk in [0x25u32, 0x26, 0x27, 0x28, 0x76] {
+            assert!(blocks_game_vk(vk), "expected arrow/open vk {vk:#x} blocked while open");
+            assert!(blocks_key(vk), "blocks_key must match blocks_game_vk for {vk:#x}");
+        }
+        for vk in [
+            0x57u32, // W
+            0x41,    // A
+            0x53,    // S
+            0x44,    // D
+            0x0D,    // VK_RETURN
+            0x08,    // VK_BACK
+            0x20,    // VK_SPACE
+            0x1B,    // VK_ESCAPE
+            0x60,    // Numpad 0
+            0x62,    // Numpad 2
+            0x64,    // Numpad 4
+            0x65,    // Numpad 5
+            0x66,    // Numpad 6
+            0x68,    // Numpad 8
+            0x01,    // VK_LBUTTON
+            0x02,    // VK_RBUTTON
+        ] {
+            assert!(!blocks_game_vk(vk), "must NOT block vk {vk:#x} during normal menu navigation");
+        }
+        assert!(!blocks_game_char(), "must NOT swallow WM_CHAR during normal menu navigation");
+        assert!(blocks_game_dpad(), "must mask Controller D-Pad while menu is open");
+
+        // 3. Text prompt active: ENTIRE keyboard (0x08..=0xFE) + WM_CHAR blocked; mouse untouched!
+        with_state_mut(|s| s.open_text_prompt(menu::TextPromptKind::CustomCoords));
+        for vk in [
+            0x08u32, 0x0D, 0x10, 0x1B, 0x20, 0x25, 0x26, 0x27, 0x28, 0x30, 0x39, 0x41, 0x44,
+            0x53, 0x57, 0x5A, 0x60, 0x70, 0xBD, 0xBE, 0xFE,
+        ] {
+            assert!(blocks_game_vk(vk), "expected vk {vk:#x} blocked during text_prompt");
+        }
+        for mouse_vk in [0x01u32, 0x02, 0x04, 0x05, 0x06] {
+            assert!(!blocks_game_vk(mouse_vk), "mouse vk {mouse_vk:#x} must remain unblocked");
+        }
+        assert!(blocks_game_char());
+
+        // 4. Closing text prompt with Esc/Enter arms brief release latch so Esc never opens Pause Menu!
+        arm_capture_close_latch(0x1B);
+        with_state_mut(|s| s.handle_text_input(None, false, false, true));
+        assert!(blocks_game_vk(0x1B), "closing Esc must remain suppressed during grace latch");
+        assert!(blocks_game_vk(0x0D), "keyboard keys stay suppressed during 50ms close grace");
+        assert!(blocks_game_char(), "trailing WM_CHAR suppressed during close grace");
+        clear_capture_close_latch();
+        assert!(!blocks_game_vk(0x1B));
+        assert!(!blocks_game_vk(0x57));
+        assert!(!blocks_game_char());
+        assert!(blocks_game_vk(0x26)); // Up Arrow still blocked while menu remains open
+
+        // 5. Keybind rebind active: entire keyboard (0x08..=0xFE) + WM_CHAR blocked.
+        BRIDGE.awaiting_rebind.store(true, Ordering::Relaxed);
+        assert!(blocks_game_vk(0x57));
+        assert!(blocks_game_vk(0x1B));
+        assert!(blocks_game_vk(0x0D));
+        assert!(!blocks_game_vk(0x01));
+        assert!(blocks_game_char());
+
+        // Cleanup global state for subsequent tests.
+        BRIDGE.awaiting_rebind.store(false, Ordering::Relaxed);
+        clear_capture_close_latch();
+        with_state_mut(|s| s.close_menu());
     }
 
     #[test]

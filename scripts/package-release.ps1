@@ -4,9 +4,10 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "v2.0.3",
+    [string]$Version = "v2.1.0",
     [string]$OutDir = "",
     [string]$RvasPath = "",
+    [string]$NamesPath = "",
     [switch]$SkipBuild
 )
 
@@ -39,6 +40,10 @@ Copy-Item "$RepoRoot\config\menyooConfig.example.ini"  "$stage\config\menyooConf
 Copy-Item "$RepoRoot\config\menyooConfig.example.ini"  "$stage\menyooStuff\menyooConfig.ini" -Force
 Copy-Item "$RepoRoot\config\rvas.example.json"         "$stage\config\rvas.example.json" -Force
 Copy-Item "$RepoRoot\config\rvas.example.json"         "$stage\menyooStuff\rvas.example.json" -Force
+if (Test-Path -LiteralPath "$RepoRoot\config\names.example.json") {
+    Copy-Item "$RepoRoot\config\names.example.json"    "$stage\config\names.example.json" -Force
+    Copy-Item "$RepoRoot\config\names.example.json"    "$stage\menyooStuff\names.example.json" -Force
+}
 if ($RvasPath) {
     if (-not (Test-Path -LiteralPath $RvasPath)) {
         throw "RvasPath not found: $RvasPath"
@@ -58,6 +63,40 @@ if ($RvasPath) {
     Copy-Item -LiteralPath $RvasPath -Destination "$stage\menyooStuff\rvas.json" -Force
     Copy-Item -LiteralPath $RvasPath -Destination "$stage\config\rvas.json" -Force
     Write-Host "[Bundle] Bundled rvas.json ($nzCount active RVAs) in menyooStuff/ and config/." -ForegroundColor Green
+}
+if ($NamesPath) {
+    if (-not (Test-Path -LiteralPath $NamesPath)) {
+        throw "NamesPath not found: $NamesPath"
+    }
+    $namesRaw = Get-Content -LiteralPath $NamesPath -Raw -Encoding UTF8
+    $namesCount = 0
+    try {
+        $namesJson = $namesRaw | ConvertFrom-Json
+        foreach ($sec in @("peds", "vehicles", "weapons", "outfits")) {
+            $obj = $namesJson.$sec
+            if ($obj) {
+                if ($obj -is [System.Array]) {
+                    $namesCount += $obj.Count
+                } else {
+                    foreach ($p in $obj.PSObject.Properties) {
+                        $k = "$($p.Name)".Trim()
+                        if ($k -and ($k -notmatch '^(0x)?0+$')) { $namesCount++ }
+                    }
+                }
+            }
+        }
+    } catch {
+        # Fallback for very large names.json files (>2 MB on Windows PowerShell 5.1).
+        foreach ($hit in [regex]::Matches($namesRaw, '"0[xX][0-9a-fA-F]{1,16}"\s*:')) {
+            if ($hit.Value -notmatch '"0[xX]0+"') { $namesCount++ }
+        }
+    }
+    if ($namesCount -lt 10) {
+        throw "Refusing to bundle empty names.json ($namesCount entries): $NamesPath"
+    }
+    Copy-Item -LiteralPath $NamesPath -Destination "$stage\menyooStuff\names.json" -Force
+    Copy-Item -LiteralPath $NamesPath -Destination "$stage\config\names.json" -Force
+    Write-Host "[Bundle] Bundled names.json ($namesCount catalog names) in menyooStuff/ and config/." -ForegroundColor Green
 }
 Copy-Item "$RepoRoot\assets\Previews\*"                "$stage\menyooStuff\Previews" -Recurse -Force
 Copy-Item "$RepoRoot\LICENSE"                          "$stage\LICENSE" -Force
@@ -80,7 +119,7 @@ OR MANUAL DRAG-AND-DROP:
 IN-GAME:
 - Press F7 (or RB + D-Pad Left on controller) to open/close.
 - Press F6 to warp straight to your map waypoint (Shift+F6 opens Waypoint Manager).
-- Press Ctrl + F7 to hot-reload config & rvas.json live.
+- Press Ctrl + F7 to hot-reload config, rvas.json & names.json live.
 - Troubleshooting: check menyooStuff\menyoo_proxy.log right after launching!
 - Discord: https://discord.gg/P5yrCNCDFT
 "@ | Set-Content -LiteralPath "$stage\README.txt" -Encoding ASCII

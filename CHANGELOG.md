@@ -2,6 +2,28 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v2.1.0 — Real Catalog Names, Input Isolation, Engine & Crash Fixes
+
+### New Features
+- **Arrow-Keys-Only & D-Pad-Only Game Suppression + Search Keyboard Lock (`proxy/src/lib.rs`, `src/lib.rs`, `src/menu.rs`):** Installs cleanroom IAT hooks across `GetAsyncKeyState`, `GetKeyState`, `GetKeyboardState`, `GetRawInputData`, `PeekMessage`/`GetMessage`, and `XInputGetState` to suppress only menu-navigation inputs (Arrow keys, Numpad `8/2/4/6`, `Enter`, `Backspace`, and controller D-Pad / `A` / `B`) from reaching the game while the overlay is open — keeping character movement (`WASD` / sticks) and camera control untouched while preventing the in-game phone or menus from firing. When typing inside **Search** or text prompts, all game keyboard input (including `WASD` and `Esc`) is locked so typing never moves the player and pressing `Esc` closes the prompt cleanly without opening the Pause Menu.
+- **External Real Names Database (`menyooStuff/names.json`, `src/names.rs`) + Search, Category Filters & Uncapped Catalogs:**
+  - Added a zero-dependency cleanroom `names.json` loader (Schema v1, `Ctrl+F7` live hot-reload) mapping human-readable names across **Peds/NPCs/Animals**, **Vehicles**, **Weapons**, and **Outfits**.
+  - Added **Search...** + **Clear Search** to Skins/Model Changer, Ped Spawner, Vehicle Spawner, Weapon Spawner, and Wardrobe/Outfits, plus a 5-state Ped/Skin category filter (**All**, **Named Only**, **Story / Players**, **NPCs**, **Animals**), **Named-First** sorting with generic placeholder filtering, Unicode-safe row label truncation (full name/model/hash preserved in the footer), and cached index views for zero per-frame overhead.
+  - Uncapped all 4 live catalog scanners (`4,096` vehicles, `2,048` weapons including utility/tool entries, `4,096` outfits, `8,192` peds).
+  - Updated `scripts/package-release.ps1` (`-NamesPath`) and `scripts/install.ps1` to bundle, install, and auto-upgrade `menyooStuff\names.json` (preserving older user edits in `names.json.bak`) alongside `rvas.json`.
+- **Dynamic Wardrobe Strip Clothes (Player & World NPCs) + Nightlife Landmarks:** Added a dynamic ped clothing-category stripper preserving base body meshes for **Player** (playable characters and swapped skins), **Underwear** / **Default** presets, one-shot and continuous low-overhead **Strip World NPCs**, and 4 new nightlife/club district teleports.
+- **Persisted Population Controls & Proxy Log Toggle:** Persisted `disable_all_npcs`, `disable_all_traffic`, `ped_density`, `veh_density` (clamped `0.00x – 3.00x`), and `proxy_log_enabled` in `menyooConfig.ini`, applied initial population state on startup & hot-reload, and added a Settings toggle for `menyoo_proxy.log`.
+
+### Engine & Stability Fixes
+- **Pause Map Waypoint & Pin Teleport (6-Tier Chain + Nearest POI):** Replaced single-source waypoint reads with a 6-tier active-waypoint resolution chain (Primary Waypoint → Pause Map Pin → Waypoint Blip Pointer → GPS Slots `0`/`1` → Scripted GPS → Blip Pool scan) and added **Teleport To Nearest Map POI**, eliminating false "No active waypoint" errors on Pause Map pins.
+- **Animations, Stances, Real Ragdoll & Restraints:** Fixed **Hands Up** (main-thread async clip-dict streaming + refcount pin + null facing target so the animation streams cleanly and never quits on frame 1), native **Ped Stances** (`0..=4`: Stand / Crouch / Low Stealth / Alert / Prone, removing fake velocity nudges), real **Ragdoll Drop / Play Dead** (native physics relax message + ragdoll enable, removing the old upward velocity launch), **Use Nearest Scenario** (enter animation enabled), **Cower**, and **Handcuffs / Bound Ankles** on Restrain.
+- **Greetings & Taunts After Skin Swap:** Preserves playable character identity across model swaps, refreshes interaction managers post-swap, and clears the disabled prompt flag (`0x10`) across interaction prompt entries so in-world greetings and taunts remain usable on swapped skins.
+- **Watercraft / Boat Max Upgrade Crash Fix:** Guarded all vehicle upgrade calls against null wheel, engine, extra, and variation sub-components on non-wheeled vehicles and gated road-only upgrades (drift/grip, bulletproof tires, mod kits, tire smoke, extras, neon) strictly to wheeled vehicle types (`Car` / `Quad` / `Bike`) — zero crashes when max-upgrading boats or personal watercraft.
+- **Spawn In Vehicle Driver-Seat Warp Fix:** Detaches a seated player before despawning a prior spawned vehicle, skips downward drop impulses when spawning inside, unlocks the vehicle, warps straight into the resolved driver seat (with 64-bit flag width fix and bounded 15-tick settle retry), and starts the engine immediately across cars, bikes, boats, helicopters, planes, and trains.
+- **Schema v14 (`382` Keys):** Updated `config/rvas.example.json` and external release schema to Schema v14 (`89` globals, `46` offsets, `17` hooks, `230` functions).
+
+---
+
 ## v2.0.3 — Smart GUI-Launcher Detection, RVA Auto-Upgrade & Early Proxy Diagnostics
 
 ### Fixes & Improvements

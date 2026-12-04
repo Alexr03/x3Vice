@@ -119,6 +119,7 @@ pub const LOOP_EX_DISABLE_NPCS: u64 = 1 << 28;
 pub const LOOP_EX_DISABLE_TRAFFIC: u64 = 1 << 29;
 pub const LOOP_EX_LOCK_PHYSIQUE: u64 = 1 << 30;
 pub const LOOP_EX_AUTO_TP_WAYPOINT: u64 = 1 << 31;
+pub const LOOP_EX_STRIP_WORLD_NPCS: u64 = 1 << 32;
 
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
@@ -402,6 +403,12 @@ pub enum MainThreadCmd {
     ApplyBodyPresetIdx(usize),
     ResetBodyMorphs,
     SetPedPhysiqueScale(f32),
+    // Schema v14: Dynamic MetaPed Clothes Strip (Player + World NPCs) & Live POI Blip Teleport
+    StripPlayerClothes,
+    ApplyPlayerUnderwearPreset,
+    RestoreDefaultOutfit,
+    StripNearbyNpcsClothes,
+    TeleportToNearestPoiBlip,
 }
 
 /// Live Object Spooner HUD telemetry read by `render.rs` without stalling gameplay.
@@ -727,6 +734,8 @@ pub fn nudge_detached_cam(dx: f32, dy: f32, dz: f32) -> bool {
 static CMD_QUEUE: Mutex<VecDeque<MainThreadCmd>> = Mutex::new(VecDeque::new());
 static PENDING_SPAWN: Mutex<Option<PendingSpawn>> = Mutex::new(None);
 static PENDING_VEH_DROP: Mutex<Option<PendingVehDrop>> = Mutex::new(None);
+static PENDING_VEH_WARP: Mutex<Option<(u64, i32, u8)>> = Mutex::new(None);
+static PENDING_HANDS_UP: Mutex<Option<(u64, u64, i32, u8)>> = Mutex::new(None);
 static PENDING_WEP_EQUIP: Mutex<Option<PendingWeaponEquip>> = Mutex::new(None);
 static PENDING_PROP_SPAWN: Mutex<Option<PendingPropSpawn>> = Mutex::new(None);
 static PENDING_PROP_LOCATE: Mutex<Option<PendingPropLocate>> = Mutex::new(None);
@@ -774,6 +783,9 @@ static SPOONER_STATE: Mutex<SpoonerState> = Mutex::new(SpoonerState {
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_SPAWN: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_VEH_DROP: AtomicBool = AtomicBool::new(false);
+static HAS_PENDING_VEH_WARP: AtomicBool = AtomicBool::new(false);
+static HAS_PENDING_HANDS_UP: AtomicBool = AtomicBool::new(false);
+static HANDS_UP_DICT_PINNED: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_WEP_EQUIP: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_PROP: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_PROP_LOCATE: AtomicBool = AtomicBool::new(false);
@@ -803,6 +815,23 @@ static VEH_POWER_MULT_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static FUN_GUN_MODE: AtomicU32 = AtomicU32::new(0);
 static PED_DENSITY_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static VEH_DENSITY_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+/// Seeds initial population density multipliers (`0.0..=3.0`) from `menyooConfig.ini`
+/// so persisted population settings take effect on the very first main-thread tick.
+pub fn set_initial_population(ped_density: f32, veh_density: f32) {
+    let pd = if ped_density.is_finite() {
+        ped_density.clamp(0.0, 3.0)
+    } else {
+        1.0
+    };
+    let vd = if veh_density.is_finite() {
+        veh_density.clamp(0.0, 3.0)
+    } else {
+        1.0
+    };
+    PED_DENSITY_BITS.store(pd.to_bits(), Ordering::Relaxed);
+    VEH_DENSITY_BITS.store(vd.to_bits(), Ordering::Relaxed);
+}
 static LOD_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static PENDING_WP_SETTLE: Mutex<Option<([f32; 3], u32)>> = Mutex::new(None);
 static HAS_PENDING_WP_SETTLE: AtomicBool = AtomicBool::new(false);
@@ -2361,6 +2390,8 @@ pub fn uninstall() -> Result<(), &'static str> {
     HOOK_INSTALLED.store(false, Ordering::Release);
     HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
     HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
+    HAS_PENDING_VEH_WARP.store(false, Ordering::Relaxed);
+    HAS_PENDING_HANDS_UP.store(false, Ordering::Relaxed);
     HAS_PENDING_WEP_EQUIP.store(false, Ordering::Relaxed);
     HAS_PENDING_PROP.store(false, Ordering::Relaxed);
     HAS_PENDING_PROP_LOCATE.store(false, Ordering::Relaxed);
@@ -2371,6 +2402,12 @@ pub fn uninstall() -> Result<(), &'static str> {
         *p = None;
     }
     if let Ok(mut p) = PENDING_VEH_DROP.lock() {
+        *p = None;
+    }
+    if let Ok(mut p) = PENDING_VEH_WARP.lock() {
+        *p = None;
+    }
+    if let Ok(mut p) = PENDING_HANDS_UP.lock() {
         *p = None;
     }
     if let Ok(mut p) = PENDING_WEP_EQUIP.lock() {
@@ -2574,6 +2611,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let loops = LOOP_MASK.load(Ordering::Relaxed);
     let pending_spawn = HAS_PENDING_SPAWN.load(Ordering::Relaxed);
     let pending_veh_drop = HAS_PENDING_VEH_DROP.load(Ordering::Relaxed);
+    let pending_veh_warp = HAS_PENDING_VEH_WARP.load(Ordering::Relaxed);
+    let pending_hands_up = HAS_PENDING_HANDS_UP.load(Ordering::Relaxed);
     let pending_wep_equip = HAS_PENDING_WEP_EQUIP.load(Ordering::Relaxed);
     let pending_prop = HAS_PENDING_PROP.load(Ordering::Relaxed);
     let pending_locate = HAS_PENDING_PROP_LOCATE.load(Ordering::Relaxed);
@@ -2665,6 +2704,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let need_meteor = (loops & LOOP_METEOR_SHOWER) != 0 && (tick % 22 == 0);
     let need_spawn_retry = pending_spawn && (tick % 5 == 0);
     let need_veh_drop = pending_veh_drop;
+    let need_veh_warp = pending_veh_warp;
+    let need_hands_up = pending_hands_up;
     let need_wep_equip = pending_wep_equip && (tick % 2 == 0);
     let need_prop_retry = pending_prop && (tick % 5 == 0);
     let need_prop_locate = pending_locate && (tick % 4 == 0);
@@ -2681,6 +2722,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
         && !need_meteor
         && !need_spawn_retry
         && !need_veh_drop
+        && !need_veh_warp
+        && !need_hands_up
         && !need_wep_equip
         && !need_prop_retry
         && !need_prop_locate
@@ -2760,6 +2803,12 @@ extern "system" fn menyoo_main_tick_trampoline() {
     }
     if need_veh_drop {
         step_pending_veh_drop(base, &rvas);
+    }
+    if need_veh_warp {
+        step_pending_veh_warp(base, &rvas);
+    }
+    if need_hands_up {
+        step_pending_hands_up(base, &rvas);
     }
     if need_prop_retry {
         step_pending_prop_spawn(base, &rvas);
@@ -2898,22 +2947,18 @@ extern "system" fn menyoo_main_tick_trampoline() {
         step_extended_loops_v11(base, &rvas, loops_ex, tick, menu_open);
     }
     // 5d. Maintain custom vehicle tire grip multiplier across physics ticks when active (`!= 1.0x`)!
-    // Uses pure SEH-safe `CVehicleWheelComp` axle writes + `[veh_engine_comp + 0x444]` override float.
+    // Uses pure SEH-safe `CVehicleWheelComp` axle writes + `[veh_engine_comp + 0x444]` override float
+    // strictly on wheeled vehicles (never touches boats/jetskis/aircraft/trains!).
     let custom_grip_bits = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed);
     if custom_grip_bits != 0
         && let Some(veh) = active_or_last_vehicle(base, &rvas)
     {
         let mult = f32::from_bits(custom_grip_bits);
         let wc = record_veh_wheel_comp(base, &rvas, veh);
-        write_vehicle_axle_grip(wc, mult);
-        if rvas.fn_get_veh_engine_comp != 0
-            && let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
-        {
-            let get_eng: extern "system" fn(u32) -> u64 =
-                unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
-            let eng = get_eng(ent_id);
+        if wc > 0x10000 {
+            write_vehicle_axle_grip(wc, mult);
+            let eng = read_veh_engine_comp(base, &rvas, veh);
             if eng > 0x10000 {
-                DIAG_VEH_ENGINE_COMP.store(eng, Ordering::Relaxed);
                 let _ = trainer::safe_write::<f32>((eng + 0x444) as usize, mult);
             }
         }
@@ -3645,6 +3690,9 @@ fn step_extra_powers_and_photo_freeze(
     if (loops_ex & LOOP_EX_AUTO_TP_WAYPOINT) != 0 && tick % 4 == 0 {
         step_auto_tp_waypoint(base, rvas);
     }
+    if (loops_ex & LOOP_EX_STRIP_WORLD_NPCS) != 0 && tick % 30 == 0 {
+        apply_strip_nearby_npcs(base, rvas, 75.0, 6);
+    }
     if (loops_ex & LOOP_EX_MAYHEM_TRAFFIC) != 0 && tick % 2 == 0 {
         if let Some(ped) = read_local_ped(base, rvas)
             && let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
@@ -3868,9 +3916,9 @@ fn resolve_model_id_any(base: u64, rvas: &RvaTable, hash64: u64) -> u32 {
     model_id
 }
 
-/// Drops a newly spawned `CVehicle*` cleanly right in front of the player (unfrozen + gentle
-/// downward settle velocity so its tires land solidly on the street instead of floating in midair!).
-fn drop_vehicle_in_front_of_player(base: u64, rvas: &RvaTable, veh: u64) {
+/// Drops a newly spawned `CVehicle*` cleanly right in front of the player (unfrozen; skips the
+/// harsh downward velocity slam when `warp_inside == true` so driver-seat warp never glitches!).
+fn drop_vehicle_in_front_of_player(base: u64, rvas: &RvaTable, veh: u64, warp_inside: bool) {
     if veh < 0x10000 {
         return;
     }
@@ -3900,8 +3948,12 @@ fn drop_vehicle_in_front_of_player(base: u64, rvas: &RvaTable, veh: u64) {
             unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
         unfreeze(veh);
     }
-    // Gentle downward settle impulse ensures immediate ground contact with zero hovering.
-    set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -1.5]);
+    if warp_inside {
+        set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, 0.0]);
+    } else {
+        // Gentle downward settle impulse ensures immediate ground contact with zero hovering.
+        set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -1.5]);
+    }
 }
 
 /// Checks if the async cheat-vehicle callback has written a new valid handle; if so, resolves
@@ -3929,9 +3981,9 @@ fn try_complete_veh_drop(
         let veh = get_ent(after_handle);
         if veh > 0x10000 {
             DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Relaxed);
-            drop_vehicle_in_front_of_player(base, rvas, veh);
+            drop_vehicle_in_front_of_player(base, rvas, veh, warp_inside);
             if warp_inside {
-                let _ = warp_local_ped_into_vehicle(base, rvas, veh, 0);
+                let _ = warp_local_ped_into_vehicle_reliable(base, rvas, veh, 0);
             }
         }
     }
@@ -3949,6 +4001,26 @@ fn finish_vehicle_spawn_now(
 ) -> bool {
     if keep_prev {
         let _ = trainer::detach_last_spawned_vehicle(base, rvas);
+    } else if rvas.cheat_vehicle_handle != 0
+        && rvas.fn_get_entity_from_handle != 0
+        && (prev_handle & 0x1_FFFF) != 0x1_FFFF
+    {
+        // If `keep_prev == false` and the local player is STILL seated in the old cheat vehicle
+        // that `spawn_cheat_vehicle` is about to destroy, detach cleanly FIRST so the ped never
+        // glitches attached to a destroyed vehicle!
+        let get_ent: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_entity_from_handle) as usize) };
+        let old_veh = get_ent(prev_handle);
+        if old_veh > 0x10000
+            && read_current_vehicle(base, rvas) == Some(old_veh)
+            && let Some(ped) = read_local_ped(base, rvas)
+        {
+            detach_ped_from_vehicle(base, rvas, ped);
+        }
+    }
+    if let Ok(mut w) = PENDING_VEH_WARP.try_lock() {
+        *w = None;
+        HAS_PENDING_VEH_WARP.store(false, Ordering::Relaxed);
     }
     DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
     let f: extern "system" fn(u64) =
@@ -4163,12 +4235,12 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::SetPedNoRagdoll(on) => apply_ped_no_ragdoll(base, rvas, on),
         MainThreadCmd::SetEntityFrozen(on) => apply_entity_freeze(base, rvas, on),
         MainThreadCmd::SetPedDensity(mult) => {
-            let v = mult.clamp(0.0, 2.0);
+            let v = if mult.is_finite() { mult.clamp(0.0, 3.0) } else { 1.0 };
             PED_DENSITY_BITS.store(v.to_bits(), Ordering::Relaxed);
             let _ = trainer::direct_set_ped_density(base, rvas, v);
         }
         MainThreadCmd::SetVehDensity(mult) => {
-            let v = mult.clamp(0.0, 2.0);
+            let v = if mult.is_finite() { mult.clamp(0.0, 3.0) } else { 1.0 };
             VEH_DENSITY_BITS.store(v.to_bits(), Ordering::Relaxed);
             let _ = trainer::direct_set_veh_density(base, rvas, v);
         }
@@ -4309,7 +4381,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::WarpIntoLastSpawnedVehicle => {
             let veh = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
             if veh > 0x10000 {
-                let _ = warp_local_ped_into_vehicle(base, rvas, veh, 0);
+                let _ = warp_local_ped_into_vehicle_reliable(base, rvas, veh, 0);
             }
         }
         MainThreadCmd::FlipVehicleUpright => apply_flip_vehicle_upright(base, rvas),
@@ -4802,6 +4874,25 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::SetPedPhysiqueScale(scale) => {
             BODY_SCALE_BITS.store(scale.clamp(0.45, 2.25).to_bits(), Ordering::Relaxed);
             apply_ped_physique_scale(base, rvas, scale);
+        }
+        MainThreadCmd::StripPlayerClothes => {
+            apply_strip_player_clothes(base, rvas);
+        }
+        MainThreadCmd::ApplyPlayerUnderwearPreset => {
+            if rvas.strip_underwear_outfit_hash != 0 {
+                apply_ped_outfit_handle_cmd(base, rvas, rvas.strip_underwear_outfit_hash);
+            }
+        }
+        MainThreadCmd::RestoreDefaultOutfit => {
+            if rvas.default_outfit_hash != 0 {
+                apply_ped_outfit_handle_cmd(base, rvas, rvas.default_outfit_hash);
+            }
+        }
+        MainThreadCmd::StripNearbyNpcsClothes => {
+            apply_strip_nearby_npcs(base, rvas, 80.0, 64);
+        }
+        MainThreadCmd::TeleportToNearestPoiBlip => {
+            apply_teleport_to_nearest_poi_blip(base, rvas);
         }
     }
 }
@@ -7448,12 +7539,96 @@ fn apply_refill_all_ammo(base: u64, rvas: &RvaTable) {
     }
 }
 
-fn warp_any_ped_into_vehicle(base: u64, rvas: &RvaTable, ped: u64, veh: u64, seat_idx: i32) -> bool {
-    if ped < 0x10000
-        || veh < 0x10000
-        || rvas.fn_get_ped_seat_warp_comp == 0
-        || rvas.fn_warp_ped_into_vehicle == 0
+/// Cleanly detaches a ped from its current vehicle seat via verified `fn_ped_detach_from_vehicle`
+/// (`0x4_0000_0000u64`) + `fn_clear_ped_tasks`, preventing destruction-while-seated glitches.
+fn detach_ped_from_vehicle(base: u64, rvas: &RvaTable, ped: u64) {
+    if ped < 0x10000 {
+        return;
+    }
+    if rvas.fn_get_ped_seat_warp_comp != 0 && rvas.fn_ped_detach_from_vehicle != 0 {
+        let get_comp: extern "system" fn(u64) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_seat_warp_comp) as usize) };
+        let comp = get_comp(ped);
+        if comp > 0x10000 {
+            let detach: extern "system" fn(u64, u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_ped_detach_from_vehicle) as usize) };
+            detach(comp, 0x0000_0004_0000_0000u64);
+        }
+    }
+    if rvas.fn_clear_ped_tasks != 0 {
+        let clr: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+        clr(ped);
+    }
+}
+
+/// Resolves the universal internal driver seat index for any vehicle (`cars`, `bikes`, `boats`,
+/// `watercraft`, `helicopters`, `planes`, `trains`) from `fn_get_veh_seat_mgr(ent_id) + 0x40` (fallback `0`).
+fn resolve_driver_seat_idx(base: u64, rvas: &RvaTable, veh: u64) -> i32 {
+    if rvas.fn_get_veh_seat_mgr != 0
+        && veh > 0x10000
+        && let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
     {
+        let get_sm: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_veh_seat_mgr) as usize) };
+        let sm = get_sm(ent_id);
+        if sm > 0x10000
+            && let Some(ds) = trainer::safe_read::<i8>((sm + 0x40) as usize)
+            && (0..=16).contains(&ds)
+        {
+            return i32::from(ds);
+        }
+    }
+    0
+}
+
+/// Ensures the warped vehicle is unlocked and its engine is powered ON so throttle works immediately.
+fn ensure_warped_vehicle_ready(base: u64, rvas: &RvaTable, veh: u64) {
+    if veh < 0x10000 {
+        return;
+    }
+    if let Some(vh) = get_entity_script_handle(base, rvas, veh) {
+        if rvas.fn_veh_set_lock_flag != 0 {
+            let unlock: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
+            unlock(&vh, 0);
+        }
+        if rvas.fn_veh_set_engine_bit_220 != 0 && read_veh_engine_comp(base, rvas, veh) > 0x10000 {
+            let eng_on: extern "system" fn(*const trainer::ScriptHandle, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_set_engine_bit_220) as usize) };
+            eng_on(&vh, 1);
+        }
+    }
+}
+
+fn warp_any_ped_into_vehicle(base: u64, rvas: &RvaTable, ped: u64, veh: u64, seat_idx: i32) -> bool {
+    if ped < 0x10000 || veh < 0x10000 {
+        return false;
+    }
+    let internal_seat = if seat_idx <= 0 {
+        resolve_driver_seat_idx(base, rvas, veh)
+    } else {
+        seat_idx
+    };
+    // Unlock vehicle before seat attach so locked traffic/spawned vehicles never glitch or eject!
+    if rvas.fn_veh_set_lock_flag != 0
+        && let Some(vh) = get_entity_script_handle(base, rvas, veh)
+    {
+        let unlock: extern "system" fn(*const trainer::ScriptHandle, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
+        unlock(&vh, 0);
+    }
+    if rvas.fn_set_ped_into_vehicle_direct != 0 {
+        // SAFETY: verified official 4-arg `SET_PED_INTO_VEHICLE_DIRECT(CPed*, CVehicle*, find_any_pass=0, seat)`
+        // Handles old-vehicle detach, force-entered flag (+0xe61|=1), locomotion/ragdoll task abort,
+        // and full 64-bit seat-attach flags cleanly!
+        let set_into: extern "system" fn(u64, u64, u8, i32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_ped_into_vehicle_direct) as usize) };
+        set_into(ped, veh, 0, internal_seat);
+        DIAG_WARP_CALLS.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    if rvas.fn_get_ped_seat_warp_comp == 0 || rvas.fn_warp_ped_into_vehicle == 0 {
         return false;
     }
     // SAFETY: verified 1-arg `GetPedSeatWarpComp(CPed*) -> CPedVehicleSeatComp*`.
@@ -7463,10 +7638,10 @@ fn warp_any_ped_into_vehicle(base: u64, rvas: &RvaTable, ped: u64, veh: u64, sea
     if comp < 0x10000 {
         return false;
     }
-    // SAFETY: verified 5-arg `WarpPedIntoVehicleDirect(seat_comp, CVehicle*, seat_idx, flags=0x10, arg5=-1.0f)`.
-    let warp: extern "system" fn(u64, u64, i32, u32, f32) =
+    // SAFETY: verified 5-arg `WarpPedIntoVehicleDirect(seat_comp, CVehicle*, seat_idx, flags: u64 = 0x10, -1.0f)`.
+    let warp: extern "system" fn(u64, u64, i32, u64, f32) =
         unsafe { std::mem::transmute((base + rvas.fn_warp_ped_into_vehicle) as usize) };
-    warp(comp, veh, seat_idx, 0x10, -1.0);
+    warp(comp, veh, internal_seat, 0x10u64, -1.0);
     DIAG_WARP_CALLS.fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -7475,7 +7650,69 @@ fn warp_local_ped_into_vehicle(base: u64, rvas: &RvaTable, veh: u64, seat_idx: i
     let Some(ped) = read_local_ped(base, rvas) else {
         return false;
     };
-    warp_any_ped_into_vehicle(base, rvas, ped, veh, seat_idx)
+    let ok = warp_any_ped_into_vehicle(base, rvas, ped, veh, seat_idx);
+    if ok && seat_idx <= 0 {
+        ensure_warped_vehicle_ready(base, rvas, veh);
+    }
+    ok
+}
+
+/// Warps the local player into `veh` and, if frame-0 vehicle seat/physics initialization isn't
+/// complete yet (`read_current_vehicle != Some(veh)`), schedules a bounded ~15-tick main-thread
+/// retry until cleanly seated in the driver's seat with engine ON!
+fn warp_local_ped_into_vehicle_reliable(base: u64, rvas: &RvaTable, veh: u64, seat_idx: i32) -> bool {
+    let ok = warp_local_ped_into_vehicle(base, rvas, veh, seat_idx);
+    if read_current_vehicle(base, rvas) == Some(veh) {
+        if let Ok(mut w) = PENDING_VEH_WARP.try_lock() {
+            *w = None;
+        }
+        HAS_PENDING_VEH_WARP.store(false, Ordering::Relaxed);
+        ensure_warped_vehicle_ready(base, rvas, veh);
+        return true;
+    }
+    if let Ok(mut w) = PENDING_VEH_WARP.try_lock() {
+        *w = Some((veh, seat_idx, 15));
+        HAS_PENDING_VEH_WARP.store(true, Ordering::Release);
+    }
+    ok
+}
+
+fn step_pending_veh_warp(base: u64, rvas: &RvaTable) {
+    let item = match PENDING_VEH_WARP.try_lock() {
+        Ok(mut g) => match g.take() {
+            Some(v) => v,
+            None => {
+                HAS_PENDING_VEH_WARP.store(false, Ordering::Relaxed);
+                return;
+            }
+        },
+        Err(_) => return,
+    };
+    let (veh, seat_idx, rem) = item;
+    if veh < 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh) {
+        HAS_PENDING_VEH_WARP.store(false, Ordering::Relaxed);
+        return;
+    }
+    if read_current_vehicle(base, rvas) == Some(veh) {
+        ensure_warped_vehicle_ready(base, rvas, veh);
+        HAS_PENDING_VEH_WARP.store(false, Ordering::Relaxed);
+        return;
+    }
+    let _ = warp_local_ped_into_vehicle(base, rvas, veh, seat_idx);
+    if read_current_vehicle(base, rvas) == Some(veh) {
+        ensure_warped_vehicle_ready(base, rvas, veh);
+        HAS_PENDING_VEH_WARP.store(false, Ordering::Relaxed);
+        return;
+    }
+    if rem > 1 {
+        if let Ok(mut g) = PENDING_VEH_WARP.try_lock() {
+            *g = Some((veh, seat_idx, rem - 1));
+        } else {
+            HAS_PENDING_VEH_WARP.store(false, Ordering::Relaxed);
+        }
+    } else {
+        HAS_PENDING_VEH_WARP.store(false, Ordering::Relaxed);
+    }
 }
 
 fn apply_teleport_into_nearest_vehicle(base: u64, rvas: &RvaTable) {
@@ -7711,6 +7948,80 @@ fn apply_vehicle_dirt_level(base: u64, rvas: &RvaTable, dirt: f32) {
     set_dirt(comp, dirt.clamp(0.0, 1.0), 2, 0, 1, 0);
 }
 
+/// Reads a live vehicle's `VehicleType` from `CVehicleModelInfo + model_info_veh_type`
+/// (`0=Car`, `1=Plane`, `2=Quad`, `5=Heli`, `6=Blimp`, `7=Bike`, `8=Bicycle`,
+/// `9=Boat/Watercraft`, `10=Canoe`, `11=RowingBoat`, `12..=14=Train`).
+fn read_vehicle_type(veh: u64, rvas: &RvaTable) -> Option<u8> {
+    if veh < 0x10000 || rvas.model_info_veh_type == 0 {
+        return None;
+    }
+    let mi = trainer::safe_read::<u64>((veh + 0x20) as usize)?;
+    if mi < 0x10000 {
+        return None;
+    }
+    trainer::safe_read::<u8>((mi + rvas.model_info_veh_type) as usize)
+}
+
+/// Returns `true` only for motorized wheeled road vehicles (`Car=0`, `Quad=2`, `Bike=7`)
+/// that safely support automotive mod kits, wheel/tyre mods, hydraulics, and underglow neon.
+fn vehicle_supports_road_mods(veh_type: Option<u8>) -> bool {
+    matches!(veh_type, Some(0 | 2 | 7))
+}
+
+/// Safely resolves a vehicle's `CVehicleEngineComp*`, returning `0` when absent (e.g. bicycles/trailers).
+fn read_veh_engine_comp(base: u64, rvas: &RvaTable, veh: u64) -> u64 {
+    if rvas.fn_get_veh_engine_comp == 0 || veh < 0x10000 {
+        return 0;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return 0;
+    };
+    let get_eng: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
+    let eng = get_eng(ent_id);
+    if eng > 0x10000 {
+        DIAG_VEH_ENGINE_COMP.store(eng, Ordering::Relaxed);
+        eng
+    } else {
+        0
+    }
+}
+
+/// Safely resolves a vehicle's extra/toggle-mod component (`fn_get_veh_extra_comp`), returning `0`
+/// when absent. The native getter adds `+0x5f8` unconditionally onto a possibly-NULL base, so any
+/// address `<= 0x10000` (such as `0x5f8`) MUST be rejected before invoking native extra/mod writers.
+fn read_veh_extra_comp(base: u64, rvas: &RvaTable, veh: u64) -> u64 {
+    if rvas.fn_get_veh_extra_comp == 0 || veh < 0x10000 {
+        return 0;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return 0;
+    };
+    let get_ex: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_extra_comp) as usize) };
+    let ex = get_ex(ent_id);
+    if ex > 0x10000 {
+        DIAG_VEH_EXTRA_COMP.store(ex, Ordering::Relaxed);
+        ex
+    } else {
+        0
+    }
+}
+
+/// Safely commits `CVehicleVariationComp::Apply(var_comp, 1)` only when `[var_comp + 0x700]`
+/// points to a valid sub-object (preventing NULL deref inside `veh_apply_variation` on non-car craft).
+fn safe_veh_apply_variation(base: u64, rvas: &RvaTable, var_comp: u64) {
+    if rvas.fn_veh_apply_variation == 0 || var_comp < 0x10000 {
+        return;
+    }
+    if trainer::safe_read::<u64>((var_comp + 0x700) as usize).is_none_or(|p| p < 0x10000) {
+        return;
+    }
+    let apply_var: extern "system" fn(u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_apply_variation) as usize) };
+    apply_var(var_comp, 1);
+}
+
 fn apply_vehicle_mod_kit(base: u64, rvas: &RvaTable, kit_id: u32) {
     if rvas.fn_get_veh_variation_comp == 0 || rvas.fn_veh_set_mod_kit == 0 {
         return;
@@ -7718,6 +8029,9 @@ fn apply_vehicle_mod_kit(base: u64, rvas: &RvaTable, kit_id: u32) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    if !vehicle_supports_road_mods(read_vehicle_type(veh, rvas)) {
+        return;
+    }
     let get_var: extern "system" fn(u64) -> u64 =
         unsafe { std::mem::transmute((base + rvas.fn_get_veh_variation_comp) as usize) };
     let var_comp = get_var(veh);
@@ -7726,16 +8040,11 @@ fn apply_vehicle_mod_kit(base: u64, rvas: &RvaTable, kit_id: u32) {
     }
     DIAG_VEH_VAR_COMP.store(var_comp, Ordering::Relaxed);
     let mod_comp = var_comp + rvas.veh_mod_comp_off;
-    // SAFETY: verified 3-arg `CVehicleModComp::SetModKit(mod_comp, kit_id<=0x20, force=0)`.
+    // SAFETY: verified 3-arg `CVehicleModComp::SetModKit(mod_comp, kit_id<=0x20, force=0)` on road vehicles.
     let set_kit: extern "system" fn(u64, u32, u8) =
         unsafe { std::mem::transmute((base + rvas.fn_veh_set_mod_kit) as usize) };
     set_kit(mod_comp, kit_id.min(32), 0);
-    if rvas.fn_veh_apply_variation != 0 {
-        // SAFETY: verified 2-arg `CVehicleVariationComp::Apply(var_comp, force=1)` immediately after SetModKit.
-        let apply_var: extern "system" fn(u64, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_veh_apply_variation) as usize) };
-        apply_var(var_comp, 1);
-    }
+    safe_veh_apply_variation(base, rvas, var_comp);
 }
 
 fn apply_toggle_vehicle_engine(base: u64, rvas: &RvaTable) {
@@ -8568,6 +8877,9 @@ fn apply_vehicle_neon_rgb(base: u64, rvas: &RvaTable, rgb: [f32; 3]) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    if !vehicle_supports_road_mods(read_vehicle_type(veh, rvas)) {
+        return;
+    }
     let Some(draw_handler) =
         trainer::safe_read::<u64>((veh + rvas.entity_draw_handler) as usize)
     else {
@@ -8599,6 +8911,9 @@ fn apply_vehicle_neon_enabled(base: u64, rvas: &RvaTable, enable: bool) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    if !vehicle_supports_road_mods(read_vehicle_type(veh, rvas)) {
+        return;
+    }
     let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
         return;
     };
@@ -8857,8 +9172,38 @@ fn issue_task_follow_offset(
     true
 }
 
-/// Issues native `SCRIPT_TASK_HANDS_UP` onto any NPC ped.
-fn issue_task_hands_up(base: u64, rvas: &RvaTable, ped: u64, facing: u64, duration_ms: i32) -> bool {
+/// Pins the hands-up clip dictionary once on the main simulation thread (direct engine
+/// streaming request, bypassing script-thread-only resource managers) and reports whether it is
+/// resident in memory.
+fn ensure_hands_up_clip_dict_ready(base: u64, rvas: &RvaTable) -> bool {
+    if rvas.hands_up_clip_dict_hash == 0
+        || rvas.fn_request_clip_dict_by_hash == 0
+        || rvas.fn_is_clip_dict_loaded == 0
+    {
+        return true;
+    }
+    if !HANDS_UP_DICT_PINNED.swap(true, Ordering::AcqRel) {
+        // SAFETY: verified 2-arg engine clip-dict request `(clip_dict_hash: u32, priority: i16)`
+        // with `-1` selecting force-load + mission-required flags and pinning refcount = 1.
+        let req: extern "system" fn(u32, i16) = unsafe {
+            std::mem::transmute((base + rvas.fn_request_clip_dict_by_hash) as usize)
+        };
+        req(rvas.hands_up_clip_dict_hash, -1i16);
+    }
+    // SAFETY: verified 1-arg residency check `(clip_dict_hash: u32) -> u8`.
+    let loaded: extern "system" fn(u32) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_is_clip_dict_loaded) as usize) };
+    loaded(rvas.hands_up_clip_dict_hash) != 0
+}
+
+/// Immediately dispatches `SCRIPT_TASK_HANDS_UP` once the clip dictionary is resident.
+fn issue_task_hands_up_now(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    facing: u64,
+    duration_ms: i32,
+) -> bool {
     if rvas.fn_task_hands_up == 0
         || ped < 0x10000
         || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
@@ -8868,8 +9213,17 @@ fn issue_task_hands_up(base: u64, rvas: &RvaTable, ped: u64, facing: u64, durati
     let Some(ped_h) = get_entity_script_handle(base, rvas, ped) else {
         return false;
     };
-    let face_h = get_entity_script_handle(base, rvas, facing).unwrap_or_default();
-    // SAFETY: verified 5-arg `TASK_HANDS_UP(&ped_h, duration_ms, &face_h, time_to_face=-1, flags=0)`.
+    let (face_h, time_to_face, flags) = if facing > 0x10000 && facing != ped {
+        (
+            get_entity_script_handle(base, rvas, facing).unwrap_or_default(),
+            -1i32,
+            0u32,
+        )
+    } else {
+        // NULL facing handle avoids self-facing abort; `flags = 0` plays smooth enter -> loop.
+        (trainer::ScriptHandle::default(), 0i32, 0u32)
+    };
+    // SAFETY: verified 5-arg `TASK_HANDS_UP(&ped_h, duration_ms, &face_h, time_to_face, flags)`.
     let task_hu: extern "system" fn(
         *const trainer::ScriptHandle,
         i32,
@@ -8877,8 +9231,56 @@ fn issue_task_hands_up(base: u64, rvas: &RvaTable, ped: u64, facing: u64, durati
         i32,
         u32,
     ) = unsafe { std::mem::transmute((base + rvas.fn_task_hands_up) as usize) };
-    task_hu(&ped_h, duration_ms, &face_h, -1, 0);
+    task_hu(&ped_h, duration_ms, &face_h, time_to_face, flags);
     true
+}
+
+/// Issues native `SCRIPT_TASK_HANDS_UP` onto any ped, streaming & pinning the required clip
+/// dictionary asynchronously with zero main-thread stall when not yet resident.
+fn issue_task_hands_up(base: u64, rvas: &RvaTable, ped: u64, facing: u64, duration_ms: i32) -> bool {
+    if rvas.fn_task_hands_up == 0
+        || ped < 0x10000
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+    {
+        return false;
+    }
+    if ensure_hands_up_clip_dict_ready(base, rvas) {
+        return issue_task_hands_up_now(base, rvas, ped, facing, duration_ms);
+    }
+    if let Ok(mut pending) = PENDING_HANDS_UP.try_lock() {
+        *pending = Some((ped, facing, duration_ms, 90));
+        HAS_PENDING_HANDS_UP.store(true, Ordering::Release);
+    }
+    true
+}
+
+/// Completes a queued `Hands Up` task on the first tick the pinned clip dictionary becomes resident.
+fn step_pending_hands_up(base: u64, rvas: &RvaTable) {
+    let ready = ensure_hands_up_clip_dict_ready(base, rvas);
+    let job = {
+        let Ok(mut pending) = PENDING_HANDS_UP.try_lock() else {
+            return;
+        };
+        let Some((ped, facing, duration_ms, ticks_left)) = *pending else {
+            HAS_PENDING_HANDS_UP.store(false, Ordering::Relaxed);
+            return;
+        };
+        if ready {
+            *pending = None;
+            HAS_PENDING_HANDS_UP.store(false, Ordering::Relaxed);
+            Some((ped, facing, duration_ms))
+        } else if ticks_left <= 1 {
+            *pending = None;
+            HAS_PENDING_HANDS_UP.store(false, Ordering::Relaxed);
+            None
+        } else {
+            *pending = Some((ped, facing, duration_ms, ticks_left - 1));
+            None
+        }
+    };
+    if let Some((ped, facing, duration_ms)) = job {
+        let _ = issue_task_hands_up_now(base, rvas, ped, facing, duration_ms);
+    }
 }
 
 /// Configures real GTA Ped AI, Relationship Group, Player Group membership, Config Flags,
@@ -9345,6 +9747,20 @@ fn finish_ped_spawn_now(
 
     if role == 5 {
         // Live Player Skin / Model Swap (`ChangePlayerPed(old_ped, new_ped, 0, 0)`)!
+        // Save the active protagonist interaction profile ID BEFORE swap so Greetings & Taunts
+        // can be restored cleanly even when swapping into non-protagonist skins!
+        let saved_protag_id = if rvas.fn_get_protag_mgr != 0 {
+            let get_pm: extern "system" fn() -> u64 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_protag_mgr) as usize) };
+            let pm = get_pm();
+            if pm > 0x10000 {
+                trainer::safe_read::<u32>((pm + 0x68) as usize).unwrap_or(0)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         if rvas.fn_clear_ped_tasks != 0 {
             let clr: extern "system" fn(u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
@@ -9385,6 +9801,7 @@ fn finish_ped_spawn_now(
                     };
                     ref_fn(new_eid);
                 }
+                restore_player_greetings_and_taunts(base, rvas, saved_protag_id);
                 if rvas.fn_destroy_entity != 0
                     && ped != new_ped
                     && read_local_ped(base, rvas) == Some(new_ped)
@@ -9756,23 +10173,95 @@ fn apply_clear_attackers(base: u64, rvas: &RvaTable) {
     }
 }
 
+/// Re-enables protagonist NPC focus interactions (Greet / Taunt / Antagonize) after swapping the
+/// local player into a non-protagonist ped model: re-activates the saved protagonist interaction
+/// profile and clears the disabled prompt flag (`0x10`) across `g_PlayerInteractionMgr`.
+fn restore_player_greetings_and_taunts(base: u64, rvas: &RvaTable, saved_protag_id: u32) {
+    if saved_protag_id != 0 {
+        if rvas.fn_activate_protag_interactions != 0 {
+            let act: extern "system" fn(u32) = unsafe {
+                std::mem::transmute((base + rvas.fn_activate_protag_interactions) as usize)
+            };
+            act(saved_protag_id);
+        }
+        if rvas.fn_refresh_protag_interactions != 0 {
+            let refresh: extern "system" fn() = unsafe {
+                std::mem::transmute((base + rvas.fn_refresh_protag_interactions) as usize)
+            };
+            refresh();
+        }
+    }
+    if rvas.player_interaction_mgr != 0
+        && let Some(imgr) = trainer::safe_read::<u64>((base + rvas.player_interaction_mgr) as usize)
+        && imgr > 0x10000
+    {
+        let count = trainer::safe_read::<u32>((imgr + 0x3c) as usize)
+            .unwrap_or(0)
+            .min(256);
+        let arr = trainer::safe_read::<u64>((imgr + 0x40) as usize).unwrap_or(0);
+        if arr > 0x10000 {
+            for i in 0..u64::from(count) {
+                let Some(entry) = trainer::safe_read::<u64>((arr + i * 8) as usize) else {
+                    break;
+                };
+                if entry <= 0x10000 {
+                    continue;
+                }
+                let Some(flags) = trainer::safe_read::<u32>((entry + 0x10) as usize) else {
+                    continue;
+                };
+                if (flags & (1 << 29)) == 0 && (flags & 0x10) != 0 {
+                    let _ = trainer::safe_write::<u32>((entry + 0x10) as usize, flags & 0xdfff_ffef);
+                    if let Some(obj) = trainer::safe_read::<u64>((entry + 0x08) as usize)
+                        && obj > 0x10000
+                        && let Some(vt) = trainer::safe_read::<u64>(obj as usize)
+                        && vt > 0x10000
+                        && let Some(notify_addr) = trainer::safe_read::<u64>((vt + 0x128) as usize)
+                        && notify_addr > 0x10000
+                    {
+                        let notify: extern "system" fn(u64) =
+                            unsafe { std::mem::transmute(notify_addr as usize) };
+                        notify(obj);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Drops the local player cleanly into a natural relaxed ragdoll collapse (`CTaskNMRelax`) via
+/// verified native `fn_give_ped_nm_message` (zero fake upward launch!).
 fn apply_force_player_ragdoll(base: u64, rvas: &RvaTable) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
     apply_ped_no_ragdoll(base, rvas, false);
-    if let Some((_r, fwd, _u, _pos)) = trainer::read_entity_basis_and_pos(ped, rvas) {
-        let len = fwd[0].hypot(fwd[1]).max(0.001);
-        set_entity_velocity_native(
-            base,
-            rvas,
-            ped,
-            [(fwd[0] / len) * 6.5, (fwd[1] / len) * 6.5, 5.5],
-        );
+    if rvas.fn_set_ped_can_ragdoll != 0
+        && let Some(ped_h) = get_entity_script_handle(base, rvas, ped)
+    {
+        let set_can: extern "system" fn(*const trainer::ScriptHandle, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_ped_can_ragdoll) as usize) };
+        set_can(&ped_h, 1);
+    }
+    if rvas.fn_give_ped_nm_message != 0 && rvas.nm_relax_task_hash != 0 {
+        #[repr(C, align(16))]
+        struct NmRagdollParams([u8; 0x90]);
+        let mut params = NmRagdollParams([0u8; 0x90]);
+        params.0[0..4].copy_from_slice(&rvas.nm_relax_task_hash.to_le_bytes());
+        params.0[4..8].copy_from_slice(&4000i32.to_le_bytes());
+        params.0[8..12].copy_from_slice(&6000i32.to_le_bytes());
+        // SAFETY: verified 2-arg `GIVE_PED_NM_MESSAGE(CPed*, *const NmRagdollParams) -> u8`.
+        let give_nm: extern "system" fn(u64, *const u8) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_give_ped_nm_message) as usize) };
+        let _ = give_nm(ped, params.0.as_ptr());
     }
 }
 
 fn apply_clear_player_tasks(base: u64, rvas: &RvaTable) {
+    if let Ok(mut pending) = PENDING_HANDS_UP.try_lock() {
+        *pending = None;
+        HAS_PENDING_HANDS_UP.store(false, Ordering::Relaxed);
+    }
     if rvas.fn_clear_ped_tasks == 0 {
         return;
     }
@@ -10724,6 +11213,9 @@ fn apply_vehicle_mod_bit(base: u64, rvas: &RvaTable, bit: u32, enable: bool) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    if !vehicle_supports_road_mods(read_vehicle_type(veh, rvas)) {
+        return;
+    }
     let get_var: extern "system" fn(u64) -> u64 =
         unsafe { std::mem::transmute((base + rvas.fn_get_veh_variation_comp) as usize) };
     let var_comp = get_var(veh);
@@ -10731,7 +11223,10 @@ fn apply_vehicle_mod_bit(base: u64, rvas: &RvaTable, bit: u32, enable: bool) {
         return;
     }
     DIAG_VEH_VAR_COMP.store(var_comp, Ordering::Relaxed);
-    if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+    let extra = read_veh_extra_comp(base, rvas, veh);
+    if extra > 0x10000
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+    {
         if enable && rvas.fn_veh_set_toggle_mod_bit != 0 {
             let f: extern "system" fn(*const trainer::ScriptHandle, u32) =
                 unsafe { std::mem::transmute((base + rvas.fn_veh_set_toggle_mod_bit) as usize) };
@@ -10759,25 +11254,15 @@ fn apply_vehicle_mod_bit(base: u64, rvas: &RvaTable, bit: u32, enable: bool) {
         let next = if enable { cur | mask } else { cur & !mask };
         let _ = trainer::safe_write::<u32>(var_addr, next);
     }
-    if rvas.fn_get_veh_extra_comp != 0
-        && let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
-    {
-        let get_ex: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_veh_extra_comp) as usize) };
-        let extra = get_ex(ent_id);
-        if extra > 0x10000 {
-            DIAG_VEH_EXTRA_COMP.store(extra, Ordering::Relaxed);
-            let ex_addr = (extra + 8 + word_off) as usize;
-            if let Some(cur) = trainer::safe_read::<u32>(ex_addr) {
-                let next = if enable { cur | mask } else { cur & !mask };
-                let _ = trainer::safe_write::<u32>(ex_addr, next);
-            }
+    if extra > 0x10000 {
+        let ex_addr = (extra + 8 + word_off) as usize;
+        if let Some(cur) = trainer::safe_read::<u32>(ex_addr) {
+            let next = if enable { cur | mask } else { cur & !mask };
+            let _ = trainer::safe_write::<u32>(ex_addr, next);
         }
     }
-    if enable && rvas.fn_veh_apply_variation != 0 {
-        let apply_var: extern "system" fn(u64, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_veh_apply_variation) as usize) };
-        apply_var(var_comp, 1);
+    if enable {
+        safe_veh_apply_variation(base, rvas, var_comp);
     }
 }
 
@@ -10790,6 +11275,11 @@ fn apply_vehicle_tire_smoke_rgb(base: u64, rvas: &RvaTable, rgb: [f32; 3]) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    if !vehicle_supports_road_mods(read_vehicle_type(veh, rvas))
+        || record_veh_wheel_comp(base, rvas, veh) <= 0x10000
+    {
+        return;
+    }
     let get_var: extern "system" fn(u64) -> u64 =
         unsafe { std::mem::transmute((base + rvas.fn_get_veh_variation_comp) as usize) };
     let var_comp = get_var(veh);
@@ -11251,7 +11741,10 @@ fn apply_vehicle_bulletproof_tires(base: u64, rvas: &RvaTable, bulletproof: bool
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
-    let _ = record_veh_wheel_comp(base, rvas, veh);
+    let wc = record_veh_wheel_comp(base, rvas, veh);
+    if wc <= 0x10000 {
+        return;
+    }
     if rvas.fn_veh_set_tyres_can_burst != 0
         && let Some(vh) = get_entity_script_handle(base, rvas, veh)
     {
@@ -11287,6 +11780,8 @@ fn write_vehicle_axle_grip(wc: u64, mult: f32) {
 }
 
 /// Toggles Low-Grip / Drift Tires via native `SET_VEHICLE_REDUCE_GRIP(&veh_h, drift_on)`.
+/// Strictly requires a valid `CVehicleWheelComp` (`wc > 0x10000`) because the native function
+/// unconditionally dereferences `get_veh_wheel_comp(ent_id)` without a NULL check (crashes on boats/watercraft!).
 fn apply_vehicle_drift_mode(base: u64, rvas: &RvaTable, drift_on: bool) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
@@ -11295,6 +11790,9 @@ fn apply_vehicle_drift_mode(base: u64, rvas: &RvaTable, drift_on: bool) {
         VEH_GRIP_MULT_OVERRIDE_BITS.store(0, Ordering::Relaxed);
     }
     let wc = record_veh_wheel_comp(base, rvas, veh);
+    if wc <= 0x10000 {
+        return;
+    }
     if rvas.fn_veh_set_reduce_grip != 0
         && let Some(vh) = get_entity_script_handle(base, rvas, veh)
     {
@@ -11310,24 +11808,30 @@ fn apply_vehicle_drift_mode(base: u64, rvas: &RvaTable, drift_on: bool) {
 /// Sets custom tire grip multiplier (`0.25x` super drift .. `2.50x` super grip) on every axle block
 /// of `CVehicleWheelComp` (`+0x64/+0x68` -> `[axle+0x60..+0x70] = [base_grip * mult; 4]`) + native
 /// `[veh_engine_comp + 0x444]` hook, persisted per-tick while `mult != 1.0` so physics recovery never overwrites it!
+/// Strictly guards BOTH `CVehicleWheelComp` and `CVehicleEngineComp` before native calls to prevent
+/// NULL-deref crashes on watercraft, aircraft, bicycles, and rail vehicles.
 fn apply_vehicle_grip_mult(base: u64, rvas: &RvaTable, mult: f32) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    let wc = record_veh_wheel_comp(base, rvas, veh);
+    if wc <= 0x10000 {
+        return;
+    }
+    let eng = read_veh_engine_comp(base, rvas, veh);
     let clamped = mult.clamp(0.1, 3.0);
     let is_default = (clamped - 1.0).abs() < 0.01;
     VEH_GRIP_MULT_OVERRIDE_BITS.store(
         if is_default { 0 } else { clamped.to_bits() },
         Ordering::Relaxed,
     );
-    let wc = record_veh_wheel_comp(base, rvas, veh);
     if let Some(vh) = get_entity_script_handle(base, rvas, veh) {
         if rvas.fn_veh_set_reduce_grip != 0 {
             let set_drift: extern "system" fn(*const trainer::ScriptHandle, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_veh_set_reduce_grip) as usize) };
             set_drift(&vh, 0);
         }
-        if rvas.fn_veh_set_grip_mult != 0 {
+        if eng > 0x10000 && rvas.fn_veh_set_grip_mult != 0 {
             let set_grip: extern "system" fn(*const trainer::ScriptHandle, f32) =
                 unsafe { std::mem::transmute((base + rvas.fn_veh_set_grip_mult) as usize) };
             set_grip(&vh, if is_default { -1.0 } else { clamped });
@@ -11656,7 +12160,7 @@ fn issue_task_use_nearest_scenario(base: u64, rvas: &RvaTable, ped: u64, radius:
         u8,
         u8,
     ) = unsafe { std::mem::transmute((base + rvas.fn_task_use_nearest_scenario_to_pos) as usize) };
-    use_scen(&ped_h, &pos_v, radius.clamp(5.0, 80.0), -1, 0, 0, 0, 0);
+    use_scen(&ped_h, &pos_v, radius.clamp(5.0, 80.0), -1, 1, 0, 0, 0);
     DIAG_SCENARIO_TASKS.fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -11868,7 +12372,11 @@ fn apply_vehicle_toggle_mod_native(base: u64, rvas: &RvaTable, bit: u32) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
-    if rvas.fn_veh_set_toggle_mod_bit != 0
+    if !vehicle_supports_road_mods(read_vehicle_type(veh, rvas)) {
+        return;
+    }
+    if read_veh_extra_comp(base, rvas, veh) > 0x10000
+        && rvas.fn_veh_set_toggle_mod_bit != 0
         && let Some(vh) = get_entity_script_handle(base, rvas, veh)
     {
         let f: extern "system" fn(*const trainer::ScriptHandle, u32) =
@@ -11908,13 +12416,17 @@ fn apply_vehicle_fuel_rate(base: u64, rvas: &RvaTable, rate: f32) {
     DIAG_VEH_FUEL_RATE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
 }
 
-/// Classic Menyoo One-Click Max Upgrade: repair + super-wash + full fuel + 0x fuel burn +
-/// Mod Kit 0 + Nitrous/Turbo/TyreSmoke/Hydraulics/Xenon/FireRetardent + Bulletproof Tires +
-/// 1.35x Race Grip + Showroom Gloss + Underglow Neon!
+/// Classic Menyoo One-Click Max Upgrade:
+/// - Safe on EVERY vehicle class (cars, bikes, quads, watercraft/boats, aircraft, trains, bicycles):
+///   full silent repair + super-wash + full fuel + 0x fuel burn + showroom gloss + saved custom RGB.
+/// - Automotive road mods (Mod Kit 0 + Nitrous/Turbo/Subwoofer/TyreSmoke/Hydraulics/Xenon/FireRetardent +
+///   Bulletproof Tires + 1.35x Race Grip + Underglow Neon) apply strictly to motorized wheeled road
+///   vehicles with a live `CVehicleWheelComp`, preventing NULL-pointer crashes on watercraft/aircraft/trains!
 fn apply_max_upgrade_vehicle(base: u64, rvas: &RvaTable) {
-    if let Some(veh) = active_or_last_vehicle(base, rvas)
-        && rvas.fn_vehicle_repair_silent != 0
-    {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if rvas.fn_vehicle_repair_silent != 0 {
         let f: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_vehicle_repair_silent) as usize) };
         f(veh);
@@ -11922,15 +12434,20 @@ fn apply_max_upgrade_vehicle(base: u64, rvas: &RvaTable) {
     apply_super_wash_vehicle(base, rvas);
     apply_refill_vehicle_fuel(base, rvas);
     apply_vehicle_fuel_rate(base, rvas, 0.0);
-    apply_vehicle_mod_kit(base, rvas, 0);
-    for bit in [23u32, 24, 25, 26, 27, 28, 29] {
-        apply_vehicle_mod_bit(base, rvas, bit, true);
-    }
-    apply_vehicle_bulletproof_tires(base, rvas, true);
-    apply_vehicle_grip_mult(base, rvas, 1.35);
     apply_vehicle_gloss(base, rvas, 1.0);
-    apply_vehicle_neon_channels(base, rvas, [true, true, true, true]);
-    apply_vehicle_neon_rgb(base, rvas, [0.0, 0.92, 1.0]);
+
+    let veh_type = read_vehicle_type(veh, rvas);
+    let has_wheels = record_veh_wheel_comp(base, rvas, veh) > 0x10000;
+    if vehicle_supports_road_mods(veh_type) && has_wheels {
+        apply_vehicle_mod_kit(base, rvas, 0);
+        for bit in [23u32, 24, 25, 26, 27, 28, 29] {
+            apply_vehicle_mod_bit(base, rvas, bit, true);
+        }
+        apply_vehicle_bulletproof_tires(base, rvas, true);
+        apply_vehicle_grip_mult(base, rvas, 1.35);
+        apply_vehicle_neon_channels(base, rvas, [true, true, true, true]);
+        apply_vehicle_neon_rgb(base, rvas, [0.0, 0.92, 1.0]);
+    }
     let saved_rgb = LAST_VEH_CUSTOM_RGB.load(Ordering::Relaxed);
     if (saved_rgb & 0x0100_0000) != 0 {
         apply_vehicle_primary_rgb_native(
@@ -12723,6 +13240,143 @@ fn apply_ped_wardrobe_slot(base: u64, rvas: &RvaTable, slot: u8, delta: i32) {
     apply_ped_wardrobe_seed(base, rvas, seed);
 }
 
+/// Sets a ped's native stance via `fn_set_ped_stance(CPed*, stance, immediate)`:
+/// `0 = Standing`, `1 = Crouch`, `2 = Low Stealth`, `3 = Alert / Combat`, `4 = Prone / Low Crawl`.
+fn apply_ped_stance_native(base: u64, rvas: &RvaTable, ped: u64, stance: u32, immediate: bool) -> bool {
+    if rvas.fn_set_ped_stance == 0 || ped < 0x10000 {
+        return false;
+    }
+    // SAFETY: verified 3-arg `SET_PED_STANCE(CPed*, u32 stance <= 4, u8 immediate)`.
+    let set_stance: extern "system" fn(u64, u32, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ped_stance) as usize) };
+    set_stance(ped, stance.min(4), u8::from(immediate));
+    true
+}
+
+/// Dynamically strips all removable wearable MetaPed clothing categories from ANY live `CPed*`
+/// (both protagonists, custom skins, and world NPCs) while preserving base body geometry via
+/// `fn_is_base_body_cat`, then invokes batch `fn_metaped_remove_categories` (auto-rebuilds mesh!).
+fn strip_ped_clothes_dynamic(base: u64, rvas: &RvaTable, ped: u64) -> usize {
+    if ped < 0x10000
+        || rvas.fn_get_ped_metaped_data == 0
+        || rvas.fn_is_base_body_cat == 0
+        || rvas.fn_metaped_remove_categories == 0
+    {
+        return 0;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return 0;
+    };
+    let get_mp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_metaped_data) as usize) };
+    let mp_data = get_mp(ent_id);
+    if mp_data <= 0x10000 {
+        return 0;
+    }
+    let count = trainer::safe_read::<u32>((mp_data + 0x160) as usize)
+        .unwrap_or(0)
+        .min(256);
+    if count == 0 {
+        return 0;
+    }
+    let is_base_body: extern "system" fn(u32) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_is_base_body_cat) as usize) };
+    let mut cats = Vec::<u32>::with_capacity(24);
+    for i in 0..count {
+        let chunk_addr = (mp_data + 0x168 + u64::from(i / 3) * 8) as usize;
+        let Some(chunk) = trainer::safe_read::<u64>(chunk_addr) else {
+            break;
+        };
+        if chunk <= 0x10000 {
+            continue;
+        }
+        let entry = chunk + u64::from(i % 3) * 0x28;
+        let Some(asset_ptr) = trainer::safe_read::<u64>(entry as usize) else {
+            continue;
+        };
+        if asset_ptr <= 0x10000 {
+            continue;
+        }
+        let Some(cat_hash) = trainer::safe_read::<u32>((asset_ptr + 0x54) as usize) else {
+            continue;
+        };
+        if cat_hash == 0 {
+            continue;
+        }
+        if is_base_body(cat_hash) == 0 && !cats.contains(&cat_hash) {
+            cats.push(cat_hash);
+        }
+    }
+    if cats.is_empty() {
+        return 0;
+    }
+    #[repr(C)]
+    struct CatSlice16 {
+        ptr: *const u32,
+        count: u32,
+        _pad: u32,
+    }
+    let slice = CatSlice16 {
+        ptr: cats.as_ptr(),
+        count: cats.len() as u32,
+        _pad: 0,
+    };
+    // SAFETY: verified 4-arg `MetaPedRemoveCategories(CPed*, *const CatSlice16, out_removed=NULL, reason=0x1d)`.
+    let remove_cats: extern "system" fn(u64, *const CatSlice16, *mut u8, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_metaped_remove_categories) as usize) };
+    remove_cats(ped, &slice, std::ptr::null_mut(), 0x1d);
+    cats.len()
+}
+
+fn apply_strip_player_clothes(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let removed = strip_ped_clothes_dynamic(base, rvas, ped);
+    if removed == 0 && rvas.strip_base_outfit_hash != 0 {
+        apply_ped_outfit_handle_cmd(base, rvas, rvas.strip_base_outfit_hash);
+    }
+}
+
+fn apply_strip_nearby_npcs(base: u64, rvas: &RvaTable, radius: f32, max_stripped: usize) {
+    let Some(player) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(player, rvas) else {
+        return;
+    };
+    let nearby = trainer::find_nearby_entities_in_pool(
+        base,
+        rvas,
+        rvas.ped_pool,
+        ppos,
+        radius,
+        &[player],
+        64,
+    );
+    let mut stripped_peds = 0usize;
+    for &(_, npc) in &nearby {
+        if stripped_peds >= max_stripped {
+            break;
+        }
+        if strip_ped_clothes_dynamic(base, rvas, npc) > 0 {
+            stripped_peds += 1;
+        }
+    }
+}
+
+fn apply_teleport_to_nearest_poi_blip(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    if let Some(target) = trainer::find_nearest_poi_blip(base, rvas, ppos) {
+        apply_teleport_safe(base, rvas, target);
+    }
+}
+
 fn apply_player_emote_action(base: u64, rvas: &RvaTable, kind: u8) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
@@ -12730,10 +13384,13 @@ fn apply_player_emote_action(base: u64, rvas: &RvaTable, kind: u8) {
     match kind {
         0 => apply_use_nearest_scenario(base, rvas),
         1 => {
-            let _ = issue_task_hands_up(base, rvas, ped, ped, 10_000);
+            // Fixed Hands Up: pins & streams clip dict via main-thread request + NULL facing handle!
+            let _ = issue_task_hands_up(base, rvas, ped, 0, -1);
         }
         2 => {
-            if rvas.fn_task_guard_pos != 0
+            // Alert / Combat Guard stance (persists cleanly under live player control!)
+            if !apply_ped_stance_native(base, rvas, ped, 3, true)
+                && rvas.fn_task_guard_pos != 0
                 && let Some(h) = get_entity_script_handle(base, rvas, ped)
             {
                 let guard: extern "system" fn(*const trainer::ScriptHandle, f32, f32, u8) =
@@ -12742,22 +13399,42 @@ fn apply_player_emote_action(base: u64, rvas: &RvaTable, kind: u8) {
             }
         }
         3 => {
-            // Verified GTA `PCF_RequestStealthMovement` (123): Stealth / Crouch stance toggle
-            set_ped_config_flag(base, rvas, ped, 123, true);
-        }
-        4 => {
-            // Prone / Low Crawl: forward low velocity impulse + verified stealth flag (123)
-            set_ped_config_flag(base, rvas, ped, 123, true);
-            if let Some((_, fwd, _, _)) = trainer::read_entity_basis_and_pos(ped, rvas) {
-                let len = fwd[0].hypot(fwd[1]).max(0.001);
-                set_entity_velocity_native(base, rvas, ped, [(fwd[0] / len) * 2.5, (fwd[1] / len) * 2.5, -1.5]);
+            // Real Native Crouch Stance (`SET_PED_STANCE(ped, 1, 1)`)
+            if !apply_ped_stance_native(base, rvas, ped, 1, true) {
+                set_ped_config_flag(base, rvas, ped, 123, true);
             }
         }
+        4 => {
+            // Real Native Prone / Low Crawl (`SET_PED_STANCE(ped, 4, 1)`, zero fake velocity!)
+            let _ = apply_ped_stance_native(base, rvas, ped, 4, true);
+        }
         5 => {
-            // Play Dead / Ragdoll drop
+            // Real Native Play Dead / Ragdoll Drop (`CTaskNMRelax`, zero fake upward launch!)
             apply_force_player_ragdoll(base, rvas);
         }
+        7 => {
+            // Low Stealth Crouch (`SET_PED_STANCE(ped, 2, 1)`)
+            if !apply_ped_stance_native(base, rvas, ped, 2, true) {
+                set_ped_config_flag(base, rvas, ped, 123, true);
+            }
+        }
+        8 => {
+            // Cower / Take Cover (`TASK_COWER(&ped_h, 10000, &null_h, 0)`)
+            if rvas.fn_task_cower != 0
+                && let Some(ped_h) = get_entity_script_handle(base, rvas, ped)
+            {
+                let null_h = trainer::ScriptHandle::default();
+                let cower: extern "system" fn(
+                    *const trainer::ScriptHandle,
+                    i32,
+                    *const trainer::ScriptHandle,
+                    u32,
+                ) = unsafe { std::mem::transmute((base + rvas.fn_task_cower) as usize) };
+                cower(&ped_h, 10_000, &null_h, 0);
+            }
+        }
         _ => {
+            let _ = apply_ped_stance_native(base, rvas, ped, 0, true);
             set_ped_config_flag(base, rvas, ped, 123, false);
             apply_clear_player_tasks(base, rvas);
         }
@@ -12775,6 +13452,16 @@ fn apply_restrain_nearest_ped(base: u64, rvas: &RvaTable) {
         trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 14.0, &[ped], 1);
     if let Some(&(_, target)) = nearby.first() {
         let _ = issue_task_hands_up(base, rvas, target, ped, 60_000);
+        if rvas.fn_set_enable_handcuffs != 0 {
+            let cuff: extern "system" fn(u64, u8, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_enable_handcuffs) as usize) };
+            cuff(target, 1, 1);
+        }
+        if rvas.fn_set_enable_bound_ankles != 0 {
+            let bind: extern "system" fn(u64, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_enable_bound_ankles) as usize) };
+            bind(target, 1);
+        }
         if rvas.fn_phys_freeze != 0 {
             let f: extern "system" fn(u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
@@ -12876,7 +13563,7 @@ fn apply_warp_to_nearest_train(base: u64, rvas: &RvaTable) {
         }
     }
     if let Some(v) = chosen {
-        let _ = warp_local_ped_into_vehicle(base, rvas, v, 0);
+        let _ = warp_local_ped_into_vehicle_reliable(base, rvas, v, 0);
     }
 }
 
@@ -12890,19 +13577,15 @@ fn apply_vehicle_neon_channels(base: u64, rvas: &RvaTable, ch: [bool; 4]) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    if !vehicle_supports_road_mods(read_vehicle_type(veh, rvas)) {
+        return;
+    }
+    if read_veh_engine_comp(base, rvas, veh) <= 0x10000 {
+        return;
+    }
     if rvas.fn_veh_set_neon_channels != 0
         && let Some(h) = get_entity_script_handle(base, rvas, veh)
     {
-        if rvas.fn_get_veh_engine_comp != 0
-            && let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
-        {
-            let get_eng: extern "system" fn(u32) -> u64 =
-                unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
-            let eng = get_eng(ent_id);
-            if eng > 0x10000 {
-                DIAG_VEH_ENGINE_COMP.store(eng, Ordering::Relaxed);
-            }
-        }
         let f: extern "system" fn(*const trainer::ScriptHandle, u8, u8, u8, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_veh_set_neon_channels) as usize) };
         f(&h, u8::from(ch[0]), u8::from(ch[1]), u8::from(ch[2]), u8::from(ch[3]));
@@ -12928,15 +13611,9 @@ fn apply_vehicle_extra(base: u64, rvas: &RvaTable, extra_id: u32, enable: bool) 
             DIAG_VEH_VAR_COMP.store(var_comp, Ordering::Relaxed);
         }
     }
-    if rvas.fn_get_veh_extra_comp != 0
-        && let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
-    {
-        let get_ex: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_veh_extra_comp) as usize) };
-        let ex = get_ex(ent_id);
-        if ex > 0x10000 {
-            DIAG_VEH_EXTRA_COMP.store(ex, Ordering::Relaxed);
-        }
+    let extra = read_veh_extra_comp(base, rvas, veh);
+    if extra <= 0x10000 {
+        return;
     }
     if let Some(h) = get_entity_script_handle(base, rvas, veh) {
         if enable && rvas.fn_veh_set_toggle_mod_bit != 0 {
@@ -14334,5 +15011,23 @@ mod tests {
             let _ = VirtualFree(h.stub_mem.cast(), 0, MEM_RELEASE);
             let _ = VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn road_mod_guard_excludes_watercraft_aircraft_and_trains() {
+        // Motorized wheeled road vehicles (Car=0, Quad=2, Bike=7) support full road mods
+        assert!(vehicle_supports_road_mods(Some(0)));
+        assert!(vehicle_supports_road_mods(Some(2)));
+        assert!(vehicle_supports_road_mods(Some(7)));
+
+        // Watercraft (Boat/Jetski=9, Canoe=10, RowingBoat=11), Aircraft (Plane=1, Heli=5, Blimp=6),
+        // Bicycles (8), Trains (12..=14), Draft/Mounted (3, 4), and unknown (None) MUST be guarded!
+        for vt in [1u8, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14] {
+            assert!(
+                !vehicle_supports_road_mods(Some(vt)),
+                "veh_type {vt} must not allow car-only road mods"
+            );
+        }
+        assert!(!vehicle_supports_road_mods(None));
     }
 }
