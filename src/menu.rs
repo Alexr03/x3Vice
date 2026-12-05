@@ -469,7 +469,9 @@ pub enum SubmenuId {
     SpoonerDatabase,
     SpoonerSettings,
     SpoonerScenes,
+    SpoonerMaps,
     MiscOptions,
+    Rainbomizer,
     WaterSeaLevel,
     ZombieApocalypse,
     MissionLauncher,
@@ -491,6 +493,8 @@ pub enum SubmenuId {
     SettingsFreeCamBinds,
     Plugins,
     PluginCustom(u32),
+    Scripts,
+    CoopOnline,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -570,6 +574,7 @@ pub enum TextPromptKind {
     SaveCustomTheme,
     SaveCustomVehicle,
     SaveSpoonerScene,
+    SaveSpoonerMapName,
     SaveOutfit,
     CustomPlate,
     ApplyOutfitById,
@@ -587,6 +592,7 @@ pub enum TextPromptKind {
     TattooSearch,
     InventorySearch,
     SaveBookmarkName,
+    CoopJoinAddr,
 }
 
 #[derive(Clone, Debug)]
@@ -1258,6 +1264,47 @@ pub enum Action {
     SpoonerNativeAttachPlayer,
     SpoonerNativeAttachVehicle,
     SpoonerNativeDetach,
+    // Wave 10 (`v3.0.0`): Spooner Maps/Quick-Attach, Scripts Runner, i18n Language & TRUE Rainbomizer
+    ToggleSpoonerMapDeleteMode,
+    LoadSpoonerMap(usize),
+    DeleteSpoonerMap(usize),
+    SpoonerQuickAttachPreset(u8),
+    SpoonerDetachAll,
+    RunScript(usize),
+    StopAllScripts,
+    ReloadScripts,
+    CycleMenuLanguage,
+    ReloadLanguages,
+    ToggleRainboTraffic,
+    ToggleRainboTrafficAll,
+    ToggleRainboPeds,
+    ToggleRainboPedsAnimals,
+    ToggleRainboTrafficColors,
+    StopAllRainbomizer,
+    // Wave 10 Community Upgrades: Keep Weapons on Swap, TRUE Rainbomizer v2 & P2P Co-Op
+    ToggleKeepWeaponsOnSwap,
+    ToggleRainboInPlace,
+    RainboSwapStreetNow,
+    CoopHostLobby,
+    CoopLeaveLobby,
+    CoopToggleEmptyWorld,
+    CoopToggleSyncWorld,
+    CoopToggleNametags,
+    CoopTeleportToPeer,
+    CoopToggleLoopbackPeer,
+    // Wave 10 Community Part 2 (Schema v23 verified RE features)
+    TriggerTransformedMeleeAttack,
+    ToggleNpcAnimalAttackHotkey,
+    PedVocalizeNow,
+    CycleVocalizeStyle,
+    AdjustVocalizePainType,
+    AdjustGymFatLevel,
+    MaxAllGymStats,
+    EquipFunctionalBag(u8),
+    RemoveFunctionalBag,
+    ToggleRevealFullMap,
+    ResetMapFogOfWar,
+    CycleMovementClipSet,
 }
 
 #[derive(Clone, Debug)]
@@ -1609,6 +1656,28 @@ pub const PED_SPAWN_ROLES: &[&str] = &[
     "Neutral NPC",
     "Armed Defender",
     "Armed Attacker",
+];
+
+pub const MOVEMENT_STYLE_LABELS: &[&str] = &[
+    "Default",
+    "Male Lead",
+    "Female Lead",
+    "Generic Male",
+    "Generic Female",
+];
+
+pub const VOCALIZE_STYLE_LABELS: &[&str] = &[
+    "Pain / Grunt (0..13)",
+    "Greet",
+    "Friendly Greet",
+    "Taunt / Threaten",
+    "Curse",
+    "Cheer / Agree",
+    "Thanks",
+    "Shocked",
+    "Insult",
+    "Bye",
+    "Animal Vocal (Auto)",
 ];
 
 pub const PED_CATEGORY_FILTERS: &[&str] = &[
@@ -2128,6 +2197,20 @@ pub struct MenyooState {
     pub veh_highbeams_on: bool,
     pub wep_engine_rapid_fire: bool,
     pub wep_engine_rapid_fire_mult: f32,
+    // Wave 10 (`v3.0.0`) state: Stunt Maps (Maps/*.json) & TRUE Rainbomizer toggles
+    pub spooner_maps: Vec<String>,
+    pub spooner_map_delete_mode: bool,
+    pub rainbo_traffic_on: bool,
+    pub rainbo_traffic_all: bool,
+    pub rainbo_peds_on: bool,
+    pub rainbo_peds_animals: bool,
+    pub rainbo_traffic_colors: bool,
+    pub rainbo_in_place_on: bool,
+    // Wave 10 Community Part 2 (Schema v23) UI state
+    pub gym_fat_level: i32,
+    pub vocalize_style_idx: u8,
+    pub vocalize_pain_type: u32,
+    pub movement_clipset_style: u8,
 }
 
 impl MenyooState {
@@ -2142,6 +2225,7 @@ impl MenyooState {
         let custom_themes = trainer::list_custom_themes(&stuff_dir);
         let saved_vehicles = trainer::list_saved_vehicles(&stuff_dir);
         let spooner_scenes = trainer::list_spooner_scenes(&stuff_dir);
+        let spooner_maps = trainer::list_spooner_maps(&stuff_dir);
         let saved_outfits = trainer::list_saved_outfits(&stuff_dir);
         let teleport_bookmarks = trainer::load_teleport_bookmarks(&stuff_dir);
         sound::set_enabled(cfg.sound_enabled);
@@ -2595,7 +2679,24 @@ impl MenyooState {
             veh_highbeams_on: false,
             wep_engine_rapid_fire: false,
             wep_engine_rapid_fire_mult: 4.0,
+            spooner_maps,
+            spooner_map_delete_mode: false,
+            rainbo_traffic_on: false,
+            rainbo_traffic_all: false,
+            rainbo_peds_on: false,
+            rainbo_peds_animals: false,
+            rainbo_traffic_colors: false,
+            rainbo_in_place_on: false,
+            gym_fat_level: 3,
+            vocalize_style_idx: 0,
+            vocalize_pain_type: 0,
+            movement_clipset_style: 0,
         };
+        hook::set_keep_weapons_on_swap(state.cfg.keep_weapons_on_model_change);
+        hook::set_npc_animal_attack_hotkey(state.cfg.npc_animal_attack_hotkey);
+        if state.cfg.reveal_full_map {
+            let _ = hook::enqueue(MainThreadCmd::SetRevealFullMap(true));
+        }
         hook::set_metaped_stack_mode(state.wardrobe_stack_mode);
         hook::set_initial_population(state.ped_density, state.veh_density);
         hook::set_gravity_gun_params(
@@ -3788,6 +3889,16 @@ impl MenyooState {
                 "Saved to menyooStuff/Spooner/<name>.json",
                 format!("Metro Map #{}", self.spooner_scenes.len() + 1),
             ),
+            TextPromptKind::SaveSpoonerMapName => (
+                "Save Stunt / Spooner Map (.json)",
+                "Saved to menyooStuff/Maps/<name>.json (transforms + attachments)",
+                format!("Stunt Map #{}", self.spooner_maps.len() + 1),
+            ),
+            TextPromptKind::CoopJoinAddr => (
+                "Join P2P Co-Op Host ([IPv6]:port or IPv4:port)",
+                "Example: [::1]:7788 (local loopback), [2601::1]:7788, or 192.168.1.50:7788",
+                self.cfg.coop_last_peer.clone(),
+            ),
             TextPromptKind::SaveOutfit => (
                 "Save Wardrobe Outfit (.json)",
                 "Saved to menyooStuff/Outfits/<name>.json",
@@ -4134,6 +4245,51 @@ impl MenyooState {
                         );
                     }
                     Err(_) => sound::play(MenuSound::Error),
+                }
+            }
+            TextPromptKind::SaveSpoonerMapName => {
+                let map = hook::export_spooner_scene(val, &self.rvas);
+                let count = map.entities.len();
+                match trainer::save_spooner_map(&self.stuff_dir, &map) {
+                    Ok(()) => {
+                        self.spooner_maps = trainer::list_spooner_maps(&self.stuff_dir);
+                        sound::play(MenuSound::Select);
+                        self.push_toast(
+                            "Stunt Maps",
+                            "Map Saved",
+                            &format!("Saved \"{val}\" ({count} entities) to menyooStuff/Maps/!"),
+                            Duration::from_secs(4),
+                            true,
+                        );
+                    }
+                    Err(_) => sound::play(MenuSound::Error),
+                }
+            }
+            TextPromptKind::CoopJoinAddr => {
+                let addr = val.trim();
+                match crate::coop::join_lobby(addr, &self.cfg.coop_player_name) {
+                    Ok(remote) => {
+                        self.cfg.coop_last_peer = addr.to_owned();
+                        let _ = self.cfg.save(&self.stuff_dir);
+                        sound::play(MenuSound::Select);
+                        self.push_toast(
+                            "P2P Co-Op",
+                            "Joining Host",
+                            &format!("Connected UDP peer to {remote} (20 Hz sync active)!"),
+                            Duration::from_secs(5),
+                            true,
+                        );
+                    }
+                    Err(e) => {
+                        sound::play(MenuSound::Error);
+                        self.push_toast(
+                            "P2P Co-Op",
+                            "Join Failed",
+                            &e,
+                            Duration::from_secs(5),
+                            false,
+                        );
+                    }
                 }
             }
             TextPromptKind::SaveOutfit => {
@@ -4584,6 +4740,7 @@ impl MenyooState {
             temp_locked: self.temp_locked,
             temp_target_idx: self.temp_target_idx,
             temp_raw_score: self.temp_raw_score,
+            reveal_full_map: self.cfg.reveal_full_map,
         }
     }
 
@@ -4680,6 +4837,10 @@ impl MenyooState {
                 target: self.temp_target_idx,
                 locked: true,
             });
+        }
+        if p.reveal_full_map {
+            self.cfg.reveal_full_map = true;
+            let _ = hook::enqueue(MainThreadCmd::SetRevealFullMap(true));
         }
 
         self.sync_hook_loops();
@@ -4841,6 +5002,9 @@ impl MenyooState {
             }
         }
         for (title, sub, body) in crate::plugins::drain_notifications() {
+            self.push_toast(&title, &sub, &body, Duration::from_secs(4), true);
+        }
+        for (title, sub, body) in crate::scripts::drain_script_toasts() {
             self.push_toast(&title, &sub, &body, Duration::from_secs(4), true);
         }
         let before = self.toasts.len();
@@ -5253,6 +5417,10 @@ impl MenyooState {
             self.saved_vehicles = trainer::list_saved_vehicles(&self.stuff_dir);
         } else if next == SubmenuId::VehicleLscMods {
             let _ = hook::enqueue(MainThreadCmd::ScanVehicleLscMods);
+        } else if next == SubmenuId::SpoonerMaps {
+            self.spooner_maps = trainer::list_spooner_maps(&self.stuff_dir);
+        } else if next == SubmenuId::Scripts {
+            let _ = crate::scripts::reload_scripts();
         } else if next == SubmenuId::TeleportBookmarks {
             self.teleport_bookmarks = trainer::load_teleport_bookmarks(&self.stuff_dir);
             if self.atlas_locations.is_empty() && crate::names::location_count() > 0 {
@@ -5366,7 +5534,9 @@ impl MenyooState {
             SubmenuId::SpoonerDatabase => "Spooner Entity DB".into(),
             SubmenuId::SpoonerSettings => "Spooner Settings".into(),
             SubmenuId::SpoonerScenes => "Saved Spooner Scenes".into(),
+            SubmenuId::SpoonerMaps => "Stunt Maps & Builds".into(),
             SubmenuId::MiscOptions => "Misc Options".into(),
+            SubmenuId::Rainbomizer => "TRUE Rainbomizer".into(),
             SubmenuId::WaterSeaLevel => "Water & Sea Level".into(),
             SubmenuId::ZombieApocalypse => "Zombie Apocalypse".into(),
             SubmenuId::MissionLauncher => "Mission Launcher".into(),
@@ -5387,6 +5557,8 @@ impl MenyooState {
             SubmenuId::SettingsSound => "Sound Settings".into(),
             SubmenuId::SettingsFreeCamBinds => "FreeCam Keybinds".into(),
             SubmenuId::Plugins => "Plugins".into(),
+            SubmenuId::Scripts => "Scripts & Macros".into(),
+            SubmenuId::CoopOnline => "Online (P2P Co-Op)".into(),
             SubmenuId::PluginCustom(id) => {
                 crate::plugins::submenu_title(id).unwrap_or_else(|| "Plugin Menu".into())
             }
@@ -5417,7 +5589,16 @@ impl MenyooState {
                     items.push(MenuItem::submenu("Weather Options", SubmenuId::WeatherLighting, if proxy { "Live world weather presets" } else { "Engine weather, real-time ambient GI & SSAO" }, true));
                     items.push(MenuItem::submenu("Time Options", SubmenuId::TimeOptions, if proxy { "Live world clock, sunrise/sunset presets & clock HUD" } else { "World clock, Game speed, bullet time & clock HUD" }, true));
                     items.push(MenuItem::submenu("Object Spooner", SubmenuId::ObjectSpooner, "LIVE world prop spawner, move/rotate/freeze/god-mode & deletion", true));
+                    items.push(MenuItem::submenu("TRUE Rainbomizer", SubmenuId::Rainbomizer, "Zero-RAM mission-safe ambient traffic vehicle & pedestrian randomizer!", true));
+                    items.push(MenuItem::submenu("Online (P2P Co-Op)", SubmenuId::CoopOnline, "Experimental pure-UDP IPv6/IPv4 P2P Free-Roam Co-Op (zero VPN needed over IPv6!)", true));
                     items.push(MenuItem::submenu("Misc Options", SubmenuId::MiscOptions, "Meteor Shower, Studio Presets, Vision Hax, Population Density & Tools", true));
+                    let s_cnt = crate::scripts::list_scripts().len();
+                    let s_lbl = if s_cnt == 0 {
+                        "Scripts & Macros".to_owned()
+                    } else {
+                        format!("Scripts & Macros ({s_cnt})")
+                    };
+                    items.push(MenuItem::submenu(&s_lbl, SubmenuId::Scripts, "Run zero-compile .ms / .txt automation macros from menyooStuff/scripts/", true));
                     let p_cnt = crate::plugins::loaded_count();
                     let p_lbl = if p_cnt == 0 {
                         "Plugins".to_owned()
@@ -5568,6 +5749,35 @@ impl MenyooState {
                     "Instantly grants tracker jammers, lockpicks, bolt cutters, key cloner, plate changer & gear!",
                     true,
                 ));
+                items.push(MenuItem::sep("---Backpacks & Functional Carry Bags (LIVE)---"));
+                for (bag_idx, (bag_lbl, bag_desc)) in [
+                    ("Equip Functional Backpack", "Adds & equips the carry Backpack into your active inventory & duffel slot!"),
+                    ("Equip Functional Duffel Bag", "Adds & equips the Duffel Bag into your active inventory & duffel slot!"),
+                    ("Equip Functional Stash Bag", "Adds & equips the Stash Bag into your active inventory & duffel slot!"),
+                    ("Equip Explosives Carry Bag", "Adds & equips the Explosives Bag into your active inventory & duffel slot!"),
+                    ("Equip Tote Carry Bag", "Adds & equips the Tote Bag into your active inventory & duffel slot!"),
+                    ("Equip Briefcase", "Adds & equips the Briefcase into your active inventory & duffel slot!"),
+                    ("Equip Cooler Box", "Adds & equips the Cooler into your active inventory & duffel slot!"),
+                    ("Equip Supply Crate", "Adds & equips the Crate into your active inventory & duffel slot!"),
+                    ("Equip Wallet", "Adds & equips the Wallet into your active inventory!"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    items.push(MenuItem::option(
+                        bag_lbl,
+                        Action::EquipFunctionalBag(bag_idx as u8),
+                        bag_desc,
+                        true,
+                    ));
+                }
+                items.push(MenuItem::option(
+                    "Remove / Unequip Carry Bag",
+                    Action::RemoveFunctionalBag,
+                    "Removes your equipped carry bag GUID from inventory & clears the MetaPed duffel slot!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---All Inventory Items---"));
                 items.push(MenuItem::option(
                     &format!("Give All in Category ({cat_lbl}, x{qty})"),
                     Action::GiveInventoryCurrentCategory,
@@ -5733,6 +5943,34 @@ impl MenyooState {
                     &format!("Tattoo Studio ({} Tattoos)", self.tattoo_catalog.len()),
                     SubmenuId::TattooStudio,
                     "Apply any of 1,458 catalog tattoos across 13 zones or 1-click atomic Remove ALL Tattoos on Player or Nearby NPCs!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Backpacks & Functional Carry Bags (LIVE)---"));
+                for (bag_idx, bag_lbl) in [
+                    "Equip Functional Backpack",
+                    "Equip Functional Duffel Bag",
+                    "Equip Functional Stash Bag",
+                    "Equip Explosives Carry Bag",
+                    "Equip Tote Carry Bag",
+                    "Equip Briefcase",
+                    "Equip Cooler Box",
+                    "Equip Supply Crate",
+                    "Equip Wallet",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    items.push(MenuItem::option(
+                        bag_lbl,
+                        Action::EquipFunctionalBag(bag_idx as u8),
+                        "Equips this functional carry container in both inventory & MetaPed duffel bag slot!",
+                        true,
+                    ));
+                }
+                items.push(MenuItem::option(
+                    "Remove / Unequip Carry Bag",
+                    Action::RemoveFunctionalBag,
+                    "Unequips and removes the functional bag from both inventory & MetaPed duffel slot!",
                     true,
                 ));
                 items.push(MenuItem::sep("---Quick Strip & Base Presets (LIVE)---"));
@@ -5984,6 +6222,13 @@ impl MenyooState {
                 items.push(MenuItem::sep("---Active Player Skin---"));
                 items.push(MenuItem::tag("Active Skin", self.active_skin_label.clone(), "Currently active playable ped model", true));
                 items.push(MenuItem::toggle(
+                    "Keep Weapons on Model Change",
+                    self.cfg.keep_weapons_on_model_change,
+                    Action::ToggleKeepWeaponsOnSwap,
+                    "Automatically snapshots & restores your full weapon loadout, active firearm & ammo after swapping character skins (saved in menyooConfig.ini)!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
                     "Permanent Skin Override (Cutscenes)",
                     self.permanent_skin_enabled,
                     Action::TogglePermanentSkin,
@@ -6016,6 +6261,49 @@ impl MenyooState {
                     "Current Skin Outfits & Clothing",
                     SubmenuId::WardrobeOutfits,
                     "Browse & apply clothing/outfits by ID or preset for whichever skin you are wearing!",
+                    true,
+                ));
+                let move_lbl = MOVEMENT_STYLE_LABELS[(self.movement_clipset_style as usize) % MOVEMENT_STYLE_LABELS.len()];
+                let voice_lbl = VOCALIZE_STYLE_LABELS[(self.vocalize_style_idx as usize) % VOCALIZE_STYLE_LABELS.len()];
+                items.push(MenuItem::sep("---Transformed Attack, Voices & Walk Style---"));
+                items.push(MenuItem::option(
+                    "Attack / Bite Nearest Target",
+                    Action::TriggerTransformedMeleeAttack,
+                    "Triggers real engine NPC melee or Animal bite/charge attack on nearest target within 15m (auto-releases control)!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Auto-Bind Attack Key (NPC/Animal)",
+                    self.cfg.npc_animal_attack_hotkey,
+                    Action::ToggleNpcAnimalAttackHotkey,
+                    "When transformed into an NPC or Animal, press F / Xbox B (or LMB / RT as Animal) to melee/bite nearest target!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Speak / Bark / Roar Now",
+                    Action::PedVocalizeNow,
+                    "Plays the selected NPC ambient voice line or Animal vocalization/pain roar safely on main thread!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Voice Line Style",
+                    voice_lbl.into(),
+                    Action::CycleVocalizeStyle,
+                    "Choose vocalization style: Pain/Roar, Greet, Taunt, Cheer, Shocked, Insult, Bye, or Animal Vocal!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Vocalization / Pain Type",
+                    format!("Type {} / 13", self.vocalize_pain_type),
+                    Action::AdjustVocalizePainType,
+                    "Select Pain ID (0..=13) for humans or starting vocalization slot for animals!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Movement Animation Style",
+                    move_lbl.into(),
+                    Action::CycleMovementClipSet,
+                    "Swap walk/run movement clipset live: Default, Male Lead, Female Lead, Generic Male, or Generic Female!",
                     true,
                 ));
                 items.push(MenuItem::sep("---Browse & Swap Playable Skins---"));
@@ -6256,24 +6544,37 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::slider(
-                    "Strength Workout Level",
-                    format!("{} / 4", self.strength_level),
+                    "Gym Fat / Weight Level",
+                    format!("Lv. {} / 5", self.gym_fat_level),
+                    Action::AdjustGymFatLevel,
+                    "Sets Phone Fitness Body Weight Level (1..=5) AND live 3D protagonist weight/belly/metabolism immediately!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Gym Muscle / Strength Level",
+                    format!("Lv. {} / 5", self.strength_level),
                     Action::AdjustStrengthLevel,
-                    "Sets active protagonist Current Level: Muscle (1-4) & Health Max (0-100 scale)!",
+                    "Sets Phone Fitness Muscle Level (1..=5), Health Max (0..100) AND live 3D muscle sculpt immediately!",
                     true,
                 ));
                 items.push(MenuItem::slider(
-                    "Cardio Workout Level",
-                    format!("{} / 4", self.cardio_level),
+                    "Gym Cardio Level",
+                    format!("Lv. {} / 5", self.cardio_level),
                     Action::AdjustCardioLevel,
-                    "Sets active protagonist Current Level: Cardio (1-4) & Stamina Max (0-100 scale)!",
+                    "Sets Phone Fitness Cardio Level (1..=5) & Stamina Max (0..100 scale)!",
                     true,
                 ));
                 items.push(MenuItem::slider(
-                    "Focus Level",
-                    format!("{} / 4", self.focus_level),
+                    "Gym Focus Level",
+                    format!("Lv. {} / 5", self.focus_level),
                     Action::AdjustFocusLevel,
-                    "Sets active protagonist Current Level: Focus (1-4), Focus Max & Special Ability Max (0-100 scale)!",
+                    "Sets Phone Fitness Focus Level (1..=5), Focus Max & Special Ability Max (0..100 scale)!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Max All Gym Stats (Lv. 5)",
+                    Action::MaxAllGymStats,
+                    "Sets Muscle=5, Cardio=5, Focus=5, Fat=3 (Athletic), all Max Attribute Bars=100 & updates live 3D body!",
                     true,
                 ));
                 items.push(MenuItem::slider(
@@ -6657,6 +6958,26 @@ impl MenyooState {
                     "Browse & play dances, emotes, gestures, smoke/drink, fitness, sit/lean & surrender on Player or NPCs!",
                     true,
                 ));
+                let move_lbl = MOVEMENT_STYLE_LABELS[(self.movement_clipset_style as usize) % MOVEMENT_STYLE_LABELS.len()];
+                items.push(MenuItem::slider(
+                    "Movement Animation Style",
+                    move_lbl.into(),
+                    Action::CycleMovementClipSet,
+                    "Swap walk/run movement clipset live: Default, Male Lead, Female Lead, Generic Male, or Generic Female!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Attack / Bite Nearest Target (NPC/Animal)",
+                    Action::TriggerTransformedMeleeAttack,
+                    "Triggers real engine NPC melee or Animal bite/charge attack on nearest ped within 15m!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Speak / Bark / Roar Now",
+                    Action::PedVocalizeNow,
+                    "Plays the selected NPC speech line or Animal vocalization/pain roar!",
+                    true,
+                ));
                 items.push(MenuItem::sep("---World Scenarios & Emotes (LIVE)---"));
                 items.push(MenuItem::option("Use Nearest World Scenario", Action::PlayerEmoteAction(0), "Native TASK_USE_NEAREST_SCENARIO_TO_POS with enter anim (sit, lean, ATM, prop)!", true));
                 items.push(MenuItem::option("Hands Up / Surrender", Action::PlayerEmoteAction(1), "Native TASK_HANDS_UP (clean NULL facing + surrender pose)!", true));
@@ -6694,6 +7015,32 @@ impl MenyooState {
                     "Random Fur / Scale Variation",
                     Action::RandomizePedVariation,
                     "Calls native SET_PED_RANDOM_VARIATION to cycle animal fur, scales, or feathers!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Bite / Charge Nearest Target",
+                    Action::TriggerTransformedMeleeAttack,
+                    "Triggers authentic animal bite/maul/charge task on nearest ped within 15m & auto-returns control!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Auto-Bind Attack Key (F / LMB / RT / B)",
+                    self.cfg.npc_animal_attack_hotkey,
+                    Action::ToggleNpcAnimalAttackHotkey,
+                    "Press F, LMB, RT, or B while playing as an animal to lunge & bite the nearest target!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Bark / Growl / Roar Now",
+                    Action::PedVocalizeNow,
+                    "Triggers authentic animal vocalization / pain sound on your current animal ped!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Vocalization Type (0..13)",
+                    format!("Type {} / 13", self.vocalize_pain_type),
+                    Action::AdjustVocalizePainType,
+                    "Cycle animal vocalization slot (Bark, Roar, Growl, Hiss, Attack, Call, Squawk, Purr, Idle, Pain)!",
                     true,
                 ));
                 items.push(MenuItem::option(
@@ -8128,6 +8475,8 @@ impl MenyooState {
                 items.push(MenuItem::option("Teleport To Nearest Map POI / Club Blip", Action::TeleportNearestPoiBlip, "Scans live g_BlipPool for the nearest map venue/POI blip & warps safely onto solid ground!", true));
                 items.push(MenuItem::option("Forward (+5m)", Action::TeleportForward, "Warp 5 metres ahead along your live 3D heading (+ vehicle!)", true));
                 items.push(MenuItem::option("Into Nearest Vehicle", Action::TeleportNearestVehicle, "Finds closest live CVehicle* and warps you straight into the driver's seat!", true));
+                items.push(MenuItem::toggle("Reveal Entire Map (No Fog of War)", self.cfg.reveal_full_map, Action::ToggleRevealFullMap, "Unlocks & reveals the ENTIRE Pause Map & Minimap immediately (removes Fog of War, saved in menyooConfig.ini)!", true));
+                items.push(MenuItem::option("Reset Map Fog of War", Action::ResetMapFogOfWar, "Wipes discovered map tiles and restores default Fog of War cleanly.", true));
                 items.push(MenuItem::toggle("Display Coords (XYZH)", self.cfg.display_xyzh, Action::ToggleDisplayXyzh, "Show live X / Y / Z / Heading HUD in top-right", true));
                 items.push(MenuItem::sep("---Ready To Go & World Atlas---"));
                 items.push(MenuItem::submenu(
@@ -9118,6 +9467,8 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Native Engine Night Vision FX", self.native_nightvision, Action::ToggleNativeNightVision, "Native Sandbox Engine engine gfx_set_nightvision_fx hardware night-vision toggle!", true));
                 items.push(MenuItem::toggle("Native Engine Thermal FX", self.native_thermalvision, Action::ToggleNativeThermalVision, "Native Sandbox Engine engine gfx_set_thermal_fx hardware FLIR heat-vision toggle!", true));
                 items.push(MenuItem::option("Launch Firework Show! (6 Bursts)", Action::LaunchFireworkShow, "Fires a celebratory 6-burst EXP_TAG_FIREWORK (21) show into the Vice sky!", true));
+                items.push(MenuItem::toggle("Reveal Entire Map (No Fog of War)", self.cfg.reveal_full_map, Action::ToggleRevealFullMap, "Disables Minimap & Pause Map Fog of War across the entire world map!", true));
+                items.push(MenuItem::option("Reset Map Fog of War", Action::ResetMapFogOfWar, "Resets discovered map tiles and restores Fog of War.", true));
                 items.push(MenuItem::option(
                     &format!("Rescan Live Weathers ({} Found)", self.live_weathers.len()),
                     Action::ScanLiveWeathers,
@@ -9248,6 +9599,12 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::submenu("Saved Spooner Scenes", SubmenuId::SpoonerScenes, "Save & load full Object Spooner maps from menyooStuff/Spooner/*.json!", true));
+                items.push(MenuItem::submenu(
+                    &format!("Stunt Maps & Builds ({})", self.spooner_maps.len()),
+                    SubmenuId::SpoonerMaps,
+                    "Save, load & delete complete Stunt Maps (transforms, freeze/alpha/collision & attachments) in menyooStuff/Maps/*.json!",
+                    true,
+                ));
                 items.push(MenuItem::submenu("Spooner Settings", SubmenuId::SpoonerSettings, "Configure dynamic physics, invincibility & HUD readout", true));
                 let scan_p_lbl = if self.live_props.is_empty() {
                     "Scan Live Sandbox Engine Prop Table".into()
@@ -9289,7 +9646,12 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Attach Lock Active", hud.attached, Action::SpoonerToggleAttach, "Locks selected entity to chosen Attach Target with 6-DOF offsets below!", true));
                 items.push(MenuItem::option("Native Engine Attach -> Player", Action::SpoonerNativeAttachPlayer, "Hard-attaches selected entity onto player ped via verified ATTACH_ENTITY_TO_ENTITY (zero jitter!)", true));
                 items.push(MenuItem::option("Native Engine Attach -> Vehicle", Action::SpoonerNativeAttachVehicle, "Hard-attaches selected entity onto active vehicle via verified ATTACH_ENTITY_TO_ENTITY (zero jitter!)", true));
+                items.push(MenuItem::option("Quick Preset: Ramp Bumper (Vehicle)", Action::SpoonerQuickAttachPreset(0), "Snaps selected prop as an angled front-bumper stunt ramp on your active vehicle!", true));
+                items.push(MenuItem::option("Quick Preset: Roof Mount (Vehicle)", Action::SpoonerQuickAttachPreset(1), "Mounts selected prop centered cleanly on your active vehicle's roof!", true));
+                items.push(MenuItem::option("Quick Preset: Player Hat / Head", Action::SpoonerQuickAttachPreset(2), "Attaches selected prop cleanly above the local player's head!", true));
+                items.push(MenuItem::option("Quick Preset: Player Carry Ahead", Action::SpoonerQuickAttachPreset(3), "Attaches selected prop in front of the player at chest height!", true));
                 items.push(MenuItem::option("Native Engine Detach Selected", Action::SpoonerNativeDetach, "Detaches selected entity cleanly via verified DETACH_ENTITY & restores dynamic physics!", true));
+                items.push(MenuItem::option("Detach All Attached Entities", Action::SpoonerDetachAll, "Detaches EVERY attached Spooner entity cleanly & disables attach lock!", true));
                 items.push(MenuItem::slider("Attach Offset X (Side)", format!("{:+.1} m", att[0]), Action::SpoonerAdjustAttachX, "Adjust lateral attachment offset (+/- 0.2m)", true));
                 items.push(MenuItem::slider("Attach Offset Y (Ahead)", format!("{:+.1} m", att[1]), Action::SpoonerAdjustAttachY, "Adjust forward attachment offset (+/- 0.2m)", true));
                 items.push(MenuItem::slider("Attach Offset Z (Height)", format!("{:+.1} m", att[2]), Action::SpoonerAdjustAttachZ, "Adjust vertical attachment offset (+/- 0.2m)", true));
@@ -9424,6 +9786,224 @@ impl MenyooState {
                 }
             }
 
+            SubmenuId::SpoonerMaps => {
+                items.push(MenuItem::option(
+                    "Save Current Stunt Map... (Maps/*.json)",
+                    Action::OpenTextPrompt(TextPromptKind::SaveSpoonerMapName),
+                    "Saves all tracked Spooner props/vehicles/peds with 6-DOF transforms, freeze/collision/alpha & attachments into menyooStuff/Maps/<name>.json!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Delete Mode (Select To Remove)",
+                    self.spooner_map_delete_mode,
+                    Action::ToggleSpoonerMapDeleteMode,
+                    "When ON, pressing Enter on a saved map below permanently deletes its .json from menyooStuff/Maps/!",
+                    true,
+                ));
+                items.push(MenuItem::sep(&format!(
+                    "---Saved Stunt Maps ({})---",
+                    self.spooner_maps.len()
+                )));
+                if self.spooner_maps.is_empty() {
+                    items.push(MenuItem::tag(
+                        "No Saved Maps Yet",
+                        "Empty".into(),
+                        "Spawn props/ramps then select 'Save Current Stunt Map...' above!",
+                        true,
+                    ));
+                } else {
+                    for (idx, name) in self.spooner_maps.iter().enumerate() {
+                        let (lbl, act, desc) = if self.spooner_map_delete_mode {
+                            (
+                                format!("[DELETE] {name}"),
+                                Action::DeleteSpoonerMap(idx),
+                                "Permanently deletes this saved map .json from menyooStuff/Maps/!",
+                            )
+                        } else {
+                            (
+                                name.clone(),
+                                Action::LoadSpoonerMap(idx),
+                                "Restores all props, vehicles, peds, transforms, freeze/alpha/collision & attachments!",
+                            )
+                        };
+                        items.push(MenuItem::option(&lbl, act, desc, true));
+                    }
+                }
+            }
+
+            SubmenuId::Rainbomizer => {
+                let w10 = hook::wave10_status();
+                items.push(MenuItem::sep("---TRUE Rainbomizer (Zero-RAM, Mission-Safe)---"));
+                items.push(MenuItem::tag(
+                    "Traffic Hooks / Loaded Pool / Swaps",
+                    format!(
+                        "{}/4 | {} Models | {} Swaps",
+                        w10.rainbo_veh_hooks, w10.rainbo_veh_pool_len, w10.rainbo_traffic_swaps
+                    ),
+                    "Live ambient CVehiclePopulation 5B rel32 callsite hooks (automatically skips Mission=7 & Cheat=9 vehicles!)",
+                    true,
+                ));
+                items.push(MenuItem::tag(
+                    "Ped Hooks / Loaded Pool / Swaps",
+                    format!(
+                        "{}/4 | {} Models | {} Swaps",
+                        w10.rainbo_ped_hooks, w10.rainbo_ped_pool_len, w10.rainbo_ped_swaps
+                    ),
+                    "Live ambient CPedPopulation + Traffic Driver hooks (loaded-only models, zero streaming stalls!)",
+                    true,
+                ));
+                items.push(MenuItem::tag(
+                    "Wild Pre-Streamer / In-Place Swaps",
+                    format!(
+                        "V:{}/2 P:{}/2 | {} In-Place",
+                        w10.rainbo_wild_veh_pins, w10.rainbo_wild_ped_pins, w10.rainbo_inplace_swaps
+                    ),
+                    "RAM-safe rotating wild model pre-streamer (<= 2 pinned models per kind) + 1-for-1 in-place street replacements!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Ambient Traffic Vehicle Rainbomizer",
+                    self.rainbo_traffic_on,
+                    Action::ToggleRainboTraffic,
+                    "Randomizes naturally spawning ambient road & parked vehicles in-place using loaded models (0 extra RAM, 100% mission-safe)!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Traffic Chaos: Include Boats & Aircraft",
+                    self.rainbo_traffic_all,
+                    Action::ToggleRainboTrafficAll,
+                    "OFF (default): road-safe vehicles only so streets never deadlock. ON: allows loaded boats, choppers & planes too!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Ambient Ped & Driver Rainbomizer",
+                    self.rainbo_peds_on,
+                    Action::ToggleRainboPeds,
+                    "Randomizes street pedestrians, scenario NPCs & traffic drivers using loaded ped models (excludes protagonists)!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Street Peds: Include Animals",
+                    self.rainbo_peds_animals,
+                    Action::ToggleRainboPedsAnimals,
+                    "Allows loaded wildlife/animals on sidewalks while keeping vehicle drivers strictly human-only!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Randomize Ambient Traffic Colors",
+                    self.rainbo_traffic_colors,
+                    Action::ToggleRainboTrafficColors,
+                    "Splashes vivid random HSV paint colors onto newly-seen ambient street vehicles!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "In-Place World Swap (Continuous)",
+                    self.rainbo_in_place_on,
+                    Action::ToggleRainboInPlace,
+                    "Continuously replaces already-spawned nearby street cars & NPCs 1-for-1 in-place (never deletes your vehicle or bodyguards)!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Randomize Current Street Now",
+                    Action::RainboSwapStreetNow,
+                    "Immediately replaces nearby already-spawned street cars & pedestrians 1-for-1 in-place right in front of you!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Disable All & Restore Original Callsites",
+                    Action::StopAllRainbomizer,
+                    "Disables all Rainbomizer toggles, releases wild pre-streamer pins & restores exact original 5-byte engine instructions!",
+                    true,
+                ));
+            }
+
+            SubmenuId::CoopOnline => {
+                let st = crate::coop::status();
+                let mode_str = match st.mode {
+                    crate::coop::COOP_MODE_HOST => "HOSTING",
+                    crate::coop::COOP_MODE_CLIENT => "CONNECTED",
+                    _ => "OFFLINE",
+                };
+                items.push(MenuItem::sep("---Experimental IPv6 / UDP P2P Free-Roam Co-Op---"));
+                items.push(MenuItem::tag(
+                    "Session Status",
+                    format!("{mode_str} | {} Peer(s) | TX:{} RX:{}", st.peer_count, st.tx_packets, st.rx_packets),
+                    "Pure std::net::UdpSocket dual-stack IPv6/IPv4 P2P sync (20 Hz, <= 8 peers, 0.00 ms when Offline!)",
+                    true,
+                ));
+                if !st.bind_display.is_empty() {
+                    items.push(MenuItem::tag(
+                        if st.mode == crate::coop::COOP_MODE_HOST {
+                            "Share Host Address"
+                        } else {
+                            "Remote Host"
+                        },
+                        if st.mode == crate::coop::COOP_MODE_HOST {
+                            st.bind_display.clone()
+                        } else {
+                            st.remote_addr.clone()
+                        },
+                        "Give this [IPv6]:port address to friends over IPv6 — no Hamachi or port forwarding needed!",
+                        true,
+                    ));
+                }
+                items.push(MenuItem::option(
+                    &format!("Host Lobby (IPv6 / UDP :{})", self.cfg.coop_port),
+                    Action::CoopHostLobby,
+                    "Binds dual-stack [::]:port (IPv4 fallback) and advertises your local routable IPv6 address!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    &format!("Join Lobby ({})...", self.cfg.coop_last_peer),
+                    Action::OpenTextPrompt(TextPromptKind::CoopJoinAddr),
+                    "Enter a friend's [IPv6]:port or IPv4:port host address to connect directly over UDP!",
+                    true,
+                ));
+                if st.mode != crate::coop::COOP_MODE_OFF {
+                    items.push(MenuItem::option(
+                        "Leave / Stop Lobby",
+                        Action::CoopLeaveLobby,
+                        "Sends clean Bye packet, closes UDP socket & despawns all remote peer proxies cleanly!",
+                        true,
+                    ));
+                }
+                items.push(MenuItem::sep("---Co-Op World & Peers---"));
+                items.push(MenuItem::toggle(
+                    "Empty World (No Traffic / NPCs)",
+                    st.empty_world,
+                    Action::CoopToggleEmptyWorld,
+                    "Zeroes ambient traffic & pedestrian density so only Co-Op players roam the clean empty city!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Sync Time & Weather from Host",
+                    st.sync_world,
+                    Action::CoopToggleSyncWorld,
+                    "Automatically keeps client world clock & weather locked to the Host's live environment!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Show 3D Peer Nametags",
+                    st.show_nametags,
+                    Action::CoopToggleNametags,
+                    "Draws floating world-to-screen name & distance badges above every connected peer!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Teleport to Peer",
+                    Action::CoopTeleportToPeer,
+                    "Safely teleports directly beside your first connected Co-Op peer!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Loopback Test Peer ([::1] IPv6)",
+                    st.loopback_active,
+                    Action::CoopToggleLoopbackPeer,
+                    "Spawns a REAL local [::1] IPv6 UDP test peer orbiting nearby at 20 Hz to test networking & 3D nametags solo!",
+                    true,
+                ));
+            }
+
             SubmenuId::MiscOptions => {
                 items.push(MenuItem::submenu("Studio Presets", SubmenuId::StudioPresets, "Golden Hour Mode, Geo-Fence Alert, Metro Local News & Panic Button", true));
                 items.push(MenuItem::submenu("Vision Hax", SubmenuId::VisionHax, "Night Vision, Thermal, Vice 80s Neon & Noir screen filters", true));
@@ -9439,6 +10019,8 @@ impl MenyooState {
                     format!("Mission Launcher ({} Missions)", self.mission_catalog.len())
                 };
                 items.push(MenuItem::submenu(&ml_lbl, SubmenuId::MissionLauncher, "Non-blocking async story mission launcher with chapter filter, search, shuffle bag & abort!", true));
+                items.push(MenuItem::submenu("TRUE Rainbomizer (Ambient World)", SubmenuId::Rainbomizer, "Zero-RAM mission-safe natural traffic vehicle & pedestrian spawn randomizer!", true));
+                items.push(MenuItem::submenu("Online (P2P Co-Op)", SubmenuId::CoopOnline, "Experimental pure-UDP IPv6/IPv4 P2P Free-Roam Co-Op!", true));
                 items.push(MenuItem::submenu("Chaos Randomizer (RAM-Safe)", SubmenuId::ChaosRandomizer, "Random street cars/boats/planes + paint (<=6 FIFO ring), NPC/cop weapons, police swaps & mission shuffle!", true));
                 items.push(MenuItem::toggle("Mayhem / Aggressive Traffic", self.mayhem_traffic, Action::ToggleMayhemTraffic, "Floors nearby NPC traffic forward at high speed for wild street mayhem!", true));
                 items.push(MenuItem::toggle("Freeze World (Mannequin Photo Mode)", self.freeze_world_photo, Action::ToggleFreezeWorldPhoto, "Freezes nearby NPCs, traffic & world clock mid-action for Photo Cam shots!", true));
@@ -9726,8 +10308,9 @@ impl MenyooState {
             }
 
             SubmenuId::PluginCustom(sub_id) => {
+                let child_subs = crate::plugins::child_submenus(sub_id);
                 let p_items = crate::plugins::submenu_items(sub_id);
-                if p_items.is_empty() {
+                if child_subs.is_empty() && p_items.is_empty() {
                     items.push(MenuItem::tag(
                         "Plugin Submenu Empty",
                         "Unloaded / 0 Items".into(),
@@ -9735,6 +10318,15 @@ impl MenyooState {
                         true,
                     ));
                 } else {
+                    for child in child_subs {
+                        let lbl = truncate_menu_label(&child.title, 34);
+                        items.push(MenuItem::submenu(
+                            &lbl,
+                            SubmenuId::PluginCustom(child.id),
+                            &child.description,
+                            true,
+                        ));
+                    }
                     for it in p_items {
                         let lbl = truncate_menu_label(&it.label, 34);
                         match it.kind {
@@ -9769,6 +10361,59 @@ impl MenyooState {
                 }
             }
 
+            SubmenuId::Scripts => {
+                let running = crate::scripts::running_scripts();
+                let scripts = crate::scripts::list_scripts();
+                items.push(MenuItem::sep("---Embedded Macro Script Runner (LIVE)---"));
+                items.push(MenuItem::option(
+                    &format!("Reload Scripts Folder ({} Found)", scripts.len()),
+                    Action::ReloadScripts,
+                    "Rescans menyooStuff/scripts/*.ms and *.txt zero-compile automation macros!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    &format!("Stop All Running Scripts ({} Active)", running.len()),
+                    Action::StopAllScripts,
+                    "Immediately halts every running macro script cleanly (0.00 ms idle overhead)!",
+                    true,
+                ));
+                if !running.is_empty() {
+                    items.push(MenuItem::sep("---Active Running Scripts---"));
+                    for r in &running {
+                        items.push(MenuItem::tag(
+                            &truncate_menu_label(&r.name, 26),
+                            format!("Step {}/{}", r.pc, r.total),
+                            "Running non-blockingly on main simulation tick",
+                            true,
+                        ));
+                    }
+                }
+                items.push(MenuItem::sep(&format!(
+                    "---Available Scripts ({})---",
+                    scripts.len()
+                )));
+                if scripts.is_empty() {
+                    items.push(MenuItem::tag(
+                        "No Scripts Found",
+                        "menyooStuff/scripts/".into(),
+                        "Drop .ms or .txt scripts into menyooStuff/scripts/ and click Reload above!",
+                        true,
+                    ));
+                } else {
+                    for (idx, sc) in scripts.iter().enumerate() {
+                        items.push(MenuItem::option(
+                            &truncate_menu_label(&sc.name, 34),
+                            Action::RunScript(idx),
+                            &format!(
+                                "Run {} ({} steps) — supports notify, wait, teleport, spawn, time, god_mode & repeat loops!",
+                                sc.filename, sc.step_count
+                            ),
+                            true,
+                        ));
+                    }
+                }
+            }
+
             SubmenuId::Settings => {
                 let ui_style_lbl = if self.cfg.modern_ui { "Modern Revamp" } else { "Classic" };
                 items.push(MenuItem::submenu("Themes", SubmenuId::SettingsThemes, "16 instant themes: Menyoo Classic Cyan, Vice & all 12 MAFINS themes", true));
@@ -9782,6 +10427,19 @@ impl MenyooState {
                 }
                 items.push(MenuItem::slider("Open Keybind", self.cfg.open_key_label().into(), Action::CycleOpenKey, "Keyboard toggle hotkey (Gamepad: RB/R1 + D-Pad Left)", true));
                 items.push(MenuItem::slider("Controller Prompts", self.cfg.controller_glyphs_label().into(), Action::CycleControllerGlyphs, "Auto-detect or force Xbox vs PlayStation (PS5 DualSense) button glyphs!", true));
+                items.push(MenuItem::slider(
+                    "Menu Language",
+                    crate::i18n::active_language_name(),
+                    Action::CycleMenuLanguage,
+                    "Switch menu language live using external JSON packs in menyooStuff/languages/*.json (0.00 ms English fast path)!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Reload Language Packs",
+                    Action::ReloadLanguages,
+                    "Rescans menyooStuff/languages/*.json live without restarting!",
+                    true,
+                ));
                 items.push(MenuItem::sep("---Startup Preset (Auto-Restore on Boot)---"));
                 let preset_state = if StartupPreset::exists(&self.stuff_dir) {
                     "Saved"
@@ -11042,8 +11700,8 @@ impl MenyooState {
                     sound::play(MenuSound::Error);
                     self.push_toast(
                         "Menyoo Waypoints",
-                        "No Active Waypoint",
-                        "Place a pin on Pause Map (Esc/Start), OR press Shift+F6 to open Waypoint Manager!",
+                        "No Active Waypoint / Pin",
+                        "Place a GPS Waypoint or Map Pin on Pause Map (Esc/Start), OR press Shift+F6!",
                         Duration::from_secs(5),
                         false,
                     );
@@ -14013,18 +14671,76 @@ impl MenyooState {
             }
             Action::AdjustStrengthLevel => {
                 let d = if step_dir == 0 { 1 } else { step_dir };
-                self.strength_level = (self.strength_level + d).clamp(1, 4);
-                self.sync_body_and_nutrition(false);
+                self.strength_level = (self.strength_level + d).clamp(1, 5);
+                let (_, _, mus_w, _) =
+                    hook::map_gym_level_to_morph(self.gym_fat_level, self.strength_level);
+                self.body_muscle = mus_w;
+                let _ = hook::enqueue(MainThreadCmd::SetGymFitnessLevels {
+                    fat_lvl: self.gym_fat_level,
+                    muscle_lvl: self.strength_level,
+                    cardio_lvl: self.cardio_level,
+                    focus_lvl: self.focus_level,
+                    sync_body: true,
+                });
             }
             Action::AdjustCardioLevel => {
                 let d = if step_dir == 0 { 1 } else { step_dir };
-                self.cardio_level = (self.cardio_level + d).clamp(1, 4);
-                self.sync_body_and_nutrition(false);
+                self.cardio_level = (self.cardio_level + d).clamp(1, 5);
+                let _ = hook::enqueue(MainThreadCmd::SetGymFitnessLevels {
+                    fat_lvl: self.gym_fat_level,
+                    muscle_lvl: self.strength_level,
+                    cardio_lvl: self.cardio_level,
+                    focus_lvl: self.focus_level,
+                    sync_body: false,
+                });
             }
             Action::AdjustFocusLevel => {
                 let d = if step_dir == 0 { 1 } else { step_dir };
-                self.focus_level = (self.focus_level + d).clamp(1, 4);
-                self.sync_body_and_nutrition(false);
+                self.focus_level = (self.focus_level + d).clamp(1, 5);
+                let _ = hook::enqueue(MainThreadCmd::SetGymFitnessLevels {
+                    fat_lvl: self.gym_fat_level,
+                    muscle_lvl: self.strength_level,
+                    cardio_lvl: self.cardio_level,
+                    focus_lvl: self.focus_level,
+                    sync_body: false,
+                });
+            }
+            Action::AdjustGymFatLevel => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.gym_fat_level = (self.gym_fat_level + d).clamp(1, 5);
+                let (fat_w, _, _, _) =
+                    hook::map_gym_level_to_morph(self.gym_fat_level, self.strength_level);
+                self.body_fat = fat_w;
+                let _ = hook::enqueue(MainThreadCmd::SetGymFitnessLevels {
+                    fat_lvl: self.gym_fat_level,
+                    muscle_lvl: self.strength_level,
+                    cardio_lvl: self.cardio_level,
+                    focus_lvl: self.focus_level,
+                    sync_body: true,
+                });
+            }
+            Action::MaxAllGymStats => {
+                self.gym_fat_level = 3;
+                self.strength_level = 5;
+                self.cardio_level = 5;
+                self.focus_level = 5;
+                let (fat_w, _, mus_w, _) = hook::map_gym_level_to_morph(3, 5);
+                self.body_fat = fat_w;
+                self.body_muscle = mus_w;
+                let _ = hook::enqueue(MainThreadCmd::SetGymFitnessLevels {
+                    fat_lvl: 3,
+                    muscle_lvl: 5,
+                    cardio_lvl: 5,
+                    focus_lvl: 5,
+                    sync_body: true,
+                });
+                self.push_toast(
+                    "Gym & Fitness",
+                    "Max Lv. 5 Applied",
+                    "Muscle=5, Cardio=5, Focus=5, Athletic Fat=3, Max Attribute Bars=100 & 3D body synced!",
+                    Duration::from_secs(4),
+                    true,
+                );
             }
             Action::AdjustBodyHeightCm => {
                 let d = if step_dir == 0 { 1 } else { step_dir };
@@ -15995,6 +16711,521 @@ impl MenyooState {
                     false,
                 );
             }
+            // --- Wave 10 (`v3.0.0`): Spooner Maps/Quick-Attach, Scripts, i18n & TRUE Rainbomizer ---
+            Action::ToggleSpoonerMapDeleteMode => {
+                self.spooner_map_delete_mode = !self.spooner_map_delete_mode;
+            }
+            Action::LoadSpoonerMap(idx) => {
+                if let Some(name) = self.spooner_maps.get(idx).cloned()
+                    && let Some(map) = trainer::load_spooner_map(&self.stuff_dir, &name)
+                {
+                    let n = map.entities.len();
+                    for ent in map.entities {
+                        match ent.kind {
+                            1 => {
+                                let _ = hook::enqueue(MainThreadCmd::SpawnVehicleHash64 {
+                                    hash64: ent.hash64,
+                                    keep_prev: true,
+                                    warp_inside: false,
+                                });
+                            }
+                            2 => {
+                                let _ = hook::enqueue(MainThreadCmd::SpawnPed {
+                                    hash64: ent.hash64,
+                                    bodyguard: ent.invincible,
+                                    add_to_spooner: true,
+                                });
+                            }
+                            _ => {
+                                let _ = hook::enqueue(MainThreadCmd::SpoonerSpawnPlacedProp {
+                                    hash64: ent.hash64,
+                                    pos: ent.pos,
+                                    right: ent.right,
+                                    forward: ent.forward,
+                                    up: ent.up,
+                                    frozen: ent.frozen,
+                                    invincible: ent.invincible,
+                                    attach_target: ent.attach_target,
+                                    attach_bone: ent.attach_bone,
+                                    attach_offset: ent.attach_offset,
+                                    attach_rot: ent.attach_rot,
+                                    alpha: ent.alpha,
+                                    scale: ent.scale,
+                                    collision: ent.collision,
+                                });
+                            }
+                        }
+                    }
+                    self.push_toast(
+                        "Stunt Maps",
+                        "Map Loaded",
+                        &format!("Restoring {n} entities from \"{}\"!", map.name),
+                        Duration::from_secs(4),
+                        true,
+                    );
+                }
+            }
+            Action::DeleteSpoonerMap(idx) => {
+                if let Some(name) = self.spooner_maps.get(idx).cloned()
+                    && trainer::delete_spooner_map(&self.stuff_dir, &name)
+                {
+                    self.spooner_maps = trainer::list_spooner_maps(&self.stuff_dir);
+                    if self.spooner_maps.is_empty() {
+                        self.spooner_map_delete_mode = false;
+                    }
+                    self.clamp_selection(true);
+                    self.push_toast(
+                        "Stunt Maps",
+                        "Deleted",
+                        &format!("Removed \"{name}\" from menyooStuff/Maps/."),
+                        Duration::from_secs(3),
+                        false,
+                    );
+                }
+            }
+            Action::SpoonerQuickAttachPreset(preset) => {
+                let _ = hook::enqueue(MainThreadCmd::SpoonerQuickAttachPreset(preset));
+                let lbl = match preset {
+                    0 => "Ramp Bumper (Vehicle)",
+                    1 => "Roof Mount (Vehicle)",
+                    2 => "Player Hat / Head",
+                    _ => "Player Carry Ahead",
+                };
+                self.push_toast("Object Spooner", "Quick Attach", lbl, Duration::from_secs(3), true);
+            }
+            Action::SpoonerDetachAll => {
+                let _ = hook::enqueue(MainThreadCmd::SpoonerDetachAll);
+                self.push_toast(
+                    "Object Spooner",
+                    "Detached All",
+                    "Detached all attached entities & cleared attach lock.",
+                    Duration::from_secs(3),
+                    false,
+                );
+            }
+            Action::RunScript(idx) => match crate::scripts::run_script(idx) {
+                Ok(msg) => {
+                    self.push_toast("Scripts & Macros", "Running", &msg, Duration::from_secs(3), true);
+                }
+                Err(err) => {
+                    self.push_toast("Scripts & Macros", "Error", &err, Duration::from_secs(4), false);
+                }
+            },
+            Action::StopAllScripts => {
+                crate::scripts::stop_all_scripts();
+                self.push_toast(
+                    "Scripts & Macros",
+                    "Stopped",
+                    "Halted all active macro scripts cleanly.",
+                    Duration::from_secs(3),
+                    false,
+                );
+            }
+            Action::ReloadScripts => {
+                let n = crate::scripts::reload_scripts();
+                self.push_toast(
+                    "Scripts & Macros",
+                    "Reloaded",
+                    &format!("Found {n} script(s) in menyooStuff/scripts/."),
+                    Duration::from_secs(3),
+                    n > 0,
+                );
+            }
+            Action::CycleMenuLanguage => {
+                let langs = crate::i18n::available_languages();
+                if !langs.is_empty() {
+                    let cur = crate::i18n::active_language();
+                    let cur_idx = langs
+                        .iter()
+                        .position(|(code, _)| code.eq_ignore_ascii_case(&cur))
+                        .unwrap_or(0);
+                    let delta = if step_dir == 0 { 1 } else { step_dir };
+                    let next_idx =
+                        ((cur_idx as i32 + delta).rem_euclid(langs.len() as i32)) as usize;
+                    let (code, display) = &langs[next_idx];
+                    if crate::i18n::set_language(code) {
+                        self.cfg.language = code.clone();
+                        let _ = self.cfg.save(&self.stuff_dir);
+                        self.dirty = true;
+                        self.push_toast(
+                            "Menu Language",
+                            display,
+                            &format!("Active language switched to {display} ({code})."),
+                            Duration::from_secs(3),
+                            true,
+                        );
+                    }
+                }
+            }
+            Action::ReloadLanguages => {
+                let n = crate::i18n::reload_languages(&self.stuff_dir);
+                self.dirty = true;
+                self.push_toast(
+                    "Menu Language",
+                    "Reloaded",
+                    &format!("Loaded {n} external language pack(s) from menyooStuff/languages/."),
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::ToggleRainboTraffic => {
+                self.rainbo_traffic_on = !self.rainbo_traffic_on;
+                let _ = hook::enqueue(MainThreadCmd::SetRainbomizerTraffic {
+                    enabled: self.rainbo_traffic_on,
+                    include_all: self.rainbo_traffic_all,
+                });
+                self.push_toast(
+                    "TRUE Rainbomizer",
+                    if self.rainbo_traffic_on { "Traffic ON" } else { "Traffic OFF" },
+                    if self.rainbo_traffic_on {
+                        "Ambient traffic vehicles now randomized in-place (0 extra RAM, mission-safe)!"
+                    } else {
+                        "Restored original 5-byte ambient traffic callsites cleanly."
+                    },
+                    Duration::from_secs(4),
+                    self.rainbo_traffic_on,
+                );
+            }
+            Action::ToggleRainboTrafficAll => {
+                self.rainbo_traffic_all = !self.rainbo_traffic_all;
+                if self.rainbo_traffic_on {
+                    let _ = hook::enqueue(MainThreadCmd::SetRainbomizerTraffic {
+                        enabled: true,
+                        include_all: self.rainbo_traffic_all,
+                    });
+                }
+            }
+            Action::ToggleRainboPeds => {
+                self.rainbo_peds_on = !self.rainbo_peds_on;
+                let _ = hook::enqueue(MainThreadCmd::SetRainbomizerPeds {
+                    enabled: self.rainbo_peds_on,
+                    include_animals: self.rainbo_peds_animals,
+                });
+                self.push_toast(
+                    "TRUE Rainbomizer",
+                    if self.rainbo_peds_on { "Peds ON" } else { "Peds OFF" },
+                    if self.rainbo_peds_on {
+                        "Ambient pedestrians & traffic drivers randomized using loaded models!"
+                    } else {
+                        "Restored original 5-byte ambient ped callsites cleanly."
+                    },
+                    Duration::from_secs(4),
+                    self.rainbo_peds_on,
+                );
+            }
+            Action::ToggleRainboPedsAnimals => {
+                self.rainbo_peds_animals = !self.rainbo_peds_animals;
+                if self.rainbo_peds_on {
+                    let _ = hook::enqueue(MainThreadCmd::SetRainbomizerPeds {
+                        enabled: true,
+                        include_animals: self.rainbo_peds_animals,
+                    });
+                }
+            }
+            Action::ToggleRainboTrafficColors => {
+                self.rainbo_traffic_colors = !self.rainbo_traffic_colors;
+                let _ = hook::enqueue(MainThreadCmd::SetRainbomizerTrafficColors(
+                    self.rainbo_traffic_colors,
+                ));
+            }
+            Action::StopAllRainbomizer => {
+                self.rainbo_traffic_on = false;
+                self.rainbo_peds_on = false;
+                self.rainbo_traffic_colors = false;
+                self.rainbo_in_place_on = false;
+                let _ = hook::enqueue(MainThreadCmd::SetRainbomizerTraffic {
+                    enabled: false,
+                    include_all: self.rainbo_traffic_all,
+                });
+                let _ = hook::enqueue(MainThreadCmd::SetRainbomizerPeds {
+                    enabled: false,
+                    include_animals: self.rainbo_peds_animals,
+                });
+                let _ = hook::enqueue(MainThreadCmd::SetRainbomizerTrafficColors(false));
+                let _ = hook::enqueue(MainThreadCmd::SetRainbomizerInPlace(false));
+                self.push_toast(
+                    "TRUE Rainbomizer",
+                    "All Restored",
+                    "Disabled all Rainbomizer hooks, released wild pins & restored original engine callsites.",
+                    Duration::from_secs(3),
+                    false,
+                );
+            }
+            Action::ToggleKeepWeaponsOnSwap => {
+                self.cfg.keep_weapons_on_model_change = !self.cfg.keep_weapons_on_model_change;
+                hook::set_keep_weapons_on_swap(self.cfg.keep_weapons_on_model_change);
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "Skin Changer",
+                    if self.cfg.keep_weapons_on_model_change {
+                        "Keep Weapons ON"
+                    } else {
+                        "Keep Weapons OFF"
+                    },
+                    if self.cfg.keep_weapons_on_model_change {
+                        "Weapons & ammo will automatically be preserved across character model swaps!"
+                    } else {
+                        "Character model swaps will use default clean inventory."
+                    },
+                    Duration::from_secs(3),
+                    self.cfg.keep_weapons_on_model_change,
+                );
+            }
+            Action::ToggleRainboInPlace => {
+                self.rainbo_in_place_on = !self.rainbo_in_place_on;
+                let _ = hook::enqueue(MainThreadCmd::SetRainbomizerInPlace(self.rainbo_in_place_on));
+                self.push_toast(
+                    "TRUE Rainbomizer",
+                    if self.rainbo_in_place_on {
+                        "In-Place Swap ON"
+                    } else {
+                        "In-Place Swap OFF"
+                    },
+                    if self.rainbo_in_place_on {
+                        "Gently swapping already-spawned street cars & NPCs 1-for-1 in-place!"
+                    } else {
+                        "Stopped continuous in-place world entity replacement."
+                    },
+                    Duration::from_secs(3),
+                    self.rainbo_in_place_on,
+                );
+            }
+            Action::RainboSwapStreetNow => {
+                let _ = hook::enqueue(MainThreadCmd::RainbomizerSwapStreetNow);
+                self.push_toast(
+                    "TRUE Rainbomizer",
+                    "Street Randomized",
+                    "Replacing nearby ambient vehicles & street NPCs 1-for-1 in-place!",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::CoopHostLobby => {
+                match crate::coop::host_lobby(self.cfg.coop_port, &self.cfg.coop_player_name) {
+                    Ok(bind_addr) => {
+                        self.push_toast(
+                            "P2P Co-Op",
+                            "Lobby Hosting",
+                            &format!("Hosting on {bind_addr} — share with friends over IPv6!"),
+                            Duration::from_secs(6),
+                            true,
+                        );
+                    }
+                    Err(e) => {
+                        sound::play(MenuSound::Error);
+                        self.push_toast("P2P Co-Op", "Host Failed", &e, Duration::from_secs(5), false);
+                    }
+                }
+            }
+            Action::CoopLeaveLobby => {
+                if !hook::enqueue(MainThreadCmd::CoopLeaveLobby) {
+                    let _ = crate::coop::leave_lobby();
+                }
+                self.push_toast(
+                    "P2P Co-Op",
+                    "Lobby Closed",
+                    "Disconnected cleanly, closed UDP socket & cleaned up remote peer proxies.",
+                    Duration::from_secs(3),
+                    false,
+                );
+            }
+            Action::CoopToggleEmptyWorld => {
+                let next = !crate::coop::status().empty_world;
+                crate::coop::set_empty_world(next);
+                self.disable_all_npcs = next;
+                self.disable_all_traffic = next;
+                self.ped_density = if next { 0.0 } else { 1.0 };
+                self.veh_density = if next { 0.0 } else { 1.0 };
+                self.decrease_peds = next;
+                self.decrease_vehs = next;
+                self.sync_hook_loops();
+                let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
+                if !hook::enqueue(MainThreadCmd::SetPedDensity(self.ped_density)) {
+                    let _ = trainer::direct_set_ped_density(base, &self.rvas, self.ped_density);
+                }
+                if !hook::enqueue(MainThreadCmd::SetVehDensity(self.veh_density)) {
+                    let _ = trainer::direct_set_veh_density(base, &self.rvas, self.veh_density);
+                }
+                self.push_toast(
+                    "P2P Co-Op",
+                    if next { "Empty World ON" } else { "Empty World OFF" },
+                    if next {
+                        "Traffic & NPC density set to 0.00x — clean city for Co-Op!"
+                    } else {
+                        "Restored normal traffic & pedestrian density (1.00x)."
+                    },
+                    Duration::from_secs(3),
+                    next,
+                );
+            }
+            Action::CoopToggleSyncWorld => {
+                let next = !crate::coop::status().sync_world;
+                crate::coop::set_sync_world(next);
+            }
+            Action::CoopToggleNametags => {
+                let next = !crate::coop::status().show_nametags;
+                crate::coop::set_show_nametags(next);
+            }
+            Action::CoopTeleportToPeer => {
+                if let Some((peer_name, pos)) = crate::coop::first_peer_pos() {
+                    let target = [pos[0] + 2.0, pos[1], pos[2] + 0.4];
+                    if !hook::enqueue(MainThreadCmd::TeleportSafe(target)) {
+                        let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
+                        let _ = trainer::direct_teleport(base, &self.rvas, target);
+                    }
+                    self.push_toast(
+                        "P2P Co-Op",
+                        "Teleported to Peer",
+                        &format!("Warped beside {peer_name} ({:.1}, {:.1}, {:.1})!", pos[0], pos[1], pos[2]),
+                        Duration::from_secs(3),
+                        true,
+                    );
+                } else {
+                    sound::play(MenuSound::Error);
+                    self.push_toast(
+                        "P2P Co-Op",
+                        "No Active Peer",
+                        "Host or join a lobby (or enable Loopback Test Peer) first!",
+                        Duration::from_secs(3),
+                        false,
+                    );
+                }
+            }
+            Action::CoopToggleLoopbackPeer => {
+                let active = crate::coop::status().loopback_active;
+                if active {
+                    if !hook::enqueue(MainThreadCmd::CoopStopLoopbackPeer) {
+                        crate::coop::stop_loopback_test_peer();
+                    }
+                    self.push_toast(
+                        "P2P Co-Op",
+                        "Loopback Stopped",
+                        "Stopped local [::1] IPv6 loopback test peer.",
+                        Duration::from_secs(3),
+                        false,
+                    );
+                } else {
+                    if !hook::enqueue(MainThreadCmd::CoopStartLoopbackPeer) {
+                        let _ = crate::coop::start_loopback_test_peer(
+                            [0.0, 0.0, 10.0],
+                            self.rvas.protag_model_hash_0,
+                        );
+                    }
+                    self.push_toast(
+                        "P2P Co-Op",
+                        "Loopback Peer Active",
+                        "Real [::1] IPv6 UDP test peer orbiting nearby at 20 Hz!",
+                        Duration::from_secs(4),
+                        true,
+                    );
+                }
+            }
+            Action::TriggerTransformedMeleeAttack => {
+                let _ = hook::enqueue(MainThreadCmd::TriggerTransformedMeleeAttack);
+            }
+            Action::ToggleNpcAnimalAttackHotkey => {
+                self.cfg.npc_animal_attack_hotkey = !self.cfg.npc_animal_attack_hotkey;
+                hook::set_npc_animal_attack_hotkey(self.cfg.npc_animal_attack_hotkey);
+                let _ = self.cfg.save(&self.stuff_dir);
+            }
+            Action::PedVocalizeNow => {
+                let _ = hook::enqueue(MainThreadCmd::PedVocalize {
+                    style_idx: self.vocalize_style_idx,
+                    pain_type: self.vocalize_pain_type,
+                });
+            }
+            Action::CycleVocalizeStyle => {
+                let n = VOCALIZE_STYLE_LABELS.len() as i32;
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.vocalize_style_idx =
+                    ((i32::from(self.vocalize_style_idx) + d).rem_euclid(n)) as u8;
+            }
+            Action::AdjustVocalizePainType => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.vocalize_pain_type =
+                    ((self.vocalize_pain_type as i32 + d).rem_euclid(14)) as u32;
+            }
+            Action::EquipFunctionalBag(bag_idx) => {
+                const BAG_NAMES: &[&str] = &[
+                    "Backpack",
+                    "Duffel Bag",
+                    "Stash Bag",
+                    "Explosives Bag",
+                    "Tote Bag",
+                    "Briefcase",
+                    "Cooler",
+                    "Crate",
+                    "Wallet",
+                ];
+                let lbl = BAG_NAMES.get(bag_idx as usize).copied().unwrap_or("Bag");
+                let _ = hook::enqueue(MainThreadCmd::EquipFunctionalBag(bag_idx));
+                self.push_toast(
+                    "Carry Bags",
+                    lbl,
+                    &format!("Equipped functional {lbl} into inventory & carry slot!"),
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::RemoveFunctionalBag => {
+                let _ = hook::enqueue(MainThreadCmd::RemoveFunctionalBag);
+                self.push_toast(
+                    "Carry Bags",
+                    "Bag Removed",
+                    "Unequipped carry bag from inventory & cleared duffel slot.",
+                    Duration::from_secs(3),
+                    false,
+                );
+            }
+            Action::ToggleRevealFullMap => {
+                self.cfg.reveal_full_map = !self.cfg.reveal_full_map;
+                let _ = hook::enqueue(MainThreadCmd::SetRevealFullMap(self.cfg.reveal_full_map));
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "World Map",
+                    if self.cfg.reveal_full_map {
+                        "Full Map Revealed"
+                    } else {
+                        "Fog of War Restored"
+                    },
+                    if self.cfg.reveal_full_map {
+                        "Disabled Fog of War across the entire Pause Map & Minimap!"
+                    } else {
+                        "Re-enabled standard Map Fog of War."
+                    },
+                    Duration::from_secs(4),
+                    self.cfg.reveal_full_map,
+                );
+            }
+            Action::ResetMapFogOfWar => {
+                self.cfg.reveal_full_map = false;
+                let _ = hook::enqueue(MainThreadCmd::ResetMapFogOfWar);
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "World Map",
+                    "Fog Reset",
+                    "Cleared discovered map tiles and restored Fog of War.",
+                    Duration::from_secs(3),
+                    false,
+                );
+            }
+            Action::CycleMovementClipSet => {
+                let n = MOVEMENT_STYLE_LABELS.len() as i32;
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.movement_clipset_style =
+                    ((i32::from(self.movement_clipset_style) + d).rem_euclid(n)) as u8;
+                let lbl = MOVEMENT_STYLE_LABELS[self.movement_clipset_style as usize];
+                let _ = hook::enqueue(MainThreadCmd::SetMovementClipSetStyle(
+                    self.movement_clipset_style,
+                ));
+                self.push_toast(
+                    "Movement Style",
+                    lbl,
+                    &format!("Applied '{lbl}' movement clipset safely via motion component!"),
+                    Duration::from_secs(3),
+                    self.movement_clipset_style != 0,
+                );
+            }
 
             // --- Settings ---
             Action::ApplyTheme(idx) => {
@@ -16129,7 +17360,9 @@ impl MenyooState {
                     | SubmenuId::SavedOutfits => {
                         ("peds", format!("outfit_seed_{}", self.wardrobe_seed))
                     }
-                    SubmenuId::ObjectSpooner | SubmenuId::SpoonerDatabase => ("props", "live_prop_snap".into()),
+                    SubmenuId::ObjectSpooner
+                    | SubmenuId::SpoonerDatabase
+                    | SubmenuId::SpoonerMaps => ("props", "live_prop_snap".into()),
                     _ => ("vehicles", "live_snap".into()),
                 };
                 let dst = self
@@ -16733,6 +17966,9 @@ fn filter_mission_indices(
     let hex_needle = needle.strip_prefix("0x").unwrap_or(&needle);
     let mut out = Vec::with_capacity(missions.len());
     for (idx, m) in missions.iter().enumerate() {
+        if hook::is_unsafe_direct_script_name(&m.name) {
+            continue;
+        }
         if chapter != "All" && m.chapter != chapter {
             continue;
         }
@@ -17218,6 +18454,109 @@ mod tests {
         assert!(s.build_items().iter().any(|it| it.label.contains("Max Out Vehicle")));
         s.enter_sub(SubmenuId::WeaponFunMods);
         assert!(s.build_items().iter().any(|it| it.label.contains("Engine Rapid Fire")));
+
+        // Wave 10: Spooner Maps (Maps/*.json), Scripts, TRUE Rainbomizer & Language UI actions
+        s.enter_sub(SubmenuId::SpoonerMaps);
+        assert!(s.build_items().iter().any(|it| it.label.contains("Save Current Stunt Map")));
+        let sample_map = trainer::SavedSpoonerScene {
+            name: "SkyRamp".into(),
+            entities: vec![trainer::SavedSpoonerEntity {
+                kind: 0,
+                hash64: 0x1122_3344_5566_7788,
+                pos: [10.0, 20.0, 30.0],
+                right: [1.0, 0.0, 0.0],
+                forward: [0.0, 1.0, 0.0],
+                up: [0.0, 0.0, 1.0],
+                frozen: true,
+                invincible: true,
+                attach_target: 2,
+                attach_bone: 7,
+                attach_offset: [0.0, 2.5, -0.1],
+                attach_rot: [-14.0, 0.0, 0.0],
+                alpha: 255,
+                scale: 1.0,
+                collision: true,
+            }],
+        };
+        trainer::save_spooner_map(&dir, &sample_map).expect("save map");
+        s.spooner_maps = trainer::list_spooner_maps(&dir);
+        assert_eq!(s.spooner_maps, vec!["SkyRamp"]);
+        s.execute(Action::ToggleSpoonerMapDeleteMode, 1);
+        assert!(s.spooner_map_delete_mode);
+        s.execute(Action::DeleteSpoonerMap(0), 1);
+        assert!(s.spooner_maps.is_empty());
+        assert!(!s.spooner_map_delete_mode);
+
+        s.enter_sub(SubmenuId::Rainbomizer);
+        assert!(s.build_items().iter().any(|it| it.label.contains("Ambient Traffic Vehicle Rainbomizer")));
+        assert!(s.build_items().iter().any(|it| it.label.contains("In-Place World Swap")));
+        assert!(s.build_items().iter().any(|it| it.label.contains("Randomize Current Street Now")));
+        s.execute(Action::ToggleRainboTraffic, 1);
+        assert!(s.rainbo_traffic_on);
+        s.execute(Action::ToggleRainboPeds, 1);
+        assert!(s.rainbo_peds_on);
+        s.execute(Action::ToggleRainboInPlace, 1);
+        assert!(s.rainbo_in_place_on);
+        s.execute(Action::StopAllRainbomizer, 1);
+        assert!(!s.rainbo_traffic_on && !s.rainbo_peds_on && !s.rainbo_in_place_on);
+
+        // Keep Weapons on Model Change toggle persists & syncs with hook!
+        s.enter_sub(SubmenuId::PlayerModelChanger);
+        assert!(s.build_items().iter().any(|it| it.label.contains("Keep Weapons on Model Change")));
+        assert!(s.cfg.keep_weapons_on_model_change);
+        s.execute(Action::ToggleKeepWeaponsOnSwap, 1);
+        assert!(!s.cfg.keep_weapons_on_model_change);
+        assert!(!hook::keep_weapons_on_swap());
+        s.execute(Action::ToggleKeepWeaponsOnSwap, 1);
+        assert!(s.cfg.keep_weapons_on_model_change);
+        assert!(hook::keep_weapons_on_swap());
+
+        // Experimental IPv6 / UDP P2P Co-Op submenu & actions
+        s.enter_sub(SubmenuId::CoopOnline);
+        assert!(s.build_items().iter().any(|it| it.label.contains("Host Lobby")));
+        assert!(s.build_items().iter().any(|it| it.label.contains("Loopback Test Peer")));
+        s.execute(Action::CoopToggleNametags, 1);
+        assert!(!crate::coop::status().show_nametags);
+        s.execute(Action::CoopToggleNametags, 1);
+        assert!(crate::coop::status().show_nametags);
+
+        s.enter_sub(SubmenuId::Scripts);
+        assert!(s.build_items().iter().any(|it| it.label.contains("Reload Scripts Folder")));
+
+        // Wave 10 Community Part 2: Gym 1..=5, Carry Bags, Reveal Map FOW, ClipSet & Melee/Voice UI!
+        s.enter_sub(SubmenuId::BodyProfiles);
+        assert!(s.build_items().iter().any(|it| it.label.contains("Gym Fat / Weight Level")));
+        assert!(s.build_items().iter().any(|it| it.label.contains("Max All Gym Stats (Lv. 5)")));
+        s.execute(Action::MaxAllGymStats, 1);
+        assert_eq!((s.gym_fat_level, s.strength_level, s.cardio_level, s.focus_level), (3, 5, 5, 5));
+        s.execute(Action::AdjustGymFatLevel, 1);
+        assert_eq!(s.gym_fat_level, 4);
+        s.execute(Action::AdjustGymFatLevel, 1);
+        assert_eq!(s.gym_fat_level, 5);
+        s.execute(Action::AdjustGymFatLevel, 1);
+        assert_eq!(s.gym_fat_level, 5); // clamps cleanly at 5!
+
+        s.enter_sub(SubmenuId::WardrobeOutfits);
+        assert!(s.build_items().iter().any(|it| it.label.contains("Equip Functional Backpack")));
+        assert!(s.build_items().iter().any(|it| it.label.contains("Remove / Unequip Carry Bag")));
+
+        s.enter_sub(SubmenuId::TeleportOptions);
+        assert!(s.build_items().iter().any(|it| it.label.contains("Reveal Entire Map")));
+        assert!(!s.cfg.reveal_full_map);
+        s.execute(Action::ToggleRevealFullMap, 1);
+        assert!(s.cfg.reveal_full_map);
+        s.execute(Action::ResetMapFogOfWar, 1);
+        assert!(!s.cfg.reveal_full_map);
+
+        s.enter_sub(SubmenuId::PlayerModelChanger);
+        assert!(s.build_items().iter().any(|it| it.label.contains("Attack / Bite Nearest Target")));
+        assert!(s.build_items().iter().any(|it| it.label.contains("Movement Animation Style")));
+        s.execute(Action::CycleMovementClipSet, 1);
+        assert_eq!(s.movement_clipset_style, 1);
+        s.execute(Action::CycleVocalizeStyle, 1);
+        assert_eq!(s.vocalize_style_idx, 1);
+        s.execute(Action::AdjustVocalizePainType, 1);
+        assert_eq!(s.vocalize_pain_type, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

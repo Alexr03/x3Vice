@@ -1561,6 +1561,159 @@ pub struct RvaTable {
     pub fn_attach_entity_to_entity: u64,
     pub fn_attach_to_physical_direct: u64,
     pub fn_detach_entity: u64,
+    // Schema v22 (Wave 10D: TRUE Rainbomizer ambient-only callsite hooks & params offsets)
+    pub rainbo_veh_callsite_1: u64,
+    pub rainbo_veh_callsite_2: u64,
+    pub rainbo_veh_callsite_3: u64,
+    pub rainbo_veh_callsite_4: u64,
+    pub rainbo_veh_orig_target: u64,
+    pub rainbo_ped_street_callsite: u64,
+    pub rainbo_ped_driver_callsite: u64,
+    pub rainbo_ped_pass_callsite: u64,
+    pub rainbo_ped_scen_callsite: u64,
+    pub rainbo_ped_orig_target: u64,
+    pub veh_create_model_id_off: u64,
+    pub veh_create_pop_type_off: u64,
+    pub veh_create_reason_off: u64,
+    pub ped_create_model_id_off: u64,
+    // Schema v23 (Wave 10 Community: Waypoint/Pin, UIApps Mission Launcher, Melee/Voice, Gym 1-5, Bags, FOW, ClipSets, HD Outfit LOD)
+    pub map_target_mode: u64,
+    pub map_target_pos: u64,
+    pub map_focus_pos: u64,
+    pub map_focus_priority: u64,
+    pub gps_route_slots_base: u64,
+    pub primary_map_blip_ptr: u64,
+    pub stat_prefix_protag_a: u32,
+    pub stat_prefix_protag_b: u32,
+    pub stat_prefix_sp_global: u32,
+    pub stat_base_current_level: u32,
+    pub stat_base_level_ups: u32,
+    pub stat_base_level_downs: u32,
+    pub stat_base_attr_points: u32,
+    pub stat_base_attr_rank: u32,
+    pub stat_perm_muscle: u32,
+    pub stat_perm_body_weight: u32,
+    pub stat_perm_cardio: u32,
+    pub stat_perm_focus: u32,
+    pub stat_perm_health_max: u32,
+    pub stat_perm_stamina_max: u32,
+    pub stat_perm_focus_max: u32,
+    pub stat_perm_special_max: u32,
+    pub inv_slot_duffel_bag: u32,
+    pub inv_slot_none_sentinel: u32,
+    pub inv_tag_duffel_bag: u32,
+    pub metaped_cat_duffel_bag: u32,
+    pub item_hash_backpack: u32,
+    pub item_hash_duffel_bag: u32,
+    pub item_hash_stash_bag: u32,
+    pub item_hash_explosives_bag: u32,
+    pub item_hash_tote_bag: u32,
+    pub item_hash_briefcase: u32,
+    pub item_hash_cooler: u32,
+    pub item_hash_crate: u32,
+    pub item_hash_wallet: u32,
+    pub fow_map_primary: u32,
+    pub clipset_protag_a_move: u32,
+    pub clipset_protag_b_move: u32,
+    pub clipset_npc_male_move: u32,
+    pub clipset_npc_female_move: u32,
+    pub brawling_style_protag_a: u32,
+    pub brawling_style_protag_b: u32,
+    pub brawling_style_ai: u32,
+    pub weapon_unarmed_human: u32,
+    pub metaped_var_blacklist: u32,
+    pub speech_params_force: u32,
+    pub speech_params_standard: u32,
+    pub speech_hash_greet: u32,
+    pub speech_hash_greet_friendly: u32,
+    pub speech_hash_taunt: u32,
+    pub speech_hash_curse: u32,
+    pub speech_hash_cheer: u32,
+    pub speech_hash_thanks: u32,
+    pub speech_hash_shocked: u32,
+    pub speech_hash_insult: u32,
+    pub speech_hash_bye: u32,
+    pub speech_hash_animal: u32,
+    pub animal_speech_comp_hash: u32,
+    pub animal_vocal_bark: u32,
+    pub animal_vocal_growl: u32,
+    pub animal_vocal_roar: u32,
+    pub animal_vocal_hiss: u32,
+    pub animal_vocal_attack: u32,
+    pub animal_vocal_call: u32,
+    pub animal_vocal_warning: u32,
+    pub animal_vocal_squawk: u32,
+    pub animal_vocal_purr: u32,
+    pub animal_vocal_scream: u32,
+    pub animal_vocal_snort: u32,
+    pub animal_vocal_idle: u32,
+    pub animal_vocal_pain: u32,
+    pub fn_get_blip_coords: u64,
+    pub fn_does_blip_exist: u64,
+    pub fn_get_primary_blip_handle: u64,
+    pub fn_get_blip_from_entity: u64,
+    pub fn_get_uiapp_mgr: u64,
+    pub fn_is_uiapp_running_by_hash: u64,
+    pub fn_is_uiapp_active_core: u64,
+    pub fn_close_uiapp_by_hash: u64,
+    pub fn_close_uiapp_direct: u64,
+    pub fn_launch_uiapp_with_entry: u64,
+    pub fn_launch_uiapp_direct: u64,
+    pub fn_mission_mgr_clear: u64,
+    pub fn_get_ped_default_unarmed_weapon: u64,
+    pub fn_get_ped_audio_entity: u64,
+    pub fn_get_ped_speech_audio_entity: u64,
+    pub fn_audio_play_pain: u64,
+    pub fn_audio_play_ped_speech_hash: u64,
+    pub fn_audio_stop_ped_speech_hash: u64,
+    pub fn_audio_play_pain_id: u64,
+    pub fn_audio_is_ambient_speech_playing: u64,
+    pub fn_audio_set_ped_flag: u64,
+    pub fn_audio_set_ambient_voice_hash: u64,
+    pub fn_audio_set_mood_or_animal_hash: u64,
+    pub fn_audio_play_sound_hash_on_ped: u64,
+    pub fn_audio_play_speech_at_pos: u64,
+    pub fn_get_fitness_current_level: u64,
+    pub fn_ped_set_metabolism_full: u64,
+    pub fn_ped_set_metabolism_94: u64,
+    pub fn_ped_set_metabolism_3a8: u64,
+    pub fn_ped_set_metabolism_388_38c: u64,
+    pub fn_inv_add_equip_item: u64,
+    pub fn_inv_can_carry_item: u64,
+    pub fn_inv_resolve_duffel_slot: u64,
+    pub fn_inv_equip_slot_direct: u64,
+    pub fn_inv_get_item_equip_slot: u64,
+    pub fn_inv_lookup_catalog_item: u64,
+    pub fn_set_minimap_fow_enabled: u64,
+    pub fn_fow_set_layer_enabled: u64,
+    pub fn_fow_get_layer_enabled: u64,
+    pub fn_reset_minimap_fow: u64,
+    pub fn_get_fow_mgr: u64,
+    pub fn_request_clip_set_by_hash: u64,
+    pub fn_rerequest_clip_set_by_hash: u64,
+    pub fn_has_clip_set_loaded_by_hash: u64,
+    pub fn_get_ped_motion_comp: u64,
+    pub fn_set_ped_movement_clipset_direct: u64,
+    pub fn_reset_ped_movement_clipset_owner: u64,
+    pub fn_reset_ped_movement_clipset_full: u64,
+    pub fn_clear_ped_motion_clipset_slot: u64,
+    pub fn_set_ped_clipset_blend: u64,
+    pub fn_is_clipset_valid_for_ped: u64,
+    pub fn_is_ped_protag_male: u64,
+    pub fn_is_ped_protag_female: u64,
+    pub fn_metaped_get_variations: u64,
+    pub fn_speech_req_init: u64,
+    pub fn_speech_req_set_params: u64,
+    pub fn_speech_play_ped_direct: u64,
+    pub fn_speech_req_dtor_inner: u64,
+    pub fn_speech_req_heap_free: u64,
+    pub fn_get_component_by_hash: u64,
+    pub fn_play_animal_vocalization: u64,
+    pub fn_play_pain_native: u64,
+    pub fn_get_ped_pain_comp: u64,
+    pub fn_pain_params_init: u64,
+    pub fn_play_pain_direct: u64,
+    pub fn_pain_params_free: u64,
     /// Dynamic MetaVehicle mod category label -> hash pairs loaded from `veh_mod_categories`.
     pub veh_mod_categories: Vec<(String, u32)>,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
@@ -2337,6 +2490,201 @@ impl RvaTable {
         t.fn_attach_to_physical_direct =
             parse_json_hex(&text, "attach_to_physical_direct").unwrap_or(0);
         t.fn_detach_entity = parse_json_hex(&text, "detach_entity").unwrap_or(0);
+        // Schema v22 (Wave 10D TRUE Rainbomizer)
+        t.rainbo_veh_callsite_1 = parse_json_hex(&text, "rainbo_veh_callsite_1").unwrap_or(0);
+        t.rainbo_veh_callsite_2 = parse_json_hex(&text, "rainbo_veh_callsite_2").unwrap_or(0);
+        t.rainbo_veh_callsite_3 = parse_json_hex(&text, "rainbo_veh_callsite_3").unwrap_or(0);
+        t.rainbo_veh_callsite_4 = parse_json_hex(&text, "rainbo_veh_callsite_4").unwrap_or(0);
+        t.rainbo_veh_orig_target = parse_json_hex(&text, "rainbo_veh_orig_target").unwrap_or(0);
+        t.rainbo_ped_street_callsite =
+            parse_json_hex(&text, "rainbo_ped_street_callsite").unwrap_or(0);
+        t.rainbo_ped_driver_callsite =
+            parse_json_hex(&text, "rainbo_ped_driver_callsite").unwrap_or(0);
+        t.rainbo_ped_pass_callsite =
+            parse_json_hex(&text, "rainbo_ped_pass_callsite").unwrap_or(0);
+        t.rainbo_ped_scen_callsite =
+            parse_json_hex(&text, "rainbo_ped_scen_callsite").unwrap_or(0);
+        t.rainbo_ped_orig_target = parse_json_hex(&text, "rainbo_ped_orig_target").unwrap_or(0);
+        t.veh_create_model_id_off = parse_json_hex(&text, "veh_create_model_id_off").unwrap_or(0);
+        t.veh_create_pop_type_off = parse_json_hex(&text, "veh_create_pop_type_off").unwrap_or(0);
+        t.veh_create_reason_off = parse_json_hex(&text, "veh_create_reason_off").unwrap_or(0);
+        t.ped_create_model_id_off = parse_json_hex(&text, "ped_create_model_id_off").unwrap_or(0);
+        // Schema v23 (Wave 10 Community RE upgrades)
+        t.map_target_mode = parse_json_hex(&text, "map_target_mode").unwrap_or(0);
+        t.map_target_pos = parse_json_hex(&text, "map_target_pos").unwrap_or(0);
+        t.map_focus_pos = parse_json_hex(&text, "map_focus_pos").unwrap_or(0);
+        t.map_focus_priority = parse_json_hex(&text, "map_focus_priority").unwrap_or(0);
+        t.gps_route_slots_base = parse_json_hex(&text, "gps_route_slots_base").unwrap_or(0);
+        t.primary_map_blip_ptr = parse_json_hex(&text, "primary_map_blip_ptr").unwrap_or(0);
+        t.stat_prefix_protag_a = parse_json_hex(&text, "stat_prefix_protag_a").unwrap_or(0) as u32;
+        t.stat_prefix_protag_b = parse_json_hex(&text, "stat_prefix_protag_b").unwrap_or(0) as u32;
+        t.stat_prefix_sp_global = parse_json_hex(&text, "stat_prefix_sp_global").unwrap_or(0) as u32;
+        t.stat_base_current_level =
+            parse_json_hex(&text, "stat_base_current_level").unwrap_or(0) as u32;
+        t.stat_base_level_ups = parse_json_hex(&text, "stat_base_level_ups").unwrap_or(0) as u32;
+        t.stat_base_level_downs = parse_json_hex(&text, "stat_base_level_downs").unwrap_or(0) as u32;
+        t.stat_base_attr_points = parse_json_hex(&text, "stat_base_attr_points").unwrap_or(0) as u32;
+        t.stat_base_attr_rank = parse_json_hex(&text, "stat_base_attr_rank").unwrap_or(0) as u32;
+        t.stat_perm_muscle = parse_json_hex(&text, "stat_perm_muscle").unwrap_or(0) as u32;
+        t.stat_perm_body_weight = parse_json_hex(&text, "stat_perm_body_weight").unwrap_or(0) as u32;
+        t.stat_perm_cardio = parse_json_hex(&text, "stat_perm_cardio").unwrap_or(0) as u32;
+        t.stat_perm_focus = parse_json_hex(&text, "stat_perm_focus").unwrap_or(0) as u32;
+        t.stat_perm_health_max = parse_json_hex(&text, "stat_perm_health_max").unwrap_or(0) as u32;
+        t.stat_perm_stamina_max = parse_json_hex(&text, "stat_perm_stamina_max").unwrap_or(0) as u32;
+        t.stat_perm_focus_max = parse_json_hex(&text, "stat_perm_focus_max").unwrap_or(0) as u32;
+        t.stat_perm_special_max = parse_json_hex(&text, "stat_perm_special_max").unwrap_or(0) as u32;
+        t.inv_slot_duffel_bag = parse_json_hex(&text, "inv_slot_duffel_bag").unwrap_or(0) as u32;
+        t.inv_slot_none_sentinel =
+            parse_json_hex(&text, "inv_slot_none_sentinel").unwrap_or(0) as u32;
+        t.inv_tag_duffel_bag = parse_json_hex(&text, "inv_tag_duffel_bag").unwrap_or(0) as u32;
+        t.metaped_cat_duffel_bag =
+            parse_json_hex(&text, "metaped_cat_duffel_bag").unwrap_or(0) as u32;
+        t.item_hash_backpack = parse_json_hex(&text, "item_hash_backpack").unwrap_or(0) as u32;
+        t.item_hash_duffel_bag = parse_json_hex(&text, "item_hash_duffel_bag").unwrap_or(0) as u32;
+        t.item_hash_stash_bag = parse_json_hex(&text, "item_hash_stash_bag").unwrap_or(0) as u32;
+        t.item_hash_explosives_bag =
+            parse_json_hex(&text, "item_hash_explosives_bag").unwrap_or(0) as u32;
+        t.item_hash_tote_bag = parse_json_hex(&text, "item_hash_tote_bag").unwrap_or(0) as u32;
+        t.item_hash_briefcase = parse_json_hex(&text, "item_hash_briefcase").unwrap_or(0) as u32;
+        t.item_hash_cooler = parse_json_hex(&text, "item_hash_cooler").unwrap_or(0) as u32;
+        t.item_hash_crate = parse_json_hex(&text, "item_hash_crate").unwrap_or(0) as u32;
+        t.item_hash_wallet = parse_json_hex(&text, "item_hash_wallet").unwrap_or(0) as u32;
+        t.fow_map_primary = parse_json_hex(&text, "fow_map_primary").unwrap_or(0) as u32;
+        t.clipset_protag_a_move = parse_json_hex(&text, "clipset_protag_a_move").unwrap_or(0) as u32;
+        t.clipset_protag_b_move = parse_json_hex(&text, "clipset_protag_b_move").unwrap_or(0) as u32;
+        t.clipset_npc_male_move = parse_json_hex(&text, "clipset_npc_male_move").unwrap_or(0) as u32;
+        t.clipset_npc_female_move =
+            parse_json_hex(&text, "clipset_npc_female_move").unwrap_or(0) as u32;
+        t.brawling_style_protag_a =
+            parse_json_hex(&text, "brawling_style_protag_a").unwrap_or(0) as u32;
+        t.brawling_style_protag_b =
+            parse_json_hex(&text, "brawling_style_protag_b").unwrap_or(0) as u32;
+        t.brawling_style_ai = parse_json_hex(&text, "brawling_style_ai").unwrap_or(0) as u32;
+        t.weapon_unarmed_human = parse_json_hex(&text, "weapon_unarmed_human").unwrap_or(0) as u32;
+        t.metaped_var_blacklist = parse_json_hex(&text, "metaped_var_blacklist").unwrap_or(0) as u32;
+        t.speech_params_force = parse_json_hex(&text, "speech_params_force").unwrap_or(0) as u32;
+        t.speech_params_standard =
+            parse_json_hex(&text, "speech_params_standard").unwrap_or(0) as u32;
+        t.speech_hash_greet = parse_json_hex(&text, "speech_hash_greet").unwrap_or(0) as u32;
+        t.speech_hash_greet_friendly =
+            parse_json_hex(&text, "speech_hash_greet_friendly").unwrap_or(0) as u32;
+        t.speech_hash_taunt = parse_json_hex(&text, "speech_hash_taunt").unwrap_or(0) as u32;
+        t.speech_hash_curse = parse_json_hex(&text, "speech_hash_curse").unwrap_or(0) as u32;
+        t.speech_hash_cheer = parse_json_hex(&text, "speech_hash_cheer").unwrap_or(0) as u32;
+        t.speech_hash_thanks = parse_json_hex(&text, "speech_hash_thanks").unwrap_or(0) as u32;
+        t.speech_hash_shocked = parse_json_hex(&text, "speech_hash_shocked").unwrap_or(0) as u32;
+        t.speech_hash_insult = parse_json_hex(&text, "speech_hash_insult").unwrap_or(0) as u32;
+        t.speech_hash_bye = parse_json_hex(&text, "speech_hash_bye").unwrap_or(0) as u32;
+        t.speech_hash_animal = parse_json_hex(&text, "speech_hash_animal").unwrap_or(0) as u32;
+        t.animal_speech_comp_hash =
+            parse_json_hex(&text, "animal_speech_comp_hash").unwrap_or(0) as u32;
+        t.animal_vocal_bark = parse_json_hex(&text, "animal_vocal_bark").unwrap_or(0) as u32;
+        t.animal_vocal_growl = parse_json_hex(&text, "animal_vocal_growl").unwrap_or(0) as u32;
+        t.animal_vocal_roar = parse_json_hex(&text, "animal_vocal_roar").unwrap_or(0) as u32;
+        t.animal_vocal_hiss = parse_json_hex(&text, "animal_vocal_hiss").unwrap_or(0) as u32;
+        t.animal_vocal_attack = parse_json_hex(&text, "animal_vocal_attack").unwrap_or(0) as u32;
+        t.animal_vocal_call = parse_json_hex(&text, "animal_vocal_call").unwrap_or(0) as u32;
+        t.animal_vocal_warning = parse_json_hex(&text, "animal_vocal_warning").unwrap_or(0) as u32;
+        t.animal_vocal_squawk = parse_json_hex(&text, "animal_vocal_squawk").unwrap_or(0) as u32;
+        t.animal_vocal_purr = parse_json_hex(&text, "animal_vocal_purr").unwrap_or(0) as u32;
+        t.animal_vocal_scream = parse_json_hex(&text, "animal_vocal_scream").unwrap_or(0) as u32;
+        t.animal_vocal_snort = parse_json_hex(&text, "animal_vocal_snort").unwrap_or(0) as u32;
+        t.animal_vocal_idle = parse_json_hex(&text, "animal_vocal_idle").unwrap_or(0) as u32;
+        t.animal_vocal_pain = parse_json_hex(&text, "animal_vocal_pain").unwrap_or(0) as u32;
+        t.fn_get_blip_coords = parse_json_hex(&text, "get_blip_coords").unwrap_or(0);
+        t.fn_does_blip_exist = parse_json_hex(&text, "does_blip_exist").unwrap_or(0);
+        t.fn_get_primary_blip_handle =
+            parse_json_hex(&text, "get_primary_blip_handle").unwrap_or(0);
+        t.fn_get_blip_from_entity = parse_json_hex(&text, "get_blip_from_entity").unwrap_or(0);
+        t.fn_get_uiapp_mgr = parse_json_hex(&text, "get_uiapp_mgr").unwrap_or(0);
+        t.fn_is_uiapp_running_by_hash =
+            parse_json_hex(&text, "is_uiapp_running_by_hash").unwrap_or(0);
+        t.fn_is_uiapp_active_core = parse_json_hex(&text, "is_uiapp_active_core").unwrap_or(0);
+        t.fn_close_uiapp_by_hash = parse_json_hex(&text, "close_uiapp_by_hash").unwrap_or(0);
+        t.fn_close_uiapp_direct = parse_json_hex(&text, "close_uiapp_direct").unwrap_or(0);
+        t.fn_launch_uiapp_with_entry =
+            parse_json_hex(&text, "launch_uiapp_with_entry").unwrap_or(0);
+        t.fn_launch_uiapp_direct = parse_json_hex(&text, "launch_uiapp_direct").unwrap_or(0);
+        t.fn_mission_mgr_clear = parse_json_hex(&text, "mission_mgr_clear").unwrap_or(0);
+        t.fn_get_ped_default_unarmed_weapon =
+            parse_json_hex(&text, "get_ped_default_unarmed_weapon").unwrap_or(0);
+        t.fn_get_ped_audio_entity = parse_json_hex(&text, "get_ped_audio_entity").unwrap_or(0);
+        t.fn_get_ped_speech_audio_entity =
+            parse_json_hex(&text, "get_ped_speech_audio_entity").unwrap_or(0);
+        t.fn_audio_play_pain = parse_json_hex(&text, "audio_play_pain").unwrap_or(0);
+        t.fn_audio_play_ped_speech_hash =
+            parse_json_hex(&text, "audio_play_ped_speech_hash").unwrap_or(0);
+        t.fn_audio_stop_ped_speech_hash =
+            parse_json_hex(&text, "audio_stop_ped_speech_hash").unwrap_or(0);
+        t.fn_audio_play_pain_id = parse_json_hex(&text, "audio_play_pain_id").unwrap_or(0);
+        t.fn_audio_is_ambient_speech_playing =
+            parse_json_hex(&text, "audio_is_ambient_speech_playing").unwrap_or(0);
+        t.fn_audio_set_ped_flag = parse_json_hex(&text, "audio_set_ped_flag").unwrap_or(0);
+        t.fn_audio_set_ambient_voice_hash =
+            parse_json_hex(&text, "audio_set_ambient_voice_hash").unwrap_or(0);
+        t.fn_audio_set_mood_or_animal_hash =
+            parse_json_hex(&text, "audio_set_mood_or_animal_hash").unwrap_or(0);
+        t.fn_audio_play_sound_hash_on_ped =
+            parse_json_hex(&text, "audio_play_sound_hash_on_ped").unwrap_or(0);
+        t.fn_audio_play_speech_at_pos =
+            parse_json_hex(&text, "audio_play_speech_at_pos").unwrap_or(0);
+        t.fn_get_fitness_current_level =
+            parse_json_hex(&text, "get_fitness_current_level").unwrap_or(0);
+        t.fn_ped_set_metabolism_full =
+            parse_json_hex(&text, "ped_set_metabolism_full").unwrap_or(0);
+        t.fn_ped_set_metabolism_94 = parse_json_hex(&text, "ped_set_metabolism_94").unwrap_or(0);
+        t.fn_ped_set_metabolism_3a8 = parse_json_hex(&text, "ped_set_metabolism_3a8").unwrap_or(0);
+        t.fn_ped_set_metabolism_388_38c =
+            parse_json_hex(&text, "ped_set_metabolism_388_38c").unwrap_or(0);
+        t.fn_inv_add_equip_item = parse_json_hex(&text, "inv_add_equip_item").unwrap_or(0);
+        t.fn_inv_can_carry_item = parse_json_hex(&text, "inv_can_carry_item").unwrap_or(0);
+        t.fn_inv_resolve_duffel_slot =
+            parse_json_hex(&text, "inv_resolve_duffel_slot").unwrap_or(0);
+        t.fn_inv_equip_slot_direct = parse_json_hex(&text, "inv_equip_slot_direct").unwrap_or(0);
+        t.fn_inv_get_item_equip_slot =
+            parse_json_hex(&text, "inv_get_item_equip_slot").unwrap_or(0);
+        t.fn_inv_lookup_catalog_item =
+            parse_json_hex(&text, "inv_lookup_catalog_item").unwrap_or(0);
+        t.fn_set_minimap_fow_enabled =
+            parse_json_hex(&text, "set_minimap_fow_enabled").unwrap_or(0);
+        t.fn_fow_set_layer_enabled = parse_json_hex(&text, "fow_set_layer_enabled").unwrap_or(0);
+        t.fn_fow_get_layer_enabled = parse_json_hex(&text, "fow_get_layer_enabled").unwrap_or(0);
+        t.fn_reset_minimap_fow = parse_json_hex(&text, "reset_minimap_fow").unwrap_or(0);
+        t.fn_get_fow_mgr = parse_json_hex(&text, "get_fow_mgr").unwrap_or(0);
+        t.fn_request_clip_set_by_hash =
+            parse_json_hex(&text, "request_clip_set_by_hash").unwrap_or(0);
+        t.fn_rerequest_clip_set_by_hash =
+            parse_json_hex(&text, "rerequest_clip_set_by_hash").unwrap_or(0);
+        t.fn_has_clip_set_loaded_by_hash =
+            parse_json_hex(&text, "has_clip_set_loaded_by_hash").unwrap_or(0);
+        t.fn_get_ped_motion_comp = parse_json_hex(&text, "get_ped_motion_comp").unwrap_or(0);
+        t.fn_set_ped_movement_clipset_direct =
+            parse_json_hex(&text, "set_ped_movement_clipset_direct").unwrap_or(0);
+        t.fn_reset_ped_movement_clipset_owner =
+            parse_json_hex(&text, "reset_ped_movement_clipset_owner").unwrap_or(0);
+        t.fn_reset_ped_movement_clipset_full =
+            parse_json_hex(&text, "reset_ped_movement_clipset_full").unwrap_or(0);
+        t.fn_clear_ped_motion_clipset_slot =
+            parse_json_hex(&text, "clear_ped_motion_clipset_slot").unwrap_or(0);
+        t.fn_set_ped_clipset_blend = parse_json_hex(&text, "set_ped_clipset_blend").unwrap_or(0);
+        t.fn_is_clipset_valid_for_ped =
+            parse_json_hex(&text, "is_clipset_valid_for_ped").unwrap_or(0);
+        t.fn_is_ped_protag_male = parse_json_hex(&text, "is_ped_protag_male").unwrap_or(0);
+        t.fn_is_ped_protag_female = parse_json_hex(&text, "is_ped_protag_female").unwrap_or(0);
+        t.fn_metaped_get_variations = parse_json_hex(&text, "metaped_get_variations").unwrap_or(0);
+        t.fn_speech_req_init = parse_json_hex(&text, "speech_req_init").unwrap_or(0);
+        t.fn_speech_req_set_params = parse_json_hex(&text, "speech_req_set_params").unwrap_or(0);
+        t.fn_speech_play_ped_direct = parse_json_hex(&text, "speech_play_ped_direct").unwrap_or(0);
+        t.fn_speech_req_dtor_inner = parse_json_hex(&text, "speech_req_dtor_inner").unwrap_or(0);
+        t.fn_speech_req_heap_free = parse_json_hex(&text, "speech_req_heap_free").unwrap_or(0);
+        t.fn_get_component_by_hash = parse_json_hex(&text, "get_component_by_hash").unwrap_or(0);
+        t.fn_play_animal_vocalization =
+            parse_json_hex(&text, "play_animal_vocalization").unwrap_or(0);
+        t.fn_play_pain_native = parse_json_hex(&text, "play_pain_native").unwrap_or(0);
+        t.fn_get_ped_pain_comp = parse_json_hex(&text, "get_ped_pain_comp").unwrap_or(0);
+        t.fn_pain_params_init = parse_json_hex(&text, "pain_params_init").unwrap_or(0);
+        t.fn_play_pain_direct = parse_json_hex(&text, "play_pain_direct").unwrap_or(0);
+        t.fn_pain_params_free = parse_json_hex(&text, "pain_params_free").unwrap_or(0);
         t.veh_mod_categories = parse_veh_mod_categories(&text);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
@@ -2994,6 +3342,157 @@ impl RvaTable {
             self.fn_attach_entity_to_entity,
             self.fn_attach_to_physical_direct,
             self.fn_detach_entity,
+            self.rainbo_veh_callsite_1,
+            self.rainbo_veh_callsite_2,
+            self.rainbo_veh_callsite_3,
+            self.rainbo_veh_callsite_4,
+            self.rainbo_veh_orig_target,
+            self.rainbo_ped_street_callsite,
+            self.rainbo_ped_driver_callsite,
+            self.rainbo_ped_pass_callsite,
+            self.rainbo_ped_scen_callsite,
+            self.rainbo_ped_orig_target,
+            self.veh_create_model_id_off,
+            self.veh_create_pop_type_off,
+            self.veh_create_reason_off,
+            self.ped_create_model_id_off,
+            self.map_target_mode,
+            self.map_target_pos,
+            self.map_focus_pos,
+            self.map_focus_priority,
+            self.gps_route_slots_base,
+            self.primary_map_blip_ptr,
+            u64::from(self.stat_prefix_protag_a),
+            u64::from(self.stat_prefix_protag_b),
+            u64::from(self.stat_prefix_sp_global),
+            u64::from(self.stat_base_current_level),
+            u64::from(self.stat_base_level_ups),
+            u64::from(self.stat_base_level_downs),
+            u64::from(self.stat_base_attr_points),
+            u64::from(self.stat_base_attr_rank),
+            u64::from(self.stat_perm_muscle),
+            u64::from(self.stat_perm_body_weight),
+            u64::from(self.stat_perm_cardio),
+            u64::from(self.stat_perm_focus),
+            u64::from(self.stat_perm_health_max),
+            u64::from(self.stat_perm_stamina_max),
+            u64::from(self.stat_perm_focus_max),
+            u64::from(self.stat_perm_special_max),
+            u64::from(self.inv_slot_duffel_bag),
+            u64::from(self.inv_slot_none_sentinel),
+            u64::from(self.inv_tag_duffel_bag),
+            u64::from(self.metaped_cat_duffel_bag),
+            u64::from(self.item_hash_backpack),
+            u64::from(self.item_hash_duffel_bag),
+            u64::from(self.item_hash_stash_bag),
+            u64::from(self.item_hash_explosives_bag),
+            u64::from(self.item_hash_tote_bag),
+            u64::from(self.item_hash_briefcase),
+            u64::from(self.item_hash_cooler),
+            u64::from(self.item_hash_crate),
+            u64::from(self.item_hash_wallet),
+            u64::from(self.fow_map_primary),
+            u64::from(self.clipset_protag_a_move),
+            u64::from(self.clipset_protag_b_move),
+            u64::from(self.clipset_npc_male_move),
+            u64::from(self.clipset_npc_female_move),
+            u64::from(self.brawling_style_protag_a),
+            u64::from(self.brawling_style_protag_b),
+            u64::from(self.brawling_style_ai),
+            u64::from(self.weapon_unarmed_human),
+            u64::from(self.metaped_var_blacklist),
+            u64::from(self.speech_params_force),
+            u64::from(self.speech_params_standard),
+            u64::from(self.speech_hash_greet),
+            u64::from(self.speech_hash_greet_friendly),
+            u64::from(self.speech_hash_taunt),
+            u64::from(self.speech_hash_curse),
+            u64::from(self.speech_hash_cheer),
+            u64::from(self.speech_hash_thanks),
+            u64::from(self.speech_hash_shocked),
+            u64::from(self.speech_hash_insult),
+            u64::from(self.speech_hash_bye),
+            u64::from(self.speech_hash_animal),
+            u64::from(self.animal_speech_comp_hash),
+            u64::from(self.animal_vocal_bark),
+            u64::from(self.animal_vocal_growl),
+            u64::from(self.animal_vocal_roar),
+            u64::from(self.animal_vocal_hiss),
+            u64::from(self.animal_vocal_attack),
+            u64::from(self.animal_vocal_call),
+            u64::from(self.animal_vocal_warning),
+            u64::from(self.animal_vocal_squawk),
+            u64::from(self.animal_vocal_purr),
+            u64::from(self.animal_vocal_scream),
+            u64::from(self.animal_vocal_snort),
+            u64::from(self.animal_vocal_idle),
+            u64::from(self.animal_vocal_pain),
+            self.fn_get_blip_coords,
+            self.fn_does_blip_exist,
+            self.fn_get_primary_blip_handle,
+            self.fn_get_blip_from_entity,
+            self.fn_get_uiapp_mgr,
+            self.fn_is_uiapp_running_by_hash,
+            self.fn_is_uiapp_active_core,
+            self.fn_close_uiapp_by_hash,
+            self.fn_close_uiapp_direct,
+            self.fn_launch_uiapp_with_entry,
+            self.fn_launch_uiapp_direct,
+            self.fn_mission_mgr_clear,
+            self.fn_get_ped_default_unarmed_weapon,
+            self.fn_get_ped_audio_entity,
+            self.fn_get_ped_speech_audio_entity,
+            self.fn_audio_play_pain,
+            self.fn_audio_play_ped_speech_hash,
+            self.fn_audio_stop_ped_speech_hash,
+            self.fn_audio_play_pain_id,
+            self.fn_audio_is_ambient_speech_playing,
+            self.fn_audio_set_ped_flag,
+            self.fn_audio_set_ambient_voice_hash,
+            self.fn_audio_set_mood_or_animal_hash,
+            self.fn_audio_play_sound_hash_on_ped,
+            self.fn_audio_play_speech_at_pos,
+            self.fn_get_fitness_current_level,
+            self.fn_ped_set_metabolism_full,
+            self.fn_ped_set_metabolism_94,
+            self.fn_ped_set_metabolism_3a8,
+            self.fn_ped_set_metabolism_388_38c,
+            self.fn_inv_add_equip_item,
+            self.fn_inv_can_carry_item,
+            self.fn_inv_resolve_duffel_slot,
+            self.fn_inv_equip_slot_direct,
+            self.fn_inv_get_item_equip_slot,
+            self.fn_inv_lookup_catalog_item,
+            self.fn_set_minimap_fow_enabled,
+            self.fn_fow_set_layer_enabled,
+            self.fn_fow_get_layer_enabled,
+            self.fn_reset_minimap_fow,
+            self.fn_get_fow_mgr,
+            self.fn_request_clip_set_by_hash,
+            self.fn_rerequest_clip_set_by_hash,
+            self.fn_has_clip_set_loaded_by_hash,
+            self.fn_get_ped_motion_comp,
+            self.fn_set_ped_movement_clipset_direct,
+            self.fn_reset_ped_movement_clipset_owner,
+            self.fn_reset_ped_movement_clipset_full,
+            self.fn_clear_ped_motion_clipset_slot,
+            self.fn_set_ped_clipset_blend,
+            self.fn_is_clipset_valid_for_ped,
+            self.fn_is_ped_protag_male,
+            self.fn_is_ped_protag_female,
+            self.fn_metaped_get_variations,
+            self.fn_speech_req_init,
+            self.fn_speech_req_set_params,
+            self.fn_speech_play_ped_direct,
+            self.fn_speech_req_dtor_inner,
+            self.fn_speech_req_heap_free,
+            self.fn_get_component_by_hash,
+            self.fn_play_animal_vocalization,
+            self.fn_play_pain_native,
+            self.fn_get_ped_pain_comp,
+            self.fn_pain_params_init,
+            self.fn_play_pain_direct,
+            self.fn_pain_params_free,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -4670,8 +5169,37 @@ pub fn scan_live_vehicle_catalog(base: u64, rvas: &RvaTable) -> Vec<CheatVehicle
     out
 }
 
-/// Safely reads the player's active Metro Pause Map Waypoint, Map Pin, GPS route slot,
-/// scripted GPS objective, or live `g_BlipPool` waypoint/GPS-targeted blip.
+/// Pure helper validating a `CBlip` raw struct buffer using disassembly-verified offsets:
+/// - `+0x20`: `[f32; 4]` world position `(x, y, z, w)`
+/// - `+0xb0`: `u16` route/waypoint flags (`0x0400` = active GPS/waypoint route)
+/// - `+0xc1`: `u8` `eBlipState` (`> 3` = active/valid blip)
+/// - `+0x110`: `u64` attached `CEntity*` (`0` = unattached map pin / waypoint)
+#[inline]
+pub fn read_cblip_pos_and_flags(blip_addr: usize) -> Option<([f32; 3], u16, bool)> {
+    if blip_addr < 0x10000 {
+        return None;
+    }
+    let state = safe_read::<u8>(blip_addr + 0xc1)?;
+    if state <= 3 {
+        return None;
+    }
+    let v = safe_read::<[f32; 4]>(blip_addr + 0x20)?;
+    if !v[0].is_finite()
+        || !v[1].is_finite()
+        || !v[2].is_finite()
+        || v[0].abs() >= 20_000.0
+        || v[1].abs() >= 20_000.0
+        || (v[0].abs() <= 1.0 && v[1].abs() <= 1.0)
+    {
+        return None;
+    }
+    let bflags = safe_read::<u16>(blip_addr + 0xb0).unwrap_or(0);
+    let attached = safe_read::<u64>(blip_addr + 0x110).unwrap_or(0) > 0x10000;
+    Some(([v[0], v[1], v[2]], bflags, attached))
+}
+
+/// Safely reads the player's active Pause Map Waypoint, Map Pin, GPS route slot,
+/// scripted GPS objective, or live `g_BlipPool` route-tagged blip using the verified 7-priority chain.
 /// Returns `(world_xyz, is_player_map_waypoint)`.
 pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], bool)> {
     if base == 0 || !rvas.loaded {
@@ -4681,41 +5209,53 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
         v[0].is_finite()
             && v[1].is_finite()
             && v[2].is_finite()
-            && v[0].abs() < 60_000.0
-            && v[1].abs() < 60_000.0
-            && (v[0].abs() + v[1].abs()) > 1.0
+            && v[0].abs() < 20_000.0
+            && v[1].abs() < 20_000.0
+            && (v[0].abs() > 1.0 || v[1].abs() > 1.0)
     };
-    // 1. Primary Pause Map Waypoint
+    let player_xy = if rvas.local_player_ped != 0
+        && let Some(ped) = safe_read::<u64>((base + rvas.local_player_ped) as usize)
+        && ped > 0x10000
+    {
+        read_entity_basis_and_pos(ped, rvas).map(|(_, _, _, p)| [p[0], p[1]])
+    } else {
+        None
+    };
+
+    // Priority 1: Primary Pause Map Waypoint (`waypoint_active == 1` -> `waypoint_pos`)
     if rvas.waypoint_active != 0
         && rvas.waypoint_pos != 0
-        && safe_read::<u8>((base + rvas.waypoint_active) as usize).unwrap_or(0) != 0
+        && safe_read::<u8>((base + rvas.waypoint_active) as usize) == Some(1)
         && let Some(v) = safe_read::<[f32; 4]>((base + rvas.waypoint_pos) as usize)
         && valid_xy(v)
     {
         return Some(([v[0], v[1], v[2]], true));
     }
-    // 2. Pause Map Secondary / User-Placed Pin Route
+    // Priority 2: Active Waypoint Blip Pointer (`eBlipState[+0xc1] > 3` -> coords at `+0x20`!)
+    if rvas.waypoint_blip_ptr != 0
+        && let Some(blip) = safe_read::<u64>((base + rvas.waypoint_blip_ptr) as usize)
+        && let Some((pos, _, _)) = read_cblip_pos_and_flags(blip as usize)
+    {
+        return Some((pos, true));
+    }
+    // Priority 3: Portal / Secondary User-Placed Map Pin (`waypoint_pin_active == 1` -> `waypoint_pin_pos`)
     if rvas.waypoint_pin_active != 0
         && rvas.waypoint_pin_pos != 0
-        && safe_read::<u8>((base + rvas.waypoint_pin_active) as usize).unwrap_or(0) != 0
+        && safe_read::<u8>((base + rvas.waypoint_pin_active) as usize) == Some(1)
         && let Some(v) = safe_read::<[f32; 4]>((base + rvas.waypoint_pin_pos) as usize)
         && valid_xy(v)
     {
         return Some(([v[0], v[1], v[2]], true));
     }
-    // 3. Active Waypoint Blip Pointer (`[blip + 0x90] = [x, y, z, radius]`)
-    if rvas.waypoint_blip_ptr != 0
-        && let Some(blip) = safe_read::<u64>((base + rvas.waypoint_blip_ptr) as usize)
-        && blip > 0x10000
-        && let Some(v) = safe_read::<[f32; 4]>((blip + 0x90) as usize)
-        && valid_xy(v)
-    {
-        return Some(([v[0], v[1], v[2]], true));
-    }
-    // 4. GPS Route Slots 0 & 1 (`*(u8*)slot == 1` -> `[f32; 4]` at `+0x10`, fallback `+0x20`/`+0x30`)
-    for slot_rva in [rvas.gps_route_slot0, rvas.gps_route_slot1] {
+    // Priority 4: GPS Route Slot 0 (`gps_route_slots_base` / `gps_route_slot0` / `gps_route_slot1`:
+    // `*(u8*)slot == 1` -> `Vec4` at `+0x10`, fallback `+0x20`)
+    for slot_rva in [
+        rvas.gps_route_slots_base,
+        rvas.gps_route_slot0,
+        rvas.gps_route_slot1,
+    ] {
         if slot_rva != 0 && safe_read::<u8>((base + slot_rva) as usize) == Some(1) {
-            for off in [0x10u64, 0x20, 0x30] {
+            for off in [0x10u64, 0x20] {
                 if let Some(v) = safe_read::<[f32; 4]>((base + slot_rva + off) as usize)
                     && valid_xy(v)
                 {
@@ -4724,7 +5264,7 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
             }
         }
     }
-    // 5. Scripted GPS Objective Waypoint
+    // Priority 5: Legacy / Scripted GPS Waypoint (`gps_waypoint_active != 0` -> `gps_waypoint_pos`)
     if rvas.gps_waypoint_active != 0
         && rvas.gps_waypoint_pos != 0
         && safe_read::<u8>((base + rvas.gps_waypoint_active) as usize).unwrap_or(0) != 0
@@ -4733,7 +5273,8 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
     {
         return Some(([v[0], v[1], v[2]], false));
     }
-    // 6. Live `g_BlipPool` fallback scan (`kind == 4` waypoint blip OR `flags & 0x400` GPS-routed blip)
+    // Priority 6: Live `g_BlipPool` route-tagged scan (`(flags[i] & mask) == mask`, `eBlipState > 3`,
+    // `(*(u16*)(blip + 0xb0) & 0x0400) != 0`, coords at `+0x20`, preferring unattached `[+0x110] == 0`)
     if rvas.blip_pool != 0
         && let Some(pool) = safe_read::<u64>((base + rvas.blip_pool) as usize)
         && pool > 0x10000
@@ -4750,44 +5291,81 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
             && (1..=16_384).contains(&max_count)
         {
             let valid_mask = reader.read::<u32>((pool + 0x30) as usize).unwrap_or(0);
-            let mut routed_fallback: Option<[f32; 3]> = None;
+            let mut attached_routed: Option<[f32; 3]> = None;
             for i in 0..u64::from(max_count) {
                 let Some(fl) = reader.read::<u32>((flags_ptr + i * 4) as usize) else {
                     break;
                 };
                 if valid_mask != 0 {
-                    if (valid_mask & !fl) != 0 {
+                    if (fl & valid_mask) != valid_mask {
                         continue;
                     }
                 } else if fl == 0 {
                     continue;
                 }
                 let blip = storage + i * u64::from(elem_size);
-                let kind = reader.read::<u8>((blip + 0xc1) as usize).unwrap_or(0);
+                let state = reader.read::<u8>((blip + 0xc1) as usize).unwrap_or(0);
+                if state <= 3 {
+                    continue;
+                }
                 let bflags = reader.read::<u16>((blip + 0xb0) as usize).unwrap_or(0);
-                if kind == 4 || (bflags & 0x0400) != 0 {
-                    if let Some(v) = reader.read::<[f32; 4]>((blip + 0x90) as usize)
-                        && valid_xy(v)
-                    {
-                        if kind == 4 {
-                            return Some(([v[0], v[1], v[2]], true));
-                        }
-                        if routed_fallback.is_none() {
-                            routed_fallback = Some([v[0], v[1], v[2]]);
-                        }
+                if (bflags & 0x0400) == 0 {
+                    continue;
+                }
+                if let Some(v) = reader.read::<[f32; 4]>((blip + 0x20) as usize)
+                    && valid_xy(v)
+                {
+                    let attached = reader.read::<u64>((blip + 0x110) as usize).unwrap_or(0) > 0x10000;
+                    if !attached {
+                        return Some(([v[0], v[1], v[2]], true));
+                    }
+                    if attached_routed.is_none() {
+                        attached_routed = Some([v[0], v[1], v[2]]);
                     }
                 }
             }
-            if let Some(p) = routed_fallback {
+            if let Some(p) = attached_routed {
                 return Some((p, false));
             }
         }
+    }
+    // Priority 7: Primary Map Blip Pointer (`+0x20`) -> Pause Map Focus Pin -> Pause Map Target Cursor (> 5m from player!)
+    if rvas.primary_map_blip_ptr != 0
+        && let Some(blip) = safe_read::<u64>((base + rvas.primary_map_blip_ptr) as usize)
+        && let Some((pos, _, _)) = read_cblip_pos_and_flags(blip as usize)
+    {
+        return Some((pos, true));
+    }
+    let far_from_player = |v: [f32; 4]| -> bool {
+        if let Some([px, py]) = player_xy {
+            (v[0] - px).hypot(v[1] - py) > 5.0
+        } else {
+            true
+        }
+    };
+    if rvas.map_focus_priority != 0
+        && rvas.map_focus_pos != 0
+        && safe_read::<i32>((base + rvas.map_focus_priority) as usize).unwrap_or(0) > 0
+        && let Some(v) = safe_read::<[f32; 4]>((base + rvas.map_focus_pos) as usize)
+        && valid_xy(v)
+        && far_from_player(v)
+    {
+        return Some(([v[0], v[1], v[2]], true));
+    }
+    if rvas.map_target_mode != 0
+        && rvas.map_target_pos != 0
+        && safe_read::<i32>((base + rvas.map_target_mode) as usize) == Some(2)
+        && let Some(v) = safe_read::<[f32; 4]>((base + rvas.map_target_pos) as usize)
+        && valid_xy(v)
+        && far_from_player(v)
+    {
+        return Some(([v[0], v[1], v[2]], true));
     }
     None
 }
 
 /// Scans `g_BlipPool` for the nearest active world Map Blip / Venue POI (skipping blips right on
-/// top of the player `< 25m` and waypoint blips `kind == 4`).
+/// top of the player `< 25m` and route-tagged waypoint blips `(flags & 0x0400) != 0`).
 pub fn find_nearest_poi_blip(base: u64, rvas: &RvaTable, origin: [f32; 3]) -> Option<[f32; 3]> {
     if base == 0 || !rvas.loaded || rvas.blip_pool == 0 {
         return None;
@@ -4817,26 +5395,30 @@ pub fn find_nearest_poi_blip(base: u64, rvas: &RvaTable, origin: [f32; 3]) -> Op
             break;
         };
         if valid_mask != 0 {
-            if (valid_mask & !fl) != 0 {
+            if (fl & valid_mask) != valid_mask {
                 continue;
             }
         } else if fl == 0 {
             continue;
         }
         let blip = storage + i * u64::from(elem_size);
-        let kind = reader.read::<u8>((blip + 0xc1) as usize).unwrap_or(0);
-        if kind == 4 {
+        let state = reader.read::<u8>((blip + 0xc1) as usize).unwrap_or(0);
+        if state <= 3 {
             continue;
         }
-        let Some(v) = reader.read::<[f32; 4]>((blip + 0x90) as usize) else {
+        let bflags = reader.read::<u16>((blip + 0xb0) as usize).unwrap_or(0);
+        if (bflags & 0x0400) != 0 {
+            continue;
+        }
+        let Some(v) = reader.read::<[f32; 4]>((blip + 0x20) as usize) else {
             continue;
         };
         if !v[0].is_finite()
             || !v[1].is_finite()
             || !v[2].is_finite()
-            || v[0].abs() >= 60_000.0
-            || v[1].abs() >= 60_000.0
-            || (v[0].abs() + v[1].abs()) <= 1.0
+            || v[0].abs() >= 20_000.0
+            || v[1].abs() >= 20_000.0
+            || (v[0].abs() <= 1.0 && v[1].abs() <= 1.0)
         {
             continue;
         }
@@ -8247,8 +8829,41 @@ pub fn list_spooner_scenes(stuff_dir: &Path) -> Vec<String> {
     list_json_stems(&stuff_dir.join("Spooner"))
 }
 
+/// W10A: Lists saved Stunt/Spooner Maps stored in `menyooStuff/Maps/*.json`.
+pub fn list_spooner_maps(stuff_dir: &Path) -> Vec<String> {
+    list_json_stems(&stuff_dir.join("Maps"))
+}
+
+/// W10A: Saves a Spooner/Stunt Map (full 6-DOF transforms, freeze/god/alpha/scale/collision &
+/// attachments) into `menyooStuff/Maps/<name>.json`.
+pub fn save_spooner_map(stuff_dir: &Path, map: &SavedSpoonerScene) -> std::io::Result<()> {
+    save_spooner_scene_in_folder(stuff_dir, "Maps", map)
+}
+
+/// W10A: Loads a saved Spooner/Stunt Map from `menyooStuff/Maps/<name>.json`.
+pub fn load_spooner_map(stuff_dir: &Path, name: &str) -> Option<SavedSpoonerScene> {
+    load_spooner_scene_in_folder(stuff_dir, "Maps", name)
+}
+
+/// W10A: Deletes a saved Spooner/Stunt Map from `menyooStuff/Maps/<name>.json`.
+pub fn delete_spooner_map(stuff_dir: &Path, name: &str) -> bool {
+    let stem = sanitize_filename(name);
+    if stem.is_empty() {
+        return false;
+    }
+    std::fs::remove_file(stuff_dir.join("Maps").join(format!("{stem}.json"))).is_ok()
+}
+
 /// Saves an Object Spooner scene (including 6-DOF Menya-Car attachments, bones, alpha & scale) to `menyooStuff/Spooner/<name>.json`.
 pub fn save_spooner_scene(stuff_dir: &Path, scene: &SavedSpoonerScene) -> std::io::Result<()> {
+    save_spooner_scene_in_folder(stuff_dir, "Spooner", scene)
+}
+
+fn save_spooner_scene_in_folder(
+    stuff_dir: &Path,
+    folder: &str,
+    scene: &SavedSpoonerScene,
+) -> std::io::Result<()> {
     let stem = sanitize_filename(&scene.name);
     if stem.is_empty() {
         return Err(std::io::Error::new(
@@ -8256,7 +8871,7 @@ pub fn save_spooner_scene(stuff_dir: &Path, scene: &SavedSpoonerScene) -> std::i
             "empty scene name",
         ));
     }
-    let dir = stuff_dir.join("Spooner");
+    let dir = stuff_dir.join(folder);
     std::fs::create_dir_all(&dir)?;
     let mut json = format!("{{\n  \"name\": \"{stem}\",\n  \"entities\": [\n");
     for (i, e) in scene.entities.iter().enumerate() {
@@ -8286,7 +8901,16 @@ pub fn save_spooner_scene(stuff_dir: &Path, scene: &SavedSpoonerScene) -> std::i
 
 /// Loads an Object Spooner scene (including 6-DOF Menya-Car attachments) from `menyooStuff/Spooner/<name>.json`.
 pub fn load_spooner_scene(stuff_dir: &Path, name: &str) -> Option<SavedSpoonerScene> {
-    let text = std::fs::read_to_string(stuff_dir.join("Spooner").join(format!("{name}.json"))).ok()?;
+    load_spooner_scene_in_folder(stuff_dir, "Spooner", name)
+}
+
+fn load_spooner_scene_in_folder(
+    stuff_dir: &Path,
+    folder: &str,
+    name: &str,
+) -> Option<SavedSpoonerScene> {
+    let text =
+        std::fs::read_to_string(stuff_dir.join(folder).join(format!("{name}.json"))).ok()?;
     let scene_name = extract_json_str(&text, "name").unwrap_or_else(|| name.to_owned());
     let arr_pos = text.find("\"entities\"")?;
     let rest = &text[arr_pos..];
@@ -9117,6 +9741,50 @@ mod tests {
         assert_eq!(parsed21.veh_mod_categories.len(), 2);
         assert_eq!(parsed21.veh_mod_category_label(0xAABB_CC01), Some("Spoiler"));
         assert_eq!(parsed21.veh_mod_category_hash("engine"), 0xAABB_CC02);
+
+        // Schema v23 parsing + CBlip +0x20 / eBlipState > 3 verification (strictly cleanroom dummy values)
+        let v23_json = r#"{
+            "schema_version": 23,
+            "globals": {
+                "map_target_mode": "0x00600001",
+                "fow_map_primary": "0x11223344",
+                "clipset_protag_a_move": "0x22334455",
+                "item_hash_backpack": "0x33445566"
+            },
+            "functions": {
+                "set_minimap_fow_enabled": "0x00700001",
+                "metaped_get_variations": "0x00700002",
+                "ped_set_metabolism_full": "0x00700003"
+            }
+        }"#;
+        std::fs::write(dir.join("rvas.json"), v23_json).expect("write v23 rvas");
+        let parsed23 = RvaTable::load(&dir);
+        assert_eq!(parsed23.map_target_mode, 0x0060_0001);
+        assert_eq!(parsed23.fow_map_primary, 0x1122_3344);
+        assert_eq!(parsed23.clipset_protag_a_move, 0x2233_4455);
+        assert_eq!(parsed23.item_hash_backpack, 0x3344_5566);
+        assert_eq!(parsed23.fn_set_minimap_fow_enabled, 0x0070_0001);
+        assert_eq!(parsed23.fn_metaped_get_variations, 0x0070_0002);
+        assert_eq!(parsed23.fn_ped_set_metabolism_full, 0x0070_0003);
+
+        // Synthetic CBlip buffer: coords at +0x20, flags at +0xb0, eBlipState at +0xc1, attached at +0x110
+        #[repr(align(16))]
+        struct DummyBlip([u8; 0x140]);
+        let mut blip = DummyBlip([0u8; 0x140]);
+        let coords = [123.5f32, -456.25f32, 18.0f32, 0.0f32];
+        for (i, f) in coords.iter().enumerate() {
+            blip.0[0x20 + i * 4..0x24 + i * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        blip.0[0xb0..0xb2].copy_from_slice(&0x0400u16.to_le_bytes());
+        blip.0[0xc1] = 2; // inactive eBlipState <= 3 -> rejected!
+        assert!(read_cblip_pos_and_flags(blip.0.as_ptr() as usize).is_none());
+        blip.0[0xc1] = 4; // active eBlipState > 3 -> accepted!
+        let (pos, fl, attached) =
+            read_cblip_pos_and_flags(blip.0.as_ptr() as usize).expect("active blip");
+        assert_eq!(pos, [123.5, -456.25, 18.0]);
+        assert_eq!(fl, 0x0400);
+        assert!(!attached);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

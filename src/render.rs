@@ -2119,9 +2119,10 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
     }
     match item.action {
         Action::OpenSub(target) => Some(match target {
-            SubmenuId::Players | SubmenuId::PedSpawner | SubmenuId::PlayAsAnimals => {
-                MenuIcon::Players
-            }
+            SubmenuId::Players
+            | SubmenuId::PedSpawner
+            | SubmenuId::PlayAsAnimals
+            | SubmenuId::CoopOnline => MenuIcon::Players,
             SubmenuId::PlayerOptions
             | SubmenuId::PlayerModelChanger
             | SubmenuId::PlayerBodyPhysique
@@ -2168,15 +2169,19 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
             SubmenuId::ObjectSpooner
             | SubmenuId::SpoonerDatabase
             | SubmenuId::SpoonerScenes
+            | SubmenuId::SpoonerMaps
             | SubmenuId::SpoonerSettings => MenuIcon::Spooner,
             SubmenuId::WaterSeaLevel => MenuIcon::Water,
             SubmenuId::ZombieApocalypse => MenuIcon::Zombie,
             SubmenuId::MissionLauncher => MenuIcon::Missions,
-            SubmenuId::Plugins | SubmenuId::PluginCustom(_) => MenuIcon::Plugins,
-            SubmenuId::InventoryItems => MenuIcon::Inventory,
-            SubmenuId::MiscOptions | SubmenuId::EngineTools | SubmenuId::ChaosRandomizer => {
-                MenuIcon::Misc
+            SubmenuId::Plugins | SubmenuId::PluginCustom(_) | SubmenuId::Scripts => {
+                MenuIcon::Plugins
             }
+            SubmenuId::InventoryItems => MenuIcon::Inventory,
+            SubmenuId::MiscOptions
+            | SubmenuId::EngineTools
+            | SubmenuId::ChaosRandomizer
+            | SubmenuId::Rainbomizer => MenuIcon::Misc,
             SubmenuId::Settings
             | SubmenuId::SettingsThemes
             | SubmenuId::SettingsColours
@@ -2859,6 +2864,16 @@ impl MenyooRenderer {
             self.draw_spooner_hud(state);
         }
 
+        // 4d. Plugin SDK v2 custom 2D HUD overlay queue (0.00 ms atomic bypass when empty!).
+        if super::plugins::has_plugin_draw_cmds() {
+            self.draw_plugin_overlay_cmds();
+        }
+
+        // 4e. Experimental IPv6/UDP P2P Co-Op floating 3D peer nametag pills (0.00 ms when idle).
+        if super::coop::should_draw_nametags() {
+            self.draw_coop_nametags(&state.cfg);
+        }
+
         // 5. In-Menu Keyboard Search / Text Input Modal (on top of menu!).
         if let Some(ref prompt) = state.text_prompt {
             self.draw_text_prompt(prompt, &state.cfg, &state.stuff_dir, phase);
@@ -2917,7 +2932,8 @@ impl MenyooRenderer {
             None
         };
 
-        let title = state.current_title();
+        let raw_title = state.current_title();
+        let title = crate::i18n::tr(&raw_title);
         let header_y = if let Some(kind) = shop_banner {
             // Shop artwork sits at y_center = 0.0989 (top = list_y - 112, h = 90)
             let shop_y = list_y - banner_h - lower_stripe_h;
@@ -2965,11 +2981,12 @@ impl MenyooRenderer {
             // `AddTitle` (`Menu.cpp` lines 1141-1173): Pricedown, scale 0.75 / 0.62 / 0.51 by
             // title length, thin black `SET_TEXT_OUTLINE()` when the title colour is white.
             // Sizes are in Impact units; real Pricedown is scaled up to the same cap height.
-            let title_px = if title.len() < 15 {
+            let title_chars = title.chars().count();
+            let title_px = if title_chars < 15 {
                 41
-            } else if title.len() < 19 {
+            } else if title_chars < 19 {
                 34
-            } else if title.len() < 23 {
+            } else if title_chars < 23 {
                 28
             } else {
                 23
@@ -3040,11 +3057,12 @@ impl MenyooRenderer {
 
             if item.is_break {
                 // Exact `AddBreak` (`Menu.cpp` lines 1407-1445): HouseScript italic, no heavy outline.
+                let brk_lbl = crate::i18n::tr(&item.label);
                 let mut brk_px = 21i32;
-                let (mut bw, mut bh) = self.text.measure(&item.label, cfg.font_breaks, brk_px, false);
+                let (mut bw, mut bh) = self.text.measure(&brk_lbl, cfg.font_breaks, brk_px, false);
                 while bw > menu_w - 16 && brk_px > 14 {
                     brk_px -= 1;
-                    let (nw, nh) = self.text.measure(&item.label, cfg.font_breaks, brk_px, false);
+                    let (nw, nh) = self.text.measure(&brk_lbl, cfg.font_breaks, brk_px, false);
                     bw = nw;
                     bh = nh;
                 }
@@ -3055,7 +3073,7 @@ impl MenyooRenderer {
                 };
                 self.text.draw(
                     &mut self.canvas,
-                    &item.label,
+                    &brk_lbl,
                     bx,
                     ry + (row_h - bh) / 2,
                     cfg.font_breaks,
@@ -3091,11 +3109,12 @@ impl MenyooRenderer {
                 ItemRight::ToggleGlobe(_) => (34, None),
                 ItemRight::Tick(_) => (26, None),
                 ItemRight::Slider { text, adjustable } => {
+                    let tr_val = crate::i18n::tr(text);
                     let pad = if is_sel && *adjustable { 34 } else { 10 };
                     let max_val_w = (max_right_w - pad).max(40);
                     let fitted = fit_text_ellipsis(
                         &mut self.text,
-                        text,
+                        &tr_val,
                         MenuFont::Arial,
                         15,
                         false,
@@ -3105,11 +3124,12 @@ impl MenyooRenderer {
                     (vw + pad, Some(fitted))
                 }
                 ItemRight::Tag(tag) => {
+                    let tr_tag = crate::i18n::tr(tag);
                     let pad = 10;
                     let max_tag_w = (max_right_w - pad).max(40);
                     let fitted = fit_text_ellipsis(
                         &mut self.text,
-                        tag,
+                        &tr_tag,
                         MenuFont::Arial,
                         15,
                         false,
@@ -3123,9 +3143,10 @@ impl MenyooRenderer {
             let span_left = menu_x + 12;
             let span_right = (right_edge - right_reserved - 6).max(span_left + 48);
             let max_label_w = (span_right - span_left).max(48);
+            let tr_label = crate::i18n::tr(&item.label);
             let label_shown = fit_text_ellipsis(
                 &mut self.text,
-                &item.label,
+                &tr_label,
                 row_font,
                 opt_px,
                 false,
@@ -3290,7 +3311,8 @@ impl MenyooRenderer {
         {
             let desc_y = footer_y + footer_h + 4;
             let max_desc_w = menu_w - 20;
-            let lines = wrap_text(&mut self.text, &sel.description, MenuFont::Arial, 15, max_desc_w);
+            let desc_tr = crate::i18n::tr(&sel.description);
+            let lines = wrap_text(&mut self.text, &desc_tr, MenuFont::Arial, 15, max_desc_w);
             let desc_h = 12 + (lines.len() as i32) * 18;
             self.canvas
                 .fill_rect(menu_x, desc_y, menu_w, desc_h, Rgba::new(0, 0, 0, 195));
@@ -3545,12 +3567,14 @@ impl MenyooRenderer {
         }
 
         // Crisp title text (auto-fit horizontally so long titles never clip).
-        let title = state.current_title();
-        let mut title_px = if title.len() < 13 {
+        let raw_title = state.current_title();
+        let title = crate::i18n::tr(&raw_title);
+        let title_chars = title.chars().count();
+        let mut title_px = if title_chars < 13 {
             42
-        } else if title.len() < 17 {
+        } else if title_chars < 17 {
             35
-        } else if title.len() < 22 {
+        } else if title_chars < 22 {
             28
         } else {
             23
@@ -3588,8 +3612,9 @@ impl MenyooRenderer {
             cfg.titletext,
             title_outline,
         );
-        if let Some(sub_lbl) = shop_sub_badge {
-            let (sw, sh) = self.text.measure(sub_lbl, MenuFont::Arial, 11, true);
+        if let Some(sub_raw) = shop_sub_badge {
+            let sub_lbl = crate::i18n::tr(sub_raw);
+            let (sw, sh) = self.text.measure(&sub_lbl, MenuFont::Arial, 11, true);
             let pill_w = sw + 18;
             let pill_h = (sh + 4).max(16);
             let px = menu_x + (menu_w - pill_w) / 2;
@@ -3598,7 +3623,7 @@ impl MenyooRenderer {
                 .fill_rounded_rect(px, py, pill_w, pill_h, (pill_h as f32) * 0.5, Rgba::new(6, 12, 24, 155));
             self.text.draw(
                 &mut self.canvas,
-                sub_lbl,
+                &sub_lbl,
                 px + 9,
                 py + (pill_h - sh) / 2,
                 MenuFont::Arial,
@@ -3630,16 +3655,17 @@ impl MenyooRenderer {
 
             if item.is_break {
                 let clean_lbl = item.label.trim().trim_matches('-').trim();
-                let show = if clean_lbl.is_empty() {
+                let raw_show = if clean_lbl.is_empty() {
                     item.label.trim()
                 } else {
                     clean_lbl
                 };
+                let show = crate::i18n::tr(raw_show);
                 let mut brk_px = 12i32;
-                let (mut bw, mut bh) = self.text.measure(show, MenuFont::Caps, brk_px, true);
+                let (mut bw, mut bh) = self.text.measure(&show, MenuFont::Caps, brk_px, true);
                 while bw > menu_w - 56 && brk_px > 10 {
                     brk_px -= 1;
-                    let (nw, nh) = self.text.measure(show, MenuFont::Caps, brk_px, true);
+                    let (nw, nh) = self.text.measure(&show, MenuFont::Caps, brk_px, true);
                     bw = nw;
                     bh = nh;
                 }
@@ -3671,7 +3697,7 @@ impl MenyooRenderer {
                 }
                 self.text.draw(
                     &mut self.canvas,
-                    show,
+                    &show,
                     bx,
                     ry + (row_h - bh) / 2,
                     MenuFont::Caps,
@@ -3735,11 +3761,12 @@ impl MenyooRenderer {
                 ItemRight::ToggleGlobe(_) => (32, None),
                 ItemRight::Tick(_) => (26, None),
                 ItemRight::Slider { text, adjustable } => {
+                    let tr_val = crate::i18n::tr(text);
                     let pad = if is_sel && *adjustable { 36 } else { 22 };
                     let max_val_w = (max_right_w - pad).max(40);
                     let fitted = fit_text_ellipsis(
                         &mut self.text,
-                        text,
+                        &tr_val,
                         MenuFont::Arial,
                         15,
                         is_sel,
@@ -3749,11 +3776,12 @@ impl MenyooRenderer {
                     (vw + pad, Some(fitted))
                 }
                 ItemRight::Tag(tag) => {
+                    let tr_tag = crate::i18n::tr(tag);
                     let pad = 22;
                     let max_tag_w = (max_right_w - pad).max(40);
                     let fitted = fit_text_ellipsis(
                         &mut self.text,
-                        tag,
+                        &tr_tag,
                         MenuFont::Arial,
                         14,
                         true,
@@ -3772,9 +3800,10 @@ impl MenyooRenderer {
             };
             let span_right = (right_edge - right_reserved - 6).max(span_left + 60);
             let max_label_w = (span_right - span_left).max(60);
+            let tr_label = crate::i18n::tr(&item.label);
             let label_shown = fit_text_ellipsis(
                 &mut self.text,
-                &item.label,
+                &tr_label,
                 row_font,
                 opt_px,
                 is_sel,
@@ -3965,7 +3994,8 @@ impl MenyooRenderer {
         {
             let desc_y = footer_y + footer_h + 8;
             let max_desc_w = menu_w - 30;
-            let lines = wrap_text(&mut self.text, &sel.description, MenuFont::Arial, 15, max_desc_w);
+            let desc_tr = crate::i18n::tr(&sel.description);
+            let lines = wrap_text(&mut self.text, &desc_tr, MenuFont::Arial, 15, max_desc_w);
             let desc_h = 16 + (lines.len() as i32) * 19;
             self.canvas
                 .draw_soft_shadow(menu_x, desc_y, menu_w, desc_h, 10.0, 0, 6, 12.0, 120);
@@ -4297,14 +4327,14 @@ impl MenyooRenderer {
 
         // Bottom caption strip: title + subtitle
         let max_text_w = card_w - 22;
-        let mut title = spec.title.clone();
-        while title.len() > 4 && self.text.measure(&title, MenuFont::Impact, 20, true).0 > max_text_w {
-            title.pop();
-        }
-        if title.len() < spec.title.len() && title.len() > 3 {
-            title.truncate(title.len().saturating_sub(2));
-            title.push_str("..");
-        }
+        let title = fit_text_ellipsis(
+            &mut self.text,
+            &spec.title,
+            MenuFont::Impact,
+            20,
+            true,
+            max_text_w,
+        );
         self.text.draw(
             &mut self.canvas,
             &title,
@@ -4316,10 +4346,14 @@ impl MenyooRenderer {
             Rgba::new(255, 255, 255, 255),
             Some((Rgba::new(0, 0, 0, 180), 1)),
         );
-        let mut sub = spec.subtitle.clone();
-        while sub.len() > 4 && self.text.measure(&sub, MenuFont::Arial, 14, false).0 > max_text_w {
-            sub.pop();
-        }
+        let sub = fit_text_ellipsis(
+            &mut self.text,
+            &spec.subtitle,
+            MenuFont::Arial,
+            14,
+            false,
+            max_text_w,
+        );
         self.text.draw(
             &mut self.canvas,
             &sub,
@@ -4552,7 +4586,8 @@ impl MenyooRenderer {
 
         let mut total_w = 18i32;
         for (lbl, badge) in &pairs {
-            let (lw, _) = self.text.measure(lbl, MenuFont::Arial, 16, false);
+            let tr_lbl = crate::i18n::tr(lbl);
+            let (lw, _) = self.text.measure(&tr_lbl, MenuFont::Arial, 16, false);
             let kw = match badge {
                 PromptBadge::Xbox(_, _) | PromptBadge::Ps(_) => 24,
                 PromptBadge::Pill(key) => self.text.measure(key, MenuFont::Caps, 13, true).0 + 14,
@@ -4588,10 +4623,11 @@ impl MenyooRenderer {
 
         let mut cx = bar_x + 12;
         for (lbl, badge) in pairs {
-            let (lw, lh) = self.text.measure(lbl, MenuFont::Arial, 16, false);
+            let tr_lbl = crate::i18n::tr(lbl);
+            let (lw, lh) = self.text.measure(&tr_lbl, MenuFont::Arial, 16, false);
             self.text.draw(
                 &mut self.canvas,
-                lbl,
+                &tr_lbl,
                 cx,
                 bar_y + (bar_h - lh) / 2,
                 MenuFont::Arial,
@@ -5032,6 +5068,115 @@ impl MenyooRenderer {
         );
     }
 
+    /// Consumes and draws all queued Plugin SDK v2 2D overlay primitives (`Rect` & `Text`).
+    /// Colors are unpacked from `0xRR_GG_BB_AA` into premultiplied BGRA on the 1920x1080 canvas.
+    fn draw_plugin_overlay_cmds(&mut self) {
+        let cmds = super::plugins::take_plugin_draw_cmds();
+        for cmd in cmds {
+            match cmd {
+                super::plugins::PluginDrawCmd::Rect { x, y, w, h, rgba } => {
+                    let col = Rgba::new(
+                        ((rgba >> 24) & 0xFF) as u8,
+                        ((rgba >> 16) & 0xFF) as u8,
+                        ((rgba >> 8) & 0xFF) as u8,
+                        (rgba & 0xFF) as u8,
+                    );
+                    self.canvas.fill_rect(x, y, w, h, col);
+                }
+                super::plugins::PluginDrawCmd::Text { x, y, text, rgba } => {
+                    let col = Rgba::new(
+                        ((rgba >> 24) & 0xFF) as u8,
+                        ((rgba >> 16) & 0xFF) as u8,
+                        ((rgba >> 8) & 0xFF) as u8,
+                        (rgba & 0xFF) as u8,
+                    );
+                    self.text.draw(
+                        &mut self.canvas,
+                        &text,
+                        x,
+                        y,
+                        MenuFont::Arial,
+                        16,
+                        true,
+                        col,
+                        Some((Rgba::new(0, 0, 0, 190), 1)),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Draws crisp floating 3D-projected nametag pills for synced IPv6/UDP P2P Co-Op peers.
+    fn draw_coop_nametags(&mut self, cfg: &super::config::MenyooConfig) {
+        let tags = super::coop::project_peer_nametags(CANVAS_W as f32, CANVAS_H as f32);
+        if tags.is_empty() {
+            return;
+        }
+        let accent = Rgba::new(cfg.accent.r, cfg.accent.g, cfg.accent.b, 225);
+        for tag in tags {
+            if !tag.screen_x.is_finite()
+                || !tag.screen_y.is_finite()
+                || tag.screen_x < -200.0
+                || tag.screen_x > CANVAS_W as f32 + 200.0
+                || tag.screen_y < -80.0
+                || tag.screen_y > CANVAS_H as f32 + 80.0
+            {
+                continue;
+            }
+            let caption = if tag.in_vehicle {
+                format!("{} [CAR]  {:.0}m", tag.label, tag.distance_m.max(0.0))
+            } else {
+                format!("{}  {:.0}m", tag.label, tag.distance_m.max(0.0))
+            };
+            let (tw, th) = self.text.measure(&caption, MenuFont::Arial, 14, true);
+            let pill_w = (tw + 26).min(340);
+            let pill_h = (th + 10).max(24);
+            let cx = tag.screen_x.round() as i32;
+            let cy = tag.screen_y.round() as i32;
+            let px = (cx - pill_w / 2).clamp(8, CANVAS_W as i32 - pill_w - 8);
+            let py = (cy - pill_h - 6).clamp(8, CANVAS_H as i32 - pill_h - 8);
+            let r = (pill_h as f32) * 0.5;
+
+            self.canvas
+                .fill_rounded_rect(px, py, pill_w, pill_h, r, Rgba::new(10, 14, 24, 212));
+            self.canvas
+                .stroke_rounded_rect(px, py, pill_w, pill_h, r, r, r, r, 1.25, accent);
+            let dot_col = if tag.in_vehicle {
+                Rgba::new(56, 210, 255, 255)
+            } else {
+                Rgba::new(46, 232, 145, 255)
+            };
+            self.canvas.fill_circle(
+                (px + 12) as f32,
+                py as f32 + (pill_h as f32) * 0.5,
+                3.6,
+                dot_col,
+            );
+            let shown = fit_text_ellipsis(
+                &mut self.text,
+                &caption,
+                MenuFont::Arial,
+                14,
+                true,
+                pill_w - 24,
+            );
+            self.text.draw(
+                &mut self.canvas,
+                &shown,
+                px + 20,
+                py + (pill_h - th) / 2,
+                MenuFont::Arial,
+                14,
+                true,
+                Rgba::new(248, 252, 255, 255),
+                Some((Rgba::new(0, 0, 0, 185), 1)),
+            );
+            let ptr_x = cx.clamp(px + 10, px + pill_w - 10) as f32;
+            self.canvas
+                .draw_chevron(ptr_x, (py + pill_h + 4) as f32, 4.2, 1, accent);
+        }
+    }
+
     /// Compact Object Spooner HUD card at top-center/below-compass when Spooner Mode is ON.
     fn draw_spooner_hud(&mut self, state: &MenyooState) {
         let hud = super::hook::spooner_hud_snapshot();
@@ -5164,10 +5309,11 @@ impl MenyooRenderer {
             } else {
                 mx + 18
             };
-            let (_, th) = self.text.measure(&prompt.title, MenuFont::Arial, 17, true);
+            let title_tr = crate::i18n::tr(&prompt.title);
+            let (_, th) = self.text.measure(&title_tr, MenuFont::Arial, 17, true);
             self.text.draw(
                 &mut self.canvas,
-                &prompt.title,
+                &title_tr,
                 title_x,
                 my + (bar_h - th) / 2,
                 MenuFont::Arial,
@@ -5207,9 +5353,10 @@ impl MenyooRenderer {
                 None,
             );
 
+            let hint_tr = crate::i18n::tr(&prompt.hint);
             self.text.draw(
                 &mut self.canvas,
-                &prompt.hint,
+                &hint_tr,
                 mx + 18,
                 my + 114,
                 MenuFont::Arial,
@@ -5218,9 +5365,10 @@ impl MenyooRenderer {
                 Rgba::new(196, 208, 224, 235),
                 None,
             );
+            let foot_tr = crate::i18n::tr("ENTER = Confirm   •   BKSP = Delete   •   ESC = Cancel");
             self.text.draw(
                 &mut self.canvas,
-                "ENTER = Confirm   •   BKSP = Delete   •   ESC = Cancel",
+                &foot_tr,
                 mx + 18,
                 my + 144,
                 MenuFont::Arial,
@@ -5242,9 +5390,10 @@ impl MenyooRenderer {
         self.canvas.fill_gradient_nav(mx, my, mw, 42, cfg.titlebox, cfg.gradients);
         self.canvas.fill_rect(mx, my, mw, 3, cfg.accent);
 
+        let title_tr = crate::i18n::tr(&prompt.title);
         self.text.draw(
             &mut self.canvas,
-            &prompt.title,
+            &title_tr,
             mx + 16,
             my + 10,
             MenuFont::Caps,
@@ -5280,9 +5429,10 @@ impl MenyooRenderer {
             None,
         );
 
+        let hint_tr = crate::i18n::tr(&prompt.hint);
         self.text.draw(
             &mut self.canvas,
-            &prompt.hint,
+            &hint_tr,
             mx + 16,
             my + 112,
             MenuFont::Arial,
@@ -5291,9 +5441,10 @@ impl MenyooRenderer {
             Rgba::new(185, 198, 215, 235),
             None,
         );
+        let foot_tr = crate::i18n::tr("ENTER = Confirm    |    BKSP = Delete    |    ESC = Cancel");
         self.text.draw(
             &mut self.canvas,
-            "ENTER = Confirm    |    BKSP = Delete    |    ESC = Cancel",
+            &foot_tr,
             mx + 16,
             my + 140,
             MenuFont::Caps,
@@ -5371,11 +5522,11 @@ impl MenyooRenderer {
                     Rgba::new(255, 255, 255, 255),
                     Some((Rgba::new(140, 12, 18, 255), 2)),
                 );
-                let sub = "TACTICAL ARMORY & LOADOUTS";
-                let (sw, _) = self.text.measure(sub, MenuFont::Caps, 11, true);
+                let sub = crate::i18n::tr("TACTICAL ARMORY & LOADOUTS");
+                let (sw, _) = self.text.measure(&sub, MenuFont::Caps, 11, true);
                 self.text.draw(
                     &mut self.canvas,
-                    sub,
+                    &sub,
                     x + (w - sw) / 2,
                     y + h - 27,
                     MenuFont::Caps,
@@ -5530,11 +5681,12 @@ fn compute_modern_footer_layout(
     } else {
         super::config::vk_name(open_key_vk).to_uppercase()
     };
-    let full_badge = format!("{key_lbl} TOGGLE  •  DX12");
+    let toggle_word = crate::i18n::tr("TOGGLE");
+    let full_badge = format!("{key_lbl} {toggle_word}  •  DX12");
     let badge_text = if text_rast.measure(&full_badge, MenuFont::Arial, 13, true).0 <= max_badge_w {
         full_badge
     } else {
-        let compact = format!("{key_lbl} TOGGLE");
+        let compact = format!("{key_lbl} {toggle_word}");
         fit_text_ellipsis(text_rast, &compact, MenuFont::Arial, 13, true, max_badge_w)
     };
     let (badge_w, badge_h) = text_rast.measure(&badge_text, MenuFont::Arial, 13, true);
@@ -6128,5 +6280,65 @@ mod tests {
         // Subsequent completely empty frame reports None (0 bytes to upload).
         renderer.render(&state);
         assert_eq!(renderer.last_upload_rect(), None);
+    }
+
+    #[test]
+    fn wave10_submenu_icons_and_translated_modern_ui_render_cleanly() {
+        let mk_sub = |label: &str, sub: SubmenuId| MenuItem {
+            label: label.to_owned(),
+            is_break: false,
+            right: ItemRight::SubmenuArrow,
+            description: String::new(),
+            is_live: true,
+            preview_colour: None,
+            preview_spec: None,
+            action: Action::OpenSub(sub),
+        };
+        assert_eq!(
+            detect_menu_icon(
+                &mk_sub("Stunt Maps & Builds", SubmenuId::SpoonerMaps),
+                SubmenuId::ObjectSpooner
+            ),
+            Some(MenuIcon::Spooner)
+        );
+        assert_eq!(
+            detect_menu_icon(
+                &mk_sub("Scripts & Macros", SubmenuId::Scripts),
+                SubmenuId::MainMenu
+            ),
+            Some(MenuIcon::Plugins)
+        );
+        assert_eq!(
+            detect_menu_icon(
+                &mk_sub("TRUE Rainbomizer", SubmenuId::Rainbomizer),
+                SubmenuId::MainMenu
+            ),
+            Some(MenuIcon::Misc)
+        );
+        assert_eq!(
+            detect_menu_icon(
+                &mk_sub("Online (P2P Co-Op)", SubmenuId::CoopOnline),
+                SubmenuId::MainMenu
+            ),
+            Some(MenuIcon::Players)
+        );
+
+        // Verify starter language packs load and render accented UTF-8 cleanly in Modern + Classic UI.
+        let repo_cfg = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config");
+        if repo_cfg.join("languages").join("pt-BR.json").is_file() {
+            crate::i18n::init_languages(&repo_cfg, "pt-BR");
+            assert_eq!(crate::i18n::active_language(), "pt-BR");
+            assert_eq!(crate::i18n::tr("Player Options").as_ref(), "Opções do Jogador");
+            let mut renderer = MenyooRenderer::new();
+            let mut state = MenyooState::new();
+            state.is_open = true;
+            state.cfg.modern_ui = true;
+            renderer.render(&state);
+            assert!(renderer.canvas.pixels.iter().any(|&p| p != 0));
+            state.cfg.modern_ui = false;
+            renderer.render(&state);
+            assert!(renderer.canvas.pixels.iter().any(|&p| p != 0));
+            assert!(crate::i18n::set_language("en"));
+        }
     }
 }

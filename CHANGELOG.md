@@ -2,6 +2,41 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v3.0.0 — TRUE Rainbomizer v2, P2P IPv6 Co-Op, Plugin SDK v2, Embedded Scripts, Language Packs & Major Community Fixes
+
+### New Features
+- **TRUE Rainbomizer v2 (`Main Menu → TRUE Rainbomizer` & `Misc Options`, `src/hook.rs`, `src/menu.rs`):**
+  - **Zero-RAM, Mission-Safe Ambient Hooks:** Self-validating 5-byte `call rel32` trampolines across `4/4` ambient vehicle population callsites and `4/4` ambient pedestrian/driver callsites — skipping mission (`type=7`) and cheat (`type=9`) vehicles, drawing from live loaded model pools, and restoring exact original 5-byte instructions cleanly on toggle-OFF and shutdown.
+  - **RAM-Safe Wild Pre-Streamer (`<= 2` Pins):** When **Include Boats & Aircraft** or **Include Animals** is enabled, rotates up to `2` async-streamed wild models (`strRequest`) per kind so boats, aircraft, and wildlife enter the loaded pool and spawn directly on city streets (auto-releasing pins on rotation, toggle-OFF, and unload).
+  - **1-for-1 In-Place Street Replacement:** Added **In-Place World Swap (Continuous)** toggle and **Randomize Current Street Now** button to replace already-spawned nearby ambient vehicles & pedestrians 1-for-1 at their exact transform without deleting the player's vehicle, mission entities, or bodyguards, plus optional **Randomize Ambient Traffic Colors**.
+- **Experimental IPv6 / UDP P2P Free-Roam Co-Op (`Main Menu → Online (P2P Co-Op)`, `src/coop.rs`, `src/render.rs`, `src/config.rs`):**
+  - Pure `std::net::UdpSocket` (zero external dependencies) binding dual-stack `[::]:7788` (with automatic IPv4 `0.0.0.0:7788` fallback), compact 96-byte `MYCP` binary packets at 20 Hz, `<= 8` synced peers, smooth dead-reckoning interpolation, 5-second timeout, and **`0.00 ms` overhead / zero sockets open** when Offline.
+  - Includes **Host Lobby** (auto-detecting local routable `[IPv6]:port`), **Join Lobby** (`TextPromptKind::CoopJoinAddr`), **Leave / Stop Lobby** (clean `Bye` + remote proxy despawn), **Empty World (No Traffic / NPCs)** toggle, **Sync Time & Weather from Host**, **Teleport to Peer**, floating **3D Peer Nametags** (glass-pill badges with status dot, `[CAR]` indicator & distance), and **Loopback Test Peer (`[::1]` IPv6)** for solo local verification.
+- **Plugin SDK v2 (`API_VERSION = 2`, 100% v1 Backwards-Compatible) & Embedded `.ms` Script Runner (`src/plugins.rs`, `src/scripts.rs`, `crates/menyoo-plugin-sdk`, `examples/hello-plugin`):**
+  - Appended 10 SDK v2 C-ABI callbacks after v1's 14 fields: `register_child_submenu`, `spawn_vehicle`, `spawn_ped`, `give_item`, `equip_wardrobe_item`, `set_weather`, `set_time`, `set_time_scale`, `draw_overlay_rect`, and `draw_overlay_text` (non-stacking per-tick 2D HUD queue rendered in `src/render.rs`, `0.00 ms` when empty), plus updated `examples/hello-plugin` v2.0.0 (`"SDK v2 Live Toys"` nested submenu + optional 2D HUD badge).
+  - Built zero-compile pure-Rust macro runner (`Main Menu → Scripts & Macros`, `menyooStuff/scripts/*.ms` & `*.txt`) supporting `notify`, `wait`, `teleport`, `spawn_vehicle`, `spawn_ped`, `give_item`, `equip_item`, `set_weather`, `set_time`, `set_time_scale`, `god_mode`, `never_wanted`, `rainbomizer_traffic`, `rainbomizer_peds`, and nested `repeat <N> ... end` (`0.00 ms` idle; ships with `demo_stunt_boost.ms` & `scripts/README.txt`).
+- **Community Multi-Language Packs (`src/i18n.rs`, `src/render.rs`, `Settings → Menu Language`, `menyooStuff/languages/*.json`):**
+  - Zero-dependency BOM-safe UTF-8 JSON language loader with **`0.00 ms` atomic English fast path** (`Cow::Borrowed`), live `Ctrl+F7` hot-reload, UTF-8 char-safe ellipsis fitting, and 3 bundled cleanroom starter packs (**Português (BR) `pt-BR.json`**, **Français `fr-FR.json`**, **Español `es-ES.json`** — `364` strings each + `languages/README.txt`).
+- **Object Spooner 6-DOF Attachments & Stunt Maps (`Object Spooner → Stunt Maps & Builds`, `menyooStuff/Maps/*.json`):**
+  - Expanded attachment offset range (`-10..+10 m` X/Y/Z + Pitch/Roll/Yaw), Quick-Attach Presets (**Ramp Bumper**, **Roof Mount**, **Player Hat**, **Player Carry**), **Detach Last** / **Detach All**, and JSON Stunt Map Save/Load/Delete backed by an async `VecDeque` (`PENDING_PROP_LOCATE`) tracking queue restoring full transforms, freeze/collision/alpha, and attachments cleanly.
+- **NPC & Animal Melee/Bite Attacks, 3-Engine Real Voices & Keep Weapons on Model Change (`src/hook.rs`, `src/menu.rs`, `src/config.rs`):**
+  - Auto-syncs each swapped ped/animal's species `DefaultUnarmedWeapon` via scrThread-free inventory/7-arg equip paths and adds **Attack / Bite Nearest Target** + **Auto-Bind Attack Key (NPC/Animal)** (`F` / `B` / animal `LMB`/`RT`) with automatic task release.
+  - Wired all 3 real audio engines: **Human Ambient Speech** (`Greet`, `Friendly Greet`, `Taunt`, `Curse`, `Cheer`, `Thanks`, `Shocked`, `Insult`, `Bye`), **129-Species Animal Vocalizations** (species-matched `bark` / `roar` / `growl` / `hiss` / `attack` / `call` / `warning` / `squawk` / `purr` / `scream` / `snort` / `idle` / `pain`), and **`PLAY_PAIN` (`0..=13`)**.
+  - Added **Keep Weapons on Model Change** (`[gameplay] keep_weapons_on_model_change = true`) preserving carried/equipped weapons and ammo across character swaps.
+- **True Gym Fat / Muscle / Cardio / Focus Levels (`1–5`), 9 Functional Carry Bags, Reveal Entire Map & Movement Animation Style (`src/hook.rs`, `src/menu.rs`, `src/config.rs`):**
+  - Exposed explicit **Gym Fat / Weight**, **Muscle / Strength**, **Cardio**, and **Focus** (`1..=5`) + **Max All Gym Stats (Lv. 5)** dual-syncing current-level stats, max-attribute bars, MetaPed body morphs, and full metabolism.
+  - Added all **9 verified functional item-carrying containers** (**Backpack**, **Duffel Bag**, **Stash Bag**, **Explosives Bag**, **Tote Bag**, **Briefcase**, **Cooler**, **Supply Crate**, **Wallet**) + **Remove / Unequip Carry Bag** inside `Wardrobe` & `Inventory`.
+  - Added **Reveal Entire Map (No Fog of War)** toggle (persisted in `[world] reveal_full_map` & Startup Presets) + **Reset Map Fog of War** in `Teleport` & `Weather`.
+  - Added **Movement Animation Style** (`Default`, `Male Lead`, `Female Lead`, `Generic Male`, `Generic Female`) via main-thread-safe async clipset loading and 3-step clean reset.
+
+### Bug Fixes & Schema v23 (`678` Keys)
+- **Fixed Teleport to Waypoint & Map Pins (`src/trainer.rs`, `src/menu.rs`):** Fixed `CBlip` coordinate offset (`+0x90 -> +0x20`), `eBlipState` (`+0xc1 > 3`) + route-flag (`0x0400`) + pool occupancy mask checks, and implemented a 7-priority waypoint/pin/GPS resolver with clear status toasts.
+- **Fixed Mission Selector Glitching (`src/hook.rs`, `src/menu.rs`):** Implemented a 5-stage `MissionUiReplayStage` state machine (clean UIApp open -> subscriber wait -> retried event dispatch -> clean close), filtered unsafe daemon/UI/debug script names from direct launch, and tracked spawned threads for clean `terminate_script_thread` abort.
+- **Fixed Dark Outfit & Wardrobe Textures (`src/hook.rs`):** Forced HD LOD3 (`0x0f`) on local player outfits (`arg5 = 2`) and wardrobe handles, and replaced hardcoded default fallbacks with stack-backed `metaped_get_variations` (`vars[0]` auto-swatch + live variation cycling).
+- **Schema v23 (`678` Keys):** Updated `config/rvas.example.json` to Schema v23 (`678` keys, `0` non-zero in git) alongside bundled Release `rvas.json` & Schema v6 `names.json` (`14,185` entries).
+
+---
+
 ## v2.9.0 — Saved Outfits & Garage, Dynamic LSC Mods, Fun Guns & Rapid Fire, 152-Location Atlas, Slow-Mo/Dolly Cam, Hair Colors & Texture Variants
 
 ### New Features

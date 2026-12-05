@@ -4,7 +4,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "v2.9.0",
+    [string]$Version = "v3.0.0",
     [string]$OutDir = "",
     [string]$RvasPath = "",
     [string]$NamesPath = "",
@@ -30,7 +30,7 @@ $stage   = Join-Path $OutDir $pkgName
 $zipPath = Join-Path $OutDir "$pkgName.zip"
 
 Remove-Item $stage, $zipPath -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Path "$stage\scripts", "$stage\config", "$stage\menyooStuff\Previews", "$stage\menyooStuff\Outfits", "$stage\menyooStuff\Vehicles", "$stage\menyooStuff\Spooner", "$stage\menyooStuff\Sounds", "$stage\menyooStuff\Fonts", "$stage\menyooStuff\Screenshots", "$stage\menyooStuff\plugins" -Force | Out-Null
+New-Item -ItemType Directory -Path "$stage\scripts", "$stage\config", "$stage\config\languages", "$stage\config\scripts", "$stage\menyooStuff\Previews", "$stage\menyooStuff\Outfits", "$stage\menyooStuff\Vehicles", "$stage\menyooStuff\Spooner", "$stage\menyooStuff\Maps", "$stage\menyooStuff\Sounds", "$stage\menyooStuff\Fonts", "$stage\menyooStuff\Screenshots", "$stage\menyooStuff\plugins", "$stage\menyooStuff\languages", "$stage\menyooStuff\scripts" -Force | Out-Null
 
 @"
 MENYOO DX12 - Native Plugins Folder (menyooStuff\plugins\)
@@ -76,6 +76,14 @@ Copy-Item "$RepoRoot\config\rvas.example.json"         "$stage\menyooStuff\rvas.
 if (Test-Path -LiteralPath "$RepoRoot\config\names.example.json") {
     Copy-Item "$RepoRoot\config\names.example.json"    "$stage\config\names.example.json" -Force
     Copy-Item "$RepoRoot\config\names.example.json"    "$stage\menyooStuff\names.example.json" -Force
+}
+if (Test-Path -LiteralPath "$RepoRoot\config\languages" -PathType Container) {
+    Copy-Item "$RepoRoot\config\languages\*"           "$stage\config\languages" -Recurse -Force
+    Copy-Item "$RepoRoot\config\languages\*"           "$stage\menyooStuff\languages" -Recurse -Force
+}
+if (Test-Path -LiteralPath "$RepoRoot\config\scripts" -PathType Container) {
+    Copy-Item "$RepoRoot\config\scripts\*"             "$stage\config\scripts" -Recurse -Force
+    Copy-Item "$RepoRoot\config\scripts\*"             "$stage\menyooStuff\scripts" -Recurse -Force
 }
 if ($RvasPath) {
     if (-not (Test-Path -LiteralPath $RvasPath)) {
@@ -172,7 +180,7 @@ TO UNINSTALL:
 IN-GAME:
 - Press F7 (or RB + D-Pad Left on controller) to open/close.
 - Press F6 to warp straight to your map waypoint (Shift+F6 opens Waypoint Manager).
-- Press Ctrl + F7 to hot-reload config, rvas.json & names.json live.
+- Press Ctrl + F7 to hot-reload config, rvas.json, names.json, languages & scripts live.
 - Troubleshooting: check menyooStuff\menyoo_proxy.log right after launching!
 - Discord: https://discord.gg/P5yrCNCDFT
 "@ | Set-Content -LiteralPath "$stage\README.txt" -Encoding ASCII

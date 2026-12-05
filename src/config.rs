@@ -535,6 +535,20 @@ pub struct MenyooConfig {
 
     /// Auto-apply `menyooStuff/startup_preset.ini` once live player ped loads on boot.
     pub startup_preset_auto_apply: bool,
+
+    /// Active menu language code (`[ui] language = en`, Wave 10C external JSON language packs).
+    pub language: String,
+
+    /// Snapshot and restore held weapons & ammo automatically across player model swaps (`[gameplay]`).
+    pub keep_weapons_on_model_change: bool,
+
+    /// Persists full-map reveal (`set_minimap_fow_enabled(0, 0)`) and NPC/Animal attack hotkey.
+    pub reveal_full_map: bool,
+    pub npc_animal_attack_hotkey: bool,
+    /// Experimental IPv6/UDP P2P Co-Op display name, last joined `[IPv6]:port` peer & host port.
+    pub coop_player_name: String,
+    pub coop_last_peer: String,
+    pub coop_port: u16,
 }
 
 /// Ordered list of common Win32 VK codes for Left/Right cycling FreeCam keybinds.
@@ -775,6 +789,13 @@ impl Default for MenyooConfig {
             plugins_enabled: true,
             controller_glyphs: 0,
             startup_preset_auto_apply: true,
+            language: "en".to_owned(),
+            keep_weapons_on_model_change: true,
+            reveal_full_map: false,
+            npc_animal_attack_hotkey: true,
+            coop_player_name: "Player".to_owned(),
+            coop_last_peer: "[::1]:7788".to_owned(),
+            coop_port: 7788,
         }
     }
 }
@@ -1147,6 +1168,45 @@ impl MenyooConfig {
                 | ("", "startup_preset_auto_apply") => {
                     cfg.startup_preset_auto_apply = b();
                 }
+                ("ui", "language") | ("settings", "language") | ("", "language") => {
+                    let lang = v.trim();
+                    if !lang.is_empty() && lang.len() <= 24 {
+                        cfg.language = lang.to_owned();
+                    }
+                }
+                ("gameplay", "keep_weapons_on_model_change")
+                | ("settings", "keep_weapons_on_model_change")
+                | ("", "keep_weapons_on_model_change") => {
+                    cfg.keep_weapons_on_model_change = b();
+                }
+                ("world", "reveal_full_map")
+                | ("settings", "reveal_full_map")
+                | ("", "reveal_full_map") => {
+                    cfg.reveal_full_map = b();
+                }
+                ("gameplay", "npc_animal_attack_hotkey")
+                | ("settings", "npc_animal_attack_hotkey") => {
+                    cfg.npc_animal_attack_hotkey = b();
+                }
+                ("coop", "player_name") => {
+                    let n = v.trim();
+                    if !n.is_empty() && n.len() <= 24 {
+                        cfg.coop_player_name = n.to_owned();
+                    }
+                }
+                ("coop", "last_peer") => {
+                    let p = v.trim();
+                    if !p.is_empty() && p.len() <= 96 {
+                        cfg.coop_last_peer = p.to_owned();
+                    }
+                }
+                ("coop", "port") => {
+                    if let Ok(port) = v.trim().parse::<u16>()
+                        && port >= 1024
+                    {
+                        cfg.coop_port = port;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1251,7 +1311,8 @@ impl MenyooConfig {
              disable_all_npcs = {}\n\
              disable_all_traffic = {}\n\
              ped_density = {:.2}\n\
-             veh_density = {:.2}\n\n\
+             veh_density = {:.2}\n\
+             reveal_full_map = {}\n\n\
              [weapons]\n\
              gravity_gun_dist = {:.1}\n\
              gravity_gun_force = {:.1}\n\
@@ -1268,7 +1329,16 @@ impl MenyooConfig {
              [controls]\n\
              controller_glyphs = {}\n\n\
              [startup_preset]\n\
-             auto_apply = {}\n",
+             auto_apply = {}\n\n\
+             [ui]\n\
+             language = {}\n\n\
+             [gameplay]\n\
+             keep_weapons_on_model_change = {}\n\
+             npc_animal_attack_hotkey = {}\n\n\
+             [coop]\n\
+             player_name = {}\n\
+             last_peer = {}\n\
+             port = {}\n",
             b(self.sync_with_config),
             self.open_key_vk,
             self.menu_pos_x,
@@ -1357,6 +1427,7 @@ impl MenyooConfig {
             b(self.disable_all_traffic),
             self.ped_density.clamp(0.0, 3.0),
             self.veh_density.clamp(0.0, 3.0),
+            b(self.reveal_full_map),
             self.gravity_gun_dist.clamp(4.0, 25.0),
             self.gravity_gun_force.clamp(25.0, 150.0),
             b(self.gravity_gun_include_props),
@@ -1368,6 +1439,12 @@ impl MenyooConfig {
             b(self.plugins_enabled),
             self.controller_glyphs_ini(),
             b(self.startup_preset_auto_apply),
+            if self.language.trim().is_empty() { "en" } else { self.language.trim() },
+            b(self.keep_weapons_on_model_change),
+            b(self.npc_animal_attack_hotkey),
+            if self.coop_player_name.trim().is_empty() { "Player" } else { self.coop_player_name.trim() },
+            if self.coop_last_peer.trim().is_empty() { "[::1]:7788" } else { self.coop_last_peer.trim() },
+            if self.coop_port < 1024 { 7788 } else { self.coop_port },
         )
     }
 
@@ -1417,6 +1494,7 @@ pub struct StartupPreset {
     pub temp_locked: bool,
     pub temp_target_idx: u8,
     pub temp_raw_score: f32,
+    pub reveal_full_map: bool,
 }
 
 impl Default for StartupPreset {
@@ -1452,6 +1530,7 @@ impl Default for StartupPreset {
             temp_locked: false,
             temp_target_idx: 0,
             temp_raw_score: 0.0,
+            reveal_full_map: false,
         }
     }
 }
@@ -1593,6 +1672,9 @@ impl StartupPreset {
                         p.temp_raw_score = val;
                     }
                 }
+                ("performance", "reveal_full_map") | ("cheats", "reveal_full_map") => {
+                    p.reveal_full_map = b();
+                }
                 _ => {}
             }
         }
@@ -1635,7 +1717,8 @@ impl StartupPreset {
              rel_locked = {}\n\
              temp_locked = {}\n\
              temp_target_idx = {}\n\
-             temp_raw_score = {:.2}\n",
+             temp_raw_score = {:.2}\n\
+             reveal_full_map = {}\n",
             self.lod_scale.clamp(0.10, 3.00),
             self.ped_density.clamp(0.0, 3.0),
             self.veh_density.clamp(0.0, 3.0),
@@ -1666,6 +1749,7 @@ impl StartupPreset {
             b(self.temp_locked),
             self.temp_target_idx.min(2),
             self.temp_raw_score.clamp(-1000.0, 1000.0),
+            b(self.reveal_full_map),
         )
     }
 }
@@ -1792,11 +1876,24 @@ mod tests {
         let mut cfg = MenyooConfig::default();
         assert_eq!(cfg.controller_glyphs, 0);
         assert!(cfg.startup_preset_auto_apply);
+        assert_eq!(cfg.language, "en");
+        assert!(cfg.keep_weapons_on_model_change);
+        assert_eq!(cfg.coop_port, 7788);
         cfg.controller_glyphs = 2;
         cfg.startup_preset_auto_apply = false;
+        cfg.language = "pt-BR".to_owned();
+        cfg.keep_weapons_on_model_change = false;
+        cfg.coop_player_name = "Buddy".to_owned();
+        cfg.coop_last_peer = "[2001:db8::1]:7788".to_owned();
+        cfg.coop_port = 8899;
         let parsed = MenyooConfig::parse_ini(&cfg.format_ini());
         assert_eq!(parsed.controller_glyphs, 2);
         assert!(!parsed.startup_preset_auto_apply);
+        assert_eq!(parsed.language, "pt-BR");
+        assert!(!parsed.keep_weapons_on_model_change);
+        assert_eq!(parsed.coop_player_name, "Buddy");
+        assert_eq!(parsed.coop_last_peer, "[2001:db8::1]:7788");
+        assert_eq!(parsed.coop_port, 8899);
 
         let dir = std::env::temp_dir().join("menyoo_startup_preset_test");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1831,6 +1928,7 @@ mod tests {
             temp_locked: true,
             temp_target_idx: 1,
             temp_raw_score: 42.5,
+            reveal_full_map: true,
         };
         assert!(!StartupPreset::exists(&dir));
         preset.save(&dir).expect("save preset");

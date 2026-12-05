@@ -25,8 +25,26 @@ use super::hook::{self, MainThreadCmd};
 use super::menu::BRIDGE;
 use super::trainer::{self, RvaTable};
 
-/// Stable C-ABI version shared with `menyoo-plugin-sdk`.
-pub const MENYOO_PLUGIN_API_VERSION: u32 = 1;
+/// Stable C-ABI version shared with `menyoo-plugin-sdk` v2 (100% backwards-compatible with v1 DLLs).
+pub const MENYOO_PLUGIN_API_VERSION: u32 = 2;
+
+/// Custom 2D overlay draw primitive emitted by SDK v2 plugins and consumed once per frame by `render.rs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginDrawCmd {
+    Rect {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        rgba: u32,
+    },
+    Text {
+        x: i32,
+        y: i32,
+        text: String,
+        rgba: u32,
+    },
+}
 
 pub type ActionCallback = extern "C" fn(user_data: usize);
 pub type ToggleCallback = extern "C" fn(enabled: bool, user_data: usize);
@@ -101,6 +119,21 @@ pub struct MenyooPluginApi {
         cb: SliderCallback,
         user_data: usize,
     ) -> u32,
+    // --- SDK v2 extensions (appended strictly after all 14 v1 callbacks for 100% v1 ABI compatibility) ---
+    pub register_child_submenu: extern "C" fn(
+        parent_submenu_id: u32,
+        title: *const c_char,
+        description: *const c_char,
+    ) -> u32,
+    pub spawn_vehicle: extern "C" fn(hash64: u64, warp_inside: bool) -> bool,
+    pub spawn_ped: extern "C" fn(hash64: u64, role: u8) -> bool,
+    pub give_item: extern "C" fn(item_hash32: u32, quantity: u32) -> bool,
+    pub equip_wardrobe_item: extern "C" fn(item_hash32: u32, var_hash32: u32) -> bool,
+    pub set_weather: extern "C" fn(weather_id: i32, lock: bool) -> bool,
+    pub set_time: extern "C" fn(hour: i32, minute: i32, second: i32) -> bool,
+    pub set_time_scale: extern "C" fn(scale: f32) -> bool,
+    pub draw_overlay_rect: extern "C" fn(x: i32, y: i32, w: i32, h: i32, rgba: u32),
+    pub draw_overlay_text: extern "C" fn(x: i32, y: i32, text: *const c_char, rgba: u32),
 }
 
 static HOST_PLUGIN_API: MenyooPluginApi = MenyooPluginApi {
@@ -120,6 +153,16 @@ static HOST_PLUGIN_API: MenyooPluginApi = MenyooPluginApi {
     add_action: host_add_action,
     add_toggle: host_add_toggle,
     add_slider: host_add_slider,
+    register_child_submenu: host_register_child_submenu,
+    spawn_vehicle: host_spawn_vehicle,
+    spawn_ped: host_spawn_ped,
+    give_item: host_give_item,
+    equip_wardrobe_item: host_equip_wardrobe_item,
+    set_weather: host_set_weather,
+    set_time: host_set_time,
+    set_time_scale: host_set_time_scale,
+    draw_overlay_rect: host_draw_overlay_rect,
+    draw_overlay_text: host_draw_overlay_text,
 };
 
 /// UI snapshot of one loaded native plugin.
@@ -137,6 +180,7 @@ pub struct LoadedPluginSummary {
 #[derive(Clone, Debug)]
 pub struct PluginSubmenuSnapshot {
     pub id: u32,
+    pub parent_id: u32,
     pub plugin_name: String,
     pub title: String,
     pub description: String,
@@ -173,6 +217,7 @@ struct LoadedPlugin {
 
 struct RegisteredSubmenu {
     id: u32,
+    parent_id: u32,
     plugin_token: u32,
     plugin_name: String,
     title: String,
@@ -243,6 +288,7 @@ impl PluginRegistry {
 
 static PLUGIN_COUNT: AtomicUsize = AtomicUsize::new(0);
 static HAS_PLUGIN_TOASTS: AtomicBool = AtomicBool::new(false);
+static HAS_PLUGIN_DRAW_CMDS: AtomicBool = AtomicBool::new(false);
 static PLUGINS_ENABLED: AtomicBool = AtomicBool::new(true);
 
 static CACHED_PED: AtomicU64 = AtomicU64::new(0);
@@ -257,6 +303,26 @@ static PLUGIN_REGISTRY: Mutex<PluginRegistry> = Mutex::new(PluginRegistry::new()
 static PLUGIN_STUFF_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static PLUGIN_RVAS: Mutex<Option<Arc<RvaTable>>> = Mutex::new(None);
 static PLUGIN_TOASTS: Mutex<VecDeque<(String, String, String)>> = Mutex::new(VecDeque::new());
+static PLUGIN_DRAW_QUEUE: Mutex<Vec<PluginDrawCmd>> = Mutex::new(Vec::new());
+
+/// Fast lock-free check (`0.00 ms`) for whether SDK v2 plugins queued any 2D overlay draw commands.
+#[inline]
+pub fn has_plugin_draw_cmds() -> bool {
+    HAS_PLUGIN_DRAW_CMDS.load(Ordering::Acquire)
+}
+
+/// Drains all queued SDK v2 2D overlay draw primitives once per rendered frame.
+pub fn take_plugin_draw_cmds() -> Vec<PluginDrawCmd> {
+    if !HAS_PLUGIN_DRAW_CMDS.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    if let Ok(mut q) = PLUGIN_DRAW_QUEUE.try_lock() {
+        HAS_PLUGIN_DRAW_CMDS.store(false, Ordering::Release);
+        std::mem::take(&mut *q)
+    } else {
+        Vec::new()
+    }
+}
 
 /// Fast lock-free check (`0.00 ms`) for whether any native plugins are currently loaded.
 #[inline]
@@ -397,6 +463,10 @@ pub fn unload_all_plugins() {
 
 fn unload_all_plugins_locked() {
     PLUGIN_COUNT.store(0, Ordering::Release);
+    HAS_PLUGIN_DRAW_CMDS.store(false, Ordering::Release);
+    if let Ok(mut dq) = PLUGIN_DRAW_QUEUE.lock() {
+        dq.clear();
+    }
     let drained: Vec<LoadedPlugin> = {
         let mut reg = PLUGIN_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         reg.submenus.clear();
@@ -500,7 +570,7 @@ fn load_single_plugin_locked(path: &Path) -> Result<String, String> {
         return Err(format!("{filename}: menyoo_plugin_init returned error code {rc}"));
     }
 
-    if info.api_version != MENYOO_PLUGIN_API_VERSION {
+    if info.api_version == 0 || info.api_version > MENYOO_PLUGIN_API_VERSION {
         if let Some(shutdown) = shutdown_fn {
             let _ = catch_unwind(AssertUnwindSafe(|| shutdown()));
         }
@@ -509,7 +579,7 @@ fn load_single_plugin_locked(path: &Path) -> Result<String, String> {
             let _ = FreeLibrary(hmod);
         }
         return Err(format!(
-            "{filename}: unsupported plugin API version {} (expected {})",
+            "{filename}: unsupported plugin API version {} (supported 1..={})",
             info.api_version, MENYOO_PLUGIN_API_VERSION
         ));
     }
@@ -562,6 +632,14 @@ fn rollback_plugin_registrations(token: u32) {
 pub fn tick_plugins() {
     if PLUGIN_COUNT.load(Ordering::Relaxed) == 0 {
         return;
+    }
+    // Clear any unconsumed previous-tick 2D HUD commands so multiple simulation ticks within one
+    // render interval never double-stack translucent plugin HUD overlays on top of each other!
+    if HAS_PLUGIN_DRAW_CMDS.load(Ordering::Relaxed)
+        && let Ok(mut dq) = PLUGIN_DRAW_QUEUE.try_lock()
+    {
+        dq.clear();
+        HAS_PLUGIN_DRAW_CMDS.store(false, Ordering::Release);
     }
     let ticks: Vec<PluginTickFn> = match PLUGIN_REGISTRY.try_lock() {
         Ok(reg) => reg.plugins.iter().filter_map(|p| p.tick_fn).collect(),
@@ -620,15 +698,39 @@ pub fn last_load_errors() -> Vec<String> {
         .clone()
 }
 
-/// Returns UI snapshots of all registered plugin submenus.
+/// Returns UI snapshots of all top-level registered plugin submenus (`parent_id == 0`).
 pub fn registered_submenus() -> Vec<PluginSubmenuSnapshot> {
     let reg = PLUGIN_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     reg.submenus
         .iter()
+        .filter(|s| s.parent_id == 0)
         .map(|s| {
-            let item_count = reg.items.iter().filter(|it| it.submenu_id == s.id).count();
+            let item_count = reg.items.iter().filter(|it| it.submenu_id == s.id).count()
+                + reg.submenus.iter().filter(|c| c.parent_id == s.id).count();
             PluginSubmenuSnapshot {
                 id: s.id,
+                parent_id: s.parent_id,
+                plugin_name: s.plugin_name.clone(),
+                title: s.title.clone(),
+                description: s.description.clone(),
+                item_count,
+            }
+        })
+        .collect()
+}
+
+/// SDK v2: Returns UI snapshots of nested child submenus registered inside `parent_submenu_id`.
+pub fn child_submenus(parent_submenu_id: u32) -> Vec<PluginSubmenuSnapshot> {
+    let reg = PLUGIN_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    reg.submenus
+        .iter()
+        .filter(|s| s.parent_id == parent_submenu_id)
+        .map(|s| {
+            let item_count = reg.items.iter().filter(|it| it.submenu_id == s.id).count()
+                + reg.submenus.iter().filter(|c| c.parent_id == s.id).count();
+            PluginSubmenuSnapshot {
+                id: s.id,
+                parent_id: s.parent_id,
                 plugin_name: s.plugin_name.clone(),
                 title: s.title.clone(),
                 description: s.description.clone(),
@@ -936,12 +1038,148 @@ extern "C" fn host_register_submenu(title: *const c_char, description: *const c_
     };
     reg.submenus.push(RegisteredSubmenu {
         id,
+        parent_id: 0,
         plugin_token: token,
         plugin_name,
         title,
         description,
     });
     id
+}
+
+extern "C" fn host_register_child_submenu(
+    parent_submenu_id: u32,
+    title: *const c_char,
+    description: *const c_char,
+) -> u32 {
+    if parent_submenu_id == 0 {
+        return 0;
+    }
+    let title = read_cstr_opt(title).unwrap_or_else(|| "Submenu".to_owned());
+    let description = read_cstr_opt(description).unwrap_or_default();
+    let mut reg = PLUGIN_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(parent) = reg.submenus.iter().find(|s| s.id == parent_submenu_id) else {
+        return 0;
+    };
+    let token = if reg.active_init_token != 0 {
+        reg.active_init_token
+    } else {
+        parent.plugin_token
+    };
+    let plugin_name = if !reg.active_init_name.is_empty() {
+        reg.active_init_name.clone()
+    } else {
+        parent.plugin_name.clone()
+    };
+    let id = reg.next_submenu_id;
+    reg.next_submenu_id = reg.next_submenu_id.wrapping_add(1).max(1);
+    reg.submenus.push(RegisteredSubmenu {
+        id,
+        parent_id: parent_submenu_id,
+        plugin_token: token,
+        plugin_name,
+        title,
+        description,
+    });
+    id
+}
+
+extern "C" fn host_spawn_vehicle(hash64: u64, warp_inside: bool) -> bool {
+    if hash64 == 0 {
+        return false;
+    }
+    hook::enqueue(MainThreadCmd::SpawnVehicleHash64 {
+        hash64,
+        keep_prev: true,
+        warp_inside,
+    })
+}
+
+extern "C" fn host_spawn_ped(hash64: u64, role: u8) -> bool {
+    if hash64 == 0 {
+        return false;
+    }
+    hook::enqueue(MainThreadCmd::SpawnPedEx {
+        hash64,
+        role: role.min(2),
+        weapon_hash32: 0,
+        invincible: role == 1,
+        add_to_spooner: false,
+    })
+}
+
+extern "C" fn host_give_item(item_hash32: u32, quantity: u32) -> bool {
+    if item_hash32 == 0 {
+        return false;
+    }
+    hook::enqueue(MainThreadCmd::GiveInventoryItem {
+        item_hash32,
+        quantity: quantity.clamp(1, 99),
+    })
+}
+
+extern "C" fn host_equip_wardrobe_item(item_hash32: u32, var_hash32: u32) -> bool {
+    if item_hash32 == 0 {
+        return false;
+    }
+    hook::enqueue(MainThreadCmd::EquipMetaPedItem {
+        item_hash: item_hash32,
+        var_hash: var_hash32,
+        nearest_npc: false,
+    })
+}
+
+extern "C" fn host_set_weather(weather_id: i32, lock: bool) -> bool {
+    hook::enqueue(MainThreadCmd::ForceWeather {
+        prev: weather_id,
+        next: weather_id,
+        interp: 1.0,
+        lock,
+    })
+}
+
+extern "C" fn host_set_time(hour: i32, minute: i32, second: i32) -> bool {
+    hook::enqueue(MainThreadCmd::SetClockTime {
+        hour: hour.clamp(0, 23),
+        minute: minute.clamp(0, 59),
+        second: second.clamp(0, 59),
+    })
+}
+
+extern "C" fn host_set_time_scale(scale: f32) -> bool {
+    if !scale.is_finite() {
+        return false;
+    }
+    hook::enqueue(MainThreadCmd::SetTimeScale(scale.clamp(0.10, 2.00)))
+}
+
+extern "C" fn host_draw_overlay_rect(x: i32, y: i32, w: i32, h: i32, rgba: u32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    if let Ok(mut q) = PLUGIN_DRAW_QUEUE.try_lock()
+        && q.len() < 256
+    {
+        q.push(PluginDrawCmd::Rect { x, y, w, h, rgba });
+        HAS_PLUGIN_DRAW_CMDS.store(true, Ordering::Release);
+    }
+}
+
+extern "C" fn host_draw_overlay_text(x: i32, y: i32, text: *const c_char, rgba: u32) {
+    let Some(s) = read_cstr_opt(text) else {
+        return;
+    };
+    if let Ok(mut q) = PLUGIN_DRAW_QUEUE.try_lock()
+        && q.len() < 256
+    {
+        q.push(PluginDrawCmd::Text {
+            x,
+            y,
+            text: s,
+            rgba,
+        });
+        HAS_PLUGIN_DRAW_CMDS.store(true, Ordering::Release);
+    }
 }
 
 extern "C" fn host_add_action(
@@ -1070,13 +1308,13 @@ mod tests {
         unload_all_plugins();
         assert!(!has_loaded_plugins());
         assert_eq!(loaded_count(), 0);
-        // Verify ABI struct sizes match `menyoo-plugin-sdk` v1.
+        // Verify ABI struct sizes match `menyoo-plugin-sdk` v2 (14 v1 + 10 v2 callbacks = 24).
         assert_eq!(HOST_PLUGIN_API.api_version, MENYOO_PLUGIN_API_VERSION);
         assert_eq!(HOST_PLUGIN_API.struct_size as usize, size_of::<MenyooPluginApi>());
         assert_eq!(size_of::<MenyooPluginInfo>(), size_of::<u64>() * 5);
         assert_eq!(
             size_of::<MenyooPluginApi>(),
-            size_of::<u32>() * 2 + size_of::<usize>() * 14
+            size_of::<u32>() * 2 + size_of::<usize>() * 24
         );
 
         // Safe memory helpers must succeed on valid stack addresses and reject null/low pages.
@@ -1124,6 +1362,23 @@ mod tests {
             0,
         );
         assert_eq!(submenu_items(sub_id).len(), 3);
+
+        // SDK v2: Nested child submenu & 2D HUD overlay draw queue round-trip
+        let child_t = CString::new("Child Toys").unwrap();
+        let child_id = host_register_child_submenu(sub_id, child_t.as_ptr(), d_empty.as_ptr());
+        assert_ne!(child_id, 0);
+        assert_eq!(child_submenus(sub_id).len(), 1);
+        assert_eq!(child_submenus(sub_id)[0].title, "Child Toys");
+        assert_eq!(registered_submenus().len(), 1);
+
+        assert!(!has_plugin_draw_cmds());
+        let txt = CString::new("HUD OK").unwrap();
+        host_draw_overlay_rect(10, 20, 120, 30, 0x101010FF);
+        host_draw_overlay_text(16, 26, txt.as_ptr(), 0xFFFFFFFF);
+        assert!(has_plugin_draw_cmds());
+        let cmds = take_plugin_draw_cmds();
+        assert_eq!(cmds.len(), 2);
+        assert!(!has_plugin_draw_cmds());
 
         ACT_HITS.store(0, Ordering::Relaxed);
         TOG_LAST.store(false, Ordering::Relaxed);

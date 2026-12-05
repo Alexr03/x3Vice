@@ -32,8 +32,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-/// Stable C-ABI version expected by `menyoo-dx12` v2.7.0+.
-pub const MENYOO_PLUGIN_API_VERSION: u32 = 1;
+/// Stable C-ABI version expected by `menyoo-dx12` v3.0.0+ (100% backwards-compatible with v1 DLLs).
+pub const MENYOO_PLUGIN_API_VERSION: u32 = 2;
+
+/// Byte size of the v1 `MenyooPluginApi` prefix (header + 14 v1 callbacks).
+pub const MENYOO_PLUGIN_API_V1_SIZE: usize = size_of::<u32>() * 2 + size_of::<usize>() * 14;
 
 /// Log severity levels accepted by [`MenyooPluginApi::log`].
 pub const LOG_LEVEL_INFO: u32 = 0;
@@ -116,6 +119,21 @@ pub struct MenyooPluginApi {
         cb: SliderCallback,
         user_data: usize,
     ) -> u32,
+    // --- SDK v2 extensions (appended strictly after all 14 v1 fields for 100% v1 ABI compatibility) ---
+    pub register_child_submenu: extern "C" fn(
+        parent_submenu_id: u32,
+        title: *const c_char,
+        description: *const c_char,
+    ) -> u32,
+    pub spawn_vehicle: extern "C" fn(hash64: u64, warp_inside: bool) -> bool,
+    pub spawn_ped: extern "C" fn(hash64: u64, role: u8) -> bool,
+    pub give_item: extern "C" fn(item_hash32: u32, quantity: u32) -> bool,
+    pub equip_wardrobe_item: extern "C" fn(item_hash32: u32, var_hash32: u32) -> bool,
+    pub set_weather: extern "C" fn(weather_id: i32, lock: bool) -> bool,
+    pub set_time: extern "C" fn(hour: i32, minute: i32, second: i32) -> bool,
+    pub set_time_scale: extern "C" fn(scale: f32) -> bool,
+    pub draw_overlay_rect: extern "C" fn(x: i32, y: i32, w: i32, h: i32, rgba: u32),
+    pub draw_overlay_text: extern "C" fn(x: i32, y: i32, text: *const c_char, rgba: u32),
 }
 
 /// Safe ergonomic wrapper around the host [`MenyooPluginApi`] table.
@@ -147,14 +165,21 @@ impl PluginContext {
         if api.is_null() {
             return None;
         }
-        // SAFETY: Caller guarantees `api` points to a readable `MenyooPluginApi`.
-        let tbl = unsafe { &*api };
-        if tbl.api_version != MENYOO_PLUGIN_API_VERSION
-            || (tbl.struct_size as usize) < size_of::<MenyooPluginApi>()
-        {
+        // SAFETY: Caller guarantees `api` points to a readable `MenyooPluginApi` prefix.
+        let hdr = unsafe { &*(api as *const [u32; 2]) };
+        let ver = hdr[0];
+        let sz = hdr[1] as usize;
+        if ver == 0 || ver > MENYOO_PLUGIN_API_VERSION || sz < MENYOO_PLUGIN_API_V1_SIZE {
             return None;
         }
         Some(Self { api })
+    }
+
+    #[inline]
+    fn has_v2(&self) -> bool {
+        // SAFETY: Validated non-null header in `from_raw`.
+        let hdr = unsafe { &*(self.api as *const [u32; 2]) };
+        hdr[0] >= 2 && (hdr[1] as usize) >= size_of::<MenyooPluginApi>()
     }
 
     #[inline]
@@ -280,6 +305,56 @@ impl PluginContext {
         let id = (self.api().register_submenu)(t.as_ptr(), d.as_ptr());
         (id != 0).then_some(MenuHandle { ctx: *self, id })
     }
+
+    /// SDK v2: Queues a vehicle spawn by 64-bit model hash.
+    pub fn spawn_vehicle(&self, hash64: u64, warp_inside: bool) -> bool {
+        self.has_v2() && (self.api().spawn_vehicle)(hash64, warp_inside)
+    }
+
+    /// SDK v2: Queues a ped spawn by 64-bit model hash (`role: 0=Neutral, 1=Defender, 2=Attacker`).
+    pub fn spawn_ped(&self, hash64: u64, role: u8) -> bool {
+        self.has_v2() && (self.api().spawn_ped)(hash64, role)
+    }
+
+    /// SDK v2: Grants `quantity` of an inventory item by 32-bit hash.
+    pub fn give_item(&self, item_hash32: u32, quantity: u32) -> bool {
+        self.has_v2() && (self.api().give_item)(item_hash32, quantity)
+    }
+
+    /// SDK v2: Equips a MetaPed clothing/hair/accessory item (`var_hash32 = 0` for default).
+    pub fn equip_wardrobe_item(&self, item_hash32: u32, var_hash32: u32) -> bool {
+        self.has_v2() && (self.api().equip_wardrobe_item)(item_hash32, var_hash32)
+    }
+
+    /// SDK v2: Forces world weather ID (optionally locked).
+    pub fn set_weather(&self, weather_id: i32, lock: bool) -> bool {
+        self.has_v2() && (self.api().set_weather)(weather_id, lock)
+    }
+
+    /// SDK v2: Sets live world clock `(hour, minute, second)`.
+    pub fn set_time(&self, hour: i32, minute: i32, second: i32) -> bool {
+        self.has_v2() && (self.api().set_time)(hour, minute, second)
+    }
+
+    /// SDK v2: Sets live native world time scale (`0.10..=2.00`, Slow-Mo & Fast-Mo).
+    pub fn set_time_scale(&self, scale: f32) -> bool {
+        self.has_v2() && (self.api().set_time_scale)(scale)
+    }
+
+    /// SDK v2: Queues a custom 2D HUD filled rectangle (`rgba` packed `0xRRGGBBAA`) for this frame.
+    pub fn draw_overlay_rect(&self, x: i32, y: i32, w: i32, h: i32, rgba: u32) {
+        if self.has_v2() {
+            (self.api().draw_overlay_rect)(x, y, w, h, rgba);
+        }
+    }
+
+    /// SDK v2: Queues a custom 2D HUD text label (`rgba` packed `0xRRGGBBAA`) for this frame.
+    pub fn draw_overlay_text(&self, x: i32, y: i32, text: &str, rgba: u32) {
+        if self.has_v2() {
+            let c = to_cstring_lossy(text);
+            (self.api().draw_overlay_text)(x, y, c.as_ptr(), rgba);
+        }
+    }
 }
 
 /// Safe handle to a submenu registered under `Main Menu -> Plugins`.
@@ -292,6 +367,17 @@ pub struct MenuHandle {
 impl MenuHandle {
     pub fn id(&self) -> u32 {
         self.id
+    }
+
+    /// SDK v2: Registers a nested child submenu inside this submenu.
+    pub fn register_child_submenu(&self, title: &str, description: &str) -> Option<MenuHandle> {
+        if !self.ctx.has_v2() {
+            return None;
+        }
+        let t = to_cstring_lossy(title);
+        let d = to_cstring_lossy(description);
+        let id = (self.ctx.api().register_child_submenu)(self.id, t.as_ptr(), d.as_ptr());
+        (id != 0).then_some(MenuHandle { ctx: self.ctx, id })
     }
 
     /// Adds a raw C-ABI Action item to this submenu.
@@ -798,17 +884,47 @@ mod tests {
         cb(initial + step, ud);
         103
     }
+    extern "C" fn mock_register_child_submenu(
+        _parent: u32,
+        _t: *const c_char,
+        _d: *const c_char,
+    ) -> u32 {
+        8
+    }
+    extern "C" fn mock_spawn_vehicle(_h: u64, _w: bool) -> bool {
+        true
+    }
+    extern "C" fn mock_spawn_ped(_h: u64, _r: u8) -> bool {
+        true
+    }
+    extern "C" fn mock_give_item(_h: u32, _q: u32) -> bool {
+        true
+    }
+    extern "C" fn mock_equip_wardrobe(_h: u32, _v: u32) -> bool {
+        true
+    }
+    extern "C" fn mock_set_weather(_w: i32, _l: bool) -> bool {
+        true
+    }
+    extern "C" fn mock_set_time(_h: i32, _m: i32, _s: i32) -> bool {
+        true
+    }
+    extern "C" fn mock_set_time_scale(_s: f32) -> bool {
+        true
+    }
+    extern "C" fn mock_draw_rect(_x: i32, _y: i32, _w: i32, _h: i32, _rgba: u32) {}
+    extern "C" fn mock_draw_text(_x: i32, _y: i32, _t: *const c_char, _rgba: u32) {}
 
     #[test]
     fn sdk_abi_layout_and_context_roundtrip() {
-        assert_eq!(MENYOO_PLUGIN_API_VERSION, 1);
+        assert_eq!(MENYOO_PLUGIN_API_VERSION, 2);
         assert_eq!(
             size_of::<MenyooPluginInfo>(),
             size_of::<u64>() * 5 // u32 + 4B pad + 4 pointers on x64
         );
         assert_eq!(
             size_of::<MenyooPluginApi>(),
-            size_of::<u32>() * 2 + size_of::<usize>() * 14
+            size_of::<u32>() * 2 + size_of::<usize>() * 24
         );
 
         let api = MenyooPluginApi {
@@ -828,6 +944,16 @@ mod tests {
             add_action: mock_add_action,
             add_toggle: mock_add_toggle,
             add_slider: mock_add_slider,
+            register_child_submenu: mock_register_child_submenu,
+            spawn_vehicle: mock_spawn_vehicle,
+            spawn_ped: mock_spawn_ped,
+            give_item: mock_give_item,
+            equip_wardrobe_item: mock_equip_wardrobe,
+            set_weather: mock_set_weather,
+            set_time: mock_set_time,
+            set_time_scale: mock_set_time_scale,
+            draw_overlay_rect: mock_draw_rect,
+            draw_overlay_text: mock_draw_text,
         };
 
         // Version mismatch & null must be rejected cleanly
@@ -837,7 +963,16 @@ mod tests {
         assert!(unsafe { PluginContext::from_raw(&bad_api) }.is_none());
 
         let ctx = unsafe { PluginContext::from_raw(&api) }.expect("valid ctx");
-        assert_eq!(ctx.api_version(), 1);
+        assert_eq!(ctx.api_version(), 2);
+        assert!(ctx.set_time_scale(0.5));
+        assert!(ctx.set_time(12, 0, 0));
+        assert!(ctx.set_weather(0, false));
+        assert!(ctx.spawn_vehicle(0x1111, true));
+        assert!(ctx.spawn_ped(0x2222, 1));
+        assert!(ctx.give_item(0x3333, 5));
+        assert!(ctx.equip_wardrobe_item(0x4444, 0));
+        ctx.draw_overlay_rect(10, 10, 100, 24, 0x101010D0);
+        ctx.draw_overlay_text(14, 14, "SDK v2", 0xFFFFFFFF);
         assert_eq!(ctx.game_base(), 0x14000_0000);
         assert_eq!(ctx.lookup_rva("local_player_ped"), Some(0x1234));
         assert_eq!(ctx.lookup_rva("missing_key"), None);
@@ -855,6 +990,10 @@ mod tests {
 
         let menu = ctx.register_submenu("Demo", "Desc").expect("submenu");
         assert_eq!(menu.id(), 7);
+        let child = menu
+            .register_child_submenu("Child Demo", "Nested")
+            .expect("child submenu");
+        assert_eq!(child.id(), 8);
         assert_eq!(
             menu.on_action("Act", "D", || {
                 ACTIONS.fetch_add(1, Ordering::Relaxed);

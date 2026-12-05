@@ -1,4 +1,4 @@
-//! Cleanroom example native plugin (`hello_plugin.dll`) demonstrating `menyoo-plugin-sdk` v1.
+//! Cleanroom example native plugin (`hello_plugin.dll`) demonstrating `menyoo-plugin-sdk` v2.
 //!
 //! Build with `cargo build --release -p hello-plugin` and copy
 //! `target/release/hello_plugin.dll` into `menyooStuff/plugins/`.
@@ -8,16 +8,17 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use menyoo_plugin_sdk::{PluginContext, define_menyoo_plugin};
 
 static DEMO_TOGGLE: AtomicBool = AtomicBool::new(false);
+static HUD_BADGE_ON: AtomicBool = AtomicBool::new(false);
 static DEMO_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static TICK_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 fn on_init(ctx: PluginContext) -> Result<(), String> {
-    ctx.log_info("Hello Plugin initializing (menyoo-plugin-sdk v1)...");
+    ctx.log_info("Hello Plugin initializing (menyoo-plugin-sdk v2)...");
 
     let menu = ctx
         .register_submenu(
-            "Hello Plugin (SDK Demo)",
-            "Example native Rust plugin showcasing live memory, teleport, toggle & slider APIs!",
+            "Hello Plugin (SDK v2 Demo)",
+            "Example native Rust plugin showcasing nested submenus, 2D HUD drawing, time/weather & live memory APIs!",
         )
         .ok_or_else(|| "Host failed to register plugin submenu".to_owned())?;
 
@@ -105,25 +106,83 @@ fn on_init(ctx: PluginContext) -> Result<(), String> {
         },
     );
 
-    ctx.log_info("Hello Plugin initialized cleanly (4 menu items registered).");
+    // 5. SDK v2 Optional 2D HUD Overlay Badge toggle
+    menu.on_toggle(
+        "SDK v2 2D HUD Overlay Badge",
+        "Draws a live custom 2D HUD rectangle & text label via draw_overlay_rect / draw_overlay_text!",
+        false,
+        move |enabled| {
+            HUD_BADGE_ON.store(enabled, Ordering::Relaxed);
+            ctx.notify(
+                "Hello Plugin SDK v2",
+                if enabled { "2D HUD ON" } else { "2D HUD OFF" },
+                if enabled {
+                    "Rendering custom 2D plugin HUD badge in top-left corner!"
+                } else {
+                    "Custom 2D plugin HUD badge hidden."
+                },
+            );
+        },
+    );
+
+    // 6. SDK v2 Nested Child Submenu (`"SDK v2 Live Toys"`)
+    if let Some(toys) = menu.register_child_submenu(
+        "SDK v2 Live Toys",
+        "Nested plugin child submenu showcasing SDK v2 time scale, world clock & weather calls!",
+    ) {
+        toys.on_action(
+            "Cinematic Slow-Mo (0.35x)",
+            "Calls SDK v2 ctx.set_time_scale(0.35) live!",
+            move || {
+                let _ = ctx.set_time_scale(0.35);
+                ctx.notify("SDK v2 Live Toys", "Slow-Mo 0.35x", "Activated via set_time_scale!");
+            },
+        );
+        toys.on_action(
+            "Restore Normal Speed (1.00x)",
+            "Calls SDK v2 ctx.set_time_scale(1.0) live!",
+            move || {
+                let _ = ctx.set_time_scale(1.0);
+                ctx.notify("SDK v2 Live Toys", "Normal 1.00x", "Restored real-time speed!");
+            },
+        );
+        toys.on_action(
+            "Sunny Noon Preset",
+            "Calls SDK v2 ctx.set_time(12, 0, 0) + ctx.set_weather(0, false)!",
+            move || {
+                let _ = ctx.set_time(12, 0, 0);
+                let _ = ctx.set_weather(0, false);
+                ctx.notify("SDK v2 Live Toys", "Sunny Noon", "World clock set to 12:00 & clear weather!");
+            },
+        );
+    }
+
+    ctx.log_info("Hello Plugin v2 initialized cleanly (nested submenu + 2D HUD + v2 APIs ready).");
     Ok(())
 }
 
-fn on_tick(_ctx: PluginContext) {
-    TICK_COUNTER.fetch_add(1, Ordering::Relaxed);
+fn on_tick(ctx: PluginContext) {
+    let ticks = TICK_COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if HUD_BADGE_ON.load(Ordering::Relaxed) {
+        ctx.draw_overlay_rect(28, 28, 320, 42, 0x0E121EE0);
+        ctx.draw_overlay_rect(28, 28, 4, 42, 0x00E5FFFF);
+        let label = format!("HELLO PLUGIN SDK v2  |  TICKS: {ticks}");
+        ctx.draw_overlay_text(44, 40, &label, 0x00F5FFFF);
+    }
 }
 
 fn on_shutdown(ctx: PluginContext) {
     DEMO_TOGGLE.store(false, Ordering::Relaxed);
+    HUD_BADGE_ON.store(false, Ordering::Relaxed);
     DEMO_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
-    ctx.log_info("Hello Plugin shut down cleanly.");
+    ctx.log_info("Hello Plugin v2 shut down cleanly.");
 }
 
 define_menyoo_plugin! {
     name: "Hello Plugin",
-    version: "1.0.0",
+    version: "2.0.0",
     author: "Menyoo DX12",
-    description: "Cleanroom Rust SDK demo plugin (live memory, teleport, toggle & slider).",
+    description: "Cleanroom Rust SDK v2 demo plugin (nested submenus, 2D HUD overlay, time/weather & live memory).",
     init: on_init,
     tick: Some(on_tick),
     shutdown: Some(on_shutdown),

@@ -18,16 +18,19 @@
 //!   and controller rumble control).
 
 pub mod config;
+pub mod coop;
 pub mod d3d12_quad;
 pub mod gpu;
 pub mod hook;
 pub mod host_bridge;
+pub mod i18n;
 pub mod menu;
 pub mod names;
 pub mod plugins;
 pub mod postfx;
 pub mod previews;
 pub mod render;
+pub mod scripts;
 pub mod sound;
 pub mod trainer;
 
@@ -690,6 +693,8 @@ fn runtime() -> &'static Mutex<Runtime> {
     RUNTIME.get_or_init(|| {
         let mut state = MenyooState::new();
         sync_capture_flags(&state);
+        i18n::init_languages(&state.stuff_dir, &state.cfg.language);
+        scripts::init_scripts(&state.stuff_dir);
         plugins::init_plugins(&state.stuff_dir, state.cfg.plugins_enabled);
         for (title, sub, body) in plugins::drain_notifications() {
             state.push_toast(&title, &sub, &body, Duration::from_secs(4), false);
@@ -1620,8 +1625,12 @@ pub(crate) fn with_state_mut<R>(f: impl FnOnce(&mut MenyooState) -> R) -> R {
     out
 }
 
-/// Cleanly shuts down and unloads all loaded native plugins (`menyoo_plugin_shutdown` + `FreeLibrary`).
+/// Cleanly shuts down P2P Co-Op, scripts, Rainbomizer hooks, and all loaded native plugins
+/// (`menyoo_plugin_shutdown` + `FreeLibrary`).
 pub fn shutdown() {
+    coop::shutdown();
+    scripts::stop_all_scripts();
+    hook::uninstall_rainbomizer_hooks();
     plugins::unload_all_plugins();
 }
 
@@ -2168,14 +2177,23 @@ pub fn record_present_postfx(
     d3d12_quad::record_postfx_on_backbuffer(device, list, back, format, params)
 }
 
+/// Tracks whether the previous composited frame drew custom SDK v2 plugin 2D HUD commands
+/// or IPv6 P2P Co-Op 3D peer nametags, so turning them off triggers one clean transparent clear frame.
+static PREV_PLUGIN_DRAWS: AtomicBool = AtomicBool::new(false);
+
 /// True if Menyoo has anything to composite on top of this frame.
-/// Uses a single lock-free `AtomicBool` so closed-state overhead is ~0.5 ns (`0.00 ms` GPU!).
+/// Uses lock-free `AtomicBool` checks so closed-state overhead is ~0.5 ns (`0.00 ms` GPU!).
 pub fn has_overlay_to_draw() -> bool {
     if !enabled() {
         return false;
     }
     ensure_input_thread();
-    BRIDGE.overlay_active.load(Ordering::Acquire) || gpu::composited_png_pending()
+    BRIDGE.overlay_active.load(Ordering::Acquire)
+        || plugins::has_plugin_draw_cmds()
+        || coop::should_draw_nametags()
+        || PREV_PLUGIN_DRAWS.load(Ordering::Relaxed)
+        || scripts::has_running_scripts()
+        || gpu::composited_png_pending()
 }
 
 /// Called inside the host's swapchain Present path while `back` is in
@@ -2199,7 +2217,10 @@ pub fn record_present_overlay(
     let now = Instant::now();
     rt.state.tick_animations(now);
     sync_capture_flags(&rt.state);
-    if !rt.state.has_visible_hud() {
+    let has_ext_draws = plugins::has_plugin_draw_cmds() || coop::should_draw_nametags();
+    let had_ext_draws = PREV_PLUGIN_DRAWS.load(Ordering::Relaxed);
+    let need_ext_clear = had_ext_draws && !has_ext_draws;
+    if !rt.state.has_visible_hud() && !has_ext_draws && !need_ext_clear {
         drop(rt);
         if gpu::composited_png_pending() {
             gpu::step_composited_snapshot_only(device, list, back);
@@ -2207,14 +2228,18 @@ pub fn record_present_overlay(
         }
         return false;
     }
-    // Re-rasterize on dirty flag (throttled to ~30 Hz), or immediately if the GPU surface
-    // was just created / recreated on a new DX12 device so the new texture is populated.
+    // Re-rasterize on dirty flag, live SDK v2 plugin 2D draws, or P2P Co-Op 3D nametags
+    // (throttled to ~30 Hz), or immediately if the GPU surface was just created / recreated
+    // or external HUD elements just turned off and need a transparent clear frame.
     let need_gpu_upload = gpu::surface_needs_upload(device);
     let should_render = need_gpu_upload
-        || (rt.state.dirty && now.duration_since(rt.last_render) >= Duration::from_millis(32));
+        || need_ext_clear
+        || ((rt.state.dirty || has_ext_draws)
+            && now.duration_since(rt.last_render) >= Duration::from_millis(32));
     if should_render {
         rt.state.dirty = false;
         rt.last_render = now;
+        PREV_PLUGIN_DRAWS.store(has_ext_draws, Ordering::Relaxed);
         let Runtime { state, renderer, .. } = &mut *rt;
         renderer.render(state);
     }

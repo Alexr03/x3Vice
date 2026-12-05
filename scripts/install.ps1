@@ -384,11 +384,14 @@ function Stage-StuffDir([string]$TargetStuff) {
         "$TargetStuff\Outfits",
         "$TargetStuff\Vehicles",
         "$TargetStuff\Spooner",
+        "$TargetStuff\Maps",
         "$TargetStuff\Sounds",
         "$TargetStuff\Fonts",
         "$TargetStuff\Previews",
         "$TargetStuff\Captures",
-        "$TargetStuff\plugins"
+        "$TargetStuff\plugins",
+        "$TargetStuff\languages",
+        "$TargetStuff\scripts"
     )
     foreach ($f in $folders) {
         if (-not (Test-Path -LiteralPath $f)) {
@@ -420,6 +423,44 @@ HOW TO BUILD YOUR OWN PLUGIN (Rust / C-ABI):
   Then copy `target\release\hello_plugin.dll` into `menyooStuff\plugins\`.
 - Only load plugin DLLs from authors you trust — native DLLs run in-process.
 "@ | Set-Content -LiteralPath $pluginsReadmeDst -Encoding ASCII
+    }
+
+    $srcLanguages = @(
+        "$RepoRoot\menyooStuff\languages",
+        "$RepoRoot\config\languages"
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
+    if ($srcLanguages) {
+        $langInstalled = 0
+        foreach ($lf in @(Get-ChildItem -LiteralPath $srcLanguages -File -ErrorAction SilentlyContinue)) {
+            $dstLang = Join-Path "$TargetStuff\languages" $lf.Name
+            if ($lf.Name -ieq "README.txt" -or (-not (Test-Path -LiteralPath $dstLang -PathType Leaf))) {
+                Copy-Item -LiteralPath $lf.FullName -Destination $dstLang -Force
+                if ($lf.Extension -ieq ".json") { $langInstalled++ }
+            } elseif ($lf.Extension -ieq ".json") {
+                # Upgrade starter language pack only if bundled file is larger (more translated strings).
+                $existingLen = (Get-Item -LiteralPath $dstLang).Length
+                if ($lf.Length -gt $existingLen) {
+                    Copy-Item -LiteralPath $lf.FullName -Destination $dstLang -Force
+                    $langInstalled++
+                }
+            }
+        }
+        if ($langInstalled -gt 0) {
+            Write-Host "[i18n] Installed/updated $langInstalled language pack(s) in $TargetStuff\languages" -ForegroundColor Green
+        }
+    }
+
+    $srcScripts = @(
+        "$RepoRoot\menyooStuff\scripts",
+        "$RepoRoot\config\scripts"
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
+    if ($srcScripts) {
+        foreach ($sf in @(Get-ChildItem -LiteralPath $srcScripts -File -ErrorAction SilentlyContinue)) {
+            $dstScript = Join-Path "$TargetStuff\scripts" $sf.Name
+            if ($sf.Name -ieq "README.txt" -or (-not (Test-Path -LiteralPath $dstScript -PathType Leaf))) {
+                Copy-Item -LiteralPath $sf.FullName -Destination $dstScript -Force
+            }
+        }
     }
 
     $srcPreviews = @(
