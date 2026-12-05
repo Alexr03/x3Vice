@@ -964,7 +964,8 @@ impl MenyooConfig {
                 ("settings", "display_telemetry") => cfg.display_telemetry = b(),
                 ("settings", "display_clock") => cfg.display_clock = b(),
                 ("settings", "display_xyzh") => cfg.display_xyzh = b(),
-                ("settings", "cinematic_bars") => cfg.cinematic_bars = b(),
+                // Never restore `cinematic_bars = true` across restarts so users never get stuck with black bars.
+                ("settings", "cinematic_bars") => cfg.cinematic_bars = false,
                 ("settings", "mouse_support") => cfg.mouse_support = b(),
                 ("settings", "category_banners") => cfg.category_banners = b(),
                 ("settings", "show_previews") => cfg.show_previews = b(),
@@ -1043,7 +1044,8 @@ impl MenyooConfig {
                 ("settings", "keep_spawned_vehicles") => cfg.keep_spawned_vehicles = b(),
                 ("settings", "spawn_inside_vehicle") => cfg.spawn_inside_vehicle = b(),
                 ("hud", "clock_24h") => cfg.clock_24h = b(),
-                ("hud", "cinematic_bars") => cfg.cinematic_bars = b(),
+                // Never restore `cinematic_bars = true` across restarts so users never get stuck with black bars.
+                ("hud", "cinematic_bars") => cfg.cinematic_bars = false,
                 ("hud", "crosshair_style") => {
                     if let Ok(idx) = v.parse::<usize>() {
                         cfg.crosshair_style = idx.min(3);
@@ -1408,7 +1410,7 @@ impl MenyooConfig {
             b(self.display_compass),
             b(self.display_xyzh),
             b(self.clock_24h),
-            b(self.cinematic_bars),
+            b(false), // Never persist cinematic letterbox bars across restarts!
             self.crosshair_style,
             b(self.show_notifications),
             b(self.startup_toast),
@@ -1937,6 +1939,30 @@ mod tests {
         assert_eq!(loaded, preset);
         assert!(StartupPreset::clear(&dir));
         assert!(!StartupPreset::exists(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cinematic_bars_never_persists_across_restarts() {
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_cfg_bars_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        // Even if a user saved or manually wrote `cinematic_bars = true`, restart always starts clean!
+        let mut cfg = MenyooConfig::default();
+        cfg.cinematic_bars = true;
+        cfg.save(&dir).expect("save config");
+        let loaded_saved = MenyooConfig::load(&dir);
+        assert!(!loaded_saved.cinematic_bars);
+
+        std::fs::write(
+            dir.join("menyooConfig.ini"),
+            "[settings]\ncinematic_bars = true\n[hud]\ncinematic_bars = true\n",
+        )
+        .expect("write legacy ini");
+        let loaded_legacy = MenyooConfig::load(&dir);
+        assert!(!loaded_legacy.cinematic_bars);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

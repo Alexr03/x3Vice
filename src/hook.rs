@@ -966,7 +966,7 @@ struct PendingMissionLaunch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MissionUiReplayStage {
     PreClean { ticks: u32, quit_sent: bool },
-    OpenProgressUiApp { ticks: u32, fallback_tried: bool },
+    OpenProgressUiApp { ticks: u32, retry_stage: u8 },
     WaitSubscriber { ticks: u32 },
     DispatchReplayEvent { retries: u32, cooldown: u32 },
     CloseUiAppCleanup { ticks: u32 },
@@ -978,10 +978,24 @@ struct PendingMissionUiReplay {
     stage: MissionUiReplayStage,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PendingClipSet {
-    clipset_hash: u32,
-    ticks_waited: u32,
+/// Exact 28-byte (`0x1c`) DeepLink launch payload passed to `launch_uiapp_direct`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UiAppLaunchArgs {
+    pub app_id: u32,       // +0x00: registered UIApp hash
+    pub category: u32,     // +0x04: DeepLink category hash
+    pub sub_category: u32, // +0x08: sub-category (0)
+    pub item: u32,         // +0x0c: target item/mission hash
+    pub flags: u32,        // +0x10: DeepLink flags (0)
+    pub handle_id: u32,    // +0x14: sentinel `0xFFFF_FFFF`
+    pub entry_point: u32,  // +0x18: entry point hash (0 when DeepLink populated)
+}
+
+#[derive(Clone, Debug)]
+struct PendingBagGuidCapture {
+    bag_hash: u32,
+    pre_guids: Vec<[u64; 2]>,
+    ticks_left: u32,
 }
 
 /// Exact caller-provided stack buffer ABI for `metaped_get_variations`.
@@ -1038,6 +1052,9 @@ struct TextResolveRequest {
 }
 
 static HOOK_STATE: Mutex<Option<ActiveHook>> = Mutex::new(None);
+static PAUSE_SAFE_HOOK_STATE: Mutex<Option<ActiveCamHook>> = Mutex::new(None);
+static PAUSE_SAFE_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static PAUSE_SAFE_TICKS: AtomicU64 = AtomicU64::new(0);
 static CAM_HOOK_STATE: Mutex<Option<ActiveCamHook>> = Mutex::new(None);
 static SKIN_MTX_HOOK_STATE: Mutex<Vec<ActiveCamHook>> = Mutex::new(Vec::new());
 static SKIN_MTX_ORIG_TARGET: AtomicU64 = AtomicU64::new(0);
@@ -1395,6 +1412,9 @@ static DIAG_W5_EP_COUNT: AtomicU32 = AtomicU32::new(0);
 static DIAG_W5_EP_HASH: AtomicU32 = AtomicU32::new(0);
 static DIAG_W5_EP_ARG_QWORDS: AtomicU32 = AtomicU32::new(0);
 static DIAG_W5_UI_REPLAY_RET: AtomicU32 = AtomicU32::new(0);
+static DIAG_W5_UIAPP_LAUNCH_RET: AtomicI32 = AtomicI32::new(-1);
+static BASELINE_SAVED_MISSION_STAT_HASH: AtomicU32 = AtomicU32::new(0);
+static BASELINE_MISSION_CAPTURED: AtomicBool = AtomicBool::new(false);
 static DIAG_W5_STORE_BUCKETS: AtomicU32 = AtomicU32::new(0);
 static DIAG_W5_STORE_ENTRIES: AtomicU32 = AtomicU32::new(0);
 static DIAG_W5_STORE_MOD_ID: AtomicU32 = AtomicU32::new(0);
@@ -2252,16 +2272,285 @@ static COOP_PREV_LOCAL_POS: Mutex<Option<([f32; 3], Instant)>> = Mutex::new(None
 // Wave 10 Community Part 2 (Schema v23) runtime state
 static PENDING_MISSION_UI: Mutex<Option<PendingMissionUiReplay>> = Mutex::new(None);
 static HAS_PENDING_MISSION_UI: AtomicBool = AtomicBool::new(false);
-static PENDING_CLIPSET: Mutex<Option<PendingClipSet>> = Mutex::new(None);
-static HAS_PENDING_CLIPSET: AtomicBool = AtomicBool::new(false);
 static ACTIVE_CLIPSET_STYLE: AtomicU8 = AtomicU8::new(0);
 static REVEAL_FULL_MAP_ON: AtomicBool = AtomicBool::new(false);
 static NPC_ANIMAL_ATTACK_HOTKEY: AtomicBool = AtomicBool::new(true);
 static ACTIVE_MELEE_BURST_TICKS: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_MELEE_TARGET: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_MELEE_PULSE_IDX: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_MELEE_STRIKE_COUNT: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_MELEE_LAST_STRIKE_ELAPSED: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_MELEE_INIT_HP_BITS: AtomicU32 = AtomicU32::new(0);
+static DIAG_LAST_MELEE_STRIKES: AtomicU32 = AtomicU32::new(0);
+static DIAG_LAST_MELEE_INIT_HP_BITS: AtomicU32 = AtomicU32::new(0);
+static DIAG_LAST_MELEE_AFTER_HP_BITS: AtomicU32 = AtomicU32::new(0);
 static PREV_MELEE_KEY_DOWN: AtomicBool = AtomicBool::new(false);
-static EQUIPPED_BAG_GUID: Mutex<Option<[u8; 16]>> = Mutex::new(None);
+static EQUIPPED_BAG_GUID: Mutex<Option<(u64, [u64; 2])>> = Mutex::new(None);
+static PENDING_BAG_GUID: Mutex<Option<PendingBagGuidCapture>> = Mutex::new(None);
+static HAS_PENDING_BAG_GUID: AtomicBool = AtomicBool::new(false);
 static EQUIPPED_BAG_HASH: AtomicU32 = AtomicU32::new(0);
+static EQUIPPED_BAG_VISUAL_ITEM: AtomicU32 = AtomicU32::new(0);
+static EQUIPPED_BAG_BODY_ITEM: AtomicU32 = AtomicU32::new(0);
+static DIAG_LAST_ANIMAL_VOCAL_OK: AtomicBool = AtomicBool::new(false);
+static DIAG_LAST_ANIMAL_VOCAL_HASH: AtomicU32 = AtomicU32::new(0);
+static DIAG_ANIMAL_VOCAL_STEP: AtomicU8 = AtomicU8::new(0);
+static DIAG_ANIMAL_AUDIO_HASH: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_LOCO_STYLE_HASH: AtomicU32 = AtomicU32::new(0);
+static LAST_LOCO_SUPPORTED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns how many frames the pause-safe main-thread hook (`pause_safe_tick_callsite`) has executed.
+pub fn pause_safe_ticks() -> u64 {
+    PAUSE_SAFE_TICKS.load(Ordering::Relaxed)
+}
+
+/// Live read-only check whether the engine is currently paused (`g_is_game_paused != 0`).
+pub fn is_game_paused_live(base: u64, rvas: &RvaTable) -> bool {
+    if rvas.g_is_game_paused != 0 {
+        return trainer::safe_read::<u8>((base + rvas.g_is_game_paused) as usize)
+            .is_some_and(|v| v != 0);
+    }
+    if rvas.fn_is_game_paused != 0 {
+        let f: extern "system" fn() -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_is_game_paused) as usize) };
+        return f() != 0;
+    }
+    false
+}
+
+/// Returns the last matched vocalization hash from `play_animal_vocalization_real`.
+pub fn last_animal_vocal_hash() -> u32 {
+    DIAG_LAST_ANIMAL_VOCAL_HASH.load(Ordering::Relaxed)
+}
+
+/// Returns the diagnostic step reached by `play_animal_vocalization_real`:
+/// `1=audio_ent_null, 2=comp_mgr_null, 3=acomp_null, 4=vocal_ret0, 5=vocal_ok, 6=speech_ok, 7=pain_ok`.
+pub fn last_animal_vocal_step() -> u8 {
+    DIAG_ANIMAL_VOCAL_STEP.load(Ordering::Relaxed)
+}
+
+/// Returns the last model-info animal audio hash read during `play_animal_vocalization_real`.
+pub fn last_animal_audio_hash() -> u32 {
+    DIAG_ANIMAL_AUDIO_HASH.load(Ordering::Relaxed)
+}
+
+/// Returns the 2nd full-3D bag body MetaPed item hash paired with the strap harness (`0` when removed).
+pub fn equipped_bag_body_diag() -> u32 {
+    EQUIPPED_BAG_BODY_ITEM.load(Ordering::Relaxed)
+}
+
+/// Returns `(strike_count, init_hp, last_after_hp)` recorded during the most recent transformed
+/// animal/NPC melee burst (preserved after the burst finishes for live telemetry readback!).
+pub fn last_melee_damage_diag() -> (u32, f32, f32) {
+    (
+        DIAG_LAST_MELEE_STRIKES.load(Ordering::Relaxed),
+        f32::from_bits(DIAG_LAST_MELEE_INIT_HP_BITS.load(Ordering::Relaxed)),
+        f32::from_bits(DIAG_LAST_MELEE_AFTER_HP_BITS.load(Ordering::Relaxed)),
+    )
+}
+
+fn read_ped_health_inner(base: u64, rvas: &RvaTable, ped: u64, create: u8) -> Option<(f32, f32)> {
+    if ped <= 0x10000
+        || rvas.fn_get_ped_health_comp == 0
+        || rvas.health_comp_cur_off == 0
+        || rvas.health_comp_max_off == 0
+    {
+        return None;
+    }
+    let get_hc: extern "system" fn(u64, u8) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_health_comp) as usize) };
+    let hc = get_hc(ped, create);
+    if hc <= 0x10000 {
+        return None;
+    }
+    let cur = trainer::safe_read::<f32>((hc + rvas.health_comp_cur_off) as usize)?;
+    let max = trainer::safe_read::<f32>((hc + rvas.health_comp_max_off) as usize)?;
+    if !cur.is_finite() || !max.is_finite() || max < 0.0 || max > 1.0e7 || cur < -1000.0 || cur > 1.0e7 {
+        return None;
+    }
+    Some((cur, max))
+}
+
+/// Reads real engine ped `(cur_hp, max_hp)` from `CHealthComponent` without lazily allocating (`create = 0`).
+pub fn read_ped_health(base: u64, rvas: &RvaTable, ped: u64) -> Option<(f32, f32)> {
+    read_ped_health_inner(base, rvas, ped, 0)
+}
+
+/// Main-thread-safe `CHealthComponent` reader with lazy allocation (`create = 1`) so freshly
+/// spawned NPCs whose vitals component hasn't been allocated yet initialize with full default HP!
+pub fn ensure_read_ped_health(base: u64, rvas: &RvaTable, ped: u64) -> Option<(f32, f32)> {
+    read_ped_health_inner(base, rvas, ped, 1)
+}
+
+/// Applies real engine damage onto `target_ped`'s `CHealthComponent` via `health_comp_set_health`
+/// (using `create = 1` so freshly spawned NPCs allocate `CHealthComponent` on first hit!),
+/// re-encoding obfuscated body-part health slots and firing engine health/death callbacks!
+fn apply_ped_health_damage(
+    base: u64,
+    rvas: &RvaTable,
+    target_ped: u64,
+    dmg: f32,
+) -> Option<(f32, f32)> {
+    if target_ped <= 0x10000
+        || dmg <= 0.0
+        || rvas.fn_get_ped_health_comp == 0
+        || rvas.fn_health_comp_set_health == 0
+        || rvas.health_comp_cur_off == 0
+    {
+        return None;
+    }
+    let get_hc: extern "system" fn(u64, u8) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_health_comp) as usize) };
+    let hc = get_hc(target_ped, 1);
+    if hc <= 0x10000 {
+        return None;
+    }
+    let cur = trainer::safe_read::<f32>((hc + rvas.health_comp_cur_off) as usize)?;
+    if !cur.is_finite() || cur <= 0.0 {
+        return None;
+    }
+    let new_hp = (cur - dmg).max(0.0);
+    let set_hp: extern "system" fn(u64, f32, u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_health_comp_set_health) as usize) };
+    set_hp(hc, new_hp, 0);
+    let after = trainer::safe_read::<f32>((hc + rvas.health_comp_cur_off) as usize).unwrap_or(new_hp);
+    Some((cur, after))
+}
+
+/// Returns the last raw return code from `launch_uiapp_by_hash_ret` (`0` = OK, `-1` = not called).
+pub fn last_uiapp_launch_ret() -> i32 {
+    DIAG_W5_UIAPP_LAUNCH_RET.load(Ordering::Relaxed)
+}
+
+/// Returns the last status code from `dispatch_ui_replay_event` (`1` = dispatched, `3` = unsubscribed).
+pub fn last_ui_replay_ret() -> u32 {
+    DIAG_W5_UI_REPLAY_RET.load(Ordering::Relaxed)
+}
+
+/// Live read-only check whether the Progress UI script-event channel is currently subscribed.
+pub fn is_progress_channel_subscribed(base: u64, rvas: &RvaTable) -> bool {
+    is_ui_channel_subscribed(base, rvas, rvas.ui_event_channel_progress)
+}
+
+/// Returns `(logical_inventory_bag_hash, visible_3d_metaped_bag_hash)` for live bag telemetry.
+pub fn equipped_bag_diag() -> (u32, u32) {
+    (
+        EQUIPPED_BAG_HASH.load(Ordering::Relaxed),
+        EQUIPPED_BAG_VISUAL_ITEM.load(Ordering::Relaxed),
+    )
+}
+
+/// Returns the captured 16-byte `[guid_lo, guid_hi]` for the currently equipped inventory bag
+/// (`[0, 0]` when none is tracked).
+pub fn equipped_bag_guid_diag() -> [u64; 2] {
+    EQUIPPED_BAG_GUID
+        .try_lock()
+        .ok()
+        .and_then(|g| g.map(|(_, guid)| guid))
+        .unwrap_or([0, 0])
+}
+
+/// Returns the target `Loco__MotionType` hash most recently applied by `SetMovementClipSetStyle`.
+pub fn active_loco_style_hash() -> u32 {
+    ACTIVE_LOCO_STYLE_HASH.load(Ordering::Relaxed)
+}
+
+/// Returns whether the most recent animal vocalization call succeeded (`play_animal_vocalization != 0`).
+pub fn last_animal_vocal_ok() -> bool {
+    DIAG_LAST_ANIMAL_VOCAL_OK.load(Ordering::Relaxed)
+}
+
+/// Live read-only Fog-of-War render-gate diagnostics: `(hide_flag, hide_render, revealed_all_f32)`.
+pub fn fow_diag(base: u64, rvas: &RvaTable) -> (u8, u8, f32) {
+    if rvas.fn_get_fow_mgr == 0 {
+        return (0, 0, 0.0);
+    }
+    let get_mgr: extern "system" fn() -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_fow_mgr) as usize) };
+    let mgr = get_mgr();
+    if mgr <= 0x10000 {
+        return (0, 0, 0.0);
+    }
+    let hide_flag = if rvas.fow_mgr_hide_flag_off != 0 {
+        trainer::safe_read::<u8>((mgr + rvas.fow_mgr_hide_flag_off) as usize).unwrap_or(0)
+    } else {
+        0
+    };
+    let hide_render = if rvas.fow_mgr_hide_render_off != 0 {
+        trainer::safe_read::<u8>((mgr + rvas.fow_mgr_hide_render_off) as usize).unwrap_or(0)
+    } else {
+        0
+    };
+    let revealed_all = if rvas.fn_fow_is_layer_revealed_all != 0
+        && let (Some(table), Some(count)) = (
+            trainer::safe_read::<u64>((mgr + 0x120) as usize),
+            trainer::safe_read::<u32>((mgr + 0x128) as usize),
+        )
+        && table > 0x10000
+        && count > 0
+    {
+        let is_rev: extern "system" fn(u64, u32) -> f32 =
+            unsafe { std::mem::transmute((base + rvas.fn_fow_is_layer_revealed_all) as usize) };
+        is_rev(table, count)
+    } else {
+        0.0
+    };
+    (hide_flag, hide_render, revealed_all)
+}
+
+/// Live read-only `LocoController` movement style diagnostics:
+/// `Some((active_motion_type_hash, active_archetype_hash, supported_style_count))`.
+/// Uses thread-safe Blackboard getter `get_ped_movement_style` (`0x0` default -> `target_hash`
+/// when active -> `0x0` after reset).
+pub fn read_ped_loco_style_diag(base: u64, rvas: &RvaTable) -> Option<(u32, u32, usize)> {
+    if rvas.fn_get_ped_movement_style == 0 || rvas.ped_entity_id == 0 {
+        return None;
+    }
+    let ped = read_local_ped(base, rvas)?;
+    let ent_id = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)?;
+    if ent_id == 0 {
+        return None;
+    }
+    let mut active_mt: u32 = 0;
+    let get_style: extern "system" fn(u32, *mut u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_movement_style) as usize) };
+    get_style(ent_id, &mut active_mt);
+    let (arch_hash, supported) = enumerate_supported_loco_motion_types(base, rvas, ped);
+    let count = if !supported.is_empty() {
+        LAST_LOCO_SUPPORTED_COUNT.store(supported.len(), Ordering::Relaxed);
+        supported.len()
+    } else {
+        LAST_LOCO_SUPPORTED_COUNT.load(Ordering::Relaxed)
+    };
+    Some((active_mt, arch_hash, count))
+}
+
+/// Live read-only locomotion style diagnostics (backwards-compatible tuple wrapper around
+/// `read_ped_loco_style_diag`): `Some((active_motion_type_hash, archetype_hash, supported_count))`.
+pub fn read_ped_motion_clipset_diag(base: u64, rvas: &RvaTable) -> Option<(u32, u32, u32)> {
+    read_ped_loco_style_diag(base, rvas).map(|(mt, arch, cnt)| (mt, arch, cnt as u32))
+}
+
+/// Live read-only atomic ambient speech queue count (`g_speech_queue_count`).
+pub fn read_speech_queue_count(base: u64, rvas: &RvaTable) -> u32 {
+    if rvas.g_speech_queue_count == 0 {
+        return 0;
+    }
+    trainer::safe_read::<u32>((base + rvas.g_speech_queue_count) as usize).unwrap_or(0)
+}
+
+/// Live read-only check whether ambient speech is currently playing on the local player ped.
+pub fn is_local_ped_speech_playing(base: u64, rvas: &RvaTable) -> bool {
+    if rvas.fn_audio_is_ambient_speech_playing == 0 {
+        return false;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return false;
+    };
+    let is_playing: extern "system" fn(u64) -> u8 = unsafe {
+        std::mem::transmute((base + rvas.fn_audio_is_ambient_speech_playing) as usize)
+    };
+    is_playing(ped) != 0
+}
 
 /// Enables or disables automatic NPC/Animal melee/bite attack hotkey (`F` / `B` / `LMB` when transformed).
 pub fn set_npc_animal_attack_hotkey(enabled: bool) {
@@ -3290,6 +3579,12 @@ pub fn install(base: u64, rvas: &RvaTable) -> Result<(), &'static str> {
         &mut guard,
     )?;
 
+    // Install optional pause-safe main-thread hook (`pause_safe_tick_callsite`) so UIApp
+    // mission replay & Pause Map FOW toggles keep ticking even when the engine is paused!
+    if rvas.pause_safe_tick_callsite != 0 && rvas.pause_safe_tick_orig_target != 0 {
+        install_pause_safe_hook(base, rvas);
+    }
+
     // Install optional post-camera-update FOV injection hook (`cam_update_callsite`)
     // so custom vertical FOV is injected right AFTER the camera system finishes updating and
     // immediately BEFORE the viewport perspective projection matrix is computed!
@@ -3523,6 +3818,147 @@ extern "system" fn menyoo_cam_fov_post_update() {
         }
         DIAG_CAM_FOV_READBACK_BITS.store(fov.to_bits(), Ordering::Relaxed);
     }
+}
+
+/// Runs unconditionally on the title's main thread EVERY frame — even while the Pause Menu or
+/// Progress UIApp has `g_is_game_paused == 1`! Executes right AFTER the original tick target returns.
+extern "system" fn menyoo_pause_safe_tick_trampoline() {
+    thread_local! {
+        static IN_PAUSE_SAFE_TICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if IN_PAUSE_SAFE_TICK.with(|c| c.replace(true)) {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            IN_PAUSE_SAFE_TICK.with(|c| c.set(false));
+        }
+    }
+    let _guard = Guard;
+
+    let ptick = PAUSE_SAFE_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    if !HOOK_INSTALLED.load(Ordering::Acquire) {
+        return;
+    }
+
+    let has_mission_ui = HAS_PENDING_MISSION_UI.load(Ordering::Acquire);
+    let has_cmds = HAS_QUEUED_CMDS.load(Ordering::Acquire);
+    let need_fow_watchdog = REVEAL_FULL_MAP_ON.load(Ordering::Relaxed) && (ptick % 60 == 0);
+    if !has_mission_ui && !has_cmds && !need_fow_watchdog {
+        return;
+    }
+
+    // Drain ONLY pause-safe commands from `CMD_QUEUE` so toggling FOW or aborting a mission works
+    // live even while the Pause Menu / Progress UIApp is open, preserving all other commands in FIFO order!
+    let mut pause_batch: Vec<MainThreadCmd> = Vec::new();
+    if has_cmds && let Ok(mut q) = CMD_QUEUE.try_lock() {
+        let mut keep = VecDeque::with_capacity(q.len());
+        while let Some(c) = q.pop_front() {
+            match c {
+                MainThreadCmd::SetRevealFullMap(_)
+                | MainThreadCmd::ResetMapFogOfWar
+                | MainThreadCmd::AbortLaunchedMission => pause_batch.push(c),
+                other => keep.push_back(other),
+            }
+        }
+        *q = keep;
+        HAS_QUEUED_CMDS.store(!q.is_empty(), Ordering::Release);
+    }
+
+    if !has_mission_ui && pause_batch.is_empty() && !need_fow_watchdog {
+        return;
+    }
+
+    let (base, rvas) = match HOOK_STATE.try_lock() {
+        Ok(g) => match g.as_ref() {
+            Some(h) => (h.base, Arc::clone(&h.rvas)),
+            None => return,
+        },
+        Err(_) => return,
+    };
+
+    for cmd in pause_batch {
+        match cmd {
+            MainThreadCmd::SetRevealFullMap(reveal) => {
+                apply_set_reveal_full_map(base, &rvas, reveal);
+            }
+            MainThreadCmd::ResetMapFogOfWar => {
+                apply_reset_map_fow(base, &rvas);
+            }
+            MainThreadCmd::AbortLaunchedMission => {
+                apply_abort_launched_mission(base, &rvas);
+            }
+            _ => {}
+        }
+    }
+    if has_mission_ui {
+        step_pending_mission_ui_replay(base, &rvas);
+    }
+    if need_fow_watchdog && REVEAL_FULL_MAP_ON.load(Ordering::Relaxed) {
+        step_reveal_full_map_watchdog(base, &rvas);
+    }
+}
+
+fn install_pause_safe_hook(base: u64, rvas: &RvaTable) {
+    let mut pguard = PAUSE_SAFE_HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if pguard.is_some() {
+        return;
+    }
+    let callsite = (base + rvas.pause_safe_tick_callsite) as usize;
+    let expected_target = (base + rvas.pause_safe_tick_orig_target) as usize;
+    let Some(opcode) = trainer::safe_read::<u8>(callsite) else {
+        return;
+    };
+    if opcode != 0xE8 {
+        return;
+    }
+    let Some(orig_rel32) = trainer::safe_read::<i32>(callsite + 1) else {
+        return;
+    };
+    let actual_target = ((callsite + 5) as isize + orig_rel32 as isize) as usize;
+    if actual_target != expected_target {
+        return;
+    }
+    let Some(stub_mem) = alloc_near(callsite) else {
+        return;
+    };
+    write_stub(
+        stub_mem,
+        expected_target,
+        menyoo_pause_safe_tick_trampoline as *const () as usize,
+    );
+    let new_rel = (stub_mem as isize) - ((callsite + 5) as isize);
+    let Ok(new_rel32) = i32::try_from(new_rel) else {
+        unsafe {
+            let _ = VirtualFree(stub_mem.cast(), 0, MEM_RELEASE);
+        }
+        return;
+    };
+    let mut old_prot = 0u32;
+    let patched = unsafe {
+        if VirtualProtect(callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
+            false
+        } else {
+            std::ptr::write_unaligned((callsite + 1) as *mut i32, new_rel32);
+            let mut tmp = 0u32;
+            let _ = VirtualProtect(callsite as *const _, 5, old_prot, &mut tmp);
+            let _ = FlushInstructionCache(GetCurrentProcess(), callsite as *const _, 5);
+            true
+        }
+    };
+    if !patched {
+        unsafe {
+            let _ = VirtualFree(stub_mem.cast(), 0, MEM_RELEASE);
+        }
+        return;
+    }
+    *pguard = Some(ActiveCamHook {
+        callsite,
+        orig_rel32,
+        stub_mem,
+    });
+    PAUSE_SAFE_HOOK_INSTALLED.store(true, Ordering::Release);
 }
 
 fn install_cam_fov_hook(base: u64, rvas: &RvaTable) {
@@ -4185,17 +4621,35 @@ pub fn uninstall() -> Result<(), &'static str> {
         *pui = None;
     }
     HAS_PENDING_MISSION_UI.store(false, Ordering::Relaxed);
-    if let Ok(mut pcs) = PENDING_CLIPSET.lock() {
-        *pcs = None;
-    }
-    HAS_PENDING_CLIPSET.store(false, Ordering::Relaxed);
     ACTIVE_MELEE_BURST_TICKS.store(0, Ordering::Relaxed);
     ACTIVE_MELEE_TARGET.store(0, Ordering::Relaxed);
+    ACTIVE_MELEE_PULSE_IDX.store(0, Ordering::Relaxed);
+    ACTIVE_MELEE_STRIKE_COUNT.store(0, Ordering::Relaxed);
+    ACTIVE_MELEE_LAST_STRIKE_ELAPSED.store(0, Ordering::Relaxed);
+    ACTIVE_MELEE_INIT_HP_BITS.store(0, Ordering::Relaxed);
+    DIAG_LAST_MELEE_STRIKES.store(0, Ordering::Relaxed);
+    DIAG_LAST_MELEE_INIT_HP_BITS.store(0, Ordering::Relaxed);
+    DIAG_LAST_MELEE_AFTER_HP_BITS.store(0, Ordering::Relaxed);
     PREV_MELEE_KEY_DOWN.store(false, Ordering::Relaxed);
     if let Ok(mut g) = EQUIPPED_BAG_GUID.lock() {
         *g = None;
     }
+    if let Ok(mut p) = PENDING_BAG_GUID.lock() {
+        *p = None;
+    }
+    HAS_PENDING_BAG_GUID.store(false, Ordering::Relaxed);
     EQUIPPED_BAG_HASH.store(0, Ordering::Relaxed);
+    EQUIPPED_BAG_VISUAL_ITEM.store(0, Ordering::Relaxed);
+    EQUIPPED_BAG_BODY_ITEM.store(0, Ordering::Relaxed);
+    DIAG_W5_UIAPP_LAUNCH_RET.store(-1, Ordering::Relaxed);
+    BASELINE_SAVED_MISSION_STAT_HASH.store(0, Ordering::Relaxed);
+    BASELINE_MISSION_CAPTURED.store(false, Ordering::Relaxed);
+    DIAG_LAST_ANIMAL_VOCAL_OK.store(false, Ordering::Relaxed);
+    DIAG_LAST_ANIMAL_VOCAL_HASH.store(0, Ordering::Relaxed);
+    DIAG_ANIMAL_VOCAL_STEP.store(0, Ordering::Relaxed);
+    DIAG_ANIMAL_AUDIO_HASH.store(0, Ordering::Relaxed);
+    ACTIVE_LOCO_STYLE_HASH.store(0, Ordering::Relaxed);
+    LAST_LOCO_SUPPORTED_COUNT.store(0, Ordering::Relaxed);
     if REVEAL_FULL_MAP_ON.swap(false, Ordering::AcqRel) {
         apply_set_reveal_full_map(h.base, &h.rvas, false);
     }
@@ -4280,6 +4734,21 @@ pub fn uninstall() -> Result<(), &'static str> {
                 }
                 let _ = sh.stub_mem;
             }
+        }
+    }
+    // Restore optional pause-safe main-thread callsite hook cleanly.
+    if let Ok(mut pguard) = PAUSE_SAFE_HOOK_STATE.lock()
+        && let Some(ph) = pguard.take()
+    {
+        PAUSE_SAFE_HOOK_INSTALLED.store(false, Ordering::Release);
+        unsafe {
+            if VirtualProtect(ph.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
+                std::ptr::write_unaligned((ph.callsite + 1) as *mut i32, ph.orig_rel32);
+                let mut tmp = 0u32;
+                let _ = VirtualProtect(ph.callsite as *const _, 5, old_prot, &mut tmp);
+                let _ = FlushInstructionCache(GetCurrentProcess(), ph.callsite as *const _, 5);
+            }
+            let _ = ph.stub_mem;
         }
     }
     // Restore optional camera-FOV callsite hook cleanly before restoring the main tick hook.
@@ -4556,7 +5025,6 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || VEH_PAINT_REAPPLY_TICKS.load(Ordering::Relaxed) > 0
         || HAS_PENDING_MISSION.load(Ordering::Relaxed)
         || HAS_PENDING_MISSION_UI.load(Ordering::Relaxed)
-        || HAS_PENDING_CLIPSET.load(Ordering::Relaxed)
         || ACTIVE_MELEE_BURST_TICKS.load(Ordering::Relaxed) > 0
         || (REVEAL_FULL_MAP_ON.load(Ordering::Relaxed) && tick % 120 == 0)
         || (NPC_ANIMAL_ATTACK_HOTKEY.load(Ordering::Relaxed)
@@ -4570,7 +5038,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || DOLLY_PLAYING.load(Ordering::Relaxed)
         || WAVE_SURVIVAL_ACTIVE.load(Ordering::Relaxed)
         || RAPID_FIRE_ACTIVE.load(Ordering::Relaxed)
-        || ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed);
+        || ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed)
+        || HAS_PENDING_BAG_GUID.load(Ordering::Relaxed)
+        || !BASELINE_MISSION_CAPTURED.load(Ordering::Relaxed);
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
 
@@ -5672,14 +6142,21 @@ fn step_extra_powers_and_photo_freeze(
         VEH_PAINT_REAPPLY_TICKS.store(paint_left - 1, Ordering::Relaxed);
         reapply_cached_vehicle_paint(base, rvas);
     }
+    if !BASELINE_MISSION_CAPTURED.load(Ordering::Relaxed) {
+        let _ = poll_mission_active_status(base, rvas);
+    }
+    if HAS_PENDING_BAG_GUID.load(Ordering::Relaxed) {
+        step_pending_bag_guid_capture(base, rvas);
+    }
     if HAS_PENDING_MISSION.load(Ordering::Relaxed) {
         step_pending_mission_launch(base, rvas);
     }
-    if HAS_PENDING_MISSION_UI.load(Ordering::Relaxed) {
+    // When `pause_safe_tick_callsite` is installed, it steps `step_pending_mission_ui_replay`
+    // once per frame (both paused and unpaused!). Only run here as fallback if unhooked.
+    if HAS_PENDING_MISSION_UI.load(Ordering::Relaxed)
+        && !PAUSE_SAFE_HOOK_INSTALLED.load(Ordering::Relaxed)
+    {
         step_pending_mission_ui_replay(base, rvas);
-    }
-    if HAS_PENDING_CLIPSET.load(Ordering::Relaxed) {
-        step_pending_clipset(base, rvas);
     }
     if ACTIVE_MELEE_BURST_TICKS.load(Ordering::Relaxed) > 0
         || (NPC_ANIMAL_ATTACK_HOTKEY.load(Ordering::Relaxed)
@@ -19295,6 +19772,7 @@ struct QueuedMetaPedItem {
     var_hash: u32,
     nearest_npc: bool,
     target_ped: u64,
+    force_stack: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -19303,6 +19781,7 @@ struct ActiveMetaPedStream {
     item_hash: u32,
     handle12b: [u8; 12],
     ticks_left: u16,
+    force_stack: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -19937,6 +20416,17 @@ fn enqueue_metaped_item_on_main(
     var_hash: u32,
     nearest_npc: bool,
 ) {
+    enqueue_metaped_item_on_main_ex(base, rvas, item_hash, var_hash, nearest_npc, false);
+}
+
+fn enqueue_metaped_item_on_main_ex(
+    base: u64,
+    rvas: &RvaTable,
+    item_hash: u32,
+    var_hash: u32,
+    nearest_npc: bool,
+    force_stack: bool,
+) {
     if item_hash == 0 {
         return;
     }
@@ -19964,9 +20454,11 @@ fn enqueue_metaped_item_on_main(
             } else {
                 0
             };
-            if q.iter()
-                .any(|prev| prev.item_hash == item_hash && prev.var_hash == var_hash && prev.nearest_npc == nearest_npc)
-            {
+            if q.iter().any(|prev| {
+                prev.item_hash == item_hash
+                    && prev.var_hash == var_hash
+                    && prev.nearest_npc == nearest_npc
+            }) {
                 return;
             }
             q.push_back(QueuedMetaPedItem {
@@ -19974,6 +20466,7 @@ fn enqueue_metaped_item_on_main(
                 var_hash,
                 nearest_npc,
                 target_ped,
+                force_stack,
             });
             METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
             HAS_METAPED_WORK.store(true, Ordering::Release);
@@ -19989,6 +20482,7 @@ fn invoke_apply_metaped_item_ped(
     rvas: &RvaTable,
     ped: u64,
     handle12b: &[u8; 12],
+    force_stack: bool,
 ) -> bool {
     let apply_rva = if rvas.fn_apply_metaped_item_direct != 0 {
         rvas.fn_apply_metaped_item_direct
@@ -20003,7 +20497,7 @@ fn invoke_apply_metaped_item_ped(
     let zero32 = Zero32([0u8; 32]);
     let replace_flag = metaped_apply_replace_flag(
         handle12b,
-        METAPED_STACK_MODE.load(Ordering::Relaxed),
+        force_stack || METAPED_STACK_MODE.load(Ordering::Relaxed),
     );
     DIAG_W8_METAPED_LAST_REPLACE_FLAG.store(replace_flag, Ordering::Relaxed);
     // SAFETY: verified 6-arg `CPed` MetaPed direct apply `(ped, &h12, mode_flag, null, &zero32, &zero32) -> u8`.
@@ -20062,7 +20556,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
         let is_loaded: extern "system" fn(*const [u8; 12]) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_is_metaped_handle_loaded) as usize) };
         if ped_alive && is_loaded(&act.handle12b) != 0 {
-            if invoke_apply_metaped_item_ped(base, rvas, act.ped, &act.handle12b) {
+            if invoke_apply_metaped_item_ped(base, rvas, act.ped, &act.handle12b, act.force_stack) {
                 METAPED_APPLIED_COUNT.fetch_add(1, Ordering::Relaxed);
                 METAPED_APPLY_COOLDOWN_UNTIL.store(tick.saturating_add(4), Ordering::Relaxed);
                 if crate::names::lookup_tattoo(act.item_hash).is_some() {
@@ -20143,8 +20637,14 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
         let validate: extern "system" fn(u8, u32, u32) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_metaped_validate_item_var) as usize) };
         if var_hash != 0 && validate(mp_type, item.item_hash, var_hash) == 0 {
-            // Items without colorway variations (such as tattoos) validate cleanly with `var_hash = 0`.
-            if item.var_hash == 0 && validate(mp_type, item.item_hash, 0) != 0 {
+            if item.var_hash == 0
+                && rvas.metaped_default_var_hash != 0
+                && var_hash != rvas.metaped_default_var_hash
+                && validate(mp_type, item.item_hash, rvas.metaped_default_var_hash) != 0
+            {
+                var_hash = rvas.metaped_default_var_hash;
+            } else if item.var_hash == 0 && validate(mp_type, item.item_hash, 0) != 0 {
+                // Items without colorway variations (such as tattoos & color-child items) validate cleanly with `var_hash = 0`.
                 var_hash = 0;
             } else {
                 METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -20198,7 +20698,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
     let is_loaded: extern "system" fn(*const [u8; 12]) -> u8 =
         unsafe { std::mem::transmute((base + rvas.fn_is_metaped_handle_loaded) as usize) };
     if is_loaded(&handle12b) != 0 {
-        if invoke_apply_metaped_item_ped(base, rvas, ped, &handle12b) {
+        if invoke_apply_metaped_item_ped(base, rvas, ped, &handle12b, item.force_stack) {
             METAPED_APPLIED_COUNT.fetch_add(1, Ordering::Relaxed);
             METAPED_APPLY_COOLDOWN_UNTIL.store(tick.saturating_add(4), Ordering::Relaxed);
             record_last_metaped_item_variations(base, rvas, mp_type, item.item_hash, var_hash);
@@ -20229,6 +20729,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             item_hash: item.item_hash,
             handle12b,
             ticks_left: 90,
+            force_stack: item.force_stack,
         });
     }
 }
@@ -22015,6 +22516,8 @@ fn resolve_script_stream_candidates(
 }
 
 /// 100% read-only mission active poll (`get_active_mission_hash() != 0`, never triggers autosave!).
+/// Captures the free-roam saved profile stat hash ONCE on initial boot so `PreClean` never
+/// stalls 30 ticks thinking a completed intro mission stat is an active running mission!
 fn poll_mission_active_status(base: u64, rvas: &RvaTable) -> bool {
     let active_hash = if rvas.fn_get_active_mission_hash != 0 {
         let get_h: extern "system" fn() -> u32 =
@@ -22023,10 +22526,23 @@ fn poll_mission_active_status(base: u64, rvas: &RvaTable) -> bool {
     } else {
         0
     };
+    if !BASELINE_MISSION_CAPTURED.swap(true, Ordering::AcqRel) {
+        BASELINE_SAVED_MISSION_STAT_HASH.store(active_hash, Ordering::Relaxed);
+    }
     let active = active_hash != 0;
     DIAG_W5_MISSION_ACTIVE.store(active, Ordering::Relaxed);
     DIAG_W5_ACTIVE_MISSION_HASH.store(active_hash, Ordering::Relaxed);
     active
+}
+
+/// Returns `true` only when a REAL active mission is running (either a trainer-launched script
+/// thread is active, or `get_active_mission_hash()` differs from the saved free-roam baseline stat).
+fn is_real_active_mission_running(base: u64, rvas: &RvaTable) -> bool {
+    let _ = poll_mission_active_status(base, rvas);
+    let cur = DIAG_W5_ACTIVE_MISSION_HASH.load(Ordering::Relaxed);
+    let baseline = BASELINE_SAVED_MISSION_STAT_HASH.load(Ordering::Relaxed);
+    let has_thread = DIAG_W5_LAST_THREAD_ID.load(Ordering::Relaxed) != 0;
+    has_thread || (cur != 0 && (baseline == 0 || cur != baseline))
 }
 
 /// Checks the live UI script-event subscription SwissTable (`mgr + 0x38/+0x40`, stride `0xd0`)
@@ -22572,6 +23088,7 @@ fn start_async_mission_launch(
         term(prev_tid);
     }
     DIAG_W5_UI_REPLAY_RET.store(0, Ordering::Relaxed);
+    DIAG_W5_UIAPP_LAUNCH_RET.store(-1, Ordering::Relaxed);
     DIAG_W5_RESOLVED_SCRIPT_HASH.store(0, Ordering::Relaxed);
     DIAG_W5_HAS_LOADED.store(false, Ordering::Relaxed);
     DIAG_W5_PENDING_TICKS_WAITED.store(0, Ordering::Relaxed);
@@ -22700,6 +23217,78 @@ fn uiapp_launch_entry(base: u64, rvas: &RvaTable, app_hash: u32, entry_hash: u32
     f(std::ptr::null(), app_hash, entry_hash) != 0
 }
 
+/// Launches a registered UIApp by `(app_hash, entry_hash)` returning raw status (`0` = OK) and
+/// recording the exact return code in `DIAG_W5_UIAPP_LAUNCH_RET`.
+fn uiapp_launch_by_hash_ret(base: u64, rvas: &RvaTable, app_hash: u32, entry_hash: u32) -> i32 {
+    if app_hash == 0 {
+        DIAG_W5_UIAPP_LAUNCH_RET.store(-2, Ordering::Relaxed);
+        return -2;
+    }
+    let ret = if rvas.fn_launch_uiapp_by_hash_ret != 0 {
+        let f: extern "system" fn(u32, u32) -> i32 =
+            unsafe { std::mem::transmute((base + rvas.fn_launch_uiapp_by_hash_ret) as usize) };
+        f(app_hash, entry_hash)
+    } else if uiapp_launch_entry(base, rvas, app_hash, entry_hash) {
+        0
+    } else {
+        1
+    };
+    DIAG_W5_UIAPP_LAUNCH_RET.store(ret, Ordering::Relaxed);
+    ret
+}
+
+/// Launches a registered UIApp directly with a 28-byte `UiAppLaunchArgs` DeepLink payload
+/// (`launch_uiapp_direct(get_uiapp_mgr(), app_hash, app_hash, &args, force_relaunch)`) so
+/// Progress opens straight into the Missions chapter list instead of the default Stats tab!
+fn uiapp_launch_direct_deeplink(
+    base: u64,
+    rvas: &RvaTable,
+    app_hash: u32,
+    category_hash: u32,
+    item_hash: u32,
+    force_relaunch: bool,
+) -> i32 {
+    if app_hash == 0 {
+        DIAG_W5_UIAPP_LAUNCH_RET.store(-2, Ordering::Relaxed);
+        return -2;
+    }
+    if rvas.fn_get_uiapp_mgr != 0 && rvas.fn_launch_uiapp_direct != 0 {
+        let get_mgr: extern "system" fn() -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_uiapp_mgr) as usize) };
+        let mgr = get_mgr();
+        if mgr > 0x10000 {
+            let args = UiAppLaunchArgs {
+                app_id: app_hash,
+                category: category_hash,
+                sub_category: 0,
+                item: item_hash,
+                flags: 0,
+                handle_id: 0xFFFF_FFFF,
+                entry_point: 0,
+            };
+            let launch_direct: extern "system" fn(
+                u64,
+                u32,
+                u32,
+                *const UiAppLaunchArgs,
+                u8,
+            ) -> u32 = unsafe {
+                std::mem::transmute((base + rvas.fn_launch_uiapp_direct) as usize)
+            };
+            let ret = launch_direct(
+                mgr,
+                app_hash,
+                app_hash,
+                &args,
+                u8::from(force_relaunch),
+            ) as i32;
+            DIAG_W5_UIAPP_LAUNCH_RET.store(ret, Ordering::Relaxed);
+            return ret;
+        }
+    }
+    uiapp_launch_by_hash_ret(base, rvas, app_hash, 0)
+}
+
 fn uiapp_close_hash(base: u64, rvas: &RvaTable, app_hash: u32) {
     if app_hash == 0 || rvas.fn_close_uiapp_by_hash == 0 {
         return;
@@ -22709,7 +23298,8 @@ fn uiapp_close_hash(base: u64, rvas: &RvaTable, app_hash: u32) {
     f(app_hash);
 }
 
-/// 5-stage non-glitching Mission Selector UIApp state machine:
+/// 5-stage non-glitching Mission Selector UIApp state machine (runs every frame on
+/// `pause_safe_tick_callsite` even while the game is paused!):
 /// `PreClean` -> `OpenProgressUiApp` -> `WaitSubscriber` -> `DispatchReplayEvent` -> `CloseUiAppCleanup`.
 fn step_pending_mission_ui_replay(base: u64, rvas: &RvaTable) {
     let mut job = match PENDING_MISSION_UI.try_lock() {
@@ -22724,15 +23314,20 @@ fn step_pending_mission_ui_replay(base: u64, rvas: &RvaTable) {
     };
 
     let pause_h = rvas.ui_event_channel_pause;
-    let prog_h = rvas.ui_event_channel_progress;
+    let prog_ch = rvas.ui_event_channel_progress;
+    let prog_app = if rvas.uiapp_hash_progress != 0 {
+        rvas.uiapp_hash_progress
+    } else {
+        prog_ch
+    };
     let mut keep_running = true;
 
     match job.stage {
         MissionUiReplayStage::PreClean { ticks, quit_sent } => {
-            if !poll_mission_active_status(base, rvas) {
+            if !is_real_active_mission_running(base, rvas) {
                 job.stage = MissionUiReplayStage::OpenProgressUiApp {
                     ticks: 0,
-                    fallback_tried: false,
+                    retry_stage: 0,
                 };
             } else if !quit_sent {
                 let _ = apply_dispatch_pause_menu_mission_action(base, rvas, 3);
@@ -22753,7 +23348,7 @@ fn step_pending_mission_ui_replay(base: u64, rvas: &RvaTable) {
                 }
                 job.stage = MissionUiReplayStage::OpenProgressUiApp {
                     ticks: 0,
-                    fallback_tried: false,
+                    retry_stage: 0,
                 };
             } else {
                 job.stage = MissionUiReplayStage::PreClean {
@@ -22762,37 +23357,67 @@ fn step_pending_mission_ui_replay(base: u64, rvas: &RvaTable) {
                 };
             }
         }
-        MissionUiReplayStage::OpenProgressUiApp {
-            ticks,
-            fallback_tried,
-        } => {
-            if is_ui_channel_subscribed(base, rvas, prog_h) || uiapp_is_running(base, rvas, prog_h) {
-                job.stage = MissionUiReplayStage::WaitSubscriber { ticks: 0 };
-            } else if ticks == 0 {
-                let _ = uiapp_launch_entry(base, rvas, pause_h, prog_h);
+        MissionUiReplayStage::OpenProgressUiApp { ticks, retry_stage } => {
+            let sub = is_ui_channel_subscribed(base, rvas, prog_ch);
+            DIAG_W6_PROGRESS_CHANNEL_SUBSCRIBED.store(sub, Ordering::Relaxed);
+            if ticks == 0 {
+                if rvas.uiapp_cat_missions_ch1 != 0 && rvas.fn_launch_uiapp_direct != 0 {
+                    let _ = uiapp_launch_direct_deeplink(
+                        base,
+                        rvas,
+                        prog_app,
+                        rvas.uiapp_cat_missions_ch1,
+                        job.mission_id_hash32,
+                        true,
+                    );
+                } else {
+                    let _ = uiapp_launch_by_hash_ret(base, rvas, prog_app, 0);
+                }
                 job.stage = MissionUiReplayStage::OpenProgressUiApp {
                     ticks: 1,
-                    fallback_tried: false,
+                    retry_stage: 1,
                 };
-            } else if ticks >= 15 && !fallback_tried {
-                let _ = uiapp_launch_entry(base, rvas, prog_h, 0);
+            } else if sub || uiapp_is_running(base, rvas, prog_app) {
+                job.stage = MissionUiReplayStage::WaitSubscriber { ticks: 0 };
+            } else if ticks >= 12 && retry_stage < 2 {
+                if rvas.uiapp_entry_progress_main != 0 {
+                    let _ = uiapp_launch_by_hash_ret(
+                        base,
+                        rvas,
+                        prog_app,
+                        rvas.uiapp_entry_progress_main,
+                    );
+                }
                 job.stage = MissionUiReplayStage::OpenProgressUiApp {
                     ticks: ticks + 1,
-                    fallback_tried: true,
+                    retry_stage: 2,
                 };
-            } else if ticks >= 25 {
+            } else if ticks >= 20 && retry_stage < 3 {
+                if rvas.uiapp_entry_from_pause != 0 {
+                    let _ = uiapp_launch_by_hash_ret(
+                        base,
+                        rvas,
+                        prog_app,
+                        rvas.uiapp_entry_from_pause,
+                    );
+                }
+                job.stage = MissionUiReplayStage::OpenProgressUiApp {
+                    ticks: ticks + 1,
+                    retry_stage: 3,
+                };
+            } else if ticks >= 28 {
                 job.stage = MissionUiReplayStage::WaitSubscriber { ticks: 0 };
             } else {
                 job.stage = MissionUiReplayStage::OpenProgressUiApp {
                     ticks: ticks + 1,
-                    fallback_tried,
+                    retry_stage,
                 };
             }
         }
         MissionUiReplayStage::WaitSubscriber { ticks } => {
-            let sub = is_ui_channel_subscribed(base, rvas, prog_h);
-            let prog_up = uiapp_is_running(base, rvas, prog_h);
-            if sub || (prog_up && ticks >= 10) || ticks >= 60 {
+            let sub = is_ui_channel_subscribed(base, rvas, prog_ch);
+            DIAG_W6_PROGRESS_CHANNEL_SUBSCRIBED.store(sub, Ordering::Relaxed);
+            if sub || ticks >= 90 {
                 job.stage = MissionUiReplayStage::DispatchReplayEvent {
                     retries: 0,
                     cooldown: 0,
@@ -22824,9 +23449,11 @@ fn step_pending_mission_ui_replay(base: u64, rvas: &RvaTable) {
             }
         }
         MissionUiReplayStage::CloseUiAppCleanup { ticks } => {
-            if ticks >= 8 {
-                if uiapp_is_running(base, rvas, prog_h) {
-                    uiapp_close_hash(base, rvas, prog_h);
+            // Keep the Progress UIApp alive >= 25 pause-safe frames so the story controller
+            // consumes the dispatched replay event before closing the UIApp cleanly.
+            if ticks >= 25 {
+                if uiapp_is_running(base, rvas, prog_app) {
+                    uiapp_close_hash(base, rvas, prog_app);
                 }
                 if uiapp_is_running(base, rvas, pause_h) {
                     uiapp_close_hash(base, rvas, pause_h);
@@ -22900,8 +23527,13 @@ fn apply_abort_launched_mission(base: u64, rvas: &RvaTable) {
         && pui.take().is_some()
     {
         HAS_PENDING_MISSION_UI.store(false, Ordering::Relaxed);
-        if uiapp_is_running(base, rvas, rvas.ui_event_channel_progress) {
-            uiapp_close_hash(base, rvas, rvas.ui_event_channel_progress);
+        let prog_app = if rvas.uiapp_hash_progress != 0 {
+            rvas.uiapp_hash_progress
+        } else {
+            rvas.ui_event_channel_progress
+        };
+        if uiapp_is_running(base, rvas, prog_app) {
+            uiapp_close_hash(base, rvas, prog_app);
         }
         if uiapp_is_running(base, rvas, rvas.ui_event_channel_pause) {
             uiapp_close_hash(base, rvas, rvas.ui_event_channel_pause);
@@ -24531,8 +25163,13 @@ fn apply_give_inventory_item(base: u64, rvas: &RvaTable, item_hash32: u32, quant
     let mut got_tx: u32 = 0;
 
     if rvas.fn_inv_add_item_direct_slot != 0 {
-        // SAFETY: verified 6-arg `InvAddItemDirectSlot(inv, &mut tx, item_hash32, qty, reason, &zero16) -> u8`.
-        let add_direct: extern "system" fn(u64, *mut u32, u32, i64, u32, *const u8) -> u8 =
+        // SAFETY: verified 6-arg void `InvAddItemDirectSlot(inv, &mut tx, item_hash32, qty, reason, &zero16) -> ()`.
+        let invalid_tx = if rvas.inv_invalid_tx_id != 0 {
+            trainer::safe_read::<u32>((base + rvas.inv_invalid_tx_id) as usize).unwrap_or(0)
+        } else {
+            0
+        };
+        let add_direct: extern "system" fn(u64, *mut u32, u32, i64, u32, *const u8) =
             unsafe { std::mem::transmute((base + rvas.fn_inv_add_item_direct_slot) as usize) };
         'outer: for &inv in &invs {
             for &reason in &reasons {
@@ -24540,8 +25177,8 @@ fn apply_give_inventory_item(base: u64, rvas: &RvaTable, item_hash32: u32, quant
                     continue;
                 }
                 let mut tx: u32 = 0;
-                let ok = add_direct(inv, &mut tx, item_hash32, qty, reason, zero_flags.as_ptr());
-                if tx != 0 || ok != 0 {
+                add_direct(inv, &mut tx, item_hash32, qty, reason, zero_flags.as_ptr());
+                if tx != 0 && (invalid_tx == 0 || tx != invalid_tx) {
                     got_tx = tx;
                     granted = true;
                     break 'outer;
@@ -24971,12 +25608,19 @@ fn pick_wave_survival_ped_hash(base: u64, rvas: &RvaTable, slot_idx: usize) -> O
 }
 
 fn is_ped_dead_safe(base: u64, rvas: &RvaTable, ped: u64) -> bool {
-    if ped <= 0x10000 || rvas.fn_is_ped_dead == 0 {
+    if ped <= 0x10000 || rvas.fn_is_ped_dead == 0 || rvas.ped_entity_id == 0 {
         return false;
     }
-    let is_dead: extern "system" fn(u64) -> u8 =
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return false;
+    };
+    if ent_id == 0 {
+        return false;
+    }
+    // SAFETY: verified 1-arg `is_ped_dead(ent_id: u32) -> u8` (takes entity ID, NEVER raw `CPed*`!).
+    let is_dead: extern "system" fn(u32) -> u8 =
         unsafe { std::mem::transmute((base + rvas.fn_is_ped_dead) as usize) };
-    is_dead(ped) != 0
+    is_dead(ent_id) != 0
 }
 
 fn apply_start_wave_survival(base: u64, rvas: &RvaTable, weapon_hash32: u32, tick: u64) {
@@ -27399,16 +28043,53 @@ fn sync_ped_default_unarmed_weapon(base: u64, rvas: &RvaTable, ped: u64) {
     let _ = arm_ped_with_weapon(base, rvas, ped, unarmed_hash);
 }
 
-/// Feature #3b: Triggers real engine melee / animal bite-charge (`TASK_COMBAT_PED` 6-arg ABI)
-/// against the nearest alive non-player ped within `15m` (preferring forward 120-deg view cone),
-/// with automatic task release after `~1.8s` (or target death / movement input) for crisp control!
+/// Pure pulse-type selector for `task_put_ped_into_melee`: alternates `2 -> 1 -> 0` on animals
+/// and `1 -> 2 -> 0` on humans so follow-up re-trigger pulses always fire a fresh strike!
+pub(crate) fn melee_pulse_type(is_animal: bool, pulse_idx: u32) -> u32 {
+    if is_animal {
+        [2u32, 1, 0][(pulse_idx as usize) % 3]
+    } else {
+        [1u32, 2, 0][(pulse_idx as usize) % 3]
+    }
+}
+
+/// Verified 8-arg direct `CTaskMelee` launcher (`b_use_threat_resp = 0` constructs `CTaskMelee`
+/// directly on local player peds with zero `IsPlayerPed` passive detour!).
+fn invoke_put_ped_into_melee(
+    base: u64,
+    rvas: &RvaTable,
+    ped_h: &trainer::ScriptHandle,
+    tgt_h: &trainer::ScriptHandle,
+    melee_type: u32,
+) -> bool {
+    if rvas.fn_task_put_ped_into_melee == 0 {
+        return false;
+    }
+    let f: extern "system" fn(
+        *const trainer::ScriptHandle,
+        *const trainer::ScriptHandle,
+        u32,
+        u32,
+        u8,
+        u8,
+        u8,
+        u8,
+    ) -> u8 = unsafe { std::mem::transmute((base + rvas.fn_task_put_ped_into_melee) as usize) };
+    f(ped_h, tgt_h, melee_type, 1u32, 0u8, 0u8, 1u8, 0u8) != 0
+}
+
+/// Feature #3a: Triggers direct melee / animal bite attack on the nearest alive forward target
+/// using `task_put_ped_into_melee` (zero `IsPlayerPed` detour!).
 fn apply_transformed_melee_attack(base: u64, rvas: &RvaTable) {
-    if rvas.fn_task_combat_ped == 0 {
+    if rvas.fn_task_put_ped_into_melee == 0 && rvas.fn_task_combat_ped == 0 {
         return;
     }
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
+    if read_current_vehicle(base, rvas).is_some() {
+        return;
+    }
     let Some((_, pfwd, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
         return;
     };
@@ -27455,8 +28136,9 @@ fn apply_transformed_melee_attack(base: u64, rvas: &RvaTable) {
         return;
     };
 
+    let is_animal = IS_ANIMAL_PLAYER.load(Ordering::Relaxed);
     // Ensure animals (and unarmed transformed NPCs) have their species unarmed/bite weapon equipped!
-    let holding_firearm = !IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+    let holding_firearm = !is_animal
         && get_active_weapon_mgr_and_cur(base, rvas)
             .is_some_and(|(_, cur)| cur > 0x10000 && read_weapon_clip_counts(cur, rvas).1 > 1);
     if !holding_firearm {
@@ -27469,15 +28151,48 @@ fn apply_transformed_melee_attack(base: u64, rvas: &RvaTable) {
     ) else {
         return;
     };
-    let task_combat: extern "system" fn(
-        *const trainer::ScriptHandle,
-        *const trainer::ScriptHandle,
-        u32,
-        u32,
-        i32,
-        u32,
-    ) = unsafe { std::mem::transmute((base + rvas.fn_task_combat_ped) as usize) };
-    task_combat(&ped_h, &tgt_h, 0, 16, 0, 0);
+
+    let init_hp = ensure_read_ped_health(base, rvas, target)
+        .map(|(cur, _)| cur)
+        .unwrap_or(0.0);
+    ACTIVE_MELEE_INIT_HP_BITS.store(init_hp.to_bits(), Ordering::Relaxed);
+    ACTIVE_MELEE_STRIKE_COUNT.store(0, Ordering::Relaxed);
+    ACTIVE_MELEE_LAST_STRIKE_ELAPSED.store(0, Ordering::Relaxed);
+    DIAG_LAST_MELEE_STRIKES.store(0, Ordering::Relaxed);
+    DIAG_LAST_MELEE_INIT_HP_BITS.store(init_hp.to_bits(), Ordering::Relaxed);
+    DIAG_LAST_MELEE_AFTER_HP_BITS.store(init_hp.to_bits(), Ordering::Relaxed);
+
+    if is_animal {
+        let _ = play_animal_vocalization_real(base, rvas, ped, 4);
+    }
+
+    if rvas.fn_task_put_ped_into_melee != 0 {
+        // Clear any blocking idle/locomotion task ONCE on tick 0 before constructing CTaskMelee!
+        if rvas.fn_clear_ped_tasks != 0 {
+            let clr: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+            clr(ped);
+        }
+        let _ = invoke_put_ped_into_melee(
+            base,
+            rvas,
+            &ped_h,
+            &tgt_h,
+            melee_pulse_type(is_animal, 0),
+        );
+        ACTIVE_MELEE_PULSE_IDX.store(1, Ordering::Relaxed);
+    } else {
+        let task_combat: extern "system" fn(
+            *const trainer::ScriptHandle,
+            *const trainer::ScriptHandle,
+            u32,
+            u32,
+            i32,
+            u32,
+        ) = unsafe { std::mem::transmute((base + rvas.fn_task_combat_ped) as usize) };
+        task_combat(&ped_h, &tgt_h, 0, 16, 0, 0);
+        ACTIVE_MELEE_PULSE_IDX.store(0, Ordering::Relaxed);
+    }
     DIAG_COMBAT_TASKS_ISSUED.fetch_add(1, Ordering::Relaxed);
     ACTIVE_MELEE_TARGET.store(target, Ordering::Relaxed);
     ACTIVE_MELEE_BURST_TICKS.store(110, Ordering::Release);
@@ -27488,21 +28203,164 @@ fn step_transformed_melee_burst(base: u64, rvas: &RvaTable, menu_open: bool) {
     if rem > 0 {
         let next = rem - 1;
         let tgt = ACTIVE_MELEE_TARGET.load(Ordering::Relaxed);
-        let tgt_dead = tgt > 0x10000
-            && (!trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, tgt)
-                || is_ped_dead_safe(base, rvas, tgt));
+        let tgt_dead = tgt <= 0x10000
+            || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, tgt)
+            || is_ped_dead_safe(base, rvas, tgt);
+        let local_ped_opt = read_local_ped(base, rvas);
+        let local_invalid = local_ped_opt.is_none_or(|p| is_ped_dead_safe(base, rvas, p));
         let user_cancel = rem < 80 && !menu_open && input_moving_on_foot();
-        if next == 0 || tgt_dead || user_cancel {
+        if next == 0 || tgt_dead || local_invalid || user_cancel {
             ACTIVE_MELEE_BURST_TICKS.store(0, Ordering::Release);
             ACTIVE_MELEE_TARGET.store(0, Ordering::Relaxed);
+            ACTIVE_MELEE_PULSE_IDX.store(0, Ordering::Relaxed);
+            ACTIVE_MELEE_STRIKE_COUNT.store(0, Ordering::Relaxed);
+            ACTIVE_MELEE_LAST_STRIKE_ELAPSED.store(0, Ordering::Relaxed);
             if rvas.fn_clear_ped_tasks != 0
-                && let Some(ped) = read_local_ped(base, rvas)
+                && let Some(ped) = local_ped_opt
             {
                 let clr: extern "system" fn(u64) =
                     unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
                 clr(ped);
             }
         } else {
+            let elapsed = 110u32.saturating_sub(rem);
+            let is_animal = IS_ANIMAL_PLAYER.load(Ordering::Relaxed);
+            if let Some(ped) = local_ped_opt {
+                // Live follow-up re-trigger pulses (ticks 15, 30, 45, 65) WITHOUT re-clearing tasks.
+                if matches!(elapsed, 15 | 30 | 45 | 65)
+                    && rvas.fn_task_put_ped_into_melee != 0
+                    && let (Some(ped_h), Some(tgt_h)) = (
+                        get_entity_script_handle(base, rvas, ped),
+                        get_entity_script_handle(base, rvas, tgt),
+                    )
+                {
+                    let idx = ACTIVE_MELEE_PULSE_IDX.fetch_add(1, Ordering::Relaxed);
+                    let _ = invoke_put_ped_into_melee(
+                        base,
+                        rvas,
+                        &ped_h,
+                        &tgt_h,
+                        melee_pulse_type(is_animal, idx),
+                    );
+                }
+
+                // Physical grounded lunge / bite & melee contact strike with real `CHealthComponent` damage!
+                if let (Some((_, _, _, ppos)), Some((_, _, _, tpos))) = (
+                    trainer::read_entity_basis_and_pos(ped, rvas),
+                    trainer::read_entity_basis_and_pos(tgt, rvas),
+                ) {
+                    let dx = tpos[0] - ppos[0];
+                    let dy = tpos[1] - ppos[1];
+                    let dist = dx.hypot(dy);
+                    let inv_d = 1.0 / dist.max(0.001);
+                    let (ux, uy) = (dx * inv_d, dy * inv_d);
+                    let face_basis = ([uy, -ux, 0.0], [ux, uy, 0.0]);
+
+                    if is_animal {
+                        // Quadruped smooth grounded pounce/charge step (`0.24 m/tick` + velocity) across 3-5m!
+                        if elapsed <= 32 && dist > 1.25 {
+                            let step = (dist - 1.15).clamp(0.05, 0.24);
+                            let _ = teleport_entity_native(
+                                base,
+                                rvas,
+                                ped,
+                                [ppos[0] + ux * step, ppos[1] + uy * step, ppos[2]],
+                                Some(face_basis),
+                                false,
+                            );
+                            let vz = if elapsed <= 3 { 0.8 } else { 0.0 };
+                            set_entity_velocity_native(base, rvas, ped, [ux * 6.0, uy * 6.0, vz]);
+                        }
+                        // Bite contact (`dist <= 1.55m`): `-60 HP` via `health_comp_set_health` (`create=1`),
+                        // target pain vocal, knockback impulse, and NM ragdoll!
+                        if dist <= 1.55 {
+                            let strikes = ACTIVE_MELEE_STRIKE_COUNT.load(Ordering::Relaxed);
+                            let last_el = ACTIVE_MELEE_LAST_STRIKE_ELAPSED.load(Ordering::Relaxed);
+                            if strikes == 0 || elapsed >= last_el.saturating_add(25) {
+                                set_entity_velocity_native(base, rvas, ped, [0.0, 0.0, 0.0]);
+                                if let Some((before_hp, after_hp)) =
+                                    apply_ped_health_damage(base, rvas, tgt, 60.0)
+                                {
+                                    if strikes == 0 {
+                                        DIAG_LAST_MELEE_INIT_HP_BITS
+                                            .store(before_hp.to_bits(), Ordering::Relaxed);
+                                    }
+                                    DIAG_LAST_MELEE_AFTER_HP_BITS
+                                        .store(after_hp.to_bits(), Ordering::Relaxed);
+                                }
+                                let _ = play_ped_pain_real(base, rvas, tgt, 4);
+                                set_entity_velocity_native(
+                                    base,
+                                    rvas,
+                                    tgt,
+                                    [ux * 4.5, uy * 4.5, 1.5],
+                                );
+                                trigger_ped_nm_ragdoll(base, rvas, tgt, 1800, 3000);
+                                let new_s = ACTIVE_MELEE_STRIKE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                                DIAG_LAST_MELEE_STRIKES.store(new_s, Ordering::Relaxed);
+                                ACTIVE_MELEE_LAST_STRIKE_ELAPSED
+                                    .store(elapsed, Ordering::Relaxed);
+                            }
+                        }
+                    } else {
+                        // Human NPC grounded close-in step so armed/unarmed NPCs always reach strike range!
+                        if elapsed <= 32 && dist > 1.55 {
+                            let step = (dist - 1.40).clamp(0.05, 0.16);
+                            let _ = teleport_entity_native(
+                                base,
+                                rvas,
+                                ped,
+                                [ppos[0] + ux * step, ppos[1] + uy * step, ppos[2]],
+                                Some(face_basis),
+                                false,
+                            );
+                        }
+                        let strikes = ACTIVE_MELEE_STRIKE_COUNT.load(Ordering::Relaxed);
+                        let last_el = ACTIVE_MELEE_LAST_STRIKE_ELAPSED.load(Ordering::Relaxed);
+                        let should_strike = (strikes == 0 && dist <= 1.70)
+                            || (dist <= 1.85
+                                && matches!(elapsed, 14 | 36 | 60)
+                                && (strikes == 0 || elapsed >= last_el.saturating_add(12)));
+                        if should_strike {
+                            let init_hp =
+                                f32::from_bits(ACTIVE_MELEE_INIT_HP_BITS.load(Ordering::Relaxed));
+                            let cur_hp = ensure_read_ped_health(base, rvas, tgt)
+                                .map(|(c, _)| c)
+                                .unwrap_or(init_hp);
+                            let expected_drop = (strikes as f32 + 1.0) * 10.0;
+                            if init_hp <= 0.0 || cur_hp > (init_hp - expected_drop).max(0.0) {
+                                if let Some((before_hp, after_hp)) =
+                                    apply_ped_health_damage(base, rvas, tgt, 45.0)
+                                {
+                                    if strikes == 0 {
+                                        DIAG_LAST_MELEE_INIT_HP_BITS
+                                            .store(before_hp.to_bits(), Ordering::Relaxed);
+                                    }
+                                    DIAG_LAST_MELEE_AFTER_HP_BITS
+                                        .store(after_hp.to_bits(), Ordering::Relaxed);
+                                }
+                                let _ = play_ped_pain_real(base, rvas, tgt, 2);
+                                set_entity_velocity_native(
+                                    base,
+                                    rvas,
+                                    tgt,
+                                    [ux * 3.8, uy * 3.8, 1.3],
+                                );
+                                trigger_ped_nm_ragdoll(base, rvas, tgt, 1400, 2200);
+                                let new_s = ACTIVE_MELEE_STRIKE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                                DIAG_LAST_MELEE_STRIKES.store(new_s, Ordering::Relaxed);
+                                ACTIVE_MELEE_LAST_STRIKE_ELAPSED.store(elapsed, Ordering::Relaxed);
+                            } else if cur_hp < init_hp {
+                                DIAG_LAST_MELEE_AFTER_HP_BITS
+                                    .store(cur_hp.to_bits(), Ordering::Relaxed);
+                                let new_s = ACTIVE_MELEE_STRIKE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                                DIAG_LAST_MELEE_STRIKES.store(new_s, Ordering::Relaxed);
+                                ACTIVE_MELEE_LAST_STRIKE_ELAPSED.store(elapsed, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
             ACTIVE_MELEE_BURST_TICKS.store(next, Ordering::Relaxed);
         }
     }
@@ -27585,68 +28443,209 @@ fn play_ped_ambient_speech_real(
     true
 }
 
-/// Real Animal Vocalization engine (`(vtable+0x160)(ped)` -> `get_component_by_hash` ->
-/// `play_animal_vocalization`) with automatic 13-sound species fallback across all 129 species!
+/// Real 3-Tier Animal Vocalization engine:
+/// - **Tier 1:** `(CPed->vtable + ped_vtable_get_speech_off)(ped, 1)` / `get_ped_speech_entity_direct`
+///   / `get_ped_speech_ent_direct` -> `(audio_ent->vtable + audio_ent_vtable_get_comp_mgr_off)`
+///   -> `get_component_by_hash` / alt -> `play_animal_vocalization` (trying both `r8d=0` and
+///   `r8d=animal_vocal_ctx_default`) across curated hashes + `animal_vocal_engine_call` + full
+///   species-native `game.dat` `class 0xa8` table scan.
+/// - **Tier 3 (Universal Species-Native Guarantee):** `play_ped_pain_real` (reads `[model_info+0x264]`
+///   directly and fires species-native animal audio without requiring `acomp` residency!).
 fn play_animal_vocalization_real(
     base: u64,
     rvas: &RvaTable,
     ped: u64,
     start_idx: usize,
 ) -> bool {
-    if ped <= 0x10000
-        || rvas.fn_get_component_by_hash == 0
-        || rvas.fn_play_animal_vocalization == 0
-        || rvas.animal_speech_comp_hash == 0
+    DIAG_LAST_ANIMAL_VOCAL_OK.store(false, Ordering::Relaxed);
+    DIAG_LAST_ANIMAL_VOCAL_HASH.store(0, Ordering::Relaxed);
+    DIAG_ANIMAL_VOCAL_STEP.store(0, Ordering::Relaxed);
+    if ped <= 0x10000 {
+        return false;
+    }
+
+    // Read species animal audio hash from `CPedModelInfo` for diagnostics & `class 0xa8` lookup.
+    let animal_audio_hash = if rvas.model_info_animal_audio_hash_off != 0
+        && let Some(model_info) = trainer::safe_read::<u64>((ped + 0x20) as usize)
+        && model_info > 0x10000
     {
-        return false;
-    }
-    let Some(vtable) = trainer::safe_read::<u64>(ped as usize) else {
-        return false;
+        trainer::safe_read::<u32>((model_info + rvas.model_info_animal_audio_hash_off) as usize)
+            .unwrap_or(0)
+    } else {
+        0
     };
-    if vtable <= 0x10000 {
-        return false;
-    }
-    let Some(vfn_160) = trainer::safe_read::<u64>((vtable + 0x160) as usize) else {
-        return false;
-    };
-    if vfn_160 <= 0x10000 {
-        return false;
-    }
-    let get_comp_mgr: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(vfn_160 as usize) };
-    let comp_mgr = get_comp_mgr(ped);
-    if comp_mgr <= 0x10000 {
-        return false;
-    }
-    let get_comp: extern "system" fn(u64, u32) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_component_by_hash) as usize) };
-    let acomp = get_comp(comp_mgr, rvas.animal_speech_comp_hash);
-    if acomp <= 0x10000 {
-        return false;
-    }
-    let vocals = [
-        rvas.animal_vocal_bark,
-        rvas.animal_vocal_roar,
-        rvas.animal_vocal_growl,
-        rvas.animal_vocal_hiss,
-        rvas.animal_vocal_attack,
-        rvas.animal_vocal_call,
-        rvas.animal_vocal_warning,
-        rvas.animal_vocal_squawk,
-        rvas.animal_vocal_purr,
-        rvas.animal_vocal_scream,
-        rvas.animal_vocal_snort,
-        rvas.animal_vocal_idle,
-        rvas.animal_vocal_pain,
-    ];
-    let play_vocal: extern "system" fn(u64, u32, u32) -> u8 =
-        unsafe { std::mem::transmute((base + rvas.fn_play_animal_vocalization) as usize) };
-    let n = vocals.len();
-    for step in 0..n {
-        let vh = vocals[(start_idx + step) % n];
-        if vh != 0 && play_vocal(acomp, vh, 0) != 0 {
-            return true;
+    DIAG_ANIMAL_AUDIO_HASH.store(animal_audio_hash, Ordering::Relaxed);
+
+    let mut tier1_step: u8 = 0;
+    if (rvas.fn_get_component_by_hash != 0 || rvas.fn_get_component_by_hash_alt != 0)
+        && rvas.fn_play_animal_vocalization != 0
+        && rvas.animal_speech_comp_hash != 0
+        && rvas.audio_ent_vtable_get_comp_mgr_off != 0
+    {
+        // 1. Resolve `audio_ent` (`vtable+get_speech` -> `get_ped_speech_entity_direct` -> `get_ped_speech_ent_direct`).
+        let mut audio_ent: u64 = 0;
+        if rvas.ped_vtable_get_speech_off != 0
+            && let Some(ped_vt) = trainer::safe_read::<u64>(ped as usize)
+            && ped_vt > 0x10000
+            && let Some(vfn_speech) =
+                trainer::safe_read::<u64>((ped_vt + rvas.ped_vtable_get_speech_off) as usize)
+            && vfn_speech > 0x10000
+        {
+            let get_speech: extern "system" fn(u64, u8) -> u64 =
+                unsafe { std::mem::transmute(vfn_speech as usize) };
+            audio_ent = get_speech(ped, 1u8);
+        }
+        if audio_ent <= 0x10000
+            && rvas.fn_get_ped_speech_entity_direct != 0
+            && rvas.ped_entity_id != 0
+            && let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+            && ent_id != 0
+        {
+            let get_direct: extern "system" fn(u32) -> u64 = unsafe {
+                std::mem::transmute((base + rvas.fn_get_ped_speech_entity_direct) as usize)
+            };
+            audio_ent = get_direct(ent_id);
+        }
+        if audio_ent <= 0x10000 && rvas.fn_get_ped_speech_ent_direct != 0 {
+            let get_ent: extern "system" fn(u64, u8) -> u64 = unsafe {
+                std::mem::transmute((base + rvas.fn_get_ped_speech_ent_direct) as usize)
+            };
+            audio_ent = get_ent(ped, 0);
+        }
+        if audio_ent <= 0x10000 {
+            tier1_step = 1;
+        } else {
+            // 2. Resolve `comp_mgr` via `(audio_ent->vtable + audio_ent_vtable_get_comp_mgr_off)(audio_ent)`.
+            let comp_mgr = if let Some(audio_vt) = trainer::safe_read::<u64>(audio_ent as usize)
+                && audio_vt > 0x10000
+                && let Some(vfn_cm) = trainer::safe_read::<u64>(
+                    (audio_vt + rvas.audio_ent_vtable_get_comp_mgr_off) as usize,
+                )
+                && vfn_cm > 0x10000
+            {
+                let get_comp_mgr: extern "system" fn(u64) -> u64 =
+                    unsafe { std::mem::transmute(vfn_cm as usize) };
+                get_comp_mgr(audio_ent)
+            } else {
+                0
+            };
+            if comp_mgr <= 0x10000 {
+                tier1_step = 2;
+            } else {
+                // 3. Resolve animal vocalization component (`get_component_by_hash` -> alt fallback).
+                let mut acomp: u64 = 0;
+                if rvas.fn_get_component_by_hash != 0 {
+                    let get_comp: extern "system" fn(u64, u32) -> u64 = unsafe {
+                        std::mem::transmute((base + rvas.fn_get_component_by_hash) as usize)
+                    };
+                    acomp = get_comp(comp_mgr, rvas.animal_speech_comp_hash);
+                }
+                if acomp <= 0x10000 && rvas.fn_get_component_by_hash_alt != 0 {
+                    let get_alt: extern "system" fn(u64, u32) -> u64 = unsafe {
+                        std::mem::transmute((base + rvas.fn_get_component_by_hash_alt) as usize)
+                    };
+                    acomp = get_alt(comp_mgr, rvas.animal_speech_comp_hash);
+                }
+                if acomp <= 0x10000 {
+                    tier1_step = 3;
+                } else {
+                    let play_vocal: extern "system" fn(u64, u32, u32) -> u8 = unsafe {
+                        std::mem::transmute((base + rvas.fn_play_animal_vocalization) as usize)
+                    };
+                    let try_vocal_both_ctx = |vh: u32| -> bool {
+                        if vh == 0 {
+                            return false;
+                        }
+                        if play_vocal(acomp, vh, 0) != 0 {
+                            return true;
+                        }
+                        rvas.animal_vocal_ctx_default != 0
+                            && play_vocal(acomp, vh, rvas.animal_vocal_ctx_default) != 0
+                    };
+
+                    // 4a. Try curated 13 hashes + verified engine call vocal hash.
+                    let vocals = [
+                        rvas.animal_vocal_bark,
+                        rvas.animal_vocal_roar,
+                        rvas.animal_vocal_growl,
+                        rvas.animal_vocal_hiss,
+                        rvas.animal_vocal_attack,
+                        rvas.animal_vocal_call,
+                        rvas.animal_vocal_warning,
+                        rvas.animal_vocal_squawk,
+                        rvas.animal_vocal_purr,
+                        rvas.animal_vocal_scream,
+                        rvas.animal_vocal_snort,
+                        rvas.animal_vocal_idle,
+                        rvas.animal_vocal_pain,
+                        rvas.animal_vocal_engine_call,
+                    ];
+                    let n = vocals.len();
+                    for step in 0..n {
+                        let vh = vocals[(start_idx + step) % n];
+                        if try_vocal_both_ctx(vh) {
+                            DIAG_LAST_ANIMAL_VOCAL_OK.store(true, Ordering::Relaxed);
+                            DIAG_LAST_ANIMAL_VOCAL_HASH.store(vh, Ordering::Relaxed);
+                            DIAG_ANIMAL_VOCAL_STEP.store(5, Ordering::Relaxed);
+                            return true;
+                        }
+                    }
+
+                    // 4b. Universal species-native `game.dat` `class 0xa8` table scan.
+                    if animal_audio_hash != 0
+                        && rvas.fn_get_game_dat_mgr != 0
+                        && rvas.fn_game_dat_lookup_class != 0
+                    {
+                        let get_gd_mgr: extern "system" fn(u32) -> u64 = unsafe {
+                            std::mem::transmute((base + rvas.fn_get_game_dat_mgr) as usize)
+                        };
+                        let gd_mgr = get_gd_mgr(0);
+                        if gd_mgr > 0x10000 {
+                            let lookup_cls: extern "system" fn(u64, u32, u32) -> u64 = unsafe {
+                                std::mem::transmute((base + rvas.fn_game_dat_lookup_class) as usize)
+                            };
+                            let obj = lookup_cls(gd_mgr, animal_audio_hash, 0xa8);
+                            if obj > 0x10000
+                                && let Some(cnt) = trainer::safe_read::<u32>((obj + 4) as usize)
+                            {
+                                for i in 0..u64::from(cnt.min(64)) {
+                                    if let Some(entry_hash) =
+                                        trainer::safe_read::<u32>((obj + 8 + i * 8) as usize)
+                                        && try_vocal_both_ctx(entry_hash)
+                                    {
+                                        DIAG_LAST_ANIMAL_VOCAL_OK.store(true, Ordering::Relaxed);
+                                        DIAG_LAST_ANIMAL_VOCAL_HASH
+                                            .store(entry_hash, Ordering::Relaxed);
+                                        DIAG_ANIMAL_VOCAL_STEP.store(5, Ordering::Relaxed);
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    tier1_step = 4;
+                }
+            }
         }
     }
+
+    // Tier 3 (100% Universal Species-Native Fallback): `play_ped_pain_real` reads `[model_info+0x264]`
+    // directly and fires audible species-native animal audio without requiring `acomp` residency!
+    let pain_id = 1u32 + ((start_idx as u32) % 4);
+    if play_ped_pain_real(base, rvas, ped, pain_id) {
+        DIAG_LAST_ANIMAL_VOCAL_OK.store(true, Ordering::Relaxed);
+        DIAG_LAST_ANIMAL_VOCAL_HASH.store(
+            if animal_audio_hash != 0 {
+                animal_audio_hash
+            } else {
+                pain_id
+            },
+            Ordering::Relaxed,
+        );
+        DIAG_ANIMAL_VOCAL_STEP.store(7, Ordering::Relaxed);
+        return true;
+    }
+    DIAG_ANIMAL_VOCAL_STEP.store(tier1_step, Ordering::Relaxed);
     false
 }
 
@@ -27872,11 +28871,389 @@ fn apply_gym_fitness_levels(
     }
 }
 
-/// Feature #5a: Gives & equips any of the 9 verified functional carry bags/containers from `RvaTable`.
+/// Pure helper mapping `(bag_idx, is_female_protag)` to the verified gender-matched 3D MetaPed
+/// shoulder-strap harness item hash (`bag_idx == 0` Backpack straps, `1..=8` Canvas/Duffel/Tote straps).
+pub(crate) fn select_functional_bag_visual_hash(
+    rvas: &RvaTable,
+    bag_idx: u8,
+    is_female_protag: bool,
+) -> u32 {
+    match bag_idx {
+        0 => {
+            if is_female_protag && rvas.metaped_bag_backpack_f != 0 {
+                rvas.metaped_bag_backpack_f
+            } else {
+                rvas.metaped_bag_backpack_m
+            }
+        }
+        1..=8 => {
+            let idx = (bag_idx - 1) as usize;
+            if is_female_protag && rvas.metaped_bag_duffels_f[idx] != 0 {
+                rvas.metaped_bag_duffels_f[idx]
+            } else {
+                rvas.metaped_bag_duffels[idx]
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Pure helper mapping `(bag_idx, is_female_protag)` to the verified full-body 3D pack / duffel
+/// MetaPed mesh hash (paired in a separate non-conflicting category with the strap harness!).
+pub(crate) fn select_functional_bag_body_hash(
+    rvas: &RvaTable,
+    bag_idx: u8,
+    is_female_protag: bool,
+) -> u32 {
+    match bag_idx {
+        0 => {
+            if is_female_protag {
+                if rvas.metaped_bag_body_backpack_f != 0 {
+                    rvas.metaped_bag_body_backpack_f
+                } else {
+                    rvas.metaped_bag_body_backpack_f_tank
+                }
+            } else {
+                rvas.metaped_bag_body_backpack_m
+            }
+        }
+        1..=8 => rvas.metaped_bag_body_loot[((bag_idx - 1) as usize) % 5],
+        _ => 0,
+    }
+}
+
+/// Collects all unique live `CPedInventory*` pointers for the local player (`primary`, `alt`, `sub`).
+fn collect_local_ped_inventories(base: u64, rvas: &RvaTable) -> Vec<u64> {
+    let mut invs = Vec::with_capacity(3);
+    if let Some(inv_p) = read_local_ped_inventory_primary(base, rvas)
+        && inv_p > 0x10000
+    {
+        invs.push(inv_p);
+    }
+    if let Some((_ped, _id, inv_a)) = read_local_ped_inventory_alt(base, rvas)
+        && inv_a > 0x10000
+    {
+        if !invs.contains(&inv_a) {
+            invs.push(inv_a);
+        }
+        if let Some(sub_inv) = trainer::safe_read::<u64>((inv_a + 0x198) as usize)
+            && sub_inv > 0x10000
+            && !invs.contains(&sub_inv)
+        {
+            invs.push(sub_inv);
+        }
+    }
+    invs
+}
+
+/// Scans an inventory SwissTable (`groups` groups at `table`, stride `0x190`, 16 ctrl bytes where
+/// `(ctrl & 0x80) == 0` is occupied, slot `g + 0x10 + s*0x18` -> `(guid_lo, guid_hi, item_ptr)`)
+/// for the real 16-byte `[guid_lo, guid_hi]` matching `*(u32*)(*(u64*)(item_ptr + def_off) + hash_off) == item_hash32`.
+fn find_inventory_item_guid_in_table(
+    reader: &mut trainer::FastSafeReader,
+    groups: u32,
+    table: u64,
+    item_hash32: u32,
+    def_off: u64,
+    hash_off: u64,
+) -> Option<[u64; 2]> {
+    if groups == 0 || groups > 4096 || table <= 0x10000 || item_hash32 == 0 || def_off == 0 {
+        return None;
+    }
+    for g in 0..u64::from(groups) {
+        let g_addr = table.wrapping_add(g.wrapping_mul(0x190));
+        let Some(ctrl) = reader.read::<[u8; 16]>(g_addr as usize) else {
+            break;
+        };
+        for (s, &c) in ctrl.iter().enumerate() {
+            if (c & 0x80) != 0 {
+                continue;
+            }
+            let slot = g_addr + 0x10 + (s as u64) * 0x18;
+            let (Some(guid_lo), Some(guid_hi), Some(item_ptr)) = (
+                reader.read::<u64>(slot as usize),
+                reader.read::<u64>((slot + 8) as usize),
+                reader.read::<u64>((slot + 0x10) as usize),
+            ) else {
+                continue;
+            };
+            if item_ptr <= 0x10000 || (guid_lo == 0 && guid_hi == 0) {
+                continue;
+            }
+            let Some(def_ptr) = reader.read::<u64>((item_ptr + def_off) as usize) else {
+                continue;
+            };
+            if def_ptr <= 0x10000 {
+                continue;
+            }
+            let Some(def_hash) = reader.read::<u32>((def_ptr + hash_off) as usize) else {
+                continue;
+            };
+            if def_hash == item_hash32 {
+                return Some([guid_lo, guid_hi]);
+            }
+        }
+    }
+    None
+}
+
+/// Locates the real 16-byte `[guid_lo, guid_hi]` for `item_hash32` inside `inv`'s SwissTable
+/// (checking both `[inv + 0x10] -> (+0x60/+0x68)` and direct `[inv + 0x10/+0x18]` layouts).
+fn find_inventory_item_guid(rvas: &RvaTable, inv: u64, item_hash32: u32) -> Option<[u64; 2]> {
+    if inv <= 0x10000 || item_hash32 == 0 || rvas.inv_item_def_off == 0 {
+        return None;
+    }
+    let mut reader = trainer::FastSafeReader::new();
+    // Primary layout: `inner = *(u64*)(inv + 0x10)` -> `groups = [inner + 0x60]`, `table = [inner + 0x68]`.
+    if let Some(inner) = reader.read::<u64>((inv + 0x10) as usize)
+        && inner > 0x10000
+        && let (Some(groups), Some(table)) = (
+            reader.read::<u32>((inner + 0x60) as usize),
+            reader.read::<u64>((inner + 0x68) as usize),
+        )
+        && let Some(guid) = find_inventory_item_guid_in_table(
+            &mut reader,
+            groups,
+            table,
+            item_hash32,
+            rvas.inv_item_def_off,
+            rvas.inv_def_hash_off,
+        )
+    {
+        return Some(guid);
+    }
+    // Alternate layout: `groups = [inv + 0x10]`, `table = [inv + 0x18]`.
+    if let (Some(groups), Some(table)) = (
+        reader.read::<u32>((inv + 0x10) as usize),
+        reader.read::<u64>((inv + 0x18) as usize),
+    ) && let Some(guid) = find_inventory_item_guid_in_table(
+        &mut reader,
+        groups,
+        table,
+        item_hash32,
+        rvas.inv_item_def_off,
+        rvas.inv_def_hash_off,
+    ) {
+        return Some(guid);
+    }
+    None
+}
+
+/// Atomically removes one or more non-zero MetaPed categories from a live `CPed*` (with rebuild
+/// flag `1u8`), falling back to per-category removal if `metaped_remove_categories` is unset.
+fn remove_metaped_categories_on_ped(base: u64, rvas: &RvaTable, ped: u64, cats: &[u32]) {
+    if ped <= 0x10000 || !ped_has_metaped(base, rvas, ped) {
+        return;
+    }
+    let mut buf = [0u32; 8];
+    let mut n = 0usize;
+    for &c in cats {
+        if c != 0 && n < buf.len() && !buf[..n].contains(&c) {
+            buf[n] = c;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return;
+    }
+    if rvas.fn_metaped_remove_categories != 0 {
+        let slice = trainer::MetaPedCatSlice {
+            ptr: buf.as_ptr(),
+            count: n as u32,
+            _pad: 0,
+        };
+        let remove_cats: extern "system" fn(u64, *const trainer::MetaPedCatSlice, *mut u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_metaped_remove_categories) as usize) };
+        remove_cats(ped, &slice, std::ptr::null_mut(), 1u8);
+    } else {
+        for &c in &buf[..n] {
+            apply_remove_metaped_category(base, rvas, c, false);
+        }
+    }
+}
+
+/// Collects all occupied non-zero 16-byte `[guid_lo, guid_hi]` pairs from a single inventory SwissTable.
+fn collect_guids_in_table(
+    reader: &mut trainer::FastSafeReader,
+    groups: u32,
+    table: u64,
+    out: &mut Vec<[u64; 2]>,
+) {
+    if groups == 0 || groups > 4096 || table <= 0x10000 {
+        return;
+    }
+    for g in 0..u64::from(groups) {
+        let g_addr = table.wrapping_add(g.wrapping_mul(0x190));
+        let Some(ctrl) = reader.read::<[u8; 16]>(g_addr as usize) else {
+            break;
+        };
+        for (s, &c) in ctrl.iter().enumerate() {
+            if (c & 0x80) != 0 {
+                continue;
+            }
+            let slot = g_addr + 0x10 + (s as u64) * 0x18;
+            let (Some(guid_lo), Some(guid_hi), Some(item_ptr)) = (
+                reader.read::<u64>(slot as usize),
+                reader.read::<u64>((slot + 8) as usize),
+                reader.read::<u64>((slot + 0x10) as usize),
+            ) else {
+                continue;
+            };
+            if item_ptr > 0x10000 && (guid_lo != 0 || guid_hi != 0) && out.len() < 256 {
+                let pair = [guid_lo, guid_hi];
+                if !out.contains(&pair) {
+                    out.push(pair);
+                }
+            }
+        }
+    }
+}
+
+/// Snapshots all occupied non-zero 16-byte GUIDs across the local player's inventories so async
+/// transaction commits can be detected cleanly via set difference even when awards expand!
+fn snapshot_inventory_guids(invs: &[u64]) -> Vec<(u64, [u64; 2])> {
+    let mut reader = trainer::FastSafeReader::new();
+    let mut out: Vec<(u64, [u64; 2])> = Vec::new();
+    for &inv in invs {
+        if inv <= 0x10000 {
+            continue;
+        }
+        let mut guids = Vec::new();
+        if let Some(inner) = reader.read::<u64>((inv + 0x10) as usize)
+            && inner > 0x10000
+            && let (Some(groups), Some(table)) = (
+                reader.read::<u32>((inner + 0x60) as usize),
+                reader.read::<u64>((inner + 0x68) as usize),
+            )
+        {
+            collect_guids_in_table(&mut reader, groups, table, &mut guids);
+        } else if let (Some(groups), Some(table)) = (
+            reader.read::<u32>((inv + 0x10) as usize),
+            reader.read::<u64>((inv + 0x18) as usize),
+        ) {
+            collect_guids_in_table(&mut reader, groups, table, &mut guids);
+        }
+        for pair in guids {
+            out.push((inv, pair));
+        }
+    }
+    out
+}
+
+/// Pure helper returning the first non-zero `[guid_lo, guid_hi]` in `current` absent from `pre`.
+pub(crate) fn find_newly_added_guid(current: &[[u64; 2]], pre: &[[u64; 2]]) -> Option<[u64; 2]> {
+    current
+        .iter()
+        .copied()
+        .find(|g| (g[0] != 0 || g[1] != 0) && !pre.contains(g))
+}
+
+/// Polls `[inv + 0x10]` asynchronously for `1..=30` frames after enqueueing a functional bag grant
+/// until `CInventoryTransaction::Update` commits the real 16-byte GUID into the SwissTable!
+fn step_pending_bag_guid_capture(base: u64, rvas: &RvaTable) {
+    let mut job = match PENDING_BAG_GUID.try_lock() {
+        Ok(mut g) => match g.take() {
+            Some(j) => j,
+            None => {
+                HAS_PENDING_BAG_GUID.store(false, Ordering::Relaxed);
+                return;
+            }
+        },
+        Err(_) => return,
+    };
+
+    let invs = collect_local_ped_inventories(base, rvas);
+    let mut found: Option<(u64, [u64; 2])> = None;
+
+    // 1. Exact `def_hash == bag_hash` match across all candidate inventories.
+    for &inv in &invs {
+        if let Some(guid) = find_inventory_item_guid(rvas, inv, job.bag_hash) {
+            found = Some((inv, guid));
+            break;
+        }
+    }
+    // 2. Fallback: any brand-new non-zero 16-byte GUID committed since pre-add snapshot!
+    if found.is_none() {
+        let cur_all = snapshot_inventory_guids(&invs);
+        let cur_guids: Vec<[u64; 2]> = cur_all.iter().map(|(_, g)| *g).collect();
+        if let Some(new_g) = find_newly_added_guid(&cur_guids, &job.pre_guids) {
+            if let Some(&(inv, _)) = cur_all.iter().find(|(_, g)| *g == new_g) {
+                found = Some((inv, new_g));
+            }
+        }
+    }
+
+    if let Some(pair) = found {
+        if let Ok(mut g) = EQUIPPED_BAG_GUID.try_lock() {
+            *g = Some(pair);
+        }
+        EQUIPPED_BAG_HASH.store(job.bag_hash, Ordering::Relaxed);
+        HAS_PENDING_BAG_GUID.store(false, Ordering::Release);
+        return;
+    }
+
+    if job.ticks_left > 1 {
+        job.ticks_left -= 1;
+        if let Ok(mut g) = PENDING_BAG_GUID.try_lock() {
+            *g = Some(job);
+        } else {
+            HAS_PENDING_BAG_GUID.store(false, Ordering::Relaxed);
+        }
+    } else {
+        HAS_PENDING_BAG_GUID.store(false, Ordering::Release);
+    }
+}
+
+/// Enqueues a single item via exact 6-arg `void` `inv_add_item_direct_slot`, returning `true`
+/// only when `*out_tx != 0 && *out_tx != *(u32*)(base + inv_invalid_tx_id)`.
+fn try_add_bag_via_catalog_slot(
+    base: u64,
+    rvas: &RvaTable,
+    invs: &[u64],
+    bag_hash: u32,
+) -> bool {
+    if rvas.fn_inv_add_item_direct_slot == 0 || bag_hash == 0 {
+        return false;
+    }
+    let invalid_tx = if rvas.inv_invalid_tx_id != 0 {
+        trainer::safe_read::<u32>((base + rvas.inv_invalid_tx_id) as usize).unwrap_or(0)
+    } else {
+        0
+    };
+    let reasons = [
+        rvas.give_loadout_reason,
+        rvas.add_item_reason,
+        rvas.weapon_add_reason,
+    ];
+    let zero_flags = [0u8; 16];
+    let add_slot: extern "system" fn(u64, *mut u32, u32, i64, u32, *const u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_inv_add_item_direct_slot) as usize) };
+    for &inv in invs {
+        for &reason in &reasons {
+            if reason == 0 {
+                continue;
+            }
+            let mut tx: u32 = 0;
+            add_slot(inv, &mut tx, bag_hash, 1, reason, zero_flags.as_ptr());
+            if tx != 0 && (invalid_tx == 0 || tx != invalid_tx) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Feature #5a: Gives & tracks any of the 9 verified functional carry bags/containers from `RvaTable`
+/// (pre-selecting `inv_item_db` vs `inv_catalog_db` + async `1..=30` tick SwissTable 16-byte GUID
+/// capture) AND visibly attaches the gender-matched HD LOD3 3D MetaPed Fabric Backpack, Canvas
+/// Duffel, or Tote Bag!
 fn apply_equip_functional_bag(base: u64, rvas: &RvaTable, bag_idx: u8) {
     if IS_ANIMAL_PLAYER.load(Ordering::Relaxed) {
         return;
     }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
     let bag_hash = match bag_idx {
         0 => rvas.item_hash_backpack,
         1 => rvas.item_hash_duffel_bag,
@@ -27889,83 +29266,188 @@ fn apply_equip_functional_bag(base: u64, rvas: &RvaTable, bag_idx: u8) {
         8 => rvas.item_hash_wallet,
         _ => 0,
     };
-    if bag_hash == 0 || rvas.fn_inv_add_item_direct_slot == 0 {
-        return;
-    }
-    let Some((_ped, _eid, inv)) = read_local_ped_inventory_alt(base, rvas) else {
-        return;
-    };
-    if inv <= 0x10000 {
-        return;
-    }
-    let reason = if rvas.weapon_add_reason != 0 {
-        rvas.weapon_add_reason
-    } else if rvas.add_item_reason != 0 {
-        rvas.add_item_reason
-    } else {
-        rvas.give_loadout_reason
-    };
-    let mut guid = [0u8; 16];
-    let mut flag = 0u8;
-    // SAFETY: verified 6-arg `inv_add_item_direct_slot(inv, &mut guid16, item_hash, qty, reason, &mut flag)`.
-    let add_direct: extern "system" fn(u64, *mut [u8; 16], u32, i64, u32, *mut u8) =
-        unsafe { std::mem::transmute((base + rvas.fn_inv_add_item_direct_slot) as usize) };
-    add_direct(inv, &mut guid, bag_hash, 1, reason, &mut flag);
 
-    let mut slot_hash: u32 = 0;
-    if rvas.inv_catalog_db != 0
-        && rvas.fn_inv_lookup_catalog_item != 0
-        && rvas.fn_inv_get_item_equip_slot != 0
-        && let Some(cat_db) = trainer::safe_read::<u64>((base + rvas.inv_catalog_db) as usize)
-        && cat_db > 0x10000
-    {
-        let lookup_cat: extern "system" fn(u64, u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_inv_lookup_catalog_item) as usize) };
-        let cat_entry = lookup_cat(cat_db, bag_hash);
-        if cat_entry > 0x10000 {
-            let get_slot: extern "system" fn(*mut u32, u64, u64, u32) =
-                unsafe { std::mem::transmute((base + rvas.fn_inv_get_item_equip_slot) as usize) };
-            get_slot(&mut slot_hash, inv, cat_entry, 0);
+    // 1. Pre-select exact DB (`inv_item_db` vs `inv_catalog_db`), snapshot pre-add GUIDs, enqueue
+    //    transaction, and arm async `1..=30` tick SwissTable poller for the real 16-byte GUID!
+    if bag_hash != 0 {
+        let invs = collect_local_ped_inventories(base, rvas);
+        let pre_guids: Vec<[u64; 2]> = snapshot_inventory_guids(&invs)
+            .into_iter()
+            .map(|(_, g)| g)
+            .collect();
+
+        let in_item_db = rvas.inv_item_db != 0
+            && rvas.fn_inv_lookup_item_db != 0
+            && trainer::safe_read::<u64>((base + rvas.inv_item_db) as usize).is_some_and(|db| {
+                if db <= 0x10000 {
+                    return false;
+                }
+                let lookup: extern "system" fn(u64, u32) -> u64 =
+                    unsafe { std::mem::transmute((base + rvas.fn_inv_lookup_item_db) as usize) };
+                lookup(db, bag_hash) > 0x10000
+            });
+        let in_cat_db = rvas.inv_catalog_db != 0
+            && rvas.fn_inv_lookup_catalog_item != 0
+            && trainer::safe_read::<u64>((base + rvas.inv_catalog_db) as usize).is_some_and(|db| {
+                if db <= 0x10000 {
+                    return false;
+                }
+                let lookup: extern "system" fn(u64, u32) -> u64 = unsafe {
+                    std::mem::transmute((base + rvas.fn_inv_lookup_catalog_item) as usize)
+                };
+                lookup(db, bag_hash) > 0x10000
+            });
+
+        let mut granted = false;
+        if in_item_db {
+            for &inv in &invs {
+                if add_inventory_item_by_hash(base, rvas, inv, bag_hash) != 0 {
+                    granted = true;
+                    break;
+                }
+            }
+            if !granted {
+                granted = try_add_bag_via_catalog_slot(base, rvas, &invs, bag_hash);
+            }
+        } else if in_cat_db {
+            granted = try_add_bag_via_catalog_slot(base, rvas, &invs, bag_hash);
+            if !granted {
+                for &inv in &invs {
+                    if add_inventory_item_by_hash(base, rvas, inv, bag_hash) != 0 {
+                        granted = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            granted = try_add_bag_via_catalog_slot(base, rvas, &invs, bag_hash);
+            if !granted {
+                for &inv in &invs {
+                    if add_inventory_item_by_hash(base, rvas, inv, bag_hash) != 0 {
+                        granted = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Check immediate Tick-0 commit; otherwise arm 30-tick async SwissTable GUID capture!
+        let mut matched_guid: Option<(u64, [u64; 2])> = None;
+        for &inv in &invs {
+            if let Some(guid) = find_inventory_item_guid(rvas, inv, bag_hash) {
+                matched_guid = Some((inv, guid));
+                break;
+            }
+        }
+        if let Some(pair) = matched_guid {
+            if let Ok(mut g) = EQUIPPED_BAG_GUID.try_lock() {
+                *g = Some(pair);
+            }
+            if let Ok(mut p) = PENDING_BAG_GUID.try_lock() {
+                *p = None;
+            }
+            HAS_PENDING_BAG_GUID.store(false, Ordering::Release);
+            EQUIPPED_BAG_HASH.store(bag_hash, Ordering::Relaxed);
+        } else if granted {
+            EQUIPPED_BAG_HASH.store(bag_hash, Ordering::Relaxed);
+            if let Ok(mut p) = PENDING_BAG_GUID.try_lock() {
+                *p = Some(PendingBagGuidCapture {
+                    bag_hash,
+                    pre_guids,
+                    ticks_left: 30,
+                });
+                HAS_PENDING_BAG_GUID.store(true, Ordering::Release);
+            }
         }
     }
-    if slot_hash == 0
-        || (rvas.inv_slot_none_sentinel != 0 && slot_hash == rvas.inv_slot_none_sentinel)
-    {
-        slot_hash = rvas.inv_slot_duffel_bag;
-    }
 
-    let guid_nonzero = guid.iter().any(|&b| b != 0);
-    if guid_nonzero && slot_hash != 0 && rvas.fn_inv_equip_slot_direct != 0 {
-        let equip_slot: extern "system" fn(u64, u32, *const [u8; 16], u32, u32) -> u8 =
-            unsafe { std::mem::transmute((base + rvas.fn_inv_equip_slot_direct) as usize) };
-        let _ = equip_slot(inv, bag_hash, &guid, slot_hash, reason);
-    }
-    if guid_nonzero {
-        if let Ok(mut g) = EQUIPPED_BAG_GUID.try_lock() {
-            *g = Some(guid);
+    // 2. Dual-layer equip: strap harness + full-body 3D Backpack/Duffel mesh in TWO separate
+    //    non-conflicting categories after stripping ALL 5 bag categories so nothing ever clips!
+    if ped > 0x10000 && ped_has_metaped(base, rvas, ped) {
+        let is_female = if rvas.fn_is_ped_protag_female != 0 {
+            let is_f: extern "system" fn(u64) -> u8 =
+                unsafe { std::mem::transmute((base + rvas.fn_is_ped_protag_female) as usize) };
+            is_f(ped) != 0
+        } else {
+            read_ped_metaped_type(base, rvas, ped) == 1
+        };
+        let visual_hash = select_functional_bag_visual_hash(rvas, bag_idx, is_female);
+        let body_hash = select_functional_bag_body_hash(rvas, bag_idx, is_female);
+        remove_metaped_categories_on_ped(
+            base,
+            rvas,
+            ped,
+            &[
+                rvas.metaped_cat_bags_3d,
+                rvas.metaped_cat_backpack,
+                rvas.metaped_cat_duffel_bag,
+                rvas.metaped_cat_fannypack,
+                rvas.metaped_cat_back_gear,
+            ],
+        );
+        let prev_visual = EQUIPPED_BAG_VISUAL_ITEM.swap(visual_hash, Ordering::Relaxed);
+        let prev_body = EQUIPPED_BAG_BODY_ITEM.swap(body_hash, Ordering::Relaxed);
+        if (prev_visual != 0 && prev_visual != visual_hash)
+            || (prev_body != 0 && prev_body != body_hash)
+        {
+            if let Ok(mut q) = METAPED_ITEM_QUEUE.try_lock() {
+                q.retain(|it| {
+                    it.nearest_npc
+                        || (it.item_hash != prev_visual && it.item_hash != prev_body)
+                });
+                METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
+            }
         }
-        EQUIPPED_BAG_HASH.store(bag_hash, Ordering::Relaxed);
+        if visual_hash != 0 {
+            enqueue_metaped_item_on_main_ex(base, rvas, visual_hash, 0, false, true);
+        }
+        if body_hash != 0 && body_hash != visual_hash {
+            enqueue_metaped_item_on_main_ex(base, rvas, body_hash, 0, false, true);
+        }
     }
 }
 
-/// Feature #5b: Unequips & removes the tracked functional carry bag (and clears the MetaPed bag slot).
+/// Feature #5b: Unequips & removes the tracked functional carry bag (via captured 16-byte GUID)
+/// and clears ALL 5 3D MetaPed bag categories atomically with rebuild!
 fn apply_remove_functional_bag(base: u64, rvas: &RvaTable) {
-    let saved_guid = EQUIPPED_BAG_GUID.try_lock().ok().and_then(|mut g| g.take());
-    EQUIPPED_BAG_HASH.store(0, Ordering::Relaxed);
-    if let Some(guid_bytes) = saved_guid
+    if let Ok(mut p) = PENDING_BAG_GUID.try_lock() {
+        *p = None;
+    }
+    HAS_PENDING_BAG_GUID.store(false, Ordering::Release);
+    let mut saved_guid = EQUIPPED_BAG_GUID.try_lock().ok().and_then(|mut g| g.take());
+    let prev_bag_hash = EQUIPPED_BAG_HASH.swap(0, Ordering::Relaxed);
+    let prev_visual = EQUIPPED_BAG_VISUAL_ITEM.swap(0, Ordering::Relaxed);
+    let prev_body = EQUIPPED_BAG_BODY_ITEM.swap(0, Ordering::Relaxed);
+    if prev_visual != 0 || prev_body != 0 {
+        if let Ok(mut q) = METAPED_ITEM_QUEUE.try_lock() {
+            q.retain(|it| {
+                it.nearest_npc
+                    || ((prev_visual == 0 || it.item_hash != prev_visual)
+                        && (prev_body == 0 || it.item_hash != prev_body))
+            });
+            METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
+        }
+        if let Ok(mut a) = ACTIVE_METAPED_STREAM.try_lock()
+            && a.is_some_and(|act| {
+                (prev_visual != 0 && act.item_hash == prev_visual)
+                    || (prev_body != 0 && act.item_hash == prev_body)
+            })
+        {
+            *a = None;
+        }
+    }
+    if saved_guid.is_none() && prev_bag_hash != 0 {
+        for inv in collect_local_ped_inventories(base, rvas) {
+            if let Some(guid) = find_inventory_item_guid(rvas, inv, prev_bag_hash) {
+                saved_guid = Some((inv, guid));
+                break;
+            }
+        }
+    }
+    if let Some((inv, guid_pair)) = saved_guid
         && rvas.fn_inv_remove_item_by_guid != 0
-        && let Some((_ped, _eid, inv)) = read_local_ped_inventory_alt(base, rvas)
         && inv > 0x10000
     {
-        let g0 = u64::from_le_bytes([
-            guid_bytes[0], guid_bytes[1], guid_bytes[2], guid_bytes[3],
-            guid_bytes[4], guid_bytes[5], guid_bytes[6], guid_bytes[7],
-        ]);
-        let g1 = u64::from_le_bytes([
-            guid_bytes[8], guid_bytes[9], guid_bytes[10], guid_bytes[11],
-            guid_bytes[12], guid_bytes[13], guid_bytes[14], guid_bytes[15],
-        ]);
-        let guid_pair = [g0, g1];
         let reason = if rvas.weapon_add_reason != 0 {
             rvas.weapon_add_reason
         } else {
@@ -27976,28 +29458,27 @@ fn apply_remove_functional_bag(base: u64, rvas: &RvaTable) {
             unsafe { std::mem::transmute((base + rvas.fn_inv_remove_item_by_guid) as usize) };
         rem_guid(inv, &mut tx, &guid_pair, 1, reason);
     }
-    if rvas.metaped_cat_duffel_bag != 0 {
-        apply_remove_metaped_category(base, rvas, rvas.metaped_cat_duffel_bag, false);
+    if let Some(ped) = read_local_ped(base, rvas) {
+        remove_metaped_categories_on_ped(
+            base,
+            rvas,
+            ped,
+            &[
+                rvas.metaped_cat_bags_3d,
+                rvas.metaped_cat_backpack,
+                rvas.metaped_cat_duffel_bag,
+                rvas.metaped_cat_fannypack,
+                rvas.metaped_cat_back_gear,
+            ],
+        );
     }
 }
 
-/// Feature #6: Enables/disables Minimap & Pause Map Fog-of-War (`0` = full map revealed, `1` = fog restored).
-fn apply_set_reveal_full_map(base: u64, rvas: &RvaTable, reveal: bool) {
-    REVEAL_FULL_MAP_ON.store(reveal, Ordering::Release);
-    if rvas.fn_set_minimap_fow_enabled == 0 {
-        return;
-    }
-    let set_fow: extern "system" fn(u8, u32) =
-        unsafe { std::mem::transmute((base + rvas.fn_set_minimap_fow_enabled) as usize) };
-    set_fow(u8::from(!reveal), 0);
-}
-
-fn step_reveal_full_map_watchdog(base: u64, rvas: &RvaTable) {
-    if rvas.fn_get_fow_mgr == 0
-        || rvas.fn_fow_get_layer_enabled == 0
-        || rvas.fn_set_minimap_fow_enabled == 0
-        || rvas.fow_map_primary == 0
-    {
+/// Writes the true Fog-of-War render gate flags across `g_fow_mgr` (`hide_flag_off`,
+/// `hide_render_off`) AND every layer bucket (`fow_layer_revealed_all_off`) so BOTH the Full Pause
+/// Menu Map and Minimap immediately skip or render the FOW GPU pass!
+fn write_fow_render_gate(base: u64, rvas: &RvaTable, reveal: bool) {
+    if rvas.fn_get_fow_mgr == 0 {
         return;
     }
     let get_mgr: extern "system" fn() -> u64 =
@@ -28006,24 +29487,104 @@ fn step_reveal_full_map_watchdog(base: u64, rvas: &RvaTable) {
     if mgr <= 0x10000 {
         return;
     }
-    if let (Some(table), Some(count)) = (
-        trainer::safe_read::<u64>((mgr + 0x120) as usize),
-        trainer::safe_read::<u32>((mgr + 0x128) as usize),
-    ) && table > 0x10000
+    let v = u8::from(reveal);
+    if rvas.fow_mgr_hide_flag_off != 0 {
+        let _ = trainer::safe_write::<u8>((mgr + rvas.fow_mgr_hide_flag_off) as usize, v);
+    }
+    if rvas.fow_mgr_hide_render_off != 0 {
+        let _ = trainer::safe_write::<u8>((mgr + rvas.fow_mgr_hide_render_off) as usize, v);
+    }
+    if rvas.fow_layer_revealed_all_off != 0
+        && let (Some(table), Some(count)) = (
+            trainer::safe_read::<u64>((mgr + 0x120) as usize),
+            trainer::safe_read::<u32>((mgr + 0x128) as usize),
+        )
+        && table > 0x10000
         && count > 0
     {
-        let get_en: extern "system" fn(u64, u32, u32) -> u8 =
-            unsafe { std::mem::transmute((base + rvas.fn_fow_get_layer_enabled) as usize) };
-        if get_en(table, count, rvas.fow_map_primary) != 0 {
-            let set_fow: extern "system" fn(u8, u32) =
-                unsafe { std::mem::transmute((base + rvas.fn_set_minimap_fow_enabled) as usize) };
-            set_fow(0, 0);
+        for i in 0..(count as u64).min(256) {
+            let mut node = trainer::safe_read::<u64>((table + i * 8) as usize).unwrap_or(0);
+            let mut hops = 0u32;
+            while node > 0x10000 && hops < 32 {
+                let layer = trainer::safe_read::<u64>((node + 8) as usize).unwrap_or(0);
+                if layer > 0x10000 {
+                    let _ = trainer::safe_write::<u8>(
+                        (layer + rvas.fow_layer_revealed_all_off) as usize,
+                        v,
+                    );
+                }
+                node = trainer::safe_read::<u64>((node + 0x10) as usize).unwrap_or(0);
+                hops += 1;
+            }
         }
+    }
+}
+
+/// Feature #6: Enables/disables Minimap & Full Pause Menu Map Fog-of-War (`reveal = true` clears
+/// BOTH exploration updates AND the Pause Map / Minimap FOW GPU render gate!).
+fn apply_set_reveal_full_map(base: u64, rvas: &RvaTable, reveal: bool) {
+    REVEAL_FULL_MAP_ON.store(reveal, Ordering::Release);
+    if rvas.fn_set_minimap_fow_enabled != 0 {
+        let set_fow: extern "system" fn(u8, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_minimap_fow_enabled) as usize) };
+        set_fow(u8::from(!reveal), 0);
+    }
+    write_fow_render_gate(base, rvas, reveal);
+}
+
+fn step_reveal_full_map_watchdog(base: u64, rvas: &RvaTable) {
+    if rvas.fn_get_fow_mgr == 0 {
+        return;
+    }
+    let get_mgr: extern "system" fn() -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_fow_mgr) as usize) };
+    let mgr = get_mgr();
+    if mgr <= 0x10000 {
+        return;
+    }
+    let mut need_reapply = false;
+    if rvas.fow_mgr_hide_flag_off != 0
+        && trainer::safe_read::<u8>((mgr + rvas.fow_mgr_hide_flag_off) as usize) != Some(1)
+    {
+        need_reapply = true;
+    }
+    if rvas.fow_mgr_hide_render_off != 0
+        && trainer::safe_read::<u8>((mgr + rvas.fow_mgr_hide_render_off) as usize) != Some(1)
+    {
+        need_reapply = true;
+    }
+    if !need_reapply
+        && let (Some(table), Some(count)) = (
+            trainer::safe_read::<u64>((mgr + 0x120) as usize),
+            trainer::safe_read::<u32>((mgr + 0x128) as usize),
+        )
+        && table > 0x10000
+        && count > 0
+    {
+        if rvas.fn_fow_is_layer_revealed_all != 0 {
+            let is_rev: extern "system" fn(u64, u32) -> f32 = unsafe {
+                std::mem::transmute((base + rvas.fn_fow_is_layer_revealed_all) as usize)
+            };
+            if is_rev(table, count) < 0.5 {
+                need_reapply = true;
+            }
+        }
+        if !need_reapply && rvas.fn_fow_get_layer_enabled != 0 && rvas.fow_map_primary != 0 {
+            let get_en: extern "system" fn(u64, u32, u32) -> u8 =
+                unsafe { std::mem::transmute((base + rvas.fn_fow_get_layer_enabled) as usize) };
+            if get_en(table, count, rvas.fow_map_primary) != 0 {
+                need_reapply = true;
+            }
+        }
+    }
+    if need_reapply {
+        apply_set_reveal_full_map(base, rvas, true);
     }
 }
 
 fn apply_reset_map_fow(base: u64, rvas: &RvaTable) {
     REVEAL_FULL_MAP_ON.store(false, Ordering::Release);
+    write_fow_render_gate(base, rvas, false);
     if rvas.fn_reset_minimap_fow != 0 {
         let reset_fow: extern "system" fn(u32) =
             unsafe { std::mem::transmute((base + rvas.fn_reset_minimap_fow) as usize) };
@@ -28036,150 +29597,140 @@ fn apply_reset_map_fow(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Feature #7: Applies or resets Protagonist A / B / NPC movement animation ClipSet using strictly
-/// main-thread-safe motion component bypasses (NEVER calls script-TLS wrappers!).
-fn apply_set_movement_clipset_style(base: u64, rvas: &RvaTable, style: u8) {
-    const MENYOO_CLIPSET_OWNER: u32 = 0x4D45_4E59; // "MENY"
-    ACTIVE_CLIPSET_STYLE.store(style.min(4), Ordering::Relaxed);
-    if let Ok(mut g) = PENDING_CLIPSET.try_lock() {
-        *g = None;
-        HAS_PENDING_CLIPSET.store(false, Ordering::Relaxed);
+/// Enumerates all live `Loco__MotionType` hashes supported by `ped`'s active `Loco__Archetype`
+/// (seeded with verified retail styles, then dynamically enumerated from the global `Loco__MotionType`
+/// SwissTable and filtered via `loco_has_motion_type` so every style is 100% guaranteed accepted!).
+fn enumerate_supported_loco_motion_types(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+) -> (u32, Vec<u32>) {
+    if ped <= 0x10000
+        || rvas.ped_entity_id == 0
+        || rvas.fn_get_ped_loco_comp == 0
+        || rvas.loco_arch_ptr_off == 0
+    {
+        return (0, Vec::new());
     }
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
     let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return (0, Vec::new());
+    };
+    if ent_id == 0 {
+        return (0, Vec::new());
+    }
+    let get_loco: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_loco_comp) as usize) };
+    let comp = get_loco(ent_id);
+    if comp <= 0x10000 {
+        return (0, Vec::new());
+    }
+    let mut reader = trainer::FastSafeReader::new();
+    let arch_hash = if rvas.loco_arch_hash_off != 0 {
+        reader
+            .read::<u32>((comp + rvas.loco_arch_hash_off) as usize)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let Some(arch_ptr) = reader.read::<u64>((comp + rvas.loco_arch_ptr_off) as usize) else {
+        return (arch_hash, Vec::new());
+    };
+    if arch_ptr <= 0x10000 {
+        return (arch_hash, Vec::new());
+    }
+    let default_mt = reader.read::<u32>((arch_ptr + 0x10) as usize).unwrap_or(0);
+
+    let has_mt_fn: Option<extern "system" fn(u64, u32) -> u8> = if rvas.fn_loco_has_motion_type != 0 {
+        Some(unsafe { std::mem::transmute((base + rvas.fn_loco_has_motion_type) as usize) })
+    } else {
+        None
+    };
+    let is_supported = |h: u32| -> bool {
+        if h == 0 || h == default_mt {
+            return false;
+        }
+        has_mt_fn.is_none_or(|f| f(arch_ptr, h) != 0)
+    };
+
+    let mut out: Vec<u32> = Vec::with_capacity(16);
+    // 1. Seed with verified retail motion types in priority order.
+    for h in [
+        rvas.loco_mt_stairs,
+        rvas.loco_mt_style_b,
+        rvas.loco_mt_style_c,
+        rvas.loco_mt_style_a,
+        rvas.loco_mt_style_d,
+    ] {
+        if is_supported(h) && !out.contains(&h) {
+            out.push(h);
+        }
+    }
+
+    // 2. Dynamically walk global `Loco__MotionType` SwissTable (group stride `0x90`, 16 ctrl bytes
+    //    where `(ctrl & 0x80) == 0` is occupied, 16x8B slots at `+0x10 + s*8` -> `u32 hash`).
+    if rvas.loco_motion_type_table_groups != 0
+        && rvas.loco_motion_type_table_ptr != 0
+        && let (Some(num_groups), Some(groups_ptr)) = (
+            reader.read::<u32>((base + rvas.loco_motion_type_table_groups) as usize),
+            reader.read::<u64>((base + rvas.loco_motion_type_table_ptr) as usize),
+        )
+        && num_groups > 0
+        && groups_ptr > 0x10000
+    {
+        'walk: for g in 0..u64::from(num_groups.min(4096)) {
+            let g_addr = groups_ptr.wrapping_add(g.wrapping_mul(0x90));
+            let Some(ctrl) = reader.read::<[u8; 16]>(g_addr as usize) else {
+                break;
+            };
+            for (s, &c) in ctrl.iter().enumerate() {
+                if (c & 0x80) != 0 {
+                    continue;
+                }
+                let slot_addr = g_addr + 0x10 + (s as u64) * 8;
+                let Some(h) = reader.read::<u32>(slot_addr as usize) else {
+                    continue;
+                };
+                if is_supported(h) && !out.contains(&h) {
+                    out.push(h);
+                    if out.len() >= 64 {
+                        break 'walk;
+                    }
+                }
+            }
+        }
+    }
+    (arch_hash, out)
+}
+
+/// Feature #7: Applies or resets live ped locomotion / movement styles via the real `LocoController`
+/// Blackboard API (`set_ped_movement_style` / `reset_ped_movement_style`, strictly main-thread safe!).
+fn apply_set_movement_clipset_style(base: u64, rvas: &RvaTable, style: u8) {
+    ACTIVE_CLIPSET_STYLE.store(style, Ordering::Relaxed);
+    let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
     if style == 0 {
-        if rvas.fn_get_ped_motion_comp != 0 {
-            let get_m: extern "system" fn(u32) -> u64 =
-                unsafe { std::mem::transmute((base + rvas.fn_get_ped_motion_comp) as usize) };
-            let motion = get_m(ent_id);
-            if motion > 0x10000 {
-                if rvas.fn_reset_ped_movement_clipset_owner != 0 {
-                    let f: extern "system" fn(u64, u32) = unsafe {
-                        std::mem::transmute((base + rvas.fn_reset_ped_movement_clipset_owner) as usize)
-                    };
-                    f(motion, MENYOO_CLIPSET_OWNER);
-                }
-                if rvas.fn_clear_ped_motion_clipset_slot != 0 {
-                    let f: extern "system" fn(u64) = unsafe {
-                        std::mem::transmute((base + rvas.fn_clear_ped_motion_clipset_slot) as usize)
-                    };
-                    f(motion);
-                }
-                if rvas.fn_reset_ped_movement_clipset_full != 0 {
-                    let f: extern "system" fn(u64) = unsafe {
-                        std::mem::transmute((base + rvas.fn_reset_ped_movement_clipset_full) as usize)
-                    };
-                    f(motion);
-                }
-            }
+        if rvas.fn_reset_ped_movement_style != 0 {
+            let reset_fn: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_reset_ped_movement_style) as usize) };
+            reset_fn(ped);
         }
+        ACTIVE_LOCO_STYLE_HASH.store(0, Ordering::Relaxed);
         return;
     }
-
-    let target_hash = match style {
-        1 => rvas.clipset_protag_a_move,
-        2 => rvas.clipset_protag_b_move,
-        3 => rvas.clipset_npc_male_move,
-        4 => rvas.clipset_npc_female_move,
-        _ => 0,
-    };
-    if target_hash == 0 {
+    if rvas.fn_set_ped_movement_style == 0 {
         return;
     }
-    if rvas.fn_request_clip_set_by_hash != 0 {
-        let req: extern "system" fn(u32) =
-            unsafe { std::mem::transmute((base + rvas.fn_request_clip_set_by_hash) as usize) };
-        req(target_hash);
-    }
-    let already_loaded = rvas.fn_has_clip_set_loaded_by_hash != 0 && {
-        let loaded: extern "system" fn(u32) -> u8 = unsafe {
-            std::mem::transmute((base + rvas.fn_has_clip_set_loaded_by_hash) as usize)
-        };
-        loaded(target_hash) != 0
-    };
-    if already_loaded {
-        finish_apply_movement_clipset(base, rvas, target_hash);
-    } else if let Ok(mut g) = PENDING_CLIPSET.try_lock() {
-        *g = Some(PendingClipSet {
-            clipset_hash: target_hash,
-            ticks_waited: 0,
-        });
-        HAS_PENDING_CLIPSET.store(true, Ordering::Release);
-    }
-}
-
-fn finish_apply_movement_clipset(base: u64, rvas: &RvaTable, target_hash: u32) {
-    const MENYOO_CLIPSET_OWNER: u32 = 0x4D45_4E59;
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
-        return;
-    };
-    if rvas.fn_get_ped_motion_comp != 0 && rvas.fn_set_ped_movement_clipset_direct != 0 {
-        let get_m: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_ped_motion_comp) as usize) };
-        let motion = get_m(ent_id);
-        if motion > 0x10000 {
-            let set_direct: extern "system" fn(u64, u32, u32, u32, u8) = unsafe {
-                std::mem::transmute((base + rvas.fn_set_ped_movement_clipset_direct) as usize)
-            };
-            set_direct(motion, target_hash, 0x32, MENYOO_CLIPSET_OWNER, 1);
-        }
-    }
-    let valid_for_ped = rvas.fn_is_clipset_valid_for_ped == 0 || {
-        let is_valid: extern "system" fn(u64, u32) -> u8 =
-            unsafe { std::mem::transmute((base + rvas.fn_is_clipset_valid_for_ped) as usize) };
-        is_valid(ped, target_hash) != 0
-    };
-    if !valid_for_ped && rvas.fn_set_ped_clipset_blend != 0 {
-        let blend: extern "system" fn(u64, u32, u32) =
-            unsafe { std::mem::transmute((base + rvas.fn_set_ped_clipset_blend) as usize) };
-        blend(ped, target_hash, 0);
-    }
-}
-
-fn step_pending_clipset(base: u64, rvas: &RvaTable) {
-    let mut job = match PENDING_CLIPSET.try_lock() {
-        Ok(mut g) => match g.take() {
-            Some(j) => j,
-            None => {
-                HAS_PENDING_CLIPSET.store(false, Ordering::Relaxed);
-                return;
-            }
-        },
-        Err(_) => return,
-    };
-    let loaded = rvas.fn_has_clip_set_loaded_by_hash != 0 && {
-        let f: extern "system" fn(u32) -> u8 = unsafe {
-            std::mem::transmute((base + rvas.fn_has_clip_set_loaded_by_hash) as usize)
-        };
-        f(job.clipset_hash) != 0
-    };
-    if loaded {
-        finish_apply_movement_clipset(base, rvas, job.clipset_hash);
-        HAS_PENDING_CLIPSET.store(false, Ordering::Release);
+    let (_arch, supported) = enumerate_supported_loco_motion_types(base, rvas, ped);
+    LAST_LOCO_SUPPORTED_COUNT.store(supported.len(), Ordering::Relaxed);
+    if supported.is_empty() {
         return;
     }
-    job.ticks_waited += 1;
-    if job.ticks_waited >= 90 {
-        HAS_PENDING_CLIPSET.store(false, Ordering::Release);
-        return;
-    }
-    if job.ticks_waited % 15 == 0 && rvas.fn_rerequest_clip_set_by_hash != 0 {
-        let rereq: extern "system" fn(u32) =
-            unsafe { std::mem::transmute((base + rvas.fn_rerequest_clip_set_by_hash) as usize) };
-        rereq(job.clipset_hash);
-    }
-    if let Ok(mut g) = PENDING_CLIPSET.try_lock() {
-        *g = Some(job);
-    } else {
-        HAS_PENDING_CLIPSET.store(false, Ordering::Release);
-    }
+    let target_hash = supported[((style as usize) - 1) % supported.len()];
+    let set_fn: extern "system" fn(u64, u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ped_movement_style) as usize) };
+    set_fn(ped, target_hash);
+    ACTIVE_LOCO_STYLE_HASH.store(target_hash, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -28828,5 +30379,195 @@ mod tests {
         assert!(is_unsafe_direct_script_name("debug_camera"));
         assert!(!is_unsafe_direct_script_name("story_heist_01"));
         assert!(!is_unsafe_direct_script_name("activity_race_03"));
+    }
+
+    #[test]
+    fn v301_gap_closure_bag_visual_selection_and_diag_defaults() {
+        let mut rvas = RvaTable::default();
+        rvas.metaped_bag_backpack_m = 0x2020_0001;
+        rvas.metaped_bag_backpack_f = 0x2020_0002;
+        rvas.metaped_bag_duffels = [
+            0x3030_0001, 0x3030_0002, 0x3030_0003, 0x3030_0004,
+            0x3030_0005, 0x3030_0006, 0x3030_0007, 0x3030_0008,
+        ];
+        rvas.metaped_bag_duffels_f = [
+            0x4040_0001, 0x4040_0002, 0x4040_0003, 0x4040_0004,
+            0x4040_0005, 0x4040_0006, 0x4040_0007, 0x4040_0008,
+        ];
+
+        // Backpack selects gender-matched 3D Fabric Backpack item!
+        assert_eq!(select_functional_bag_visual_hash(&rvas, 0, false), 0x2020_0001);
+        assert_eq!(select_functional_bag_visual_hash(&rvas, 0, true), 0x2020_0002);
+        // Duffel / Tote / carry bags 1..=8 select gender-matched CAT 3D bag variants!
+        assert_eq!(select_functional_bag_visual_hash(&rvas, 1, false), 0x3030_0001);
+        assert_eq!(select_functional_bag_visual_hash(&rvas, 1, true), 0x4040_0001);
+        assert_eq!(select_functional_bag_visual_hash(&rvas, 4, false), 0x3030_0004);
+        assert_eq!(select_functional_bag_visual_hash(&rvas, 4, true), 0x4040_0004);
+        assert_eq!(select_functional_bag_visual_hash(&rvas, 8, true), 0x4040_0008);
+        assert_eq!(select_functional_bag_visual_hash(&rvas, 9, false), 0);
+
+        // Bug #2A regression guard: synthetic inventory SwissTable (`0x190` stride) GUID capture!
+        let mut item_def = [0u32; 8];
+        item_def[2] = 0x55AA_1234; // offset +0x08
+        let mut item_obj = [0u64; 10];
+        item_obj[7] = item_def.as_ptr() as u64; // offset +0x38
+        let mut group = [0x80u8; 0x190]; // all slots empty initially
+        group[3] = 0x12; // slot 3 occupied (`(ctrl & 0x80) == 0`)
+        let slot3 = 0x10 + 3 * 0x18;
+        group[slot3..slot3 + 8].copy_from_slice(&0x1111_2222_3333_4444u64.to_le_bytes());
+        group[slot3 + 8..slot3 + 16].copy_from_slice(&0x5555_6666_7777_8888u64.to_le_bytes());
+        group[slot3 + 16..slot3 + 24]
+            .copy_from_slice(&(item_obj.as_ptr() as u64).to_le_bytes());
+        let mut reader = trainer::FastSafeReader::new();
+        assert_eq!(
+            find_inventory_item_guid_in_table(
+                &mut reader,
+                1,
+                group.as_ptr() as u64,
+                0x55AA_1234,
+                0x38,
+                0x08,
+            ),
+            Some([0x1111_2222_3333_4444, 0x5555_6666_7777_8888])
+        );
+        assert_eq!(
+            find_inventory_item_guid_in_table(
+                &mut reader,
+                1,
+                group.as_ptr() as u64,
+                0x9999_0000,
+                0x38,
+                0x08,
+            ),
+            None
+        );
+
+        // Zeroed RvaTable diag helpers fail safely without touching memory.
+        let empty = RvaTable::default();
+        assert_eq!(fow_diag(0, &empty), (0, 0, 0.0));
+        assert_eq!(read_ped_loco_style_diag(0, &empty), None);
+        assert_eq!(read_ped_motion_clipset_diag(0, &empty), None);
+        assert_eq!(read_speech_queue_count(0, &empty), 0);
+        assert!(!is_local_ped_speech_playing(0, &empty));
+        assert!(!is_progress_channel_subscribed(0, &empty));
+        let _ = (
+            last_uiapp_launch_ret(),
+            last_ui_replay_ret(),
+            equipped_bag_diag(),
+            equipped_bag_guid_diag(),
+            active_loco_style_hash(),
+            last_animal_vocal_ok(),
+        );
+
+        // Bug #1 regression guard: `is_ped_dead_safe` MUST read `ent_id: u32` from `ped + ped_entity_id`
+        // and pass `ent_id: u32` (NEVER raw `ped: u64`!) to `fn_is_ped_dead`!
+        static MOCK_DEAD_LAST_ARG: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn mock_is_ped_dead(ent_id: u32) -> u8 {
+            MOCK_DEAD_LAST_ARG.store(ent_id, Ordering::Relaxed);
+            u8::from(ent_id == 0xDEAD_BEEF)
+        }
+        let mut fake_ped = [0u32; 8];
+        let ped_addr = fake_ped.as_ptr() as u64;
+        let mut dead_rvas = RvaTable::default();
+        dead_rvas.ped_entity_id = 16; // byte offset -> fake_ped[4]
+        dead_rvas.fn_is_ped_dead = mock_is_ped_dead as *const () as usize as u64;
+        // ent_id == 0 must bail out without invoking fn_is_ped_dead!
+        MOCK_DEAD_LAST_ARG.store(0, Ordering::Relaxed);
+        assert!(!is_ped_dead_safe(0, &dead_rvas, ped_addr));
+        assert_eq!(MOCK_DEAD_LAST_ARG.load(Ordering::Relaxed), 0);
+        // Alive ent_id passes exact u32 ent_id (not truncated ped pointer!)
+        fake_ped[4] = 0x1234_5678;
+        assert!(!is_ped_dead_safe(0, &dead_rvas, ped_addr));
+        assert_eq!(MOCK_DEAD_LAST_ARG.load(Ordering::Relaxed), 0x1234_5678);
+        // Dead ent_id returns true!
+        fake_ped[4] = 0xDEAD_BEEF;
+        assert!(is_ped_dead_safe(0, &dead_rvas, ped_addr));
+        assert_eq!(MOCK_DEAD_LAST_ARG.load(Ordering::Relaxed), 0xDEAD_BEEF);
+        assert_eq!(fake_ped[4], 0xDEAD_BEEF);
+
+        // Schema v26: Exact 28-byte `UiAppLaunchArgs` DeepLink ABI layout!
+        assert_eq!(std::mem::size_of::<UiAppLaunchArgs>(), 28);
+        assert_eq!(std::mem::offset_of!(UiAppLaunchArgs, app_id), 0);
+        assert_eq!(std::mem::offset_of!(UiAppLaunchArgs, category), 4);
+        assert_eq!(std::mem::offset_of!(UiAppLaunchArgs, sub_category), 8);
+        assert_eq!(std::mem::offset_of!(UiAppLaunchArgs, item), 12);
+        assert_eq!(std::mem::offset_of!(UiAppLaunchArgs, flags), 16);
+        assert_eq!(std::mem::offset_of!(UiAppLaunchArgs, handle_id), 20);
+        assert_eq!(std::mem::offset_of!(UiAppLaunchArgs, entry_point), 24);
+
+        // Schema v26: Direct melee pulse type alternation (`2->1->0` animal, `1->2->0` human)!
+        assert_eq!(
+            [0, 1, 2, 3].map(|i| melee_pulse_type(true, i)),
+            [2, 1, 0, 2]
+        );
+        assert_eq!(
+            [0, 1, 2, 3].map(|i| melee_pulse_type(false, i)),
+            [1, 2, 0, 1]
+        );
+
+        // Schema v26: Async bag GUID set-difference detector ignores pre-existing & zero GUIDs!
+        let pre = [[0xAA01, 0xBB01], [0xAA02, 0xBB02]];
+        let cur_same = [[0, 0], [0xAA01, 0xBB01], [0xAA02, 0xBB02]];
+        assert_eq!(find_newly_added_guid(&cur_same, &pre), None);
+        let cur_added = [[0, 0], [0xAA01, 0xBB01], [0xCC03, 0xDD03], [0xAA02, 0xBB02]];
+        assert_eq!(find_newly_added_guid(&cur_added, &pre), Some([0xCC03, 0xDD03]));
+
+        // Safe zero-RVA defaults for pause-safe & vocal diagnostics
+        assert!(!is_game_paused_live(0, &empty));
+        assert_eq!(read_ped_health(0, &empty, 0), None);
+        let _ = (
+            pause_safe_ticks(),
+            last_animal_vocal_hash(),
+            last_animal_vocal_step(),
+            last_animal_audio_hash(),
+            equipped_bag_body_diag(),
+        );
+
+        // Schema v27: Dual-layer 3D bag body hash selection + mock CHealthComponent read/damage!
+        rvas.metaped_bag_body_backpack_f = 0x5100_0001;
+        rvas.metaped_bag_body_backpack_f_tank = 0x5100_0002;
+        rvas.metaped_bag_body_backpack_m = 0x5100_0003;
+        rvas.metaped_bag_body_loot = [0x5200_0001, 0x5200_0002, 0x5200_0003, 0x5200_0004, 0x5200_0005];
+        assert_eq!(select_functional_bag_body_hash(&rvas, 0, true), 0x5100_0001);
+        assert_eq!(select_functional_bag_body_hash(&rvas, 0, false), 0x5100_0003);
+        assert_eq!(select_functional_bag_body_hash(&rvas, 1, true), 0x5200_0001);
+        assert_eq!(select_functional_bag_body_hash(&rvas, 6, false), 0x5200_0001);
+        assert_eq!(select_functional_bag_body_hash(&rvas, 9, false), 0);
+
+        static MOCK_HC_PTR: AtomicU64 = AtomicU64::new(0);
+        static MOCK_HC_LAST_CREATE: AtomicU8 = AtomicU8::new(0xFF);
+        static MOCK_HC_LAST_FLAGS: AtomicU32 = AtomicU32::new(0xFFFF_FFFF);
+        extern "system" fn mock_get_hc(_ped: u64, create: u8) -> u64 {
+            MOCK_HC_LAST_CREATE.store(create, Ordering::Relaxed);
+            MOCK_HC_PTR.load(Ordering::Relaxed)
+        }
+        extern "system" fn mock_set_hp(hc: u64, new_hp: f32, flags: u32) {
+            MOCK_HC_LAST_FLAGS.store(flags, Ordering::Relaxed);
+            unsafe {
+                std::ptr::write((hc + 0x24) as *mut f32, new_hp);
+            }
+        }
+        let mut fake_hc = [0u8; 0x30];
+        fake_hc[0x20..0x24].copy_from_slice(&200.0f32.to_le_bytes()); // max
+        fake_hc[0x24..0x28].copy_from_slice(&200.0f32.to_le_bytes()); // cur
+        MOCK_HC_PTR.store(fake_hc.as_mut_ptr() as u64, Ordering::Relaxed);
+        let mut hp_rvas = RvaTable::default();
+        hp_rvas.health_comp_cur_off = 0x24;
+        hp_rvas.health_comp_max_off = 0x20;
+        hp_rvas.fn_get_ped_health_comp = mock_get_hc as *const () as usize as u64;
+        hp_rvas.fn_health_comp_set_health = mock_set_hp as *const () as usize as u64;
+        assert_eq!(read_ped_health(0, &hp_rvas, ped_addr), Some((200.0, 200.0)));
+        assert_eq!(MOCK_HC_LAST_CREATE.load(Ordering::Relaxed), 0);
+        assert_eq!(ensure_read_ped_health(0, &hp_rvas, ped_addr), Some((200.0, 200.0)));
+        assert_eq!(MOCK_HC_LAST_CREATE.load(Ordering::Relaxed), 1);
+        MOCK_HC_LAST_CREATE.store(0, Ordering::Relaxed);
+        assert_eq!(apply_ped_health_damage(0, &hp_rvas, ped_addr, 60.0), Some((200.0, 140.0)));
+        assert_eq!(MOCK_HC_LAST_CREATE.load(Ordering::Relaxed), 1);
+        assert_eq!(MOCK_HC_LAST_FLAGS.load(Ordering::Relaxed), 0);
+        assert_eq!(read_ped_health(0, &hp_rvas, ped_addr), Some((140.0, 200.0)));
+        assert_eq!(apply_ped_health_damage(0, &hp_rvas, ped_addr, 200.0), Some((140.0, 0.0)));
+        assert_eq!(read_ped_health(0, &hp_rvas, ped_addr), Some((0.0, 200.0)));
+        assert_eq!(fake_hc[0x24], 0);
+        let _ = last_melee_damage_diag();
     }
 }

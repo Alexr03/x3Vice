@@ -2,6 +2,29 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v3.0.1 — Real Pause-Map Pins & Live FOW Unlock, Crash-Free Animal/NPC Melee + Real Health Damage, 64 Live `LocoController` Styles, Visible 3D Backpacks & Pause-Safe Missions
+
+### Verified Community Bug Fixes & Upgrades (Schema v27 — `841` Active RVAs)
+- **Real Pause-Map Destination & Map Pin Teleport Fix (`src/trainer.rs`, `src/hook.rs`, `src/menu.rs`):**
+  - Expanded the waypoint resolver to an **8-source priority chain** adding `map_marker_active_id`, `map_pin_alt_active`, and GPS Route Slot 1 alongside `CBlip +0x20` — user-placed Pause-Menu destination pins (`SET DESTINATION`) now display live coordinates in `Active Waypoint` (never stuck on `None`) and teleport accurately (`0.00 m` XY error).
+- **Live Pause Menu Map Fog of War Unlock (`src/hook.rs`, `src/menu.rs`):**
+  - Added a self-validating **`pause_safe_tick_callsite`** hook alongside direct `g_fow_mgr` render-gate and per-layer revealed-flag updates so **Reveal Entire Map (No Fog of War)** wipes Fog of War **live while viewing the open Pause Menu Map** and restores cleanly on toggle OFF.
+- **Animal & NPC Melee/Bite Crash Fixed + Real `CHealthComponent` Damage & Ragdoll + 3-Tier Animal Vocalizations (`src/hook.rs`):**
+  - Fixed the `is_ped_dead_safe` `ent_id: u32` ABI crash when triggering **Bite / Charge Nearest Target** or pressing the **`B`** attack hotkey while transformed.
+  - Upgraded transformed melee/bite attacks to direct `task_put_ped_into_melee` + smooth physical pounce lunge + verified 3-arg **`CHealthComponent::SetCurrentHealth`** (`+0x40 cur / +0x38 max`, applying real live engine health drops: `-60 HP` animal bite / `-45 HP` human melee + NM ragdoll) + **3-tier universal animal vocalization** across all species.
+- **Real `LocoController` Movement Style Engine (`64` Live Styles) (`src/hook.rs`, `src/menu.rs`):**
+  - Replaced facial-data clipset calls with the real locomotion blackboard API (`set_ped_movement_style` / `reset_ped_movement_style` / `get_ped_movement_style`) and live archetype-validated style enumeration (`64` live styles, clean `0 -> active -> 0` apply/reset).
+- **Visible Dual-Layer 3D Backpack & Duffel Carry Bags (`src/hook.rs`, `src/menu.rs`):**
+  - Replaced the placeholder scuba tank mesh with authentic dual-layer fabric backpack/duffel shoulder straps plus visible 3D sling backpack body, 5-category atomic removal (zero leftover straps or bags), and an async inventory GUID poller.
+- **Pause-Safe Mission Launcher (`src/hook.rs`, `src/menu.rs`):**
+  - Routed Progress UIApp DeepLink cleanup through `pause_safe_tick_callsite` to prevent pause freezes, verified direct 0-arg standalone script launching (`tid != 0`), and clearly labeled Story Recap vs Standalone Scripts in the UI.
+- **No More Stuck Black Bars (`src/config.rs`, `src/menu.rs`):**
+  - Prevented `cinematic_bars` from persisting across game restarts, and fixed **Golden Hour Mode** so toggling ON/OFF restores cleanly.
+- **Schema v27 (`843` Core / `877` Total Keys, `841` Active):**
+  - Upgraded `config/rvas.example.json` (`0` non-zero in git) and bundled Release `rvas.json` to Schema **v27** (`199` globals, `106` offsets, `100` hooks, `438` functions + `34` `veh_mod_categories`).
+
+---
+
 ## v3.0.0 — TRUE Rainbomizer v2, P2P IPv6 Co-Op, Plugin SDK v2, Embedded Scripts, Language Packs & Major Community Fixes
 
 ### New Features

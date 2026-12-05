@@ -1714,6 +1714,93 @@ pub struct RvaTable {
     pub fn_pain_params_init: u64,
     pub fn_play_pain_direct: u64,
     pub fn_pain_params_free: u64,
+    // Schema v24 (v3.0.1 Gap-Closure: Progress UIApp, Visible 3D Bags, Pause Map FOW Gate, Map Pin Markers, Motion/Speech Telemetry)
+    pub uiapp_hash_progress: u32,
+    pub uiapp_entry_progress_main: u32,
+    pub uiapp_entry_from_pause: u32,
+    pub metaped_cat_backpack: u32,
+    pub metaped_bag_backpack_m: u32,
+    pub metaped_bag_backpack_f: u32,
+    pub metaped_bag_duffels: [u32; 8],
+    pub map_marker_active_id: u64,
+    pub map_marker_pos: u64,
+    pub map_pin_alt_active: u64,
+    pub map_pin_alt_pos: u64,
+    pub g_speech_queue_count: u64,
+    pub fow_mgr_hide_flag_off: u64,
+    pub fow_mgr_hide_render_off: u64,
+    pub fow_layer_enabled_off: u64,
+    pub fow_layer_revealed_all_off: u64,
+    pub motion_clipset_owner_off: u64,
+    pub motion_active_clipset_off: u64,
+    pub motion_blend_clipset_off: u64,
+    pub fn_launch_uiapp_by_hash_ret: u64,
+    pub fn_fow_is_layer_revealed_all: u64,
+    // Schema v25 (v3.0.1 Rev 2: Real 3D Bags CAT, Female Duffels/Totes, Inv GUID Offsets, Real LocoController API)
+    pub metaped_cat_bags_3d: u32,
+    pub metaped_cat_fannypack: u32,
+    pub metaped_bag_duffels_f: [u32; 8],
+    pub g_loco_manager: u64,
+    pub loco_motion_type_table_groups: u64,
+    pub loco_motion_type_table_ptr: u64,
+    pub loco_mt_stairs: u32,
+    pub loco_mt_style_a: u32,
+    pub loco_mt_style_b: u32,
+    pub loco_mt_style_c: u32,
+    pub loco_mt_style_d: u32,
+    pub inv_item_def_off: u64,
+    pub inv_def_hash_off: u64,
+    pub loco_ctrl_off: u64,
+    pub loco_arch_hash_off: u64,
+    pub loco_arch_ptr_off: u64,
+    pub fn_get_ped_loco_comp: u64,
+    pub fn_set_ped_movement_style: u64,
+    pub fn_reset_ped_movement_style: u64,
+    pub fn_get_ped_movement_style: u64,
+    pub fn_loco_set_motion_style: u64,
+    pub fn_loco_reset_motion_style: u64,
+    pub fn_loco_has_motion_type: u64,
+    pub fn_loco_find_motion_type: u64,
+    pub fn_loco_get_active_archetype: u64,
+    pub fn_loco_refresh_archetype: u64,
+    pub fn_loco_invalidate: u64,
+    // Schema v26 (v3.0.1 Run 2 Final Fixes: Direct Player Melee, Animal Vocal Chain, Pause-Safe Tick + Mission DeepLink, Async Bag GUID)
+    pub g_is_game_paused: u64,
+    pub inv_invalid_tx_id: u64,
+    pub uiapp_cat_missions_ch1: u32,
+    pub uiapp_cat_missions_card: u32,
+    pub uiapp_deeplink_flags: u32,
+    pub ped_vtable_get_speech_off: u64,
+    pub audio_ent_vtable_get_comp_mgr_off: u64,
+    pub model_info_animal_audio_hash_off: u64,
+    pub pause_safe_tick_callsite: u64,
+    pub pause_safe_tick_orig_target: u64,
+    pub fn_task_put_ped_into_melee: u64,
+    pub fn_get_ped_speech_entity_direct: u64,
+    pub fn_get_component_by_hash_alt: u64,
+    pub fn_get_game_dat_mgr: u64,
+    pub fn_game_dat_lookup_class: u64,
+    pub fn_inv_lookup_item_db: u64,
+    pub fn_is_game_paused: u64,
+    // Schema v27 (v3.0.1 Run 3 Closure: Dual-Layer 3D Bag Bodies, Real CHealthComponent, 3-Tier Animal Vocal, 0-Arg Scripts)
+    pub metaped_cat_back_gear: u32,
+    pub metaped_bag_body_backpack_f: u32,
+    pub metaped_bag_body_backpack_f_tank: u32,
+    pub metaped_bag_body_backpack_m: u32,
+    pub metaped_bag_body_loot: [u32; 5],
+    pub animal_vocal_ctx_default: u32,
+    pub animal_vocal_engine_call: u32,
+    pub script_hash_standalone_0arg: u32,
+    pub script_hash_photomode: u32,
+    pub script_hash_gym: u32,
+    pub script_hash_arcade: u32,
+    pub health_comp_cur_off: u64,
+    pub health_comp_max_off: u64,
+    pub fn_get_ped_health_comp: u64,
+    pub fn_health_comp_set_health: u64,
+    pub fn_health_comp_is_dead: u64,
+    pub fn_get_ped_speech_ent_direct: u64,
+    pub fn_speech_play_sound_hash: u64,
     /// Dynamic MetaVehicle mod category label -> hash pairs loaded from `veh_mod_categories`.
     pub veh_mod_categories: Vec<(String, u32)>,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
@@ -2685,6 +2772,149 @@ impl RvaTable {
         t.fn_pain_params_init = parse_json_hex(&text, "pain_params_init").unwrap_or(0);
         t.fn_play_pain_direct = parse_json_hex(&text, "play_pain_direct").unwrap_or(0);
         t.fn_pain_params_free = parse_json_hex(&text, "pain_params_free").unwrap_or(0);
+        // Schema v24 (v3.0.1 Gap-Closure)
+        t.uiapp_hash_progress = parse_json_hex(&text, "uiapp_hash_progress").unwrap_or(0) as u32;
+        t.uiapp_entry_progress_main =
+            parse_json_hex(&text, "uiapp_entry_progress_main").unwrap_or(0) as u32;
+        t.uiapp_entry_from_pause =
+            parse_json_hex(&text, "uiapp_entry_from_pause").unwrap_or(0) as u32;
+        t.metaped_cat_backpack = parse_json_hex(&text, "metaped_cat_backpack").unwrap_or(0) as u32;
+        t.metaped_bag_backpack_m =
+            parse_json_hex(&text, "metaped_bag_backpack_m").unwrap_or(0) as u32;
+        t.metaped_bag_backpack_f =
+            parse_json_hex(&text, "metaped_bag_backpack_f").unwrap_or(0) as u32;
+        t.metaped_bag_duffels = [
+            parse_json_hex(&text, "metaped_bag_duffel_0").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_duffel_1").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_duffel_2").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_duffel_3").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_duffel_4").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_duffel_5").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_duffel_6").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_duffel_7").unwrap_or(0) as u32,
+        ];
+        t.map_marker_active_id = parse_json_hex(&text, "map_marker_active_id").unwrap_or(0);
+        t.map_marker_pos = parse_json_hex(&text, "map_marker_pos").unwrap_or(0);
+        t.map_pin_alt_active = parse_json_hex(&text, "map_pin_alt_active").unwrap_or(0);
+        t.map_pin_alt_pos = parse_json_hex(&text, "map_pin_alt_pos").unwrap_or(0);
+        t.g_speech_queue_count = parse_json_hex(&text, "g_speech_queue_count").unwrap_or(0);
+        t.fow_mgr_hide_flag_off = parse_json_hex(&text, "fow_mgr_hide_flag_off").unwrap_or(0);
+        t.fow_mgr_hide_render_off = parse_json_hex(&text, "fow_mgr_hide_render_off").unwrap_or(0);
+        t.fow_layer_enabled_off = parse_json_hex(&text, "fow_layer_enabled_off").unwrap_or(0);
+        t.fow_layer_revealed_all_off =
+            parse_json_hex(&text, "fow_layer_revealed_all_off").unwrap_or(0);
+        t.motion_clipset_owner_off =
+            parse_json_hex(&text, "motion_clipset_owner_off").unwrap_or(0);
+        t.motion_active_clipset_off =
+            parse_json_hex(&text, "motion_active_clipset_off").unwrap_or(0);
+        t.motion_blend_clipset_off =
+            parse_json_hex(&text, "motion_blend_clipset_off").unwrap_or(0);
+        t.fn_launch_uiapp_by_hash_ret =
+            parse_json_hex(&text, "launch_uiapp_by_hash_ret").unwrap_or(0);
+        t.fn_fow_is_layer_revealed_all =
+            parse_json_hex(&text, "fow_is_layer_revealed_all").unwrap_or(0);
+        // Schema v25: 3D Bags CAT + Female Duffels/Totes + Inv GUID Offsets + Real LocoController
+        t.metaped_cat_bags_3d = parse_json_hex(&text, "metaped_cat_bags_3d").unwrap_or(0) as u32;
+        t.metaped_cat_fannypack =
+            parse_json_hex(&text, "metaped_cat_fannypack").unwrap_or(0) as u32;
+        t.metaped_bag_duffels_f = [
+            parse_json_hex(&text, "metaped_bag_duffel_f_0").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_duffel_f_1").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_duffel_f_2").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_duffel_f_3").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_duffel_f_4").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_duffel_f_5").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_duffel_f_6").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_duffel_f_7").unwrap_or(0) as u32,
+        ];
+        t.g_loco_manager = parse_json_hex(&text, "g_loco_manager").unwrap_or(0);
+        t.loco_motion_type_table_groups =
+            parse_json_hex(&text, "loco_motion_type_table_groups").unwrap_or(0);
+        t.loco_motion_type_table_ptr =
+            parse_json_hex(&text, "loco_motion_type_table_ptr").unwrap_or(0);
+        t.loco_mt_stairs = parse_json_hex(&text, "loco_mt_stairs").unwrap_or(0) as u32;
+        t.loco_mt_style_a = parse_json_hex(&text, "loco_mt_style_a").unwrap_or(0) as u32;
+        t.loco_mt_style_b = parse_json_hex(&text, "loco_mt_style_b").unwrap_or(0) as u32;
+        t.loco_mt_style_c = parse_json_hex(&text, "loco_mt_style_c").unwrap_or(0) as u32;
+        t.loco_mt_style_d = parse_json_hex(&text, "loco_mt_style_d").unwrap_or(0) as u32;
+        t.inv_item_def_off = parse_json_hex(&text, "inv_item_def_off").unwrap_or(0);
+        t.inv_def_hash_off = parse_json_hex(&text, "inv_def_hash_off").unwrap_or(0);
+        t.loco_ctrl_off = parse_json_hex(&text, "loco_ctrl_off").unwrap_or(0);
+        t.loco_arch_hash_off = parse_json_hex(&text, "loco_arch_hash_off").unwrap_or(0);
+        t.loco_arch_ptr_off = parse_json_hex(&text, "loco_arch_ptr_off").unwrap_or(0);
+        t.fn_get_ped_loco_comp = parse_json_hex(&text, "get_ped_loco_comp").unwrap_or(0);
+        t.fn_set_ped_movement_style = parse_json_hex(&text, "set_ped_movement_style").unwrap_or(0);
+        t.fn_reset_ped_movement_style =
+            parse_json_hex(&text, "reset_ped_movement_style").unwrap_or(0);
+        t.fn_get_ped_movement_style = parse_json_hex(&text, "get_ped_movement_style").unwrap_or(0);
+        t.fn_loco_set_motion_style = parse_json_hex(&text, "loco_set_motion_style").unwrap_or(0);
+        t.fn_loco_reset_motion_style =
+            parse_json_hex(&text, "loco_reset_motion_style").unwrap_or(0);
+        t.fn_loco_has_motion_type = parse_json_hex(&text, "loco_has_motion_type").unwrap_or(0);
+        t.fn_loco_find_motion_type = parse_json_hex(&text, "loco_find_motion_type").unwrap_or(0);
+        t.fn_loco_get_active_archetype =
+            parse_json_hex(&text, "loco_get_active_archetype").unwrap_or(0);
+        t.fn_loco_refresh_archetype = parse_json_hex(&text, "loco_refresh_archetype").unwrap_or(0);
+        t.fn_loco_invalidate = parse_json_hex(&text, "loco_invalidate").unwrap_or(0);
+        // Schema v26: Direct Melee, Animal Vocal Chain, Pause-Safe Tick + DeepLink, Async Bag GUID
+        t.g_is_game_paused = parse_json_hex(&text, "g_is_game_paused").unwrap_or(0);
+        t.inv_invalid_tx_id = parse_json_hex(&text, "inv_invalid_tx_id").unwrap_or(0);
+        t.uiapp_cat_missions_ch1 =
+            parse_json_hex(&text, "uiapp_cat_missions_ch1").unwrap_or(0) as u32;
+        t.uiapp_cat_missions_card =
+            parse_json_hex(&text, "uiapp_cat_missions_card").unwrap_or(0) as u32;
+        t.uiapp_deeplink_flags = parse_json_hex(&text, "uiapp_deeplink_flags").unwrap_or(0) as u32;
+        t.ped_vtable_get_speech_off =
+            parse_json_hex(&text, "ped_vtable_get_speech_off").unwrap_or(0);
+        t.audio_ent_vtable_get_comp_mgr_off =
+            parse_json_hex(&text, "audio_ent_vtable_get_comp_mgr_off").unwrap_or(0);
+        t.model_info_animal_audio_hash_off =
+            parse_json_hex(&text, "model_info_animal_audio_hash_off").unwrap_or(0);
+        t.pause_safe_tick_callsite = parse_json_hex(&text, "pause_safe_tick_callsite").unwrap_or(0);
+        t.pause_safe_tick_orig_target =
+            parse_json_hex(&text, "pause_safe_tick_orig_target").unwrap_or(0);
+        t.fn_task_put_ped_into_melee =
+            parse_json_hex(&text, "task_put_ped_into_melee").unwrap_or(0);
+        t.fn_get_ped_speech_entity_direct =
+            parse_json_hex(&text, "get_ped_speech_entity_direct").unwrap_or(0);
+        t.fn_get_component_by_hash_alt =
+            parse_json_hex(&text, "get_component_by_hash_alt").unwrap_or(0);
+        t.fn_get_game_dat_mgr = parse_json_hex(&text, "get_game_dat_mgr").unwrap_or(0);
+        t.fn_game_dat_lookup_class = parse_json_hex(&text, "game_dat_lookup_class").unwrap_or(0);
+        t.fn_inv_lookup_item_db = parse_json_hex(&text, "inv_lookup_item_db").unwrap_or(0);
+        t.fn_is_game_paused = parse_json_hex(&text, "is_game_paused").unwrap_or(0);
+        // Schema v27: Dual-Layer 3D Bag Bodies, CHealthComponent, 3-Tier Animal Vocal, 0-Arg Scripts
+        t.metaped_cat_back_gear = parse_json_hex(&text, "metaped_cat_back_gear").unwrap_or(0) as u32;
+        t.metaped_bag_body_backpack_f =
+            parse_json_hex(&text, "metaped_bag_body_backpack_f").unwrap_or(0) as u32;
+        t.metaped_bag_body_backpack_f_tank =
+            parse_json_hex(&text, "metaped_bag_body_backpack_f_tank").unwrap_or(0) as u32;
+        t.metaped_bag_body_backpack_m =
+            parse_json_hex(&text, "metaped_bag_body_backpack_m").unwrap_or(0) as u32;
+        t.metaped_bag_body_loot = [
+            parse_json_hex(&text, "metaped_bag_body_loot_0").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_body_loot_1").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_body_loot_2").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_body_loot_3").unwrap_or(0) as u32,
+            parse_json_hex(&text, "metaped_bag_body_loot_4").unwrap_or(0) as u32,
+        ];
+        t.animal_vocal_ctx_default =
+            parse_json_hex(&text, "animal_vocal_ctx_default").unwrap_or(0) as u32;
+        t.animal_vocal_engine_call =
+            parse_json_hex(&text, "animal_vocal_engine_call").unwrap_or(0) as u32;
+        t.script_hash_standalone_0arg =
+            parse_json_hex(&text, "script_hash_standalone_0arg").unwrap_or(0) as u32;
+        t.script_hash_photomode = parse_json_hex(&text, "script_hash_photomode").unwrap_or(0) as u32;
+        t.script_hash_gym = parse_json_hex(&text, "script_hash_gym").unwrap_or(0) as u32;
+        t.script_hash_arcade = parse_json_hex(&text, "script_hash_arcade").unwrap_or(0) as u32;
+        t.health_comp_cur_off = parse_json_hex(&text, "health_comp_cur_off").unwrap_or(0);
+        t.health_comp_max_off = parse_json_hex(&text, "health_comp_max_off").unwrap_or(0);
+        t.fn_get_ped_health_comp = parse_json_hex(&text, "get_ped_health_comp").unwrap_or(0);
+        t.fn_health_comp_set_health = parse_json_hex(&text, "health_comp_set_health").unwrap_or(0);
+        t.fn_health_comp_is_dead = parse_json_hex(&text, "health_comp_is_dead").unwrap_or(0);
+        t.fn_get_ped_speech_ent_direct =
+            parse_json_hex(&text, "get_ped_speech_ent_direct").unwrap_or(0);
+        t.fn_speech_play_sound_hash = parse_json_hex(&text, "speech_play_sound_hash").unwrap_or(0);
         t.veh_mod_categories = parse_veh_mod_categories(&text);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
@@ -3493,6 +3723,107 @@ impl RvaTable {
             self.fn_pain_params_init,
             self.fn_play_pain_direct,
             self.fn_pain_params_free,
+            u64::from(self.uiapp_hash_progress),
+            u64::from(self.uiapp_entry_progress_main),
+            u64::from(self.uiapp_entry_from_pause),
+            u64::from(self.metaped_cat_backpack),
+            u64::from(self.metaped_bag_backpack_m),
+            u64::from(self.metaped_bag_backpack_f),
+            u64::from(self.metaped_bag_duffels[0]),
+            u64::from(self.metaped_bag_duffels[1]),
+            u64::from(self.metaped_bag_duffels[2]),
+            u64::from(self.metaped_bag_duffels[3]),
+            u64::from(self.metaped_bag_duffels[4]),
+            u64::from(self.metaped_bag_duffels[5]),
+            u64::from(self.metaped_bag_duffels[6]),
+            u64::from(self.metaped_bag_duffels[7]),
+            self.map_marker_active_id,
+            self.map_marker_pos,
+            self.map_pin_alt_active,
+            self.map_pin_alt_pos,
+            self.g_speech_queue_count,
+            self.fow_mgr_hide_flag_off,
+            self.fow_mgr_hide_render_off,
+            self.fow_layer_enabled_off,
+            self.fow_layer_revealed_all_off,
+            self.motion_clipset_owner_off,
+            self.motion_active_clipset_off,
+            self.motion_blend_clipset_off,
+            self.fn_launch_uiapp_by_hash_ret,
+            self.fn_fow_is_layer_revealed_all,
+            u64::from(self.metaped_cat_bags_3d),
+            u64::from(self.metaped_cat_fannypack),
+            u64::from(self.metaped_bag_duffels_f[0]),
+            u64::from(self.metaped_bag_duffels_f[1]),
+            u64::from(self.metaped_bag_duffels_f[2]),
+            u64::from(self.metaped_bag_duffels_f[3]),
+            u64::from(self.metaped_bag_duffels_f[4]),
+            u64::from(self.metaped_bag_duffels_f[5]),
+            u64::from(self.metaped_bag_duffels_f[6]),
+            u64::from(self.metaped_bag_duffels_f[7]),
+            self.g_loco_manager,
+            self.loco_motion_type_table_groups,
+            self.loco_motion_type_table_ptr,
+            u64::from(self.loco_mt_stairs),
+            u64::from(self.loco_mt_style_a),
+            u64::from(self.loco_mt_style_b),
+            u64::from(self.loco_mt_style_c),
+            u64::from(self.loco_mt_style_d),
+            self.inv_item_def_off,
+            self.inv_def_hash_off,
+            self.loco_ctrl_off,
+            self.loco_arch_hash_off,
+            self.loco_arch_ptr_off,
+            self.fn_get_ped_loco_comp,
+            self.fn_set_ped_movement_style,
+            self.fn_reset_ped_movement_style,
+            self.fn_get_ped_movement_style,
+            self.fn_loco_set_motion_style,
+            self.fn_loco_reset_motion_style,
+            self.fn_loco_has_motion_type,
+            self.fn_loco_find_motion_type,
+            self.fn_loco_get_active_archetype,
+            self.fn_loco_refresh_archetype,
+            self.fn_loco_invalidate,
+            self.g_is_game_paused,
+            self.inv_invalid_tx_id,
+            u64::from(self.uiapp_cat_missions_ch1),
+            u64::from(self.uiapp_cat_missions_card),
+            u64::from(self.uiapp_deeplink_flags),
+            self.ped_vtable_get_speech_off,
+            self.audio_ent_vtable_get_comp_mgr_off,
+            self.model_info_animal_audio_hash_off,
+            self.pause_safe_tick_callsite,
+            self.pause_safe_tick_orig_target,
+            self.fn_task_put_ped_into_melee,
+            self.fn_get_ped_speech_entity_direct,
+            self.fn_get_component_by_hash_alt,
+            self.fn_get_game_dat_mgr,
+            self.fn_game_dat_lookup_class,
+            self.fn_inv_lookup_item_db,
+            self.fn_is_game_paused,
+            u64::from(self.metaped_cat_back_gear),
+            u64::from(self.metaped_bag_body_backpack_f),
+            u64::from(self.metaped_bag_body_backpack_f_tank),
+            u64::from(self.metaped_bag_body_backpack_m),
+            u64::from(self.metaped_bag_body_loot[0]),
+            u64::from(self.metaped_bag_body_loot[1]),
+            u64::from(self.metaped_bag_body_loot[2]),
+            u64::from(self.metaped_bag_body_loot[3]),
+            u64::from(self.metaped_bag_body_loot[4]),
+            u64::from(self.animal_vocal_ctx_default),
+            u64::from(self.animal_vocal_engine_call),
+            u64::from(self.script_hash_standalone_0arg),
+            u64::from(self.script_hash_photomode),
+            u64::from(self.script_hash_gym),
+            u64::from(self.script_hash_arcade),
+            self.health_comp_cur_off,
+            self.health_comp_max_off,
+            self.fn_get_ped_health_comp,
+            self.fn_health_comp_set_health,
+            self.fn_health_comp_is_dead,
+            self.fn_get_ped_speech_ent_direct,
+            self.fn_speech_play_sound_hash,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -5238,7 +5569,16 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
     {
         return Some((pos, true));
     }
-    // Priority 3: Portal / Secondary User-Placed Map Pin (`waypoint_pin_active == 1` -> `waypoint_pin_pos`)
+    // Priority 3: Pause Menu Map Marker / PlayerMarker Pin (`map_marker_active_id != 0` -> `map_marker_pos`)
+    if rvas.map_marker_active_id != 0
+        && rvas.map_marker_pos != 0
+        && safe_read::<u32>((base + rvas.map_marker_active_id) as usize).unwrap_or(0) != 0
+        && let Some(v) = safe_read::<[f32; 4]>((base + rvas.map_marker_pos) as usize)
+        && valid_xy(v)
+    {
+        return Some(([v[0], v[1], v[2]], true));
+    }
+    // Priority 4: Portal / Secondary User-Placed Map Pin (`waypoint_pin_active == 1` -> `waypoint_pin_pos`)
     if rvas.waypoint_pin_active != 0
         && rvas.waypoint_pin_pos != 0
         && safe_read::<u8>((base + rvas.waypoint_pin_active) as usize) == Some(1)
@@ -5247,10 +5587,16 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
     {
         return Some(([v[0], v[1], v[2]], true));
     }
-    // Priority 4: GPS Route Slot 0 (`gps_route_slots_base` / `gps_route_slot0` / `gps_route_slot1`:
+    // Priority 5: GPS Route Slot 0 & Slot 1 (`gps_route_slots_base`, `+0x1d0`, `gps_route_slot0/1`:
     // `*(u8*)slot == 1` -> `Vec4` at `+0x10`, fallback `+0x20`)
+    let slot1_derived = if rvas.gps_route_slots_base != 0 {
+        rvas.gps_route_slots_base.saturating_add(0x1d0)
+    } else {
+        0
+    };
     for slot_rva in [
         rvas.gps_route_slots_base,
+        slot1_derived,
         rvas.gps_route_slot0,
         rvas.gps_route_slot1,
     ] {
@@ -5264,7 +5610,15 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
             }
         }
     }
-    // Priority 5: Legacy / Scripted GPS Waypoint (`gps_waypoint_active != 0` -> `gps_waypoint_pos`)
+    // Priority 6: Alternate Map Menu Pin (`map_pin_alt_active == 1`) & Legacy / Scripted GPS Waypoint
+    if rvas.map_pin_alt_active != 0
+        && rvas.map_pin_alt_pos != 0
+        && safe_read::<u8>((base + rvas.map_pin_alt_active) as usize) == Some(1)
+        && let Some(v) = safe_read::<[f32; 4]>((base + rvas.map_pin_alt_pos) as usize)
+        && valid_xy(v)
+    {
+        return Some(([v[0], v[1], v[2]], true));
+    }
     if rvas.gps_waypoint_active != 0
         && rvas.gps_waypoint_pos != 0
         && safe_read::<u8>((base + rvas.gps_waypoint_active) as usize).unwrap_or(0) != 0
@@ -9766,6 +10120,176 @@ mod tests {
         assert_eq!(parsed23.fn_set_minimap_fow_enabled, 0x0070_0001);
         assert_eq!(parsed23.fn_metaped_get_variations, 0x0070_0002);
         assert_eq!(parsed23.fn_ped_set_metabolism_full, 0x0070_0003);
+
+        // Schema v24 parsing verification (strictly cleanroom dummy values)
+        let v24_json = r#"{
+            "schema_version": 24,
+            "globals": {
+                "uiapp_hash_progress": "0x44556677",
+                "metaped_cat_backpack": "0x55667788",
+                "metaped_bag_duffel_7": "0x66778899",
+                "map_marker_active_id": "0x00800001",
+                "g_speech_queue_count": "0x00800002"
+            },
+            "offsets": {
+                "fow_mgr_hide_flag_off": "0xf1",
+                "fow_mgr_hide_render_off": "0x110",
+                "fow_layer_revealed_all_off": "0xdd",
+                "motion_active_clipset_off": "0xe4"
+            },
+            "functions": {
+                "launch_uiapp_by_hash_ret": "0x00900001",
+                "fow_is_layer_revealed_all": "0x00900002"
+            }
+        }"#;
+        std::fs::write(dir.join("rvas.json"), v24_json).expect("write v24 rvas");
+        let parsed24 = RvaTable::load(&dir);
+        assert_eq!(parsed24.uiapp_hash_progress, 0x4455_6677);
+        assert_eq!(parsed24.metaped_cat_backpack, 0x5566_7788);
+        assert_eq!(parsed24.metaped_bag_duffels[7], 0x6677_8899);
+        assert_eq!(parsed24.map_marker_active_id, 0x0080_0001);
+        assert_eq!(parsed24.g_speech_queue_count, 0x0080_0002);
+        assert_eq!(parsed24.fow_mgr_hide_flag_off, 0xf1);
+        assert_eq!(parsed24.fow_mgr_hide_render_off, 0x110);
+        assert_eq!(parsed24.fow_layer_revealed_all_off, 0xdd);
+        assert_eq!(parsed24.motion_active_clipset_off, 0xe4);
+        assert_eq!(parsed24.fn_launch_uiapp_by_hash_ret, 0x0090_0001);
+        assert_eq!(parsed24.fn_fow_is_layer_revealed_all, 0x0090_0002);
+
+        // Schema v25 parsing verification (strictly cleanroom dummy values)
+        let v25_json = r#"{
+            "schema_version": 25,
+            "globals": {
+                "metaped_cat_bags_3d": "0x11223344",
+                "metaped_cat_fannypack": "0x22334455",
+                "metaped_bag_duffel_f_7": "0x33445566",
+                "g_loco_manager": "0x00810001",
+                "loco_motion_type_table_groups": "0x00810002",
+                "loco_motion_type_table_ptr": "0x00810003",
+                "loco_mt_stairs": "0x778899aa"
+            },
+            "offsets": {
+                "inv_item_def_off": "0x38",
+                "inv_def_hash_off": "0x08",
+                "loco_ctrl_off": "0x1000",
+                "loco_arch_hash_off": "0x1100",
+                "loco_arch_ptr_off": "0x1108"
+            },
+            "functions": {
+                "get_ped_loco_comp": "0x00910001",
+                "set_ped_movement_style": "0x00910002",
+                "reset_ped_movement_style": "0x00910003",
+                "get_ped_movement_style": "0x00910004",
+                "loco_has_motion_type": "0x00910005"
+            }
+        }"#;
+        std::fs::write(dir.join("rvas.json"), v25_json).expect("write v25 rvas");
+        let parsed25 = RvaTable::load(&dir);
+        assert_eq!(parsed25.metaped_cat_bags_3d, 0x1122_3344);
+        assert_eq!(parsed25.metaped_cat_fannypack, 0x2233_4455);
+        assert_eq!(parsed25.metaped_bag_duffels_f[7], 0x3344_5566);
+        assert_eq!(parsed25.g_loco_manager, 0x0081_0001);
+        assert_eq!(parsed25.loco_motion_type_table_groups, 0x0081_0002);
+        assert_eq!(parsed25.loco_motion_type_table_ptr, 0x0081_0003);
+        assert_eq!(parsed25.loco_mt_stairs, 0x7788_99aa);
+        assert_eq!(parsed25.inv_item_def_off, 0x38);
+        assert_eq!(parsed25.inv_def_hash_off, 0x08);
+        assert_eq!(parsed25.loco_ctrl_off, 0x1000);
+        assert_eq!(parsed25.loco_arch_hash_off, 0x1100);
+        assert_eq!(parsed25.loco_arch_ptr_off, 0x1108);
+        assert_eq!(parsed25.fn_get_ped_loco_comp, 0x0091_0001);
+        assert_eq!(parsed25.fn_set_ped_movement_style, 0x0091_0002);
+        assert_eq!(parsed25.fn_reset_ped_movement_style, 0x0091_0003);
+        assert_eq!(parsed25.fn_get_ped_movement_style, 0x0091_0004);
+        assert_eq!(parsed25.fn_loco_has_motion_type, 0x0091_0005);
+
+        // Schema v26 parsing verification (strictly cleanroom dummy values)
+        let v26_json = r#"{
+            "schema_version": 26,
+            "globals": {
+                "g_is_game_paused": "0x00820001",
+                "inv_invalid_tx_id": "0x00820002",
+                "uiapp_cat_missions_ch1": "0x44556601",
+                "uiapp_cat_missions_card": "0x44556602",
+                "uiapp_deeplink_flags": "0x44556603"
+            },
+            "offsets": {
+                "ped_vtable_get_speech_off": "0x168",
+                "audio_ent_vtable_get_comp_mgr_off": "0x160",
+                "model_info_animal_audio_hash_off": "0x194"
+            },
+            "hooks": {
+                "pause_safe_tick_callsite": "0x00830001",
+                "pause_safe_tick_orig_target": "0x00830002"
+            },
+            "functions": {
+                "task_put_ped_into_melee": "0x00920001",
+                "get_ped_speech_entity_direct": "0x00920002",
+                "get_component_by_hash_alt": "0x00920003",
+                "get_game_dat_mgr": "0x00920004",
+                "game_dat_lookup_class": "0x00920005",
+                "inv_lookup_item_db": "0x00920006",
+                "is_game_paused": "0x00920007"
+            }
+        }"#;
+        std::fs::write(dir.join("rvas.json"), v26_json).expect("write v26 rvas");
+        let parsed26 = RvaTable::load(&dir);
+        assert_eq!(parsed26.g_is_game_paused, 0x0082_0001);
+        assert_eq!(parsed26.inv_invalid_tx_id, 0x0082_0002);
+        assert_eq!(parsed26.uiapp_cat_missions_ch1, 0x4455_6601);
+        assert_eq!(parsed26.uiapp_cat_missions_card, 0x4455_6602);
+        assert_eq!(parsed26.uiapp_deeplink_flags, 0x4455_6603);
+        assert_eq!(parsed26.ped_vtable_get_speech_off, 0x168);
+        assert_eq!(parsed26.audio_ent_vtable_get_comp_mgr_off, 0x160);
+        assert_eq!(parsed26.model_info_animal_audio_hash_off, 0x194);
+        assert_eq!(parsed26.pause_safe_tick_callsite, 0x0083_0001);
+        assert_eq!(parsed26.pause_safe_tick_orig_target, 0x0083_0002);
+        assert_eq!(parsed26.fn_task_put_ped_into_melee, 0x0092_0001);
+        assert_eq!(parsed26.fn_get_ped_speech_entity_direct, 0x0092_0002);
+        assert_eq!(parsed26.fn_get_component_by_hash_alt, 0x0092_0003);
+        assert_eq!(parsed26.fn_get_game_dat_mgr, 0x0092_0004);
+        assert_eq!(parsed26.fn_game_dat_lookup_class, 0x0092_0005);
+        assert_eq!(parsed26.fn_inv_lookup_item_db, 0x0092_0006);
+        assert_eq!(parsed26.fn_is_game_paused, 0x0092_0007);
+
+        // Schema v27 parsing verification (strictly cleanroom dummy values)
+        let v27_json = r#"{
+            "schema_version": 27,
+            "globals": {
+                "metaped_cat_back_gear": "0x55000001",
+                "metaped_bag_body_backpack_f": "0x55000002",
+                "metaped_bag_body_backpack_m": "0x55000003",
+                "metaped_bag_body_loot_4": "0x55000004",
+                "animal_vocal_ctx_default": "0x55000005",
+                "script_hash_standalone_0arg": "0x55000006"
+            },
+            "offsets": {
+                "health_comp_cur_off": "0x38",
+                "health_comp_max_off": "0x40"
+            },
+            "functions": {
+                "get_ped_health_comp": "0x00930001",
+                "health_comp_set_health": "0x00930002",
+                "health_comp_is_dead": "0x00930003",
+                "get_ped_speech_ent_direct": "0x00930004",
+                "speech_play_sound_hash": "0x00930005"
+            }
+        }"#;
+        std::fs::write(dir.join("rvas.json"), v27_json).expect("write v27 rvas");
+        let parsed27 = RvaTable::load(&dir);
+        assert_eq!(parsed27.metaped_cat_back_gear, 0x5500_0001);
+        assert_eq!(parsed27.metaped_bag_body_backpack_f, 0x5500_0002);
+        assert_eq!(parsed27.metaped_bag_body_backpack_m, 0x5500_0003);
+        assert_eq!(parsed27.metaped_bag_body_loot[4], 0x5500_0004);
+        assert_eq!(parsed27.animal_vocal_ctx_default, 0x5500_0005);
+        assert_eq!(parsed27.script_hash_standalone_0arg, 0x5500_0006);
+        assert_eq!(parsed27.health_comp_cur_off, 0x38);
+        assert_eq!(parsed27.health_comp_max_off, 0x40);
+        assert_eq!(parsed27.fn_get_ped_health_comp, 0x0093_0001);
+        assert_eq!(parsed27.fn_health_comp_set_health, 0x0093_0002);
+        assert_eq!(parsed27.fn_health_comp_is_dead, 0x0093_0003);
+        assert_eq!(parsed27.fn_get_ped_speech_ent_direct, 0x0093_0004);
+        assert_eq!(parsed27.fn_speech_play_sound_hash, 0x0093_0005);
 
         // Synthetic CBlip buffer: coords at +0x20, flags at +0xb0, eBlipState at +0xc1, attached at +0x110
         #[repr(align(16))]

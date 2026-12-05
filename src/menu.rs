@@ -1660,10 +1660,14 @@ pub const PED_SPAWN_ROLES: &[&str] = &[
 
 pub const MOVEMENT_STYLE_LABELS: &[&str] = &[
     "Default",
-    "Male Lead",
-    "Female Lead",
-    "Generic Male",
-    "Generic Female",
+    "Style 1 (Stairs / Step)",
+    "Style 2",
+    "Style 3",
+    "Style 4",
+    "Style 5",
+    "Style 6",
+    "Style 7",
+    "Style 8",
 ];
 
 pub const VOCALIZE_STYLE_LABELS: &[&str] = &[
@@ -9127,9 +9131,9 @@ impl MenyooState {
                 ));
                 if st.ui_replay_ret == 3 {
                     items.push(MenuItem::tag(
-                        "Managed Story Replay Note",
-                        "Open Pause -> Progress -> Missions".into(),
-                        "Progress replay channel is only subscribed while Pause -> Progress -> Missions is open in free roam",
+                        "Story Recap / Standalone Scripts",
+                        "Standalone = Direct | Story = Recap".into(),
+                        "Standalone 0-arg activity/minigame scripts launch directly; Story entries open the in-game Story Recap card (replay is disabled in this build).",
                         true,
                     ));
                 }
@@ -10080,7 +10084,7 @@ impl MenyooState {
 
             SubmenuId::StudioPresets => {
                 items.push(MenuItem::sep("---Metro Specials---"));
-                items.push(MenuItem::option("Golden Hour Mode", Action::QuirkTrailer1Mode, "2.39:1 bars + Metro Golden Hour + Sunset GI + 0.65x slow-mo", true));
+                items.push(MenuItem::toggle("Golden Hour Mode", self.cfg.cinematic_bars && self.cfg.vision_preset == 4, Action::QuirkTrailer1Mode, "Toggle 2.39:1 bars + Metro Golden Hour + Sunset GI + 0.65x slow-mo", true));
                 items.push(MenuItem::option("Metro City 1986 Mode", Action::QuirkVice1986Mode, "Vice 80s Neon Post-FX + Vice Sunset theme + neon sky tint", true));
                 items.push(MenuItem::option("Player Squad Panic Button", Action::QuirkPanicButton, "Clears wanted stars, heals/repairs & restores 1.00x speed", true));
                 items.push(MenuItem::toggle("Geo-Fence Boundary Alert", self.geofence_alert_mode, Action::QuirkToggleGeoFence, "Triggers Metro DOC boundary alarm every time you teleport", true));
@@ -12991,19 +12995,34 @@ impl MenyooState {
 
             // --- Funny DirectX 12 / Metro Quirks ---
             Action::QuirkTrailer1Mode => {
-                self.cfg.cinematic_bars = true;
-                self.cfg.vision_preset = 4; // Metro Golden Hour
-                self.cfg.vision_strength = 0.85;
-                self.timescale = 0.65;
-                self.execute(Action::ApplyLightingPreset(1), 0); // Vice Sunset Gold
-                self.sync_bridge();
-                self.push_toast(
-                    "Golden Hour Mode",
-                    "Metro",
-                    "Cue Tom Petty — Love Is A Long Road... (0.65x + Golden Hour + 2.39:1)",
-                    Duration::from_secs(6),
-                    true,
-                );
+                if self.cfg.cinematic_bars {
+                    self.cfg.cinematic_bars = false;
+                    self.cfg.vision_preset = 0;
+                    self.timescale = 1.0;
+                    self.execute(Action::ApplyLightingPreset(0), 0);
+                    self.sync_bridge();
+                    self.push_toast(
+                        "Golden Hour Mode",
+                        "OFF",
+                        "Restored normal framing, vision, and 1.0x speed.",
+                        Duration::from_secs(3),
+                        false,
+                    );
+                } else {
+                    self.cfg.cinematic_bars = true;
+                    self.cfg.vision_preset = 4; // Metro Golden Hour
+                    self.cfg.vision_strength = 0.85;
+                    self.timescale = 0.65;
+                    self.execute(Action::ApplyLightingPreset(1), 0);
+                    self.sync_bridge();
+                    self.push_toast(
+                        "Golden Hour Mode",
+                        "Metro",
+                        "0.65x + Golden Hour + 2.39:1 bars ON (select again to disable).",
+                        Duration::from_secs(6),
+                        true,
+                    );
+                }
             }
             Action::QuirkVice1986Mode => {
                 self.cfg.vision_preset = 3; // Vice 80s Neon
@@ -15101,9 +15120,12 @@ impl MenyooState {
                     }) {
                         self.last_mission_label = format!("[{}] {}", m.chapter, m.name);
                         self.push_toast(
-                            "Mission Launcher",
+                            "Mission & Script Launcher",
                             &m.chapter,
-                            &format!("Async streaming '{}' (0x{:08X})...", m.name, m.script_hash),
+                            &format!(
+                                "Starting '{}' (0x{:08X}) — standalone scripts run live; story entries open Story Recap.",
+                                m.name, m.script_hash
+                            ),
                             Duration::from_secs(4),
                             true,
                         );
@@ -17221,7 +17243,7 @@ impl MenyooState {
                 self.push_toast(
                     "Movement Style",
                     lbl,
-                    &format!("Applied '{lbl}' movement clipset safely via motion component!"),
+                    &format!("Applied '{lbl}' locomotion style safely via LocoController!"),
                     Duration::from_secs(3),
                     self.movement_clipset_style != 0,
                 );
