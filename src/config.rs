@@ -542,9 +542,13 @@ pub struct MenyooConfig {
     /// Snapshot and restore held weapons & ammo automatically across player model swaps (`[gameplay]`).
     pub keep_weapons_on_model_change: bool,
 
-    /// Persists full-map reveal (`set_minimap_fow_enabled(0, 0)`) and NPC/Animal attack hotkey.
+    /// Persists full-map reveal (`set_minimap_fow_enabled(0, 0)`), NPC/Animal attack hotkey & animal jump.
     pub reveal_full_map: bool,
     pub npc_animal_attack_hotkey: bool,
+    pub animal_jump: bool,
+    /// FreeCam Mouse-Look toggle & sensitivity (`0.2..=3.0`, default `1.0`) under `[camera]`.
+    pub freecam_mouse_look: bool,
+    pub freecam_mouse_sens: f32,
     /// Experimental IPv6/UDP P2P Co-Op display name, last joined `[IPv6]:port` peer & host port.
     pub coop_player_name: String,
     pub coop_last_peer: String,
@@ -793,6 +797,9 @@ impl Default for MenyooConfig {
             keep_weapons_on_model_change: true,
             reveal_full_map: false,
             npc_animal_attack_hotkey: true,
+            animal_jump: true,
+            freecam_mouse_look: true,
+            freecam_mouse_sens: 1.0,
             coop_player_name: "Player".to_owned(),
             coop_last_peer: "[::1]:7788".to_owned(),
             coop_port: 7788,
@@ -1190,6 +1197,23 @@ impl MenyooConfig {
                 | ("settings", "npc_animal_attack_hotkey") => {
                     cfg.npc_animal_attack_hotkey = b();
                 }
+                ("gameplay", "animal_jump") | ("settings", "animal_jump") => {
+                    cfg.animal_jump = b();
+                }
+                ("camera", "freecam_mouse_look")
+                | ("freecam", "mouse_look")
+                | ("settings", "freecam_mouse_look") => {
+                    cfg.freecam_mouse_look = b();
+                }
+                ("camera", "freecam_mouse_sens")
+                | ("freecam", "mouse_sens")
+                | ("settings", "freecam_mouse_sens") => {
+                    if let Ok(val) = v.parse::<f32>()
+                        && val.is_finite()
+                    {
+                        cfg.freecam_mouse_sens = val.clamp(0.2, 3.0);
+                    }
+                }
                 ("coop", "player_name") => {
                     let n = v.trim();
                     if !n.is_empty() && n.len() <= 24 {
@@ -1336,7 +1360,11 @@ impl MenyooConfig {
              language = {}\n\n\
              [gameplay]\n\
              keep_weapons_on_model_change = {}\n\
-             npc_animal_attack_hotkey = {}\n\n\
+             npc_animal_attack_hotkey = {}\n\
+             animal_jump = {}\n\n\
+             [camera]\n\
+             freecam_mouse_look = {}\n\
+             freecam_mouse_sens = {:.1}\n\n\
              [coop]\n\
              player_name = {}\n\
              last_peer = {}\n\
@@ -1444,6 +1472,9 @@ impl MenyooConfig {
             if self.language.trim().is_empty() { "en" } else { self.language.trim() },
             b(self.keep_weapons_on_model_change),
             b(self.npc_animal_attack_hotkey),
+            b(self.animal_jump),
+            b(self.freecam_mouse_look),
+            self.freecam_mouse_sens.clamp(0.2, 3.0),
             if self.coop_player_name.trim().is_empty() { "Player" } else { self.coop_player_name.trim() },
             if self.coop_last_peer.trim().is_empty() { "[::1]:7788" } else { self.coop_last_peer.trim() },
             if self.coop_port < 1024 { 7788 } else { self.coop_port },
@@ -1964,5 +1995,34 @@ mod tests {
         let loaded_legacy = MenyooConfig::load(&dir);
         assert!(!loaded_legacy.cinematic_bars);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v310_animal_jump_and_freecam_mouse_look_round_trip_and_clamp() {
+        let mut cfg = MenyooConfig::default();
+        assert!(cfg.animal_jump);
+        assert!(cfg.freecam_mouse_look);
+        assert!((cfg.freecam_mouse_sens - 1.0).abs() < 1e-6);
+
+        cfg.animal_jump = false;
+        cfg.freecam_mouse_look = false;
+        cfg.freecam_mouse_sens = 2.3;
+        let ini = cfg.format_ini();
+        assert!(ini.contains("[gameplay]"));
+        assert!(ini.contains("animal_jump = false"));
+        assert!(ini.contains("[camera]"));
+        assert!(ini.contains("freecam_mouse_look = false"));
+        assert!(ini.contains("freecam_mouse_sens = 2.3"));
+        let parsed = MenyooConfig::parse_ini(&ini);
+        assert!(!parsed.animal_jump);
+        assert!(!parsed.freecam_mouse_look);
+        assert!((parsed.freecam_mouse_sens - 2.3).abs() < 1e-5);
+
+        let hi = MenyooConfig::parse_ini("[camera]\nfreecam_mouse_sens = 99.0\n");
+        assert!((hi.freecam_mouse_sens - 3.0).abs() < 1e-6);
+        let lo = MenyooConfig::parse_ini("[camera]\nfreecam_mouse_sens = 0.01\n");
+        assert!((lo.freecam_mouse_sens - 0.2).abs() < 1e-6);
+        let nan = MenyooConfig::parse_ini("[camera]\nfreecam_mouse_sens = NaN\n");
+        assert!((nan.freecam_mouse_sens - 1.0).abs() < 1e-6);
     }
 }

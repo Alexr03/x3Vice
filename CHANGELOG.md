@@ -2,6 +2,32 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v3.1.0 — Wear Any Character Appearance, 100% Named NPCs (`2,714 / 2,714`), Animal Jumping, 5-Layer Vehicle Unlock, FreeCam Mouse-Look, Custom Map Pins, Full Base-Body Strip & True 6-Star Wanted
+
+### 8 Community-Requested Features & Fixes (Schema v28 — `923` Active RVAs, `15,873` Catalog Entries)
+- **Wear Any Character Appearance (Keep Protagonist Animations, Melee, Shops & Cutscenes) (`src/hook.rs`, `src/menu.rs`):**
+  - Cleanroom MIT reimplementation of appearance-level MetaPed swapping (inspired by and crediting the community `vicky-mod` technical write-up) using **zero-trampoline 5-byte `0xE8` callsite hooks** across all `10` verified dress/factory/session-reset callsites plus a **100% non-blocking async donor MetaPed streaming state machine** (`get_model_look_appearance` -> async stream request -> outfit pin/LOD/token gate -> `dress_existing_ped` with safe non-null callbacks & automatic stream-request destructor cleanup).
+  - Adds **Wear Appearance Mode (Keep Protag Rig)**, **Appearance Outfit Variant (`0..7`)** live hair/outfit cycling, and **Revert Character Appearance** (cleanly restoring original protagonist & all 10 callsites) directly inside **`Player Options → Skin / Model Changer`**.
+- **100% Named NPC Catalog (`2,714 / 2,714` Peds, `0` False `"Player"` Labels) (`src/names.rs`, `src/trainer.rs`, Release `names.json`):**
+  - Expanded external Schema v6 `names.json` from `1,026 -> 2,714` unique, searchable ped names (`15,873` grand total entries across 12 sections; `1,762` exact 64-bit verified models [`+736` newly resolved] + `952` engine-metadata classified NPCs), including **`148` searchable Law / SWAT / Tactical / Police NPCs (`50` female)** with **`0` false `"Player"` labels** on non-protagonists.
+  - Hardened `names::is_generic_ped_name` to strip `~x~` inline format tags and reject `"Player 1"` / `"Player Ped"` / `"Player Character"` / `"player_*"` / `"Pedestrian"` variants while preserving descriptive names (such as `"Tennis Player"`), added `names::format_unnamed_ped_fallback`, and removed inline binary-noise vehicle-name reads from ped model scanning.
+- **Animal Jumping (`Spacebar / A / Cross` + `Jump Now`) (`src/hook.rs`, `src/menu.rs`, `src/config.rs`):**
+  - Added default-ON land-animal jump boost (**Animal Jump**) with smooth parabolic ground-detach lift (`Spacebar`, Xbox `A`, PlayStation `Cross`) plus a manual **Jump Now** action inside **`Player Options → Play As Animals`**.
+- **5-Layer Owned & Locked Vehicle Entry Unlock (`src/hook.rs`, `src/menu.rs`):**
+  - Upgraded `bypass_vehicle_immobilizer` to clear all **5 verified entry-rejection gates** — door locks + 64-bit reason/override bitsets, exclusive driver & seat-manager lock flags, vehicle variation & entry-state bits, keyless/ignition flags, and tracker flags — automatically on normal spawned vehicles and on current + nearby (`14 m`) vehicles when unlocking.
+- **FreeCam Mouse-Look (`0.00 ms` Idle) (`src/hook.rs`, `src/menu.rs`, `src/config.rs`):**
+  - Added foreground mouse-orbit yaw & pitch control (**FreeCam Mouse-Look**) with configurable **FreeCam Mouse Sensitivity (`0.2x–3.0x`)** for Detached Photo/Drone FreeCam and No-Clip FreeCam (`0.00 ms` overhead when OFF).
+- **Pause-Map `ADD MARKER (X)` Custom Pin Teleport (`src/trainer.rs`):**
+  - Added a 100% read-only `FastSafeReader` Swiss-table walker (`g_map_marker_mgr`) wired into the active waypoint priority chain so BOTH **`SET DESTINATION (A)`** AND **`ADD MARKER (X)`** green star pins resolve live and teleport accurately (`0.00 m` XY error).
+- **Complete Base-Body Strip (`src/hook.rs`, `src/menu.rs`):**
+  - Upgraded **Strip All Clothes** to remove all non-base wearable categories and re-equip full unmasked base-body upper, lower, and detail items so cut-down under-clothing meshes never remain.
+- **True 6-Star Max Wanted Escalation (`src/hook.rs`):**
+  - Fixed the 5-star cap by updating `max_wanted_level` and `max_wanted_points` via `set_max_wanted_level(6)` before applying 6-star wanted level (cleanly restoring `5` on reset to `0`).
+- **Schema v28 (`923` Active External RVAs) & Language Pack Update (`371` Strings):**
+  - Upgraded `config/rvas.example.json` (`0` non-zero in git) and bundled Release `rvas.json` to Schema **v28** (`+83` additive keys across globals, offsets, hooks & functions; `923` active) and added all 7 new `v3.1.0` UI strings to **`pt-BR`**, **`fr-FR`**, and **`es-ES`** (`371` strings each).
+
+---
+
 ## v3.0.1 — Real Pause-Map Pins & Live FOW Unlock, Crash-Free Animal/NPC Melee + Real Health Damage, 64 Live `LocoController` Styles, Visible 3D Backpacks & Pause-Safe Missions
 
 ### Verified Community Bug Fixes & Upgrades (Schema v27 — `841` Active RVAs)

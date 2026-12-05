@@ -547,14 +547,16 @@ pub fn is_generic_ped_name(name: &str) -> bool {
         return true;
     }
 
-    // Strip any bracketed tags such as `[Loaded]`, `[Law]`, `[0x12345678]`.
+    // Strip inline formatting codes (`~x~`, `~s~`, etc.) and bracketed tags (`[Loaded]`, `[Law]`, `[0x12345678]`).
     let mut cleaned = String::with_capacity(trimmed.len());
     let mut depth = 0u32;
+    let mut in_tilde = false;
     for ch in trimmed.chars() {
         match ch {
-            '[' => depth = depth.saturating_add(1),
-            ']' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => cleaned.push(ch),
+            '~' if depth == 0 => in_tilde = !in_tilde,
+            '[' if !in_tilde => depth = depth.saturating_add(1),
+            ']' if !in_tilde => depth = depth.saturating_sub(1),
+            _ if depth == 0 && !in_tilde => cleaned.push(ch),
             _ => {}
         }
     }
@@ -571,18 +573,46 @@ pub fn is_generic_ped_name(name: &str) -> bool {
     }
 
     let lower = core.to_ascii_lowercase();
+    if lower.starts_with("player_")
+        || lower.starts_with("player-")
+        || lower.starts_with("ped_")
+        || lower.starts_with("npc_")
+    {
+        return true;
+    }
     matches!(
         lower.as_str(),
         "player"
+            | "player ped"
+            | "player character"
+            | "player model"
+            | "player skin"
             | "local player"
             | "main player"
             | "story player"
+            | "default player"
+            | "mp player"
+            | "freemode player"
+            | "online player"
+            | "single player"
+            | "network player"
+            | "ai player"
+            | "npc player"
+            | "ped player"
             | "protagonist"
             | "hero"
             | "avatar"
             | "ped"
             | "ped model"
+            | "pedestrian"
+            | "human ped"
+            | "generic ped"
+            | "ambient ped"
+            | "unnamed ped"
+            | "default ped"
+            | "story ped"
             | "npc"
+            | "ambient npc"
             | "metro npc"
             | "civilian"
             | "metro civilian"
@@ -647,6 +677,32 @@ pub fn is_generic_ped_name(name: &str) -> bool {
             | "tbd"
             | "wip"
     )
+}
+
+/// Formats a deterministic, non-`"Player"` fallback label for an unnamed ped model hash
+/// using its catalog category, law flag, loaded state, and upper 32-bit hex ID.
+pub fn format_unnamed_ped_fallback(
+    category: PedCatalogCategory,
+    is_law: bool,
+    is_loaded: bool,
+    hash64: u64,
+) -> String {
+    let cls = if is_law {
+        "Law Officer"
+    } else {
+        match category {
+            PedCatalogCategory::Animal => "Wildlife",
+            PedCatalogCategory::Player => "Lead Character",
+            PedCatalogCategory::Npc => {
+                if is_loaded {
+                    "Loaded NPC"
+                } else {
+                    "NPC Ped"
+                }
+            }
+        }
+    };
+    format!("{cls} [0x{:08X}]", (hash64 >> 32) as u32)
 }
 
 /// Infers a ped's catalog category from its model identifier or display name using
@@ -2691,5 +2747,49 @@ mod tests {
         assert_eq!(locations_by_category("meditation").len(), 1);
         assert_eq!(locations_by_category("all").len(), 2);
         assert_eq!(locations_by_category("missing").len(), 0);
+    }
+
+    #[test]
+    fn generic_ped_name_rejects_formatted_player_variants_and_preserves_descriptive_names() {
+        for bad in [
+            "Player",
+            "player",
+            "~r~Player~s~",
+            "~s~Player [Loaded]",
+            "Player 1",
+            "Player #002",
+            "Player Ped",
+            "Player Character",
+            "Player Model",
+            "Default Player",
+            "Freemode Player",
+            "MP Player",
+            "player_00",
+            "player-default",
+            "Pedestrian",
+            "Ambient NPC",
+            "Unnamed Ped",
+        ] {
+            assert!(is_generic_ped_name(bad), "expected generic rejection for {bad:?}");
+        }
+        for good in [
+            "Tennis Player",
+            "Guitar Player",
+            "Basketball Player",
+            "Tactical Officer (F)",
+            "Patrol Police Officer (F)",
+            "Harbor Security Guard (M)",
+            "Red Fox",
+        ] {
+            assert!(!is_generic_ped_name(good), "unexpected generic rejection for {good:?}");
+        }
+        let law_fb = format_unnamed_ped_fallback(PedCatalogCategory::Npc, true, false, 0xABCD_1234_0000_0001);
+        assert_eq!(law_fb, "Law Officer [0xABCD1234]");
+        assert!(!law_fb.to_ascii_lowercase().contains("player"));
+        let npc_fb = format_unnamed_ped_fallback(PedCatalogCategory::Npc, false, false, 0x1122_3344_5566_7788);
+        assert_eq!(npc_fb, "NPC Ped [0x11223344]");
+        assert!(!npc_fb.to_ascii_lowercase().contains("player"));
+        let anim_fb = format_unnamed_ped_fallback(PedCatalogCategory::Animal, false, true, 0x5566_7788_0000_0000);
+        assert_eq!(anim_fb, "Wildlife [0x55667788]");
     }
 }

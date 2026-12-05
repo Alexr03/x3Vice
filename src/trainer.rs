@@ -1801,6 +1801,91 @@ pub struct RvaTable {
     pub fn_health_comp_is_dead: u64,
     pub fn_get_ped_speech_ent_direct: u64,
     pub fn_speech_play_sound_hash: u64,
+    // Schema v28 (v3.1.0: Character Appearance Swap, Full Base-Body Strip, 5-Layer Owned-Car Unlock,
+    // Pause-Map POI Star Marker Swiss-Table, and True 6-Star Max Wanted API)
+    pub metaped_cat_bodyuppers: u32,
+    pub metaped_cat_bodylowers: u32,
+    pub metaped_cat_bodynipples: u32,
+    pub metaped_cat_bodygenitals: u32,
+    pub metaped_cat_body_lower_f_detail: u32,
+    pub metaped_body_upper_root_m: u32,
+    pub metaped_body_upper_root_f: u32,
+    pub metaped_body_upper_protag_m: u32,
+    pub metaped_body_upper_protag_f: u32,
+    pub metaped_body_lower_root_m: u32,
+    pub metaped_body_lower_root_f: u32,
+    pub metaped_body_lower_bare_m: u32,
+    pub metaped_body_lower_bare_f: u32,
+    pub metaped_body_lower_protag_m: u32,
+    pub metaped_body_lower_protag_f: u32,
+    pub metaped_body_nipples_f: u32,
+    pub metaped_body_nipples_f_base: u32,
+    pub g_map_marker_mgr: u64,
+    pub max_wanted_points: u64,
+    pub wanted_max_points_cap: u64,
+    pub entity_model_info_off: u64,
+    pub model_info_hash64_off: u64,
+    pub model_info_filed_hash_off: u64,
+    pub outfit_record_lod_off: u64,
+    pub outfit_record_token_off: u64,
+    pub veh_entry_state_off: u64,
+    pub veh_door_lock_bitset_off: u64,
+    pub veh_door_lock_override_off: u64,
+    pub veh_door_lock_flags61_off: u64,
+    pub veh_door_lock_flags62_off: u64,
+    pub veh_door_lock_flags63_off: u64,
+    pub veh_seat_mgr_flags10_off: u64,
+    pub veh_seat_mgr_flags14_off: u64,
+    pub veh_seat_mgr_block_entry_off: u64,
+    pub veh_seat_mgr_excl_driver_off: u64,
+    pub veh_var_comp_flags_off: u64,
+    pub veh_tracker_arr_count_off: u64,
+    pub veh_tracker_arr_ptr_off: u64,
+    pub veh_tracker_entry_stride: u64,
+    pub veh_tracker_entry_flags_off: u64,
+    pub map_marker_groups_count_off: u64,
+    pub map_marker_groups_ptr_off: u64,
+    pub map_marker_group_stride: u64,
+    pub map_marker_bucket_stride: u64,
+    pub map_marker_entries_off: u64,
+    pub map_marker_entry_stride: u64,
+    pub map_marker_count_off: u64,
+    pub map_marker_max_entries: u64,
+    pub ped_factory_callsite_1: u64,
+    pub ped_factory_callsite_2: u64,
+    pub ped_factory_orig_target: u64,
+    pub dress_ped_callsite_1: u64,
+    pub dress_ped_callsite_2: u64,
+    pub dress_ped_callsite_3: u64,
+    pub dress_ped_callsite_4: u64,
+    pub dress_ped_callsite_5: u64,
+    pub dress_ped_callsite_6: u64,
+    pub dress_ped_orig_target: u64,
+    pub session_reset_callsite_1: u64,
+    pub session_reset_callsite_2: u64,
+    pub session_reset_orig_target: u64,
+    pub fn_get_model_look_appearance: u64,
+    pub fn_is_model_and_look_loaded: u64,
+    pub fn_request_model_and_look_async: u64,
+    pub fn_is_stream_req_loaded: u64,
+    pub fn_resolve_stream_req_look: u64,
+    pub fn_pin_outfit_record: u64,
+    pub fn_stream_req_dtor: u64,
+    pub fn_stream_look_for_model: u64,
+    pub fn_lookup_outfit_record: u64,
+    pub fn_dress_existing_ped: u64,
+    pub fn_session_reset: u64,
+    pub fn_composer_alloc: u64,
+    pub fn_composer_clear: u64,
+    pub fn_composer_add_look: u64,
+    pub fn_composer_read_entry: u64,
+    pub fn_composer_release: u64,
+    pub fn_veh_set_doors_locked_direct: u64,
+    pub fn_veh_door_lock_set_state: u64,
+    pub fn_veh_clear_exclusive_drivers: u64,
+    pub fn_set_max_wanted_level: u64,
+    pub fn_wanted_points_for_level: u64,
+    pub fn_wanted_level_for_points: u64,
     /// Dynamic MetaVehicle mod category label -> hash pairs loaded from `veh_mod_categories`.
     pub veh_mod_categories: Vec<(String, u32)>,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
@@ -2915,6 +3000,137 @@ impl RvaTable {
         t.fn_get_ped_speech_ent_direct =
             parse_json_hex(&text, "get_ped_speech_ent_direct").unwrap_or(0);
         t.fn_speech_play_sound_hash = parse_json_hex(&text, "speech_play_sound_hash").unwrap_or(0);
+        // Schema v28: Character Appearance Swap, Full Base-Body Strip, 5-Layer Owned-Car Unlock,
+        // Pause-Map POI Star Marker Swiss-Table, and True 6-Star Max Wanted API
+        t.metaped_cat_bodyuppers =
+            parse_json_hex(&text, "metaped_cat_bodyuppers").unwrap_or(0) as u32;
+        t.metaped_cat_bodylowers =
+            parse_json_hex(&text, "metaped_cat_bodylowers").unwrap_or(0) as u32;
+        t.metaped_cat_bodynipples =
+            parse_json_hex(&text, "metaped_cat_bodynipples").unwrap_or(0) as u32;
+        t.metaped_cat_bodygenitals =
+            parse_json_hex(&text, "metaped_cat_bodygenitals").unwrap_or(0) as u32;
+        t.metaped_cat_body_lower_f_detail =
+            parse_json_hex(&text, "metaped_cat_body_lower_f_detail").unwrap_or(0) as u32;
+        t.metaped_body_upper_root_m =
+            parse_json_hex(&text, "metaped_body_upper_root_m").unwrap_or(0) as u32;
+        t.metaped_body_upper_root_f =
+            parse_json_hex(&text, "metaped_body_upper_root_f").unwrap_or(0) as u32;
+        t.metaped_body_upper_protag_m =
+            parse_json_hex(&text, "metaped_body_upper_protag_m").unwrap_or(0) as u32;
+        t.metaped_body_upper_protag_f =
+            parse_json_hex(&text, "metaped_body_upper_protag_f").unwrap_or(0) as u32;
+        t.metaped_body_lower_root_m =
+            parse_json_hex(&text, "metaped_body_lower_root_m").unwrap_or(0) as u32;
+        t.metaped_body_lower_root_f =
+            parse_json_hex(&text, "metaped_body_lower_root_f").unwrap_or(0) as u32;
+        t.metaped_body_lower_bare_m =
+            parse_json_hex(&text, "metaped_body_lower_bare_m").unwrap_or(0) as u32;
+        t.metaped_body_lower_bare_f =
+            parse_json_hex(&text, "metaped_body_lower_bare_f").unwrap_or(0) as u32;
+        t.metaped_body_lower_protag_m =
+            parse_json_hex(&text, "metaped_body_lower_protag_m").unwrap_or(0) as u32;
+        t.metaped_body_lower_protag_f =
+            parse_json_hex(&text, "metaped_body_lower_protag_f").unwrap_or(0) as u32;
+        t.metaped_body_nipples_f =
+            parse_json_hex(&text, "metaped_body_nipples_f").unwrap_or(0) as u32;
+        t.metaped_body_nipples_f_base =
+            parse_json_hex(&text, "metaped_body_nipples_f_base").unwrap_or(0) as u32;
+        t.g_map_marker_mgr = parse_json_hex(&text, "g_map_marker_mgr").unwrap_or(0);
+        t.max_wanted_points = parse_json_hex(&text, "max_wanted_points").unwrap_or(0);
+        t.wanted_max_points_cap = parse_json_hex(&text, "wanted_max_points_cap").unwrap_or(0);
+        t.entity_model_info_off = parse_json_hex(&text, "entity_model_info_off").unwrap_or(0);
+        t.model_info_hash64_off = parse_json_hex(&text, "model_info_hash64_off").unwrap_or(0);
+        t.model_info_filed_hash_off =
+            parse_json_hex(&text, "model_info_filed_hash_off").unwrap_or(0);
+        t.outfit_record_lod_off = parse_json_hex(&text, "outfit_record_lod_off").unwrap_or(0);
+        t.outfit_record_token_off = parse_json_hex(&text, "outfit_record_token_off").unwrap_or(0);
+        t.veh_entry_state_off = parse_json_hex(&text, "veh_entry_state_off").unwrap_or(0);
+        t.veh_door_lock_bitset_off =
+            parse_json_hex(&text, "veh_door_lock_bitset_off").unwrap_or(0);
+        t.veh_door_lock_override_off =
+            parse_json_hex(&text, "veh_door_lock_override_off").unwrap_or(0);
+        t.veh_door_lock_flags61_off =
+            parse_json_hex(&text, "veh_door_lock_flags61_off").unwrap_or(0);
+        t.veh_door_lock_flags62_off =
+            parse_json_hex(&text, "veh_door_lock_flags62_off").unwrap_or(0);
+        t.veh_door_lock_flags63_off =
+            parse_json_hex(&text, "veh_door_lock_flags63_off").unwrap_or(0);
+        t.veh_seat_mgr_flags10_off =
+            parse_json_hex(&text, "veh_seat_mgr_flags10_off").unwrap_or(0);
+        t.veh_seat_mgr_flags14_off =
+            parse_json_hex(&text, "veh_seat_mgr_flags14_off").unwrap_or(0);
+        t.veh_seat_mgr_block_entry_off =
+            parse_json_hex(&text, "veh_seat_mgr_block_entry_off").unwrap_or(0);
+        t.veh_seat_mgr_excl_driver_off =
+            parse_json_hex(&text, "veh_seat_mgr_excl_driver_off").unwrap_or(0);
+        t.veh_var_comp_flags_off = parse_json_hex(&text, "veh_var_comp_flags_off").unwrap_or(0);
+        t.veh_tracker_arr_count_off =
+            parse_json_hex(&text, "veh_tracker_arr_count_off").unwrap_or(0);
+        t.veh_tracker_arr_ptr_off = parse_json_hex(&text, "veh_tracker_arr_ptr_off").unwrap_or(0);
+        t.veh_tracker_entry_stride =
+            parse_json_hex(&text, "veh_tracker_entry_stride").unwrap_or(0);
+        t.veh_tracker_entry_flags_off =
+            parse_json_hex(&text, "veh_tracker_entry_flags_off").unwrap_or(0);
+        t.map_marker_groups_count_off =
+            parse_json_hex(&text, "map_marker_groups_count_off").unwrap_or(0);
+        t.map_marker_groups_ptr_off =
+            parse_json_hex(&text, "map_marker_groups_ptr_off").unwrap_or(0);
+        t.map_marker_group_stride = parse_json_hex(&text, "map_marker_group_stride").unwrap_or(0);
+        t.map_marker_bucket_stride =
+            parse_json_hex(&text, "map_marker_bucket_stride").unwrap_or(0);
+        t.map_marker_entries_off = parse_json_hex(&text, "map_marker_entries_off").unwrap_or(0);
+        t.map_marker_entry_stride = parse_json_hex(&text, "map_marker_entry_stride").unwrap_or(0);
+        t.map_marker_count_off = parse_json_hex(&text, "map_marker_count_off").unwrap_or(0);
+        t.map_marker_max_entries = parse_json_hex(&text, "map_marker_max_entries").unwrap_or(0);
+        t.ped_factory_callsite_1 = parse_json_hex(&text, "ped_factory_callsite_1").unwrap_or(0);
+        t.ped_factory_callsite_2 = parse_json_hex(&text, "ped_factory_callsite_2").unwrap_or(0);
+        t.ped_factory_orig_target = parse_json_hex(&text, "ped_factory_orig_target").unwrap_or(0);
+        t.dress_ped_callsite_1 = parse_json_hex(&text, "dress_ped_callsite_1").unwrap_or(0);
+        t.dress_ped_callsite_2 = parse_json_hex(&text, "dress_ped_callsite_2").unwrap_or(0);
+        t.dress_ped_callsite_3 = parse_json_hex(&text, "dress_ped_callsite_3").unwrap_or(0);
+        t.dress_ped_callsite_4 = parse_json_hex(&text, "dress_ped_callsite_4").unwrap_or(0);
+        t.dress_ped_callsite_5 = parse_json_hex(&text, "dress_ped_callsite_5").unwrap_or(0);
+        t.dress_ped_callsite_6 = parse_json_hex(&text, "dress_ped_callsite_6").unwrap_or(0);
+        t.dress_ped_orig_target = parse_json_hex(&text, "dress_ped_orig_target").unwrap_or(0);
+        t.session_reset_callsite_1 =
+            parse_json_hex(&text, "session_reset_callsite_1").unwrap_or(0);
+        t.session_reset_callsite_2 =
+            parse_json_hex(&text, "session_reset_callsite_2").unwrap_or(0);
+        t.session_reset_orig_target =
+            parse_json_hex(&text, "session_reset_orig_target").unwrap_or(0);
+        t.fn_get_model_look_appearance =
+            parse_json_hex(&text, "get_model_look_appearance").unwrap_or(0);
+        t.fn_is_model_and_look_loaded =
+            parse_json_hex(&text, "is_model_and_look_loaded").unwrap_or(0);
+        t.fn_request_model_and_look_async =
+            parse_json_hex(&text, "request_model_and_look_async").unwrap_or(0);
+        t.fn_is_stream_req_loaded = parse_json_hex(&text, "is_stream_req_loaded").unwrap_or(0);
+        t.fn_resolve_stream_req_look =
+            parse_json_hex(&text, "resolve_stream_req_look").unwrap_or(0);
+        t.fn_pin_outfit_record = parse_json_hex(&text, "pin_outfit_record").unwrap_or(0);
+        t.fn_stream_req_dtor = parse_json_hex(&text, "stream_req_dtor").unwrap_or(0);
+        t.fn_stream_look_for_model =
+            parse_json_hex(&text, "stream_look_for_model").unwrap_or(0);
+        t.fn_lookup_outfit_record = parse_json_hex(&text, "lookup_outfit_record").unwrap_or(0);
+        t.fn_dress_existing_ped = parse_json_hex(&text, "dress_existing_ped").unwrap_or(0);
+        t.fn_session_reset = parse_json_hex(&text, "session_reset").unwrap_or(0);
+        t.fn_composer_alloc = parse_json_hex(&text, "composer_alloc").unwrap_or(0);
+        t.fn_composer_clear = parse_json_hex(&text, "composer_clear").unwrap_or(0);
+        t.fn_composer_add_look = parse_json_hex(&text, "composer_add_look").unwrap_or(0);
+        t.fn_composer_read_entry = parse_json_hex(&text, "composer_read_entry").unwrap_or(0);
+        t.fn_composer_release = parse_json_hex(&text, "composer_release").unwrap_or(0);
+        t.fn_veh_set_doors_locked_direct =
+            parse_json_hex(&text, "veh_set_doors_locked_direct").unwrap_or(0);
+        t.fn_veh_door_lock_set_state =
+            parse_json_hex(&text, "veh_door_lock_set_state").unwrap_or(0);
+        t.fn_veh_clear_exclusive_drivers =
+            parse_json_hex(&text, "veh_clear_exclusive_drivers").unwrap_or(0);
+        t.fn_set_max_wanted_level = parse_json_hex(&text, "set_max_wanted_level").unwrap_or(0);
+        t.fn_wanted_points_for_level =
+            parse_json_hex(&text, "wanted_points_for_level").unwrap_or(0);
+        t.fn_wanted_level_for_points =
+            parse_json_hex(&text, "wanted_level_for_points").unwrap_or(0);
         t.veh_mod_categories = parse_veh_mod_categories(&text);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
@@ -3824,6 +4040,89 @@ impl RvaTable {
             self.fn_health_comp_is_dead,
             self.fn_get_ped_speech_ent_direct,
             self.fn_speech_play_sound_hash,
+            u64::from(self.metaped_cat_bodyuppers),
+            u64::from(self.metaped_cat_bodylowers),
+            u64::from(self.metaped_cat_bodynipples),
+            u64::from(self.metaped_cat_bodygenitals),
+            u64::from(self.metaped_cat_body_lower_f_detail),
+            u64::from(self.metaped_body_upper_root_m),
+            u64::from(self.metaped_body_upper_root_f),
+            u64::from(self.metaped_body_upper_protag_m),
+            u64::from(self.metaped_body_upper_protag_f),
+            u64::from(self.metaped_body_lower_root_m),
+            u64::from(self.metaped_body_lower_root_f),
+            u64::from(self.metaped_body_lower_bare_m),
+            u64::from(self.metaped_body_lower_bare_f),
+            u64::from(self.metaped_body_lower_protag_m),
+            u64::from(self.metaped_body_lower_protag_f),
+            u64::from(self.metaped_body_nipples_f),
+            u64::from(self.metaped_body_nipples_f_base),
+            self.g_map_marker_mgr,
+            self.max_wanted_points,
+            self.wanted_max_points_cap,
+            self.entity_model_info_off,
+            self.model_info_hash64_off,
+            self.model_info_filed_hash_off,
+            self.outfit_record_lod_off,
+            self.outfit_record_token_off,
+            self.veh_entry_state_off,
+            self.veh_door_lock_bitset_off,
+            self.veh_door_lock_override_off,
+            self.veh_door_lock_flags61_off,
+            self.veh_door_lock_flags62_off,
+            self.veh_door_lock_flags63_off,
+            self.veh_seat_mgr_flags10_off,
+            self.veh_seat_mgr_flags14_off,
+            self.veh_seat_mgr_block_entry_off,
+            self.veh_seat_mgr_excl_driver_off,
+            self.veh_var_comp_flags_off,
+            self.veh_tracker_arr_count_off,
+            self.veh_tracker_arr_ptr_off,
+            self.veh_tracker_entry_stride,
+            self.veh_tracker_entry_flags_off,
+            self.map_marker_groups_count_off,
+            self.map_marker_groups_ptr_off,
+            self.map_marker_group_stride,
+            self.map_marker_bucket_stride,
+            self.map_marker_entries_off,
+            self.map_marker_entry_stride,
+            self.map_marker_count_off,
+            self.map_marker_max_entries,
+            self.ped_factory_callsite_1,
+            self.ped_factory_callsite_2,
+            self.ped_factory_orig_target,
+            self.dress_ped_callsite_1,
+            self.dress_ped_callsite_2,
+            self.dress_ped_callsite_3,
+            self.dress_ped_callsite_4,
+            self.dress_ped_callsite_5,
+            self.dress_ped_callsite_6,
+            self.dress_ped_orig_target,
+            self.session_reset_callsite_1,
+            self.session_reset_callsite_2,
+            self.session_reset_orig_target,
+            self.fn_get_model_look_appearance,
+            self.fn_is_model_and_look_loaded,
+            self.fn_request_model_and_look_async,
+            self.fn_is_stream_req_loaded,
+            self.fn_resolve_stream_req_look,
+            self.fn_pin_outfit_record,
+            self.fn_stream_req_dtor,
+            self.fn_stream_look_for_model,
+            self.fn_lookup_outfit_record,
+            self.fn_dress_existing_ped,
+            self.fn_session_reset,
+            self.fn_composer_alloc,
+            self.fn_composer_clear,
+            self.fn_composer_add_look,
+            self.fn_composer_read_entry,
+            self.fn_composer_release,
+            self.fn_veh_set_doors_locked_direct,
+            self.fn_veh_door_lock_set_state,
+            self.fn_veh_clear_exclusive_drivers,
+            self.fn_set_max_wanted_level,
+            self.fn_wanted_points_for_level,
+            self.fn_wanted_level_for_points,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -5532,6 +5831,97 @@ pub fn read_cblip_pos_and_flags(blip_addr: usize) -> Option<([f32; 3], u16, bool
 /// Safely reads the player's active Pause Map Waypoint, Map Pin, GPS route slot,
 /// scripted GPS objective, or live `g_BlipPool` route-tagged blip using the verified 7-priority chain.
 /// Returns `(world_xyz, is_player_map_waypoint)`.
+/// Reads the newest Pause-Map Point-of-Interest marker (`ADD MARKER`) from the read-only
+/// `g_map_marker_mgr` Swiss-table using `FastSafeReader` (works identically paused or unpaused!).
+/// Returns `Some((blip_id, [x, y, z]))` for telemetry & live verification.
+pub fn read_pausemap_poi_marker_diag(base: u64, rvas: &RvaTable) -> Option<(u32, [f32; 3])> {
+    if !rvas.loaded
+        || rvas.g_map_marker_mgr == 0
+        || rvas.map_marker_groups_count_off == 0
+        || rvas.map_marker_groups_ptr_off == 0
+        || rvas.map_marker_group_stride == 0
+        || rvas.map_marker_bucket_stride == 0
+        || rvas.map_marker_entry_stride < 20
+        || rvas.map_marker_count_off == 0
+        || rvas.map_marker_max_entries == 0
+    {
+        return None;
+    }
+    let mut reader = FastSafeReader::new();
+    let mgr_addr = base.checked_add(rvas.g_map_marker_mgr)?;
+    let mgr = reader.read::<u64>(mgr_addr as usize)?;
+    if mgr <= 0x10000 {
+        return None;
+    }
+    let group_count = reader.read::<u32>((mgr.checked_add(rvas.map_marker_groups_count_off)?) as usize)?;
+    let groups_ptr = reader.read::<u64>((mgr.checked_add(rvas.map_marker_groups_ptr_off)?) as usize)?;
+    if group_count == 0 || group_count > 256 || groups_ptr <= 0x10000 {
+        return None;
+    }
+    let g_stride = rvas.map_marker_group_stride;
+    let b_stride = rvas.map_marker_bucket_stride;
+    let e_off = rvas.map_marker_entries_off;
+    let e_stride = rvas.map_marker_entry_stride;
+    let cnt_off = rvas.map_marker_count_off;
+    let max_cnt = rvas.map_marker_max_entries.min(256) as i32;
+
+    let mut best: Option<(u32, [f32; 3])> = None;
+    for g in 0..u64::from(group_count) {
+        let Some(group) = groups_ptr.checked_add(g.checked_mul(g_stride)?) else {
+            break;
+        };
+        let Some(ctrl) = reader.read::<[u8; 16]>(group as usize) else {
+            continue;
+        };
+        for j in 0..16u64 {
+            if (ctrl[j as usize] & 0x80) != 0 {
+                continue; // empty or deleted Swiss-table slot
+            }
+            let Some(bucket) = group
+                .checked_add(16)
+                .and_then(|p| p.checked_add(j.checked_mul(b_stride)?))
+            else {
+                continue;
+            };
+            let Some(count) = reader.read::<i32>((bucket.wrapping_add(cnt_off)) as usize) else {
+                continue;
+            };
+            if count <= 0 || count > max_cnt {
+                continue;
+            }
+            let idx = (count - 1) as u64;
+            let Some(entry) = bucket
+                .checked_add(e_off)
+                .and_then(|p| p.checked_add(idx.checked_mul(e_stride)?))
+            else {
+                continue;
+            };
+            let Some(v) = reader.read::<[f32; 4]>(entry as usize) else {
+                continue;
+            };
+            let Some(blip_id) = reader.read::<u32>((entry.wrapping_add(16)) as usize) else {
+                continue;
+            };
+            if v[0].is_finite()
+                && v[1].is_finite()
+                && v[2].is_finite()
+                && (v[0].abs() > 1.0 || v[1].abs() > 1.0)
+                && v[0].abs() < 20_000.0
+                && v[1].abs() < 20_000.0
+                && best.is_none_or(|(prev_id, _)| blip_id >= prev_id)
+            {
+                best = Some((blip_id, [v[0], v[1], v[2]]));
+            }
+        }
+    }
+    best
+}
+
+/// Convenience wrapper returning only the `[x, y, z]` world coordinates of the newest Pause-Map POI pin.
+pub fn read_pausemap_poi_marker(base: u64, rvas: &RvaTable) -> Option<[f32; 3]> {
+    read_pausemap_poi_marker_diag(base, rvas).map(|(_, pos)| pos)
+}
+
 pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], bool)> {
     if base == 0 || !rvas.loaded {
         return None;
@@ -5578,7 +5968,11 @@ pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], boo
     {
         return Some(([v[0], v[1], v[2]], true));
     }
-    // Priority 4: Portal / Secondary User-Placed Map Pin (`waypoint_pin_active == 1` -> `waypoint_pin_pos`)
+    // Priority 4: Pause-Map `ADD MARKER (X)` Point-of-Interest Swiss-Table (`g_map_marker_mgr`)
+    if let Some(pos) = read_pausemap_poi_marker(base, rvas) {
+        return Some((pos, true));
+    }
+    // Priority 5: Portal / Secondary User-Placed Map Pin (`waypoint_pin_active == 1` -> `waypoint_pin_pos`)
     if rvas.waypoint_pin_active != 0
         && rvas.waypoint_pin_pos != 0
         && safe_read::<u8>((base + rvas.waypoint_pin_active) as usize) == Some(1)
@@ -8344,7 +8738,7 @@ pub fn scan_live_ped_catalog(base: u64, rvas: &RvaTable) -> Vec<PedCatalogEntry>
             if hash64 == 0 || !seen.insert(hash64) {
                 continue;
             }
-            let inline = try_read_inline_vehicle_name(&mut reader, mi);
+            let inline: Option<String> = None;
             let (ext, is_law) = inspect_ped_mi(&mut reader, mi);
             world_raw.push((mi, hash64, true, inline, ext, is_law));
             if world_raw.len() >= 256 {
@@ -8422,7 +8816,7 @@ pub fn scan_live_ped_catalog(base: u64, rvas: &RvaTable) -> Vec<PedCatalogEntry>
                 if (tb & 7) != 6 {
                     continue;
                 }
-                let inline = try_read_inline_vehicle_name(&mut reader, mi);
+                let inline: Option<String> = None;
                 let (ext, is_law) = inspect_ped_mi(&mut reader, mi);
                 table_raw.push((mi, hash64, false, inline, ext, is_law));
             }
@@ -8465,7 +8859,7 @@ pub fn scan_live_ped_catalog(base: u64, rvas: &RvaTable) -> Vec<PedCatalogEntry>
 
     let mut ped_named = 0usize;
     let mut world_peds = Vec::<PedCatalogEntry>::with_capacity(world_raw.len());
-    for (idx, (mi, hash64, is_loaded, inline, ext, is_law)) in world_raw.into_iter().enumerate() {
+    for (mi, hash64, is_loaded, inline, ext, is_law) in world_raw {
         let mut gxt_name: Option<String> = None;
         for &off in &cal_offs {
             if let Some(h) = reader.read::<u32>((mi + off as u64) as usize)
@@ -8508,38 +8902,24 @@ pub fn scan_live_ped_catalog(base: u64, rvas: &RvaTable) -> Vec<PedCatalogEntry>
                     cat = crate::names::PedCatalogCategory::Animal;
                 }
                 (n, String::new(), cat, true)
-            } else if let Some(e) = ext {
-                let dz = e[2];
-                let (cls, cat) = if is_law {
-                    ("Law Officer", crate::names::PedCatalogCategory::Npc)
-                } else if ext_is_animal {
-                    ("Wildlife / Animal", crate::names::PedCatalogCategory::Animal)
-                } else if (1.40..=2.35).contains(&dz) {
-                    (
-                        if is_loaded { "Metro NPC" } else { "Metro Civilian" },
-                        crate::names::PedCatalogCategory::Npc,
-                    )
+            } else if ext.is_some() {
+                let cat = if ext_is_animal {
+                    crate::names::PedCatalogCategory::Animal
                 } else {
-                    ("Ped Model", crate::names::PedCatalogCategory::Npc)
+                    crate::names::PedCatalogCategory::Npc
                 };
                 (
-                    format!("{cls} #{:03} [0x{:08X}]", idx + 1, (hash64 >> 32) as u32),
+                    crate::names::format_unnamed_ped_fallback(cat, is_law, is_loaded, hash64),
                     String::new(),
                     cat,
                     false,
                 )
-            } else if is_loaded {
-                (
-                    format!("Metro NPC #{:03} [0x{:08X}]", idx + 1, (hash64 >> 32) as u32),
-                    String::new(),
-                    crate::names::PedCatalogCategory::Npc,
-                    false,
-                )
             } else {
+                let cat = crate::names::PedCatalogCategory::Npc;
                 (
-                    format!("Ped #{:03} [0x{:08X}]", idx + 1, (hash64 >> 32) as u32),
+                    crate::names::format_unnamed_ped_fallback(cat, is_law, is_loaded, hash64),
                     String::new(),
-                    crate::names::PedCatalogCategory::Npc,
+                    cat,
                     false,
                 )
             };
@@ -10308,6 +10688,91 @@ mod tests {
         assert_eq!(pos, [123.5, -456.25, 18.0]);
         assert_eq!(fl, 0x0400);
         assert!(!attached);
+
+        // Schema v28 parsing + read-only Pause-Map POI Swiss-Table walker unit test (strictly synthetic!)
+        let v28_json = r#"{
+            "schema_version": 28,
+            "globals": {
+                "metaped_cat_bodyuppers": "0x61000001",
+                "metaped_body_upper_protag_f": "0x61000002",
+                "metaped_body_nipples_f": "0x61000003",
+                "g_map_marker_mgr": "0x00000100",
+                "max_wanted_points": "0x00000108",
+                "wanted_max_points_cap": "0x0000010c"
+            },
+            "offsets": {
+                "entity_model_info_off": "0x10",
+                "model_info_hash64_off": "0x18",
+                "outfit_record_lod_off": "0x22",
+                "outfit_record_token_off": "0x100",
+                "map_marker_groups_count_off": "0x10",
+                "map_marker_groups_ptr_off": "0x18",
+                "map_marker_group_stride": "0x510",
+                "map_marker_bucket_stride": "0x50",
+                "map_marker_entries_off": "0x08",
+                "map_marker_entry_stride": "0x20",
+                "map_marker_count_off": "0x48",
+                "map_marker_max_entries": "0x02"
+            },
+            "hooks": {
+                "ped_factory_callsite_1": "0x00940001",
+                "dress_ped_callsite_1": "0x00940002",
+                "session_reset_callsite_1": "0x00940003"
+            },
+            "functions": {
+                "get_model_look_appearance": "0x00950001",
+                "request_model_and_look_async": "0x00950002",
+                "dress_existing_ped": "0x00950003",
+                "veh_set_doors_locked_direct": "0x00950004",
+                "veh_door_lock_set_state": "0x00950005",
+                "veh_clear_exclusive_drivers": "0x00950006",
+                "set_max_wanted_level": "0x00950007"
+            }
+        }"#;
+        std::fs::write(dir.join("rvas.json"), v28_json).expect("write v28 rvas");
+        let mut parsed28 = RvaTable::load(&dir);
+        assert_eq!(parsed28.metaped_cat_bodyuppers, 0x6100_0001);
+        assert_eq!(parsed28.metaped_body_upper_protag_f, 0x6100_0002);
+        assert_eq!(parsed28.metaped_body_nipples_f, 0x6100_0003);
+        assert_eq!(parsed28.dress_ped_callsite_1, 0x0094_0002);
+        assert_eq!(parsed28.fn_set_max_wanted_level, 0x0095_0007);
+
+        // Synthetic 1-group Swiss-table with 16 buckets (stride 0x50, max 2 entries each @ +0x08, count @ +0x48):
+        let mut group_buf = vec![0u8; 0x510];
+        group_buf[0..16].fill(0x80); // all empty
+        group_buf[2] = 0x05; // slot 2 occupied (older blip_id=100, 1 entry)
+        group_buf[7] = 0x11; // slot 7 occupied (newer blip_id=250, 2 entries -> picks index 1!)
+        let b2 = 16 + 2 * 0x50;
+        group_buf[b2 + 0x48..b2 + 0x4c].copy_from_slice(&1i32.to_le_bytes());
+        for (i, f) in [100.0f32, 200.0, 10.0, 0.0].iter().enumerate() {
+            group_buf[b2 + 0x08 + i * 4..b2 + 0x0c + i * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        group_buf[b2 + 0x08 + 16..b2 + 0x08 + 20].copy_from_slice(&100u32.to_le_bytes());
+
+        let b7 = 16 + 7 * 0x50;
+        group_buf[b7 + 0x48..b7 + 0x4c].copy_from_slice(&2i32.to_le_bytes());
+        // entry 0 (older)
+        for (i, f) in [10.0f32, 20.0, 1.0, 0.0].iter().enumerate() {
+            group_buf[b7 + 0x08 + i * 4..b7 + 0x0c + i * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        group_buf[b7 + 0x08 + 16..b7 + 0x08 + 20].copy_from_slice(&150u32.to_le_bytes());
+        // entry 1 (newest = count - 1)
+        for (i, f) in [-777.5f32, 1234.25, 0.0, 0.0].iter().enumerate() {
+            group_buf[b7 + 0x28 + i * 4..b7 + 0x2c + i * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        group_buf[b7 + 0x28 + 16..b7 + 0x28 + 20].copy_from_slice(&250u32.to_le_bytes());
+
+        let mut mgr_buf = [0u8; 0x30];
+        mgr_buf[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+        mgr_buf[0x18..0x20].copy_from_slice(&(group_buf.as_ptr() as u64).to_le_bytes());
+        let mgr_ptr: u64 = mgr_buf.as_ptr() as u64;
+        let fake_base: u64 = 0x1000;
+        parsed28.g_map_marker_mgr = ((&mgr_ptr as *const u64) as u64) - fake_base;
+        let poi = read_pausemap_poi_marker_diag(fake_base, &parsed28).expect("poi marker");
+        assert_eq!(poi.0, 250);
+        assert_eq!(poi.1, [-777.5, 1234.25, 0.0]);
+        let wp = read_active_waypoint(fake_base, &parsed28).expect("waypoint via poi");
+        assert_eq!(wp, ([-777.5, 1234.25, 0.0], true));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

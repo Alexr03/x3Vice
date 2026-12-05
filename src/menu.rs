@@ -1305,6 +1305,14 @@ pub enum Action {
     ToggleRevealFullMap,
     ResetMapFogOfWar,
     CycleMovementClipSet,
+    // v3.1.0 Community Part 3: Animal Jump, FreeCam Mouse-Look & Character Appearance Swap
+    ToggleAnimalJump,
+    TriggerAnimalJump,
+    ToggleFreeCamMouseLook,
+    AdjustFreeCamMouseSens,
+    ToggleWearAppearanceMode,
+    AdjustAppearanceVariant,
+    RevertCharacterAppearance,
 }
 
 #[derive(Clone, Debug)]
@@ -2210,11 +2218,13 @@ pub struct MenyooState {
     pub rainbo_peds_animals: bool,
     pub rainbo_traffic_colors: bool,
     pub rainbo_in_place_on: bool,
-    // Wave 10 Community Part 2 (Schema v23) UI state
+    // Wave 10 Community Part 2 (Schema v23) & v3.1.0 UI state
     pub gym_fat_level: i32,
     pub vocalize_style_idx: u8,
     pub vocalize_pain_type: u32,
     pub movement_clipset_style: u8,
+    pub wear_appearance_mode: bool,
+    pub appearance_variant_idx: u32,
 }
 
 impl MenyooState {
@@ -2695,9 +2705,13 @@ impl MenyooState {
             vocalize_style_idx: 0,
             vocalize_pain_type: 0,
             movement_clipset_style: 0,
+            wear_appearance_mode: false,
+            appearance_variant_idx: 0,
         };
         hook::set_keep_weapons_on_swap(state.cfg.keep_weapons_on_model_change);
         hook::set_npc_animal_attack_hotkey(state.cfg.npc_animal_attack_hotkey);
+        hook::set_animal_jump(state.cfg.animal_jump);
+        hook::set_freecam_mouse_look(state.cfg.freecam_mouse_look, state.cfg.freecam_mouse_sens);
         if state.cfg.reveal_full_map {
             let _ = hook::enqueue(MainThreadCmd::SetRevealFullMap(true));
         }
@@ -4435,13 +4449,33 @@ impl MenyooState {
                 if let Some((hash64, label)) = resolved
                     && hash64 != 0
                 {
-                    if hook::enqueue(MainThreadCmd::SetPlayerSkinHash64(hash64)) {
+                    let queued = if self.wear_appearance_mode {
+                        hook::enqueue(MainThreadCmd::ApplyCharacterAppearance {
+                            donor_hash64: hash64,
+                            variant_idx: self.appearance_variant_idx,
+                        })
+                    } else {
+                        hook::enqueue(MainThreadCmd::SetPlayerSkinHash64(hash64))
+                    };
+                    if queued {
                         self.active_skin_label = label.clone();
                         sound::play(MenuSound::Select);
                         self.push_toast(
-                            "Skin Changer",
-                            "Swapping Skin...",
-                            &format!("Streaming & becoming {label}!"),
+                            if self.wear_appearance_mode {
+                                "Character Appearance"
+                            } else {
+                                "Skin Changer"
+                            },
+                            if self.wear_appearance_mode {
+                                "Streaming Appearance..."
+                            } else {
+                                "Swapping Skin..."
+                            },
+                            &if self.wear_appearance_mode {
+                                format!("Wearing {label} on your protagonist rig (moves, melee & cutscenes kept)!")
+                            } else {
+                                format!("Streaming & becoming {label}!")
+                            },
                             Duration::from_secs(4),
                             true,
                         );
@@ -5981,7 +6015,7 @@ impl MenyooState {
                 items.push(MenuItem::option(
                     "Strip All Clothes (Player)",
                     Action::StripPlayerClothes,
-                    "Dynamically removes all wearable MetaPed layers on BOTH protagonists & custom skins (keeps base body)!",
+                    "Strips all wearable layers & restores full unmasked base body (upper, lower & chest detail)!",
                     true,
                 ));
                 items.push(MenuItem::option(
@@ -6222,9 +6256,48 @@ impl MenyooState {
 
             SubmenuId::PlayerModelChanger => {
                 let w3 = hook::wave3_status();
+                let app = hook::appearance_swap_status();
                 let filter_lbl = PED_CATEGORY_FILTERS[self.skin_filter_idx % PED_CATEGORY_FILTERS.len()];
                 items.push(MenuItem::sep("---Active Player Skin---"));
                 items.push(MenuItem::tag("Active Skin", self.active_skin_label.clone(), "Currently active playable ped model", true));
+                items.push(MenuItem::toggle(
+                    "Wear Appearance Mode (Keep Protag Rig)",
+                    self.wear_appearance_mode,
+                    Action::ToggleWearAppearanceMode,
+                    "When ON, picking any human NPC wears their MetaPed appearance directly on your protagonist — keeping full protagonist moves, melee, phone & cutscenes!",
+                    true,
+                ));
+                if self.wear_appearance_mode || app.armed || app.state != 0 {
+                    items.push(MenuItem::slider(
+                        "Appearance Outfit Variant",
+                        format!("Variant {} / 7", self.appearance_variant_idx),
+                        Action::AdjustAppearanceVariant,
+                        "Choose donor MetaPed outfit variant index (0 = default look, 1..7 = alternate looks)!",
+                        true,
+                    ));
+                    let app_lbl = match app.state {
+                        1 => "Streaming Donor Look...".into(),
+                        2 => format!("Active (0x{:08X} | {} Hooks)", app.donor_look_id, app.hooks_installed),
+                        3 => "No MetaPed Look on Model".into(),
+                        4 => "Stream Timeout".into(),
+                        5 => "Reverting...".into(),
+                        _ => "Inactive".into(),
+                    };
+                    items.push(MenuItem::tag(
+                        "Appearance Swap Status",
+                        app_lbl,
+                        "Non-blocking async MetaPed appearance streaming with zero-flicker callsite pinning!",
+                        true,
+                    ));
+                    if app.armed || app.state != 0 {
+                        items.push(MenuItem::option(
+                            "Revert Character Appearance",
+                            Action::RevertCharacterAppearance,
+                            "Restores your protagonist's native MetaPed appearance and cleanly unhooks appearance pinning!",
+                            true,
+                        ));
+                    }
+                }
                 items.push(MenuItem::toggle(
                     "Keep Weapons on Model Change",
                     self.cfg.keep_weapons_on_model_change,
@@ -6359,7 +6432,8 @@ impl MenyooState {
                                 p.hash64
                             )
                         };
-                        let row_label = truncate_menu_label(&format!("Become: {}", p.name), 36);
+                        let prefix = if self.wear_appearance_mode { "Wear" } else { "Become" };
+                        let row_label = truncate_menu_label(&format!("{prefix}: {}", p.name), 36);
                         items.push(MenuItem::option(
                             &row_label,
                             Action::BecomePlayerSkin(idx),
@@ -7054,6 +7128,19 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::toggle(
+                    "Animal Jump (Spacebar / A / Cross)",
+                    self.cfg.animal_jump,
+                    Action::ToggleAnimalJump,
+                    "Tap Spacebar or Gamepad A/Cross while playing as an animal to leap cleanly forward & upward!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Jump Now",
+                    Action::TriggerAnimalJump,
+                    "Immediately performs a crisp animal jump arc forward & upward!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
                     "Bird Flight Boost (Spacebar)",
                     self.bird_flight_boost,
                     Action::ToggleBirdFlightBoost,
@@ -7703,6 +7790,8 @@ impl MenyooState {
                 items.push(MenuItem::option("Reset First-Person Settings", Action::ResetFirstPersonSettings, "Restore default FP FOV (82 deg), Eye Height (+0.66m) & Driver Seat POV", true));
                 items.push(MenuItem::sep("---Photo / Drone FreeCam (LIVE)---"));
                 items.push(MenuItem::toggle("Detached Photo / Drone Cam", self.detached_cam_mode, Action::ToggleDetachedCam, "Flies camera freely using FreeCam Keybinds while your player stays in place!", true));
+                items.push(MenuItem::toggle("FreeCam Mouse-Look", self.cfg.freecam_mouse_look, Action::ToggleFreeCamMouseLook, "Look around smoothly with your mouse while Detached Photo Cam or No-Clip FreeCam is active (0ms when OFF)!", true));
+                items.push(MenuItem::slider("FreeCam Mouse Sensitivity", format!("{:.1}x", self.cfg.freecam_mouse_sens), Action::AdjustFreeCamMouseSens, "Adjust FreeCam Mouse-Look speed (0.2x - 3.0x, default 1.0x)", true));
                 items.push(MenuItem::toggle("Freeze World (Mannequin Photo Mode)", self.freeze_world_photo, Action::ToggleFreezeWorldPhoto, "Freezes nearby NPCs, traffic & world clock mid-action for cinematic Photo Cam shots!", true));
                 items.push(MenuItem::slider("Camera Fly Speed", format!("{:.2}x", self.noclip_speed), Action::AdjustNoclipSpeed, "Adjust Detached Photo Cam & No-Clip flight speed (0.25x - 5.00x)", true));
                 items.push(MenuItem::option("Teleport Player To Photo Cam", Action::TeleportPlayerToPhotoCam, "Warps your character/vehicle directly to the current Photo Cam position!", true));
@@ -7767,16 +7856,16 @@ impl MenyooState {
                 items.push(MenuItem::sep("---Keyless / Immobilizer Bypass (LIVE)---"));
                 let w6 = hook::wave6_status();
                 items.push(MenuItem::toggle(
-                    "Disable Clone Key / Immobilizer Lock",
+                    "Disable Clone Key / Unlock All Cars",
                     self.disable_clone_key,
                     Action::ToggleDisableCloneKey,
-                    "Globally disables keyless/immobilizer locks & auto-bypasses spawned, driven & nearby (14m) locked cars (persisted in INI)!",
+                    "5-layer unlock on spawned, driven & nearby (14m) owned/locked cars: door-lock bitsets, exclusive drivers, seat manager, entry flags, keyless & tracker!",
                     true,
                 ));
                 items.push(MenuItem::option(
                     "Unlock & Hotwire Current / Nearest Vehicle Now",
                     Action::BypassCurrentOrNearestVehCloneKey,
-                    "Immediately sets hotwire/key-bypass flag, clears immobilizer bits & unlocks doors on current + nearby cars!",
+                    "Immediately clears all 5 entry-lock & ownership layers (doors, exclusive driver, seat mgr, entry flags, keyless & tracker) on current + nearby cars!",
                     true,
                 ));
                 items.push(MenuItem::option(
@@ -11139,6 +11228,7 @@ impl MenyooState {
                 self.freecam_enabled = !self.freecam_enabled;
                 if self.freecam_enabled {
                     self.detached_cam_mode = false;
+                    hook::reset_freecam_look_seed();
                 }
                 self.sync_hook_loops();
                 let _ = hook::enqueue(MainThreadCmd::SetEntityFrozen(self.freecam_enabled));
@@ -15925,6 +16015,25 @@ impl MenyooState {
             }
             Action::BecomePlayerSkin(idx) => {
                 if let Some(p) = self.live_peds.get(idx).cloned() {
+                    if self.wear_appearance_mode {
+                        if hook::enqueue(MainThreadCmd::ApplyCharacterAppearance {
+                            donor_hash64: p.hash64,
+                            variant_idx: self.appearance_variant_idx,
+                        }) {
+                            self.active_skin_label = format!("Appearance: {}", p.name);
+                            self.push_toast(
+                                "Character Appearance",
+                                "Wearing NPC Appearance",
+                                &format!(
+                                    "Streaming {} (v{}) onto your protagonist — moves, melee & cutscenes preserved!",
+                                    p.name, self.appearance_variant_idx
+                                ),
+                                Duration::from_secs(4),
+                                true,
+                            );
+                        }
+                        return;
+                    }
                     let queued = if self.permanent_skin_enabled {
                         self.permanent_skin_hash64 = p.hash64;
                         self.cfg.permanent_skin_hash64 = p.hash64;
@@ -17149,6 +17258,84 @@ impl MenyooState {
                 self.cfg.npc_animal_attack_hotkey = !self.cfg.npc_animal_attack_hotkey;
                 hook::set_npc_animal_attack_hotkey(self.cfg.npc_animal_attack_hotkey);
                 let _ = self.cfg.save(&self.stuff_dir);
+            }
+            Action::ToggleAnimalJump => {
+                self.cfg.animal_jump = !self.cfg.animal_jump;
+                hook::set_animal_jump(self.cfg.animal_jump);
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "Play As Animals",
+                    if self.cfg.animal_jump { "Animal Jump ON" } else { "Animal Jump OFF" },
+                    if self.cfg.animal_jump {
+                        "Tap Spacebar or Gamepad A/Cross while playing as an animal to leap!"
+                    } else {
+                        "Animal jump hotkey disabled."
+                    },
+                    Duration::from_secs(3),
+                    self.cfg.animal_jump,
+                );
+            }
+            Action::TriggerAnimalJump => {
+                let _ = hook::enqueue(MainThreadCmd::TriggerAnimalJump);
+            }
+            Action::ToggleFreeCamMouseLook => {
+                self.cfg.freecam_mouse_look = !self.cfg.freecam_mouse_look;
+                hook::set_freecam_mouse_look(self.cfg.freecam_mouse_look, self.cfg.freecam_mouse_sens);
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "FreeCam Camera",
+                    if self.cfg.freecam_mouse_look { "Mouse-Look ON" } else { "Mouse-Look OFF" },
+                    if self.cfg.freecam_mouse_look {
+                        "Move mouse while Detached Photo Cam or No-Clip FreeCam is active to look around!"
+                    } else {
+                        "FreeCam Mouse-Look disabled (0ms overhead)."
+                    },
+                    Duration::from_secs(3),
+                    self.cfg.freecam_mouse_look,
+                );
+            }
+            Action::AdjustFreeCamMouseSens => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                let next = (((self.cfg.freecam_mouse_sens + d as f32 * 0.1) * 10.0).round() / 10.0)
+                    .clamp(0.2, 3.0);
+                self.cfg.freecam_mouse_sens = next;
+                hook::set_freecam_mouse_look(self.cfg.freecam_mouse_look, next);
+                let _ = self.cfg.save(&self.stuff_dir);
+            }
+            Action::ToggleWearAppearanceMode => {
+                self.wear_appearance_mode = !self.wear_appearance_mode;
+                self.push_toast(
+                    "Skin Changer",
+                    if self.wear_appearance_mode {
+                        "Wear Appearance Mode ON"
+                    } else {
+                        "Full Model Swap Mode"
+                    },
+                    if self.wear_appearance_mode {
+                        "Selecting any human NPC now wears their MetaPed look on your protagonist (moves, melee & cutscenes kept)!"
+                    } else {
+                        "Selecting a skin now performs a full player model swap."
+                    },
+                    Duration::from_secs(4),
+                    self.wear_appearance_mode,
+                );
+            }
+            Action::AdjustAppearanceVariant => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.appearance_variant_idx =
+                    ((self.appearance_variant_idx as i32 + d).rem_euclid(8)) as u32;
+            }
+            Action::RevertCharacterAppearance => {
+                if hook::enqueue(MainThreadCmd::RevertCharacterAppearance) {
+                    self.active_skin_label = "Default Protagonist".to_owned();
+                    self.push_toast(
+                        "Character Appearance",
+                        "Reverted",
+                        "Restored native protagonist appearance and unhooked callsite pinning cleanly!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
             }
             Action::PedVocalizeNow => {
                 let _ = hook::enqueue(MainThreadCmd::PedVocalize {
@@ -18579,6 +18766,48 @@ mod tests {
         assert_eq!(s.vocalize_style_idx, 1);
         s.execute(Action::AdjustVocalizePainType, 1);
         assert_eq!(s.vocalize_pain_type, 1);
+
+        // v3.1.0 Part 1: Animal Jump + FreeCam Mouse-Look UI & Hook sync!
+        s.enter_sub(SubmenuId::PlayAsAnimals);
+        assert!(s.build_items().iter().any(|it| it.label.contains("Animal Jump")));
+        assert!(s.build_items().iter().any(|it| it.label == "Jump Now"));
+        assert!(s.cfg.animal_jump);
+        s.execute(Action::ToggleAnimalJump, 1);
+        assert!(!s.cfg.animal_jump);
+        assert!(!hook::animal_jump_enabled());
+        s.execute(Action::ToggleAnimalJump, 1);
+        assert!(s.cfg.animal_jump);
+        assert!(hook::animal_jump_enabled());
+
+        s.enter_sub(SubmenuId::PlayerControls);
+        assert!(s.build_items().iter().any(|it| it.label == "FreeCam Mouse-Look"));
+        assert!(s.build_items().iter().any(|it| it.label == "FreeCam Mouse Sensitivity"));
+        assert!(s.cfg.freecam_mouse_look);
+        assert!((s.cfg.freecam_mouse_sens - 1.0).abs() < 1e-5);
+        s.execute(Action::AdjustFreeCamMouseSens, 1);
+        assert!((s.cfg.freecam_mouse_sens - 1.1).abs() < 1e-5);
+        assert!((hook::freecam_mouse_sens() - 1.1).abs() < 1e-5);
+        s.execute(Action::ToggleFreeCamMouseLook, 1);
+        assert!(!s.cfg.freecam_mouse_look);
+        assert!(!hook::freecam_mouse_look_enabled());
+        s.execute(Action::ToggleFreeCamMouseLook, 1);
+        assert!(s.cfg.freecam_mouse_look);
+        assert!(hook::freecam_mouse_look_enabled());
+
+        // v3.1.0 Part 2: Wear Character Appearance Mode UI & Variant cycling
+        s.enter_sub(SubmenuId::PlayerModelChanger);
+        assert!(s.build_items().iter().any(|it| it.label.contains("Wear Appearance Mode")));
+        assert!(!s.wear_appearance_mode);
+        s.execute(Action::ToggleWearAppearanceMode, 1);
+        assert!(s.wear_appearance_mode);
+        assert!(s.build_items().iter().any(|it| it.label == "Appearance Outfit Variant"));
+        s.execute(Action::AdjustAppearanceVariant, 1);
+        assert_eq!(s.appearance_variant_idx, 1);
+        s.execute(Action::AdjustAppearanceVariant, -1);
+        assert_eq!(s.appearance_variant_idx, 0);
+        s.execute(Action::RevertCharacterAppearance, 1);
+        s.execute(Action::ToggleWearAppearanceMode, 1);
+        assert!(!s.wear_appearance_mode);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
