@@ -141,6 +141,7 @@ pub const LOOP_EX_LOCK_TEMPERAMENT: u64 = 1 << 44;
 pub const LOOP_EX_DISABLE_TRACKER: u64 = 1 << 45;
 pub const LOOP_EX_NO_HIT_REACTIONS: u64 = 1 << 46;
 pub const LOOP_EX_NO_CINEMATIC_SLOWMO: u64 = 1 << 47;
+pub const LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER: u64 = 1 << 48;
 
 /// Verified `ePedScriptConfigFlags` pairs `(flag_id, value_when_unflinchable)` for
 /// `No Hit Reactions (Unflinchable)` (`PCF_DisableMeleeHitReactions`, `PCF_PedIgnoresAnimInterruptEvents`,
@@ -448,6 +449,7 @@ pub enum MainThreadCmd {
         fat: f32,
         muscle: f32,
     },
+    SetBodyMuscleDefinition(f32),
     ApplyBodyPresetIdx(usize),
     ResetBodyMorphs,
     SetPedPhysiqueScale(f32),
@@ -763,6 +765,8 @@ pub enum MainThreadCmd {
     },
     /// v3.1.3 Community: 1-click Become Nearest NPC (resolves live nearest NPC model hash64 & swaps player ped!).
     BecomeNearestNpc,
+    /// v3.1.4 Schema v33: Native Disable Vehicle Camera Auto-Center (zeroes/restores 6 vehicle-only auto-center globals).
+    SetDisableVehCamAutoCenter(bool),
 }
 
 /// Live telemetry snapshot for Wave 6 features (Immobilizer/Keyless Bypass, Granular Body Morphs,
@@ -1289,6 +1293,12 @@ static DETACHED_CAM_SEEDED: AtomicBool = AtomicBool::new(false);
 static DETACHED_CAM_X_BITS: AtomicU32 = AtomicU32::new(0);
 static DETACHED_CAM_Y_BITS: AtomicU32 = AtomicU32::new(0);
 static DETACHED_CAM_Z_BITS: AtomicU32 = AtomicU32::new(0);
+// v3.1.4 True Center-Locked No-Clip Flight orbit anchor (zero cost when LOOP_FREECAM_NOCLIP is OFF).
+static NOCLIP_ANCHOR_VALID: AtomicBool = AtomicBool::new(false);
+static NOCLIP_ANCHOR_IN_VEH: AtomicBool = AtomicBool::new(false);
+static NOCLIP_ANCHOR_X_BITS: AtomicU32 = AtomicU32::new(0);
+static NOCLIP_ANCHOR_Y_BITS: AtomicU32 = AtomicU32::new(0);
+static NOCLIP_ANCHOR_Z_BITS: AtomicU32 = AtomicU32::new(0);
 static FP_WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
 // v3.1.0 FreeCam Mouse-Look state (zero cost when both Detached Cam & No-Clip FreeCam are OFF).
 static FREECAM_MOUSE_LOOK_ON: AtomicBool = AtomicBool::new(true);
@@ -1364,6 +1374,7 @@ pub fn set_first_person_params(
 /// Clears Detached Photo/Drone Cam seed so the next activation snaps smoothly to the live camera.
 pub fn reset_detached_cam_seed() {
     DETACHED_CAM_SEEDED.store(false, Ordering::Release);
+    NOCLIP_ANCHOR_VALID.store(false, Ordering::Release);
     FREECAM_LOOK_SEEDED.store(false, Ordering::Release);
     FREECAM_CURSOR_ARMED.store(false, Ordering::Relaxed);
 }
@@ -1419,6 +1430,59 @@ pub(crate) fn freecam_basis_from_yaw_pitch(
     let right = [sy, -cy, 0.0];
     let up = [-sp * cy, -sp * sy, cp];
     (right, fwd, up)
+}
+
+/// Computes the orbit camera world position that locks the flying entity (`anchor`) dead-center
+/// in the viewport along unit forward vector `fwd` (`3.8m` behind chest on foot, `6.8m` in vehicle).
+pub(crate) fn noclip_orbit_cam_pos(
+    anchor: [f32; 3],
+    fwd: [f32; 3],
+    in_veh: bool,
+) -> [f32; 3] {
+    let dist = if in_veh { 6.8f32 } else { 3.8f32 };
+    let target_z = if in_veh { 1.0f32 } else { 0.65f32 };
+    [
+        anchor[0] - fwd[0] * dist,
+        anchor[1] - fwd[1] * dist,
+        anchor[2] + target_z - fwd[2] * dist,
+    ]
+}
+
+/// Computes a smooth right-handed horizontal `(right, forward)` basis rotating `ent_f` toward
+/// `cam_fwd`'s XY direction via shortest-arc angular interpolation (`alpha` in `0.0..=1.0`).
+/// Returns `None` when looking nearly straight up/down (`hypot <= 0.05`) to prevent gimbal spin.
+pub(crate) fn noclip_smooth_horizontal_basis(
+    ent_f: [f32; 3],
+    cam_fwd: [f32; 3],
+    alpha: f32,
+) -> Option<([f32; 3], [f32; 3])> {
+    let hlen = cam_fwd[0].hypot(cam_fwd[1]);
+    if !hlen.is_finite() || hlen <= 0.05 {
+        return None;
+    }
+    let tf = [cam_fwd[0] / hlen, cam_fwd[1] / hlen];
+    let elen = ent_f[0].hypot(ent_f[1]);
+    let nf_xy = if !elen.is_finite() || elen <= 0.05 {
+        tf
+    } else {
+        let ef = [ent_f[0] / elen, ent_f[1] / elen];
+        let cross_z = ef[0] * tf[1] - ef[1] * tf[0];
+        let dot = (ef[0] * tf[0] + ef[1] * tf[1]).clamp(-1.0, 1.0);
+        let da = cross_z.atan2(dot);
+        if da.abs() < 0.015 || alpha >= 1.0 {
+            tf
+        } else {
+            let step = da * alpha.clamp(0.0, 1.0);
+            let (s, c) = step.sin_cos();
+            let rx = ef[0] * c - ef[1] * s;
+            let ry = ef[0] * s + ef[1] * c;
+            let rlen = rx.hypot(ry);
+            if rlen > 1e-5 { [rx / rlen, ry / rlen] } else { tf }
+        }
+    };
+    let hf = [nf_xy[0], nf_xy[1], 0.0];
+    let hr = [hf[1], -hf[0], 0.0];
+    Some((hr, hf))
 }
 
 fn apply_freecam_mouse_delta(dx: f32, dy: f32) -> bool {
@@ -1917,6 +1981,7 @@ static POOL_CUR_RAINBO_INPLACE_V: AtomicU32 = AtomicU32::new(0);
 static POOL_CUR_RAINBO_INPLACE_P: AtomicU32 = AtomicU32::new(0);
 static POOL_CUR_CLONE_KEY: AtomicU32 = AtomicU32::new(0);
 static BLIP_CUR_AUTO_TP: AtomicU32 = AtomicU32::new(0);
+static POI_CUR_AUTO_TP: AtomicU32 = AtomicU32::new(0);
 static ZOMBIE_PACK_CACHE: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
 
 fn clear_all_loop_entity_caches() {
@@ -1989,6 +2054,7 @@ fn cmd_is_same_coalesce_slot(prev: &MainThreadCmd, next: &MainThreadCmd) -> bool
             | (MainThreadCmd::SetWaterSeaState(_), MainThreadCmd::SetWaterSeaState(_))
             | (MainThreadCmd::SetSeaLevelOffset(_), MainThreadCmd::SetSeaLevelOffset(_))
             | (MainThreadCmd::ApplyBodyFatMuscle { .. }, MainThreadCmd::ApplyBodyFatMuscle { .. })
+            | (MainThreadCmd::SetBodyMuscleDefinition(_), MainThreadCmd::SetBodyMuscleDefinition(_))
             | (MainThreadCmd::SetVehicleCustomRgb(_), MainThreadCmd::SetVehicleCustomRgb(_))
     )
 }
@@ -3080,6 +3146,81 @@ static SAVED_SWAP_WEAPONS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static SAVED_SWAP_ACTIVE_WEP: AtomicU32 = AtomicU32::new(0);
 static SAVED_SWAP_RESTORED: AtomicBool = AtomicBool::new(false);
 static COOP_PREV_LOCAL_POS: Mutex<Option<([f32; 3], Instant)>> = Mutex::new(None);
+/// v3.1.4 Schema v33: Native Vehicle Camera Auto-Center snapshot (`([i32; 4], [i32; 2])`) & active latch.
+static VEH_CAM_AUTOCENTER_ORIG: Mutex<Option<([i32; 4], [i32; 2])>> = Mutex::new(None);
+static VEH_CAM_AUTOCENTER_OFF_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// v3.1.4 Co-Op v2: Async remote peer vehicle spawn completion queue `(peer_id, veh_ptr)` & model stream pins `(peer_id, veh_model, str_token)`.
+static COOP_SPAWNED_VEHS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+static HAS_COOP_SPAWNED_VEHS: AtomicBool = AtomicBool::new(false);
+static COOP_VEH_PINS: Mutex<Vec<(u32, u64, u32)>> = Mutex::new(Vec::new());
+static COOP_VEH_INFLIGHT_PEER: AtomicU32 = AtomicU32::new(0);
+static COOP_VEH_INFLIGHT_TICK: AtomicU64 = AtomicU64::new(0);
+static COOP_DIAG_VEH_REQ: AtomicU32 = AtomicU32::new(0);
+static COOP_DIAG_VEH_OK: AtomicU32 = AtomicU32::new(0);
+static COOP_DIAG_VEH_FAIL: AtomicU32 = AtomicU32::new(0);
+static COOP_DIAG_PED_SPAWNED: AtomicU32 = AtomicU32::new(0);
+
+/// Lock-free Co-Op v2 spawn diagnostics: `(veh_req, veh_ok, veh_fail, ped_spawned)`.
+pub fn coop_veh_diag() -> (u32, u32, u32, u32) {
+    (
+        COOP_DIAG_VEH_REQ.load(Ordering::Relaxed),
+        COOP_DIAG_VEH_OK.load(Ordering::Relaxed),
+        COOP_DIAG_VEH_FAIL.load(Ordering::Relaxed),
+        COOP_DIAG_PED_SPAWNED.load(Ordering::Relaxed),
+    )
+}
+
+/// Non-loop Startup Preset vehicle mods auto-applied ONCE whenever the player boards a new vehicle.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PresetVehSpec {
+    pub bulletproof_tires: bool,
+    pub drift_mode: bool,
+    pub neon_enabled: bool,
+    pub grip_mult: f32,
+    pub fuel_rate: f32,
+    pub radio_muted: bool,
+}
+
+impl PresetVehSpec {
+    pub fn has_any(&self) -> bool {
+        self.bulletproof_tires
+            || self.drift_mode
+            || self.neon_enabled
+            || self.radio_muted
+            || (self.grip_mult - 1.0).abs() > 0.02
+            || (self.fuel_rate - 1.0).abs() > 0.02
+    }
+}
+
+static PRESET_VEH_SPEC: Mutex<Option<PresetVehSpec>> = Mutex::new(None);
+static PRESET_VEH_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_PRESET_APPLIED_VEH: AtomicU64 = AtomicU64::new(0);
+static PRESET_WATCH_PED_SWAP: AtomicBool = AtomicBool::new(false);
+static LAST_OBSERVED_LOCAL_PED: AtomicU64 = AtomicU64::new(0);
+static LOCAL_PED_SWAP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Arms or clears persistent non-loop vehicle preset mods (`0.000 ms` when `None` or already applied).
+pub fn set_startup_preset_veh_spec(spec: Option<PresetVehSpec>) {
+    let active = spec.as_ref().is_some_and(PresetVehSpec::has_any);
+    if let Ok(mut g) = PRESET_VEH_SPEC.lock() {
+        *g = if active { spec } else { None };
+    }
+    LAST_PRESET_APPLIED_VEH.store(0, Ordering::Release);
+    PRESET_VEH_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Enables/disables lock-free local ped swap watching (for silent Startup Preset re-apply after save load / character switch).
+pub fn set_startup_preset_watch_ped_swap(enable: bool) {
+    PRESET_WATCH_PED_SWAP.store(enable, Ordering::Release);
+    if !enable {
+        LAST_OBSERVED_LOCAL_PED.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Monotonic counter incremented whenever `local_player_ped` transitions to a different non-zero `CPed*`.
+pub fn local_ped_swap_seq() -> u64 {
+    LOCAL_PED_SWAP_SEQ.load(Ordering::Acquire)
+}
 // Wave 10 Community Part 2 (Schema v23) runtime state
 static PENDING_MISSION_UI: Mutex<Option<PendingMissionUiReplay>> = Mutex::new(None);
 static HAS_PENDING_MISSION_UI: AtomicBool = AtomicBool::new(false);
@@ -3735,7 +3876,10 @@ static PLAYER_SKIN_SWAP_SEQ: AtomicU64 = AtomicU64::new(0);
 static DIAG_PED_EXPR_MAP: AtomicU64 = AtomicU64::new(0);
 static BODY_FAT_BITS: AtomicU32 = AtomicU32::new(0);
 static BODY_MUSCLE_BITS: AtomicU32 = AtomicU32::new(0);
+static BODY_MUSCLE_DEF_BITS: AtomicU32 = AtomicU32::new(0);
 static BODY_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32
+static LAST_BODY_EXPR_PED: AtomicU64 = AtomicU64::new(0);
+static LAST_BODY_EXPR_OUTFIT: AtomicU32 = AtomicU32::new(0);
 static CACHED_BODY_AXES: std::sync::OnceLock<Mutex<(u64, trainer::BodyMorphAxes)>> =
     std::sync::OnceLock::new();
 static RAINBOW_HUE_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
@@ -4622,7 +4766,14 @@ extern "system" fn menyoo_cam_fov_post_update() {
     let want_dolly = DOLLY_OUT_ACTIVE.load(Ordering::Acquire);
     let roll_deg = f32::from_bits(CAM_ROLL_DEG_BITS.load(Ordering::Relaxed));
     let want_roll = roll_deg.is_finite() && roll_deg.abs() >= 0.05;
-    if !want_fov && !want_fp && !want_detached && !want_dolly && !want_roll && !want_fc_look {
+    if !want_fov
+        && !want_fp
+        && !want_detached
+        && !want_dolly
+        && !want_roll
+        && !want_fc_look
+        && !want_noclip
+    {
         return;
     }
 
@@ -4689,6 +4840,21 @@ extern "system" fn menyoo_cam_fov_post_update() {
                 std::ptr::write_volatile(cam_mat as *mut [f32; 4], [r[0], r[1], r[2], 0.0]);
                 std::ptr::write_volatile((cam_mat + 0x10) as *mut [f32; 4], [f[0], f[1], f[2], 0.0]);
                 std::ptr::write_volatile((cam_mat + 0x20) as *mut [f32; 4], [u[0], u[1], u[2], 0.0]);
+            }
+            if NOCLIP_ANCHOR_VALID.load(Ordering::Acquire) {
+                let anchor = [
+                    f32::from_bits(NOCLIP_ANCHOR_X_BITS.load(Ordering::Relaxed)),
+                    f32::from_bits(NOCLIP_ANCHOR_Y_BITS.load(Ordering::Relaxed)),
+                    f32::from_bits(NOCLIP_ANCHOR_Z_BITS.load(Ordering::Relaxed)),
+                ];
+                let in_veh = NOCLIP_ANCHOR_IN_VEH.load(Ordering::Relaxed);
+                let cam_pos = noclip_orbit_cam_pos(anchor, f, in_veh);
+                if cam_pos.iter().all(|v| v.is_finite() && v.abs() < 80_000.0) {
+                    let packed = trainer::pack_sector_pos(cam_pos);
+                    unsafe {
+                        std::ptr::write_volatile((cam_mat + 0x30) as *mut [u32; 4], packed);
+                    }
+                }
             }
         } else if want_fp {
             // Read native camera forward vector & position (preserving 100% native mouse/stick look!).
@@ -4805,6 +4971,27 @@ extern "system" fn menyoo_cam_fov_post_update() {
                             std::ptr::write_volatile((cam_mat + 0x30) as *mut [u32; 4], packed);
                         }
                         FP_WRITE_COUNT.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        } else if want_noclip
+            && NOCLIP_ANCHOR_VALID.load(Ordering::Acquire)
+            && let Some(cf_raw) = trainer::safe_read::<[f32; 4]>(cam_mat + 0x10)
+        {
+            let flen = (cf_raw[0] * cf_raw[0] + cf_raw[1] * cf_raw[1] + cf_raw[2] * cf_raw[2]).sqrt();
+            if (0.5..=1.5).contains(&flen) {
+                let cf = [cf_raw[0] / flen, cf_raw[1] / flen, cf_raw[2] / flen];
+                let anchor = [
+                    f32::from_bits(NOCLIP_ANCHOR_X_BITS.load(Ordering::Relaxed)),
+                    f32::from_bits(NOCLIP_ANCHOR_Y_BITS.load(Ordering::Relaxed)),
+                    f32::from_bits(NOCLIP_ANCHOR_Z_BITS.load(Ordering::Relaxed)),
+                ];
+                let in_veh = NOCLIP_ANCHOR_IN_VEH.load(Ordering::Relaxed);
+                let cam_pos = noclip_orbit_cam_pos(anchor, cf, in_veh);
+                if cam_pos.iter().all(|v| v.is_finite() && v.abs() < 80_000.0) {
+                    let packed = trainer::pack_sector_pos(cam_pos);
+                    unsafe {
+                        std::ptr::write_volatile((cam_mat + 0x30) as *mut [u32; 4], packed);
                     }
                 }
             }
@@ -5112,16 +5299,19 @@ fn with_scaled_player_skeleton<F: FnOnce()>(skel: u64, is_lod: bool, f: F) {
     let count = BODY_SKEL_COUNT.load(Ordering::Relaxed).min(MAX_BODY_BONES);
     if BODY_SKEL_ACTIVE.load(Ordering::Relaxed)
         && BODY_SKEL_TARGET_PTR.load(Ordering::Relaxed) == skel
+        && skel > 0x10000
+        && skel < 0x0000_7FFF_FFFF_FFFF
         && count > 0
     {
         unsafe {
             let scratch = &mut *std::ptr::addr_of_mut!(BODY_SKEL_SCRATCH);
-            let buf = *(skel as *const u64) as usize;
-            let n_bones = *((skel + 0x1d4) as *const i32);
-            let n_slots = *((skel + 0x1d8) as *const i32);
+            let buf = std::ptr::read_unaligned(skel as *const u64) as usize;
+            let n_bones = std::ptr::read_unaligned((skel + 0x1d4) as *const i32);
+            let n_slots = std::ptr::read_unaligned((skel + 0x1d8) as *const i32);
             BODY_SKEL_LAST_NBONES.store(n_bones.max(0) as u32, Ordering::Relaxed);
             BODY_SKEL_LAST_NSLOTS.store(n_slots.max(0) as u32, Ordering::Relaxed);
             if buf > 0x10000
+                && buf < 0x0000_7FFF_FFFF_FFFF
                 && n_bones > 0
                 && n_bones <= 4096
                 && n_slots > 0
@@ -5136,7 +5326,7 @@ fn with_scaled_player_skeleton<F: FnOnce()>(skel: u64, is_lod: bool, f: F) {
                     if b_idx >= n_bones as usize {
                         continue;
                     }
-                    let slot = *((map_base + b_idx * 2) as *const i16);
+                    let slot = std::ptr::read_unaligned((map_base + b_idx * 2) as *const i16);
                     if slot < 0 || (slot as i32) >= n_slots {
                         continue;
                     }
@@ -5254,12 +5444,13 @@ extern "system" fn menyoo_skin_mtx_wrapper(job: *mut u8) {
         return;
     }
     let orig: extern "system" fn(*mut u8) = unsafe { std::mem::transmute(orig_addr) };
-    if job.is_null() {
+    let job_addr = job as usize;
+    if job_addr <= 0x10000 || job_addr >= 0x0000_7FFF_FFFF_FFFF {
         orig(job);
         return;
     }
-    let skel = unsafe { *(job as *const u64) };
-    let mode = unsafe { *((job as usize + 0x10) as *const u32) };
+    let skel = unsafe { std::ptr::read_unaligned(job as *const u64) };
+    let mode = unsafe { std::ptr::read_unaligned((job_addr + 0x10) as *const u32) };
     if skel == BODY_SKEL_TARGET_PTR.load(Ordering::Relaxed) && skel != 0 {
         BODY_SKEL_LAST_MODE.store(mode, Ordering::Relaxed);
     }
@@ -5560,6 +5751,7 @@ pub fn uninstall() -> Result<(), &'static str> {
         g.clear();
     }
     CAM_ROLL_DEG_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    NOCLIP_ANCHOR_VALID.store(false, Ordering::Release);
     FREECAM_LOOK_SEEDED.store(false, Ordering::Release);
     FREECAM_CURSOR_ARMED.store(false, Ordering::Relaxed);
     ANIMAL_JUMP_PREV_BTN.store(false, Ordering::Relaxed);
@@ -5609,25 +5801,25 @@ pub fn uninstall() -> Result<(), &'static str> {
     if let Ok(mut w) = SAVED_SWAP_WEAPONS.lock() {
         w.clear();
     }
+    set_startup_preset_veh_spec(None);
+    set_startup_preset_watch_ped_swap(false);
+    BODY_MUSCLE_DEF_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    LAST_BODY_EXPR_PED.store(0, Ordering::Relaxed);
+    LAST_BODY_EXPR_OUTFIT.store(0, Ordering::Relaxed);
+    apply_disable_veh_cam_autocenter(h.base, &h.rvas, false);
+    let mut coop_despawn = crate::coop::leave_lobby();
+    for veh_ptr in drain_and_clear_coop_veh_pins(h.base, &h.rvas) {
+        if veh_ptr > 0x10000 && !coop_despawn.contains(&veh_ptr) {
+            coop_despawn.push(veh_ptr);
+        }
+    }
     if let Ok(mut p) = COOP_PREV_LOCAL_POS.lock() {
         *p = None;
     }
-    let coop_despawn = crate::coop::leave_lobby();
-    if !coop_despawn.is_empty() && h.rvas.fn_destroy_entity != 0 {
+    if !coop_despawn.is_empty() {
         let local_ped = read_local_ped(h.base, &h.rvas).unwrap_or(0);
         let local_veh = read_current_vehicle(h.base, &h.rvas).unwrap_or(0);
-        let destroy: extern "system" fn(u64, u8) =
-            unsafe { std::mem::transmute((h.base + h.rvas.fn_destroy_entity) as usize) };
-        for ptr in coop_despawn {
-            if ptr > 0x10000
-                && ptr != local_ped
-                && ptr != local_veh
-                && (trainer::is_entity_live_in_pool(h.base, &h.rvas, h.rvas.ped_pool, ptr)
-                    || trainer::is_entity_live_in_pool(h.base, &h.rvas, h.rvas.vehicle_pool, ptr))
-            {
-                destroy(ptr, 0);
-            }
-        }
+        despawn_coop_entities(h.base, &h.rvas, &coop_despawn, local_ped, local_veh, &[]);
     }
     VEH_PAINT_REAPPLY_TICKS.store(0, Ordering::Relaxed);
     if (f32::from_bits(TIME_SCALE_TARGET_BITS.load(Ordering::Relaxed)) - 1.0).abs() > 0.001 {
@@ -6093,6 +6285,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed)
         || HAS_PENDING_BAG_GUID.load(Ordering::Relaxed)
         || HAS_PENDING_CASH_OVERRIDE.load(Ordering::Relaxed)
+        || (PRESET_VEH_ACTIVE.load(Ordering::Relaxed) && tick % 15 == 0)
+        || (PRESET_WATCH_PED_SWAP.load(Ordering::Relaxed) && tick % 30 == 0)
         || !BASELINE_MISSION_CAPTURED.load(Ordering::Relaxed);
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
@@ -6308,6 +6502,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let pt_mov = (prof && ((loops & PER_TICK_MASK) != 0 || freecam_active)).then(Instant::now);
     if freecam_active || FREECAM_LOOK_SEEDED.load(Ordering::Relaxed) {
         step_freecam_mouse_look(base, &rvas, freecam_active, menu_open);
+    }
+    if (loops & LOOP_FREECAM_NOCLIP) == 0 && NOCLIP_ANCHOR_VALID.load(Ordering::Relaxed) {
+        NOCLIP_ANCHOR_VALID.store(false, Ordering::Release);
     }
     if (loops & LOOP_FREECAM_NOCLIP) != 0 {
         step_noclip_flight(base, &rvas, menu_open);
@@ -6652,7 +6849,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
             record_loop_profile_us(PROF_RAINBOMIZER, t0.elapsed().as_micros() as u64);
         }
     }
-    if has_coop {
+    if has_coop && tick % 3 == 0 {
         let pt0 = prof.then(Instant::now);
         step_coop_main_tick(base, &rvas, tick);
         if let Some(t0) = pt0 {
@@ -7046,9 +7243,15 @@ fn write_entity_pos(base: u64, rvas: &RvaTable, pos: [f32; 3], reset_vel: bool) 
 }
 
 fn step_noclip_flight(base: u64, rvas: &RvaTable, menu_open: bool) {
-    let target = read_current_vehicle(base, rvas).or_else(|| read_local_ped(base, rvas));
-    let Some(ent) = target else { return };
+    let cur_veh = read_current_vehicle(base, rvas);
+    let in_veh = cur_veh.is_some();
+    let target = cur_veh.or_else(|| read_local_ped(base, rvas));
+    let Some(ent) = target else {
+        NOCLIP_ANCHOR_VALID.store(false, Ordering::Release);
+        return;
+    };
     let Some((ent_r, ent_f, _up, mut pos)) = trainer::read_entity_basis_and_pos(ent, rvas) else {
+        NOCLIP_ANCHOR_VALID.store(false, Ordering::Release);
         return;
     };
     // Prefer FreeCam Mouse-Look basis when active, else live 3D rendered camera look vectors (`cam_mat_base`)!
@@ -7103,8 +7306,28 @@ fn step_noclip_flight(base: u64, rvas: &RvaTable, menu_open: bool) {
             pos[0] += dx;
             pos[1] += dy;
             pos[2] += dz;
-            let _ = teleport_entity_native(base, rvas, ent, pos, None, true);
+            let heading_ov = noclip_smooth_horizontal_basis(ent_f, fwd, 0.28);
+            let _ = teleport_entity_native(base, rvas, ent, pos, heading_ov, true);
+        } else if !in_veh {
+            let hlen = fwd[0].hypot(fwd[1]);
+            let elen = ent_f[0].hypot(ent_f[1]);
+            if hlen > 0.05 && elen > 0.05 {
+                let align = (ent_f[0] / elen) * (fwd[0] / hlen) + (ent_f[1] / elen) * (fwd[1] / hlen);
+                if align < 0.9995 {
+                    let heading_ov = noclip_smooth_horizontal_basis(ent_f, fwd, 0.28);
+                    let _ = teleport_entity_native(base, rvas, ent, pos, heading_ov, true);
+                }
+            }
         }
+    }
+    if pos.iter().all(|v| v.is_finite() && v.abs() < 80_000.0) {
+        NOCLIP_ANCHOR_X_BITS.store(pos[0].to_bits(), Ordering::Relaxed);
+        NOCLIP_ANCHOR_Y_BITS.store(pos[1].to_bits(), Ordering::Relaxed);
+        NOCLIP_ANCHOR_Z_BITS.store(pos[2].to_bits(), Ordering::Relaxed);
+        NOCLIP_ANCHOR_IN_VEH.store(in_veh, Ordering::Relaxed);
+        NOCLIP_ANCHOR_VALID.store(true, Ordering::Release);
+    } else {
+        NOCLIP_ANCHOR_VALID.store(false, Ordering::Release);
     }
 }
 
@@ -7314,22 +7537,31 @@ fn step_extra_powers_and_photo_freeze(
         }
     }
 
-    // 3. Body Physique Lock & Skeleton Sync (re-applies MetaPed exprs immediately on ped change, else every ~3s!).
+    // 3. Body Physique Lock & Skeleton Sync (re-applies MetaPed exprs immediately on ped/outfit change!).
     if (loops_ex & LOOP_EX_LOCK_PHYSIQUE) != 0 && tick % 45 == 0 {
         let pt0 = prof.then(Instant::now);
         let cur_ped = read_local_ped(base, rvas).unwrap_or(0);
+        let cur_outfit = DIAG_PED_OUTFIT_HANDLE.load(Ordering::Relaxed);
         let ped_changed = cur_ped > 0x10000
             && LAST_LOCKED_PHYSIQUE_PED.swap(cur_ped, Ordering::Relaxed) != cur_ped;
+        let outfit_changed = cur_outfit != 0
+            && LAST_BODY_EXPR_OUTFIT.load(Ordering::Relaxed) != cur_outfit;
         let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
         let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
         let scale = f32::from_bits(BODY_SCALE_BITS.load(Ordering::Relaxed));
-        if ped_changed || tick % 180 == 0 {
+        if ped_changed || outfit_changed || tick % 180 == 0 {
             apply_body_fat_muscle(base, rvas, fat, muscle);
             if (scale - 1.0).abs() > 0.01 {
                 apply_ped_physique_scale(base, rvas, scale);
                 apply_player_scale(base, rvas, scale);
             }
             reapply_locked_granular_body_morphs(base, rvas);
+            if cur_ped > 0x10000 {
+                LAST_BODY_EXPR_PED.store(cur_ped, Ordering::Relaxed);
+            }
+            if cur_outfit != 0 {
+                LAST_BODY_EXPR_OUTFIT.store(cur_outfit, Ordering::Relaxed);
+            }
         } else {
             sync_player_body_skeleton(base, rvas, fat, muscle);
         }
@@ -7339,10 +7571,30 @@ fn step_extra_powers_and_photo_freeze(
     } else if tick % 30 == 0 {
         let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
         let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
-        if fat.abs() > 0.01 || muscle.abs() > 0.01 || HAS_CUSTOM_BODY_MORPHS.load(Ordering::Relaxed)
-        {
+        let mus_def = f32::from_bits(BODY_MUSCLE_DEF_BITS.load(Ordering::Relaxed));
+        let has_body_override = fat.abs() > 0.01
+            || muscle.abs() > 0.01
+            || mus_def > 0.005
+            || HAS_CUSTOM_BODY_MORPHS.load(Ordering::Relaxed);
+        if has_body_override {
             let pt0 = prof.then(Instant::now);
             sync_player_body_skeleton(base, rvas, fat, muscle);
+            // Guard against outfit swaps or protagonist switches wiping native `gcmuscle*` / `gcweight*` exprs!
+            if !IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+                && let Some(cur_ped) = read_local_ped(base, rvas)
+            {
+                let cur_outfit = DIAG_PED_OUTFIT_HANDLE.load(Ordering::Relaxed);
+                let prev_ped = LAST_BODY_EXPR_PED.load(Ordering::Relaxed);
+                let prev_outfit = LAST_BODY_EXPR_OUTFIT.load(Ordering::Relaxed);
+                if cur_ped != prev_ped || (cur_outfit != 0 && cur_outfit != prev_outfit) {
+                    apply_body_fat_muscle(base, rvas, fat, muscle);
+                    reapply_locked_granular_body_morphs(base, rvas);
+                    LAST_BODY_EXPR_PED.store(cur_ped, Ordering::Relaxed);
+                    if cur_outfit != 0 {
+                        LAST_BODY_EXPR_OUTFIT.store(cur_outfit, Ordering::Relaxed);
+                    }
+                }
+            }
             if let Some(t0) = pt0 {
                 record_loop_profile_us(PROF_PHYSIQUE_SKEL, t0.elapsed().as_micros() as u64);
             }
@@ -7353,7 +7605,7 @@ fn step_extra_powers_and_photo_freeze(
     }
     if (loops_ex & LOOP_EX_AUTO_TP_WAYPOINT) != 0 && tick % 12 == 0 {
         let pt0 = prof.then(Instant::now);
-        step_auto_tp_waypoint(base, rvas, tick % 36 == 0);
+        step_auto_tp_waypoint(base, rvas, tick);
         if let Some(t0) = pt0 {
             record_loop_profile_us(PROF_AUTO_TP_WP, t0.elapsed().as_micros() as u64);
         }
@@ -7532,6 +7784,49 @@ fn step_extra_powers_and_photo_freeze(
                 unsafe { std::mem::transmute((base + rvas.fn_world_set_wind_or_scale) as usize) };
             set_ts(1.0);
             TIME_SCALE_LIVE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+    // Schema v33: Native Disable Vehicle Camera Auto-Center — every 30 ticks (~0.5s), re-zero
+    // any non-zero slot in case Pause -> Settings profile sync rewrote them (`< 0.001 ms`).
+    if (loops_ex & LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER) != 0 && tick % 30 == 0 {
+        apply_disable_veh_cam_autocenter(base, rvas, true);
+    }
+    // Startup Preset Save-Load / Protagonist-Switch Ped Watcher (`< 10 ns` at 2 Hz when preset active).
+    if PRESET_WATCH_PED_SWAP.load(Ordering::Relaxed) && tick % 30 == 0 {
+        if let Some(live_ped) = read_local_ped(base, rvas) {
+            let prev_ped = LAST_OBSERVED_LOCAL_PED.swap(live_ped, Ordering::AcqRel);
+            if prev_ped != 0 && prev_ped != live_ped {
+                LOCAL_PED_SWAP_SEQ.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+    // Startup Preset Vehicle Auto-Apply: applies saved non-loop vehicle mods ONCE whenever player boards a new vehicle!
+    if PRESET_VEH_ACTIVE.load(Ordering::Relaxed) && tick % 15 == 0 {
+        if let Some(cur_veh) = read_current_vehicle(base, rvas)
+            && cur_veh != LAST_PRESET_APPLIED_VEH.load(Ordering::Relaxed)
+        {
+            let spec_opt = PRESET_VEH_SPEC.try_lock().ok().and_then(|g| *g);
+            if let Some(spec) = spec_opt {
+                LAST_PRESET_APPLIED_VEH.store(cur_veh, Ordering::Release);
+                if spec.bulletproof_tires {
+                    apply_vehicle_bulletproof_tires(base, rvas, true);
+                }
+                if spec.drift_mode {
+                    apply_vehicle_drift_mode(base, rvas, true);
+                }
+                if spec.neon_enabled {
+                    apply_vehicle_neon_channels(base, rvas, [true; 4]);
+                }
+                if (spec.grip_mult - 1.0).abs() > 0.02 {
+                    apply_vehicle_grip_mult(base, rvas, spec.grip_mult);
+                }
+                if (spec.fuel_rate - 1.0).abs() > 0.02 {
+                    apply_vehicle_fuel_rate(base, rvas, spec.fuel_rate);
+                }
+                if spec.radio_muted {
+                    apply_vehicle_radio_mute(base, rvas, true);
+                }
+            }
         }
     }
     let sea_off_bits = SEA_LEVEL_OFFSET_BITS.load(Ordering::Relaxed);
@@ -8875,13 +9170,19 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::ApplyBodyFatMuscle { fat, muscle } => {
             apply_body_fat_muscle(base, rvas, fat, muscle);
         }
+        MainThreadCmd::SetBodyMuscleDefinition(def) => {
+            apply_body_muscle_definition(base, rvas, def);
+        }
         MainThreadCmd::ApplyBodyPresetIdx(idx) => {
             apply_body_preset_idx(base, rvas, idx);
         }
         MainThreadCmd::ResetBodyMorphs => {
             BODY_FAT_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
             BODY_MUSCLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+            BODY_MUSCLE_DEF_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
             BODY_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+            LAST_BODY_EXPR_PED.store(0, Ordering::Relaxed);
+            LAST_BODY_EXPR_OUTFIT.store(0, Ordering::Relaxed);
             if let Ok(mut map) = CUSTOM_BODY_MORPHS.try_lock() {
                 map.clear();
             }
@@ -9459,6 +9760,93 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::BecomeNearestNpc => {
             apply_become_nearest_npc(base, rvas);
         }
+        MainThreadCmd::SetDisableVehCamAutoCenter(disable) => {
+            apply_disable_veh_cam_autocenter(base, rvas, disable);
+        }
+    }
+}
+
+/// Schema v33 (`v3.1.4`): Native `Disable Vehicle Camera Auto-Center` (`0.000 ms`, zero hooks,
+/// 100% isolated to vehicles — leaves on-foot, mount, aiming, look-around & first-person untouched!).
+/// - `OFF -> ON`: snapshots all 6 vehicle-only `i32` globals once (fallback `[10,10,4,4]` & `[5,5]`),
+///   then writes `0i32` to all 6 slots.
+/// - `ON -> OFF` / `ResetAllToVanilla` / unload: restores the exact saved 6 `i32` globals cleanly.
+fn apply_disable_veh_cam_autocenter(base: u64, rvas: &RvaTable, disable: bool) {
+    const DEF_BASE: [i32; 4] = [10, 10, 4, 4];
+    const DEF_AIR: [i32; 2] = [5, 5];
+    if base == 0 || (rvas.veh_cam_autocenter_base == 0 && rvas.veh_cam_autocenter_air == 0) {
+        if !disable {
+            VEH_CAM_AUTOCENTER_OFF_ACTIVE.store(false, Ordering::Release);
+        }
+        return;
+    }
+    if disable {
+        if !VEH_CAM_AUTOCENTER_OFF_ACTIVE.load(Ordering::Acquire) {
+            let mut snap_base = DEF_BASE;
+            if rvas.veh_cam_autocenter_base != 0 {
+                for (i, slot) in snap_base.iter_mut().enumerate() {
+                    if let Some(v) = trainer::safe_read::<i32>(
+                        (base + rvas.veh_cam_autocenter_base + (i as u64) * 4) as usize,
+                    ) {
+                        *slot = v;
+                    }
+                }
+            }
+            let mut snap_air = DEF_AIR;
+            if rvas.veh_cam_autocenter_air != 0 {
+                for (i, slot) in snap_air.iter_mut().enumerate() {
+                    if let Some(v) = trainer::safe_read::<i32>(
+                        (base + rvas.veh_cam_autocenter_air + (i as u64) * 4) as usize,
+                    ) {
+                        *slot = v;
+                    }
+                }
+            }
+            if let Ok(mut orig) = VEH_CAM_AUTOCENTER_ORIG.try_lock()
+                && orig.is_none()
+            {
+                *orig = Some((snap_base, snap_air));
+            }
+            VEH_CAM_AUTOCENTER_OFF_ACTIVE.store(true, Ordering::Release);
+        }
+        if rvas.veh_cam_autocenter_base != 0 {
+            for i in 0..4u64 {
+                let addr = (base + rvas.veh_cam_autocenter_base + i * 4) as usize;
+                if trainer::safe_read::<i32>(addr).unwrap_or(1) != 0 {
+                    let _ = trainer::safe_write::<i32>(addr, 0);
+                }
+            }
+        }
+        if rvas.veh_cam_autocenter_air != 0 {
+            for i in 0..2u64 {
+                let addr = (base + rvas.veh_cam_autocenter_air + i * 4) as usize;
+                if trainer::safe_read::<i32>(addr).unwrap_or(1) != 0 {
+                    let _ = trainer::safe_write::<i32>(addr, 0);
+                }
+            }
+        }
+    } else if VEH_CAM_AUTOCENTER_OFF_ACTIVE.swap(false, Ordering::AcqRel) {
+        let saved = VEH_CAM_AUTOCENTER_ORIG
+            .try_lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .unwrap_or((DEF_BASE, DEF_AIR));
+        if rvas.veh_cam_autocenter_base != 0 {
+            for (i, &val) in saved.0.iter().enumerate() {
+                let _ = trainer::safe_write::<i32>(
+                    (base + rvas.veh_cam_autocenter_base + (i as u64) * 4) as usize,
+                    val,
+                );
+            }
+        }
+        if rvas.veh_cam_autocenter_air != 0 {
+            for (i, &val) in saved.1.iter().enumerate() {
+                let _ = trainer::safe_write::<i32>(
+                    (base + rvas.veh_cam_autocenter_air + (i as u64) * 4) as usize,
+                    val,
+                );
+            }
+        }
     }
 }
 
@@ -9605,6 +9993,7 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     apply_weapon_damage_mult(base, rvas, 1.0);
     apply_weapon_never_degrade(base, rvas, false);
     apply_weapon_no_reload(base, rvas, false);
+    apply_weapon_flashlight(base, rvas, false);
 
     // 2. Restore Sea Level (lossless!), Gravity (1.0x), Time Scale (1.0x), Clock Pause (OFF),
     //    Weather Override (OFF), Densities (1.0x), LOD Scale (1.0x), Vision FX & Camera FOV/Roll!
@@ -9629,6 +10018,9 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     apply_native_vision_fx(base, rvas, 1, false);
     apply_camera_fov(base, rvas, 0.0);
     set_cam_roll_deg(0.0);
+    set_startup_preset_veh_spec(None);
+    set_startup_preset_watch_ped_swap(false);
+    apply_disable_veh_cam_autocenter(base, rvas, false);
     reset_detached_cam_seed();
     CARRIED_PED_PTR.store(0, Ordering::Relaxed);
     HAS_PENDING_CASH_OVERRIDE.store(false, Ordering::Relaxed);
@@ -9648,7 +10040,10 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     apply_player_scale(base, rvas, 1.0);
     BODY_FAT_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     BODY_MUSCLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    BODY_MUSCLE_DEF_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     BODY_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+    LAST_BODY_EXPR_PED.store(0, Ordering::Relaxed);
+    LAST_BODY_EXPR_OUTFIT.store(0, Ordering::Relaxed);
     apply_body_fat_muscle(base, rvas, 0.0, 0.0);
     if HAS_CUSTOM_BODY_MORPHS.load(Ordering::Relaxed) {
         apply_reset_all_granular_body_morphs(base, rvas, false);
@@ -9657,6 +10052,13 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
         revert_appearance_swap(base, rvas);
     }
     if let Some(ped) = read_local_ped(base, rvas) {
+        // Restore vanilla ped config flags changed by Player Options toggles.
+        set_ped_config_flag(base, rvas, ped, 72, false);  // LeaveEngineOnWhenExiting
+        set_ped_config_flag(base, rvas, ped, 108, false); // DisablePlayerAutoHolster
+        set_ped_config_flag(base, rvas, ped, 123, false); // RequestStealthMovement
+        set_ped_config_flag(base, rvas, ped, 242, false); // DisableMeleeKnockout
+        set_ped_config_flag(base, rvas, ped, 310, true);  // CanLosePropsOnDamage (vanilla=true)
+        set_ped_config_flag(base, rvas, ped, 477, false); // RagdollFloatsIndefinitely
         if rvas.fn_clear_ped_tasks != 0 {
             let clr: extern "system" fn(u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
@@ -9681,6 +10083,7 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     apply_vehicle_alpha(base, rvas, 255);
     apply_vehicle_neon_enabled(base, rvas, false);
     apply_vehicle_neon_channels(base, rvas, [false; 4]);
+    apply_vehicle_radio_mute(base, rvas, false);
     DISABLE_CLONE_KEY_WAS_ACTIVE.store(false, Ordering::Relaxed);
     set_disable_veh_keyless_global(base, rvas, false);
 
@@ -10364,10 +10767,40 @@ pub fn resolve_ped_expr_map_ptr(base: u64, rvas: &RvaTable, ped: u64) -> u64 {
 
 fn rebind_ped_metaped_exprs(base: u64, rvas: &RvaTable, ped: u64) {
     if ped > 0x10000 && rvas.fn_apply_ped_metaped_exprs != 0 {
+        // Mark ped expression graph dirty (`[ped + 0x32] |= 1`, matching native caller convention)
+        // so `apply_ped_metaped_exprs` rebinds corrective/wrinkle/flex observers cleanly!
+        if let Some(flags_32) = trainer::safe_read::<u8>((ped + 0x32) as usize) {
+            let _ = trainer::safe_write::<u8>((ped + 0x32) as usize, flags_32 | 1);
+        }
         let apply_exprs: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_apply_ped_metaped_exprs) as usize) };
         apply_exprs(ped);
     }
+}
+
+/// Combines `body_muscle` (`-0.5..=1.0`) and dedicated `muscle_def` (`0.0..=1.5`) into the native
+/// `gcmuscle*` expression value without forcing CPU bone inflation when only `muscle_def` is raised.
+pub(crate) fn effective_muscle_expr_value(body_muscle: f32, muscle_def: f32) -> f32 {
+    let def = if muscle_def.is_finite() {
+        muscle_def.clamp(0.0, 1.5)
+    } else {
+        0.0
+    };
+    let mus = if body_muscle.is_finite() {
+        body_muscle.clamp(-0.5, 1.5)
+    } else {
+        0.0
+    };
+    if def > 0.005 {
+        def.max(mus).clamp(0.0, 1.5)
+    } else {
+        mus
+    }
+}
+
+/// Returns the active live native Muscle Definition slider value (`0.0..=1.5`).
+pub fn active_body_muscle_def() -> f32 {
+    f32::from_bits(BODY_MUSCLE_DEF_BITS.load(Ordering::Relaxed))
 }
 
 fn apply_ped_body_morph(base: u64, rvas: &RvaTable, key64: u64, value: f32) {
@@ -10440,22 +10873,68 @@ fn write_body_fat_muscle_keys(
 fn apply_body_fat_muscle(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) {
     let fat_v = fat.clamp(-1.0, 1.0);
     let mus_v = muscle.clamp(-0.5, 1.0);
+    let mus_def = f32::from_bits(BODY_MUSCLE_DEF_BITS.load(Ordering::Relaxed));
+    let eff_mus_expr = effective_muscle_expr_value(mus_v, mus_def);
     BODY_FAT_BITS.store(fat_v.to_bits(), Ordering::Relaxed);
     BODY_MUSCLE_BITS.store(mus_v.to_bits(), Ordering::Relaxed);
     // 1. Live GPU skinning-matrix physique sculpt (calibrated to realistic human proportions
     //    without distorting head, hands, feet, physics, or IK!).
     sync_player_body_skeleton(base, rvas, fat_v, mus_v);
-    // 2. Also sync native MetaPed weight/muscle expression map keys for locomotion & gameplay weight parity.
+    // 2. Sync native MetaPed weight/muscle expression map keys via verified
+    //    write -> `[ped+0x32]|=1` -> `rebind_ped_metaped_exprs` -> write sequence so native
+    //    abs / back / bicep corrective & wrinkle observers evaluate immediately!
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
-    if rvas.fn_set_ped_metaped_expr == 0 {
+    if rvas.fn_set_ped_metaped_expr == 0
+        || IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+        || !ped_has_metaped(base, rvas, ped)
+    {
         return;
     }
     let axes = ensure_body_axes(base, rvas);
     let set_expr: extern "system" fn(u64, u64, f32) =
         unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
-    write_body_fat_muscle_keys(rvas, set_expr, ped, &axes, fat_v, mus_v);
+    write_body_fat_muscle_keys(rvas, set_expr, ped, &axes, fat_v, eff_mus_expr);
+    rebind_ped_metaped_exprs(base, rvas, ped);
+    write_body_fat_muscle_keys(rvas, set_expr, ped, &axes, fat_v, eff_mus_expr);
+    LAST_BODY_EXPR_PED.store(ped, Ordering::Relaxed);
+    let cur_oh = DIAG_PED_OUTFIT_HANDLE.load(Ordering::Relaxed);
+    if cur_oh != 0 {
+        LAST_BODY_EXPR_OUTFIT.store(cur_oh, Ordering::Relaxed);
+    }
+}
+
+/// Applies native Muscle Definition (`0.0..=1.5`) across all 12 `gcmuscle*` corrective/wrinkle/flex
+/// expressions (abs, back, biceps, chest, delts, traps, forearms, obliques, hips, glutes, quads, calves)
+/// WITHOUT inflating CPU skeleton bones, using verified write -> rebind -> write!
+fn apply_body_muscle_definition(base: u64, rvas: &RvaTable, def: f32) {
+    let def_v = if def.is_finite() { def.clamp(0.0, 1.5) } else { 0.0 };
+    BODY_MUSCLE_DEF_BITS.store(def_v.to_bits(), Ordering::Relaxed);
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if rvas.fn_set_ped_metaped_expr == 0
+        || IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+        || !ped_has_metaped(base, rvas, ped)
+    {
+        return;
+    }
+    let fat_v = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
+    let mus_v = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
+    let eff_mus = effective_muscle_expr_value(mus_v, def_v);
+    let axes = ensure_body_axes(base, rvas);
+    let set_expr: extern "system" fn(u64, u64, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
+    write_body_fat_muscle_keys(rvas, set_expr, ped, &axes, fat_v, eff_mus);
+    rebind_ped_metaped_exprs(base, rvas, ped);
+    write_body_fat_muscle_keys(rvas, set_expr, ped, &axes, fat_v, eff_mus);
+    reapply_locked_granular_body_morphs(base, rvas);
+    LAST_BODY_EXPR_PED.store(ped, Ordering::Relaxed);
+    let cur_oh = DIAG_PED_OUTFIT_HANDLE.load(Ordering::Relaxed);
+    if cur_oh != 0 {
+        LAST_BODY_EXPR_OUTFIT.store(cur_oh, Ordering::Relaxed);
+    }
 }
 
 fn apply_body_preset_idx(base: u64, rvas: &RvaTable, idx: usize) {
@@ -10466,12 +10945,14 @@ fn apply_body_preset_idx(base: u64, rvas: &RvaTable, idx: usize) {
     let Some(preset) = axes.presets.get(idx) else {
         return;
     };
+    let ped_type = read_ped_metaped_type(base, rvas, ped);
+    let channel_matches = |ch: u8| ch == 0 || (ch == 1 && ped_type != 1) || (ch == 2 && ped_type == 1);
     // Derive effective (fat, muscle) from the preset's fat/muscle channel weights so native presets
     // also drive the live skeleton physique sculptor immediately!
     let (mut fat_sum, mut fat_cnt) = (0.0f32, 0u32);
     let (mut mus_sum, mut mus_cnt) = (0.0f32, 0u32);
     for (ch, id, vals) in &preset.morphs {
-        if *ch != 0 || *id == 0 {
+        if !channel_matches(*ch) || *id == 0 {
             continue;
         }
         let v = vals.last().copied().unwrap_or(0.0).clamp(-2.0, 2.5);
@@ -10488,7 +10969,10 @@ fn apply_body_preset_idx(base: u64, rvas: &RvaTable, idx: usize) {
     BODY_FAT_BITS.store(eff_fat.to_bits(), Ordering::Relaxed);
     BODY_MUSCLE_BITS.store(eff_mus.to_bits(), Ordering::Relaxed);
     sync_player_body_skeleton(base, rvas, eff_fat, eff_mus);
-    if rvas.fn_set_ped_metaped_expr == 0 {
+    if rvas.fn_set_ped_metaped_expr == 0
+        || IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+        || !ped_has_metaped(base, rvas, ped)
+    {
         return;
     }
     let ns = metaped_expr_ns(rvas);
@@ -10497,12 +10981,22 @@ fn apply_body_preset_idx(base: u64, rvas: &RvaTable, idx: usize) {
     }
     let set_expr: extern "system" fn(u64, u64, f32) =
         unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
-    for (ch, id, vals) in &preset.morphs {
-        if *ch != 0 || *id == 0 {
-            continue;
+    let write_preset_keys = || {
+        for (ch, id, vals) in &preset.morphs {
+            if !channel_matches(*ch) || *id == 0 {
+                continue;
+            }
+            let v = vals.last().copied().unwrap_or(0.0).clamp(-2.0, 2.5);
+            set_expr(ped, ns | u64::from(*id), v);
         }
-        let v = vals.last().copied().unwrap_or(0.0).clamp(-2.0, 2.5);
-        set_expr(ped, ns | u64::from(*id), v);
+    };
+    write_preset_keys();
+    rebind_ped_metaped_exprs(base, rvas, ped);
+    write_preset_keys();
+    LAST_BODY_EXPR_PED.store(ped, Ordering::Relaxed);
+    let cur_oh = DIAG_PED_OUTFIT_HANDLE.load(Ordering::Relaxed);
+    if cur_oh != 0 {
+        LAST_BODY_EXPR_OUTFIT.store(cur_oh, Ordering::Relaxed);
     }
 }
 
@@ -13872,7 +14366,7 @@ fn read_local_ped_inventory_primary(base: u64, rvas: &RvaTable) -> Option<u64> {
     None
 }
 
-/// Reads live Story Mode Wallet, Bank & Pocket `CURRENCY_CASH` balances (in cents) via `inv_get_currency_balance`.
+/// Reads live Story Mode Wallet/ATM, Bank/Safe & Pocket `CURRENCY_CASH` balances via `inv_get_currency_balance`.
 fn refresh_cash_balances(base: u64, rvas: &RvaTable) {
     if rvas.fn_inv_get_currency_balance == 0 || rvas.currency_cash_hash == 0 {
         return;
@@ -13883,16 +14377,24 @@ fn refresh_cash_balances(base: u64, rvas: &RvaTable) {
     // SAFETY: verified 3-arg `CInventory::GetCurrencyBalance(inv, currency_hash32, slot_hash32) -> i64`.
     let get_bal: extern "system" fn(u64, u32, u32) -> i64 =
         unsafe { std::mem::transmute((base + rvas.fn_inv_get_currency_balance) as usize) };
-    const CASH_HOLDING_SLOT: u32 = 0x0606_76cb;
-    const CASH_SAFE_SLOT: u32 = 0xa176_8710;
     if rvas.cash_wallet_slot != 0 {
-        let w = get_bal(inv, rvas.currency_cash_hash, rvas.cash_wallet_slot)
-            .saturating_add(get_bal(inv, rvas.currency_cash_hash, CASH_HOLDING_SLOT));
+        let mut w = get_bal(inv, rvas.currency_cash_hash, rvas.cash_wallet_slot);
+        if rvas.cash_holding_slot != 0 {
+            w = w.saturating_add(get_bal(inv, rvas.currency_cash_hash, rvas.cash_holding_slot));
+        }
+        if rvas.cash_atm_alt_slot != 0 {
+            w = w.saturating_add(get_bal(inv, rvas.currency_cash_hash, rvas.cash_atm_alt_slot));
+        }
         DIAG_CASH_WALLET.store(w, Ordering::Relaxed);
     }
-    if rvas.cash_bank_slot != 0 {
-        let b = get_bal(inv, rvas.currency_cash_hash, rvas.cash_bank_slot)
-            .saturating_add(get_bal(inv, rvas.currency_cash_hash, CASH_SAFE_SLOT));
+    if rvas.cash_bank_slot != 0 || rvas.cash_safe_slot != 0 {
+        let mut b = 0i64;
+        if rvas.cash_bank_slot != 0 {
+            b = b.saturating_add(get_bal(inv, rvas.currency_cash_hash, rvas.cash_bank_slot));
+        }
+        if rvas.cash_safe_slot != 0 {
+            b = b.saturating_add(get_bal(inv, rvas.currency_cash_hash, rvas.cash_safe_slot));
+        }
         DIAG_CASH_BANK.store(b, Ordering::Relaxed);
     }
     if rvas.cash_pocket_slot != 0 {
@@ -13901,8 +14403,240 @@ fn refresh_cash_balances(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Submits a live `CURRENCY_CASH` transaction via native `inv_add_item_direct_slot` (creates the
-/// pocket cash item in Chapter 1 even from $0 and fires immediate HUD + wallet dirty events!).
+/// Inline 4-entry `CInventorySlotResult` vector (`0xF0` bytes, 16-byte aligned) matching the exact
+/// stack layout passed to `fn_inv_find_slots_for_item` (`cap=4, len=0, ptr=&inline[0]`, stride `0x38`).
+#[repr(C, align(16))]
+struct InlineCashSlotVec {
+    cap: u32,
+    len: u32,
+    ptr: *mut u8,
+    inline: [u8; 4 * 0x38],
+}
+
+impl Default for InlineCashSlotVec {
+    fn default() -> Self {
+        Self {
+            cap: 4,
+            len: 0,
+            ptr: std::ptr::null_mut(),
+            inline: [0u8; 4 * 0x38],
+        }
+    }
+}
+
+#[repr(C, align(16))]
+struct CashAddReqBuf([u8; 0x200]);
+
+#[repr(C, align(16))]
+struct AlignedGuid([u8; 16]);
+
+/// Maps UI account index (`0` = Pocket Cash, `1` = Wallet / ATM Account, `2` = Bank / Safe) to its
+/// exact target `CInventorySlotDef` hash without ever substituting Pocket Cash for Wallet or Bank.
+pub(crate) fn target_cash_slot_for_account(rvas: &RvaTable, account: u8) -> u32 {
+    match account {
+        0 => rvas.cash_pocket_slot,
+        1 => rvas.cash_wallet_slot,
+        2 => {
+            if rvas.cash_bank_slot != 0 {
+                rvas.cash_bank_slot
+            } else {
+                rvas.cash_safe_slot
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Resolves all valid `(existing_item_guid, leaf_slot_hash)` targets belonging to `slot_def_hashes`
+/// (`CInventorySlotDef` group hashes such as Pocket, Wallet/ATM, Bank, or Safe) by querying
+/// `inv_lookup_slot_def` + `inv_find_slots_for_item(inv, CURRENCY_CASH, 1, &mut slot_vec, slot_def, 0)`.
+/// Note: `[CInventoryCurrencyItem + 0x40]` stores the **leaf** `slot_hash`, NOT the `SlotDef` group hash;
+/// `inv_find_slots_for_item` populates `slot_vec[0..len]` even when an item already exists or is at cap!
+fn resolve_cash_slot_def_targets(
+    base: u64,
+    rvas: &RvaTable,
+    invs: &[u64],
+    slot_def_hashes: &[u32],
+) -> (Vec<[u8; 16]>, Vec<u32>) {
+    let mut item_guids: Vec<[u8; 16]> = Vec::new();
+    let mut leaf_hashes: Vec<u32> = Vec::new();
+    for &h in slot_def_hashes {
+        if h != 0 && !leaf_hashes.contains(&h) {
+            leaf_hashes.push(h);
+        }
+    }
+    if base <= 0x10000
+        || rvas.currency_cash_hash == 0
+        || rvas.fn_inv_lookup_slot_def == 0
+        || rvas.fn_inv_find_slots_for_item == 0
+    {
+        return (item_guids, leaf_hashes);
+    }
+    let lookup_slot_def: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_inv_lookup_slot_def) as usize) };
+    let find_slots: extern "system" fn(u64, u32, i64, *mut InlineCashSlotVec, u64, u64) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_inv_find_slots_for_item) as usize) };
+    for &def_hash in slot_def_hashes {
+        if def_hash == 0 {
+            continue;
+        }
+        let slot_def = lookup_slot_def(def_hash);
+        if slot_def <= 0x10000 {
+            continue;
+        }
+        for &inv in invs {
+            if inv <= 0x10000 {
+                continue;
+            }
+            let mut slot_vec = InlineCashSlotVec::default();
+            slot_vec.ptr = slot_vec.inline.as_mut_ptr();
+            let _ok = find_slots(inv, rvas.currency_cash_hash, 1, &mut slot_vec, slot_def, 0);
+            if slot_vec.len > 0 && !slot_vec.ptr.is_null() {
+                let cnt = slot_vec.len.min(slot_vec.cap).min(4) as usize;
+                for i in 0..cnt {
+                    let entry_addr = (slot_vec.ptr as usize) + i * 0x38;
+                    let ex_guid =
+                        trainer::safe_read::<[u8; 16]>(entry_addr + 0x10).unwrap_or([0u8; 16]);
+                    if ex_guid.iter().any(|&b| b != 0) && !item_guids.contains(&ex_guid) {
+                        item_guids.push(ex_guid);
+                    }
+                    let leaf_h = trainer::safe_read::<u32>(entry_addr + 0x30).unwrap_or(0);
+                    if leaf_h != 0 && !leaf_hashes.contains(&leaf_h) {
+                        leaf_hashes.push(leaf_h);
+                    }
+                }
+            }
+        }
+    }
+    (item_guids, leaf_hashes)
+}
+
+/// Seeds a `CURRENCY_CASH` item directly into an **explicit** `CInventorySlotDef` (`target_slot_hash`)
+/// via Schema v34's verified single-request helpers (`inv_lookup_slot_def` -> `inv_find_slots_for_item`
+/// -> `inv_add_req_ctor` -> `inv_submit_single_req` -> `inv_add_req_dtor`).
+/// Passes the exact resolved `(parent_guid, leaf_slot_h)` from `slot_vec` (NEVER submits a `SlotDef`
+/// group hash as a leaf slot and NEVER defaults to Pocket Cash!).
+fn try_add_cash_to_slot(
+    base: u64,
+    rvas: &RvaTable,
+    invs: &[u64],
+    target_slot_hash: u32,
+    amount: i64,
+) -> Option<u32> {
+    if amount <= 0
+        || target_slot_hash == 0
+        || rvas.currency_cash_hash == 0
+        || rvas.fn_inv_lookup_slot_def == 0
+        || rvas.fn_inv_find_slots_for_item == 0
+        || rvas.fn_inv_add_req_ctor == 0
+        || rvas.fn_inv_submit_single_req == 0
+        || rvas.fn_inv_add_req_dtor == 0
+    {
+        return None;
+    }
+    let invalid_tx = if rvas.inv_invalid_tx_id != 0 {
+        trainer::safe_read::<u32>((base + rvas.inv_invalid_tx_id) as usize).unwrap_or(0)
+    } else {
+        0
+    };
+    let reasons = [
+        rvas.add_item_reason,
+        rvas.give_loadout_reason,
+        rvas.weapon_add_reason,
+    ];
+    let empty_guid = AlignedGuid(if rvas.inv_empty_guid != 0 {
+        trainer::safe_read::<[u8; 16]>((base + rvas.inv_empty_guid) as usize).unwrap_or([0u8; 16])
+    } else {
+        [0u8; 16]
+    });
+    let lookup_slot_def: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_inv_lookup_slot_def) as usize) };
+    let find_slots: extern "system" fn(u64, u32, i64, *mut InlineCashSlotVec, u64, u64) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_inv_find_slots_for_item) as usize) };
+    let req_ctor: extern "system" fn(
+        *mut u8,
+        u32,
+        i64,
+        *const [u8; 16],
+        u32,
+        u8,
+        u32,
+        *const [u8; 16],
+        u64,
+        u8,
+    ) -> *mut u8 = unsafe { std::mem::transmute((base + rvas.fn_inv_add_req_ctor) as usize) };
+    let submit_single: extern "system" fn(u64, *mut u32, *const u8, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_inv_submit_single_req) as usize) };
+    let req_dtor: extern "system" fn(*mut u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_inv_add_req_dtor) as usize) };
+
+    let slot_def = lookup_slot_def(target_slot_hash);
+    if slot_def <= 0x10000 {
+        return None;
+    }
+    for &inv in invs {
+        if inv <= 0x10000 {
+            continue;
+        }
+        let mut slot_vec = InlineCashSlotVec::default();
+        slot_vec.ptr = slot_vec.inline.as_mut_ptr();
+        let ok = find_slots(inv, rvas.currency_cash_hash, amount, &mut slot_vec, slot_def, 0);
+        let mut resolved: Option<([u8; 16], u32)> = None;
+        if ok != 0 && slot_vec.len > 0 && !slot_vec.ptr.is_null() {
+            let cnt = slot_vec.len.min(slot_vec.cap).min(4) as usize;
+            for i in 0..cnt {
+                let entry_addr = (slot_vec.ptr as usize) + i * 0x38;
+                let guid = trainer::safe_read::<[u8; 16]>(entry_addr).unwrap_or([0u8; 16]);
+                let lo = u64::from_le_bytes([
+                    guid[0], guid[1], guid[2], guid[3], guid[4], guid[5], guid[6], guid[7],
+                ]);
+                let hi = u64::from_le_bytes([
+                    guid[8], guid[9], guid[10], guid[11], guid[12], guid[13], guid[14], guid[15],
+                ]);
+                let slot_h = trainer::safe_read::<u32>(entry_addr + 0x30).unwrap_or(0);
+                let avail = trainer::safe_read::<i64>(entry_addr + 0x20).unwrap_or(0);
+                // `find_slots` already restricted search strictly to `slot_def`; accept the
+                // resolved `(parent_guid, leaf_slot_h)` matching engine caller `0x02ec4887..0x02ec48ac`!
+                if lo != 0 && hi != 0 && avail > 0 && slot_h != 0 {
+                    resolved = Some((guid, slot_h));
+                    break;
+                }
+            }
+        }
+        let Some((parent_guid_raw, slot_h)) = resolved else {
+            continue;
+        };
+        let parent_guid = AlignedGuid(parent_guid_raw);
+        for &reason in &reasons {
+            if reason == 0 {
+                continue;
+            }
+            let mut req = CashAddReqBuf([0u8; 0x200]);
+            let mut tx_out: u32 = 0;
+            let _ = req_ctor(
+                req.0.as_mut_ptr(),
+                rvas.currency_cash_hash,
+                amount,
+                &parent_guid.0,
+                slot_h,
+                0u8,
+                reason,
+                &empty_guid.0,
+                0u64,
+                1u8,
+            );
+            submit_single(inv, &mut tx_out, req.0.as_ptr(), 0u8);
+            req_dtor(req.0.as_mut_ptr());
+            if tx_out != 0 && (invalid_tx == 0 || tx_out != invalid_tx) {
+                return Some(tx_out);
+            }
+        }
+    }
+    None
+}
+
+/// Submits a live Pocket `CURRENCY_CASH` transaction via native `inv_add_item_direct_slot` (legacy
+/// fallback used ONLY for Pocket Cash when Schema v34 explicit-slot RVAs are unavailable).
 fn try_add_cash_via_native_tx(
     base: u64,
     rvas: &RvaTable,
@@ -13949,21 +14683,52 @@ fn try_add_cash_via_native_tx(
     None
 }
 
+/// Selects the exact `(item_ptr, slot_hash, cur_val)` matching resolved `(item_guids, leaf_hashes)`
+/// strictly with ZERO cross-account Pocket/`first()` fallbacks!
+pub(crate) fn select_story_cash_item_by_targets(
+    cash_items: &[([u8; 16], u64, u32, i64)],
+    item_guids: &[[u8; 16]],
+    leaf_hashes: &[u32],
+) -> Option<(u64, u32, i64)> {
+    if !item_guids.is_empty()
+        && let Some(&(_, ptr, sh, val)) = cash_items
+            .iter()
+            .find(|&&(guid, _, _, _)| guid.iter().any(|&b| b != 0) && item_guids.contains(&guid))
+    {
+        return Some((ptr, sh, val));
+    }
+    for &target_h in leaf_hashes {
+        if target_h == 0 {
+            continue;
+        }
+        if let Some(&(_, ptr, sh, val)) = cash_items.iter().find(|&&(_, _, sh, _)| sh == target_h) {
+            return Some((ptr, sh, val));
+        }
+    }
+    None
+}
+
 /// Scans all live `CInventoryCurrencyItem` (`CURRENCY_CASH`) entries across `invs` and picks the
-/// exact `(item_ptr, slot_hash, cur_val)` matching `account` (`0` = Pocket, `1` = Wallet, `2` = Bank).
+/// exact `(item_ptr, slot_hash, cur_val)` matching `account` (`0` = Pocket, `1` = Wallet / ATM, `2` = Bank / Safe)
+/// by resolving the account's `CInventorySlotDef` into true `(existing_item_guid, leaf_slot_hash)` targets.
+/// Returns `None` when the target slot has no SwissTable entry yet so explicit-slot seeding creates it cleanly!
 fn locate_story_cash_item(
     base: u64,
     rvas: &RvaTable,
     invs: &[u64],
     account: u8,
 ) -> Option<(u64, u32, i64)> {
-    const CASH_HOLDING_SLOT: u32 = 0x0606_76cb;
-    const CASH_SAFE_SLOT: u32 = 0xa176_8710;
-    let bank = account == 2;
-    let wallet_only = account == 1;
-    let inv_primary = read_local_ped_inventory_primary(base, rvas);
-
-    let mut cash_items: Vec<(u64, u32, i64)> = Vec::new();
+    let slot_defs: [u32; 2] = match account {
+        0 => [rvas.cash_pocket_slot, 0],
+        1 => [rvas.cash_wallet_slot, 0],
+        2 => [rvas.cash_bank_slot, rvas.cash_safe_slot],
+        _ => return None,
+    };
+    let (item_guids, leaf_hashes) = resolve_cash_slot_def_targets(base, rvas, invs, &slot_defs);
+    if item_guids.is_empty() && leaf_hashes.is_empty() {
+        return None;
+    }
+    let mut cash_items: Vec<([u8; 16], u64, u32, i64)> = Vec::new();
     let mut reader = trainer::FastSafeReader::new();
     for &inv in invs {
         let Some(inner) = reader.read::<u64>((inv + 0x10) as usize) else {
@@ -13991,6 +14756,7 @@ fn locate_story_cash_item(
                     continue;
                 }
                 let slot_addr = g_addr + 0x10 + (s as u64) * 0x18;
+                let item_guid = reader.read::<[u8; 16]>(slot_addr as usize).unwrap_or([0u8; 16]);
                 let Some(item_ptr) = reader.read::<u64>((slot_addr + 0x10) as usize) else {
                     continue;
                 };
@@ -14003,111 +14769,18 @@ fn locate_story_cash_item(
                 {
                     let slot_h = reader.read::<u32>((item_ptr + 0x40) as usize).unwrap_or(0);
                     let val = reader.read::<i64>((item_ptr + 0x18) as usize).unwrap_or(0);
-                    if !cash_items.iter().any(|&(p, _, _)| p == item_ptr) {
-                        cash_items.push((item_ptr, slot_h, val));
+                    if !cash_items.iter().any(|&(_, p, _, _)| p == item_ptr) {
+                        cash_items.push((item_guid, item_ptr, slot_h, val));
                     }
                 }
             }
         }
     }
-
-    let (cur_bank_bal, cur_pocket_bal) = if rvas.fn_inv_get_currency_balance != 0 {
-        let get_bal: extern "system" fn(u64, u32, u32) -> i64 =
-            unsafe { std::mem::transmute((base + rvas.fn_inv_get_currency_balance) as usize) };
-        let b = if rvas.cash_bank_slot != 0 {
-            inv_primary
-                .map(|p| {
-                    get_bal(p, rvas.currency_cash_hash, rvas.cash_bank_slot)
-                        .saturating_add(get_bal(p, rvas.currency_cash_hash, CASH_SAFE_SLOT))
-                })
-                .unwrap_or(-1)
-        } else {
-            -1
-        };
-        let p_bal = inv_primary
-            .map(|p| {
-                let pocket = if rvas.cash_pocket_slot != 0 {
-                    get_bal(p, rvas.currency_cash_hash, rvas.cash_pocket_slot)
-                } else {
-                    0
-                };
-                let wallet = if rvas.cash_wallet_slot != 0 {
-                    get_bal(p, rvas.currency_cash_hash, rvas.cash_wallet_slot)
-                } else {
-                    0
-                };
-                if pocket > 0 { pocket } else { wallet }
-            })
-            .unwrap_or(-1);
-        (b, p_bal)
-    } else {
-        (-1, -1)
-    };
-    let is_bank_slot = |sh: u32| sh == rvas.cash_bank_slot || sh == CASH_SAFE_SLOT;
-    let is_pocket_or_wallet = |sh: u32| sh == rvas.cash_pocket_slot || sh == rvas.cash_wallet_slot;
-    let balances_distinct = cur_bank_bal >= 0 && cur_pocket_bal >= 0 && cur_bank_bal != cur_pocket_bal;
-    let chosen = if bank {
-        cash_items
-            .iter()
-            .find(|&&(_, sh, _)| is_bank_slot(sh))
-            .or_else(|| {
-                cash_items.iter().find(|&&(_, sh, val)| {
-                    cur_bank_bal >= 0
-                        && val == cur_bank_bal
-                        && (balances_distinct || !is_pocket_or_wallet(sh))
-                })
-            })
-            .or_else(|| {
-                cash_items.iter().find(|&&(_, sh, val)| {
-                    !is_pocket_or_wallet(sh) && !(cur_pocket_bal > 0 && val == cur_pocket_bal)
-                })
-            })
-            .or_else(|| cash_items.iter().find(|&&(_, sh, _)| !is_pocket_or_wallet(sh)))
-            .or_else(|| cash_items.first())
-    } else if wallet_only {
-        cash_items
-            .iter()
-            .find(|&&(_, sh, _)| rvas.cash_wallet_slot != 0 && sh == rvas.cash_wallet_slot)
-            .or_else(|| {
-                cash_items
-                    .iter()
-                    .find(|&&(_, sh, _)| rvas.cash_pocket_slot != 0 && sh == rvas.cash_pocket_slot)
-            })
-    } else {
-        // Pocket Cash (`account == 0`): match exact `cash_pocket_slot` first; only fall back to
-        // matching by live balance when `cur_pocket_bal > 0` so fresh Ch1 `$0` Pocket NEVER
-        // latches onto an unrelated hidden `$0` currency slot (returning `None` cleanly triggers
-        // native `+$1` bootstrap + `PENDING_CASH_OVERRIDE` uncapped write!).
-        cash_items
-            .iter()
-            .find(|&&(_, sh, _)| rvas.cash_pocket_slot != 0 && sh == rvas.cash_pocket_slot)
-            .or_else(|| {
-                if cur_pocket_bal > 0 {
-                    cash_items.iter().find(|&&(_, sh, val)| {
-                        !is_bank_slot(sh)
-                            && sh != CASH_HOLDING_SLOT
-                            && val == cur_pocket_bal
-                            && !(balances_distinct && val == cur_bank_bal)
-                    })
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                if rvas.cash_pocket_slot == 0 {
-                    cash_items
-                        .iter()
-                        .find(|&&(_, sh, _)| !is_bank_slot(sh) && sh != CASH_HOLDING_SLOT)
-                } else {
-                    None
-                }
-            })
-    };
-    chosen.copied()
+    select_story_cash_item_by_targets(&cash_items, &item_guids, &leaf_hashes)
 }
 
-/// Retries writing a desired uncapped cash total once a newly-seeded Chapter 1 `$0 -> $1`
-/// `CInventoryCurrencyItem` materializes in the SwissTable (bypasses Ch1 story cash limit!).
+/// Retries writing a desired uncapped cash total once a newly-seeded `$0 -> $1`
+/// `CInventoryCurrencyItem` materializes in the SwissTable (bypasses Chapter 1 story cash limit!).
 fn step_pending_cash_override(base: u64, rvas: &RvaTable) {
     let job = match PENDING_CASH_OVERRIDE.try_lock() {
         Ok(mut g) => g.take(),
@@ -14136,14 +14809,25 @@ fn step_pending_cash_override(base: u64, rvas: &RvaTable) {
 }
 
 /// Adds Story Mode cash (`CURRENCY_CASH`, stored in whole dollars at `[CInventoryCurrencyItem + 0x18]`).
-/// Writes directly to `[item_ptr + 0x18]` when the item exists so Chapter 1's native transaction
-/// cap never clamps `+$100K` / `+$1M` / `+$10M`; if the item doesn't exist yet (fresh Ch1 `$0`),
-/// seeds it via native `+$1` tx and applies the full uncapped total via `PENDING_CASH_OVERRIDE`!
+/// Writes directly to `[item_ptr + 0x18]` when the exact target account slot exists so Chapter 1's
+/// native cap never clamps `+$100K`/`+$1M`/`+$10M`; when missing, seeds `+$1` into the **EXACT**
+/// target slot via `try_add_cash_to_slot` (NEVER falling back to Pocket Cash for Wallet/Bank!) and
+/// writes the exact uncapped dollar total as soon as the item materializes!
 fn apply_add_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i64, account: u8) {
     if amount_dollars <= 0 || rvas.currency_cash_hash == 0 {
         return;
     }
     let add_amount = amount_dollars.clamp(1, 100_000_000);
+    // If a seed transaction for this same account is already in-flight, accumulate into it cleanly!
+    if HAS_PENDING_CASH_OVERRIDE.load(Ordering::Relaxed)
+        && let Ok(mut g) = PENDING_CASH_OVERRIDE.try_lock()
+        && let Some((pend_acct, ref mut desired, ref mut retries)) = *g
+        && pend_acct == account
+    {
+        *desired = desired.saturating_add(add_amount).min(2_000_000_000);
+        *retries = (*retries).max(90);
+        return;
+    }
     let invs = collect_local_ped_inventories(base, rvas);
     if invs.is_empty() {
         return;
@@ -14152,18 +14836,26 @@ fn apply_add_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i64,
         let next_val = cur_val.saturating_add(add_amount).min(2_000_000_000);
         if trainer::safe_write::<i64>((item_ptr + 0x18) as usize, next_val) {
             DIAG_LAST_CASH_TX.store(slot_h.max(1), Ordering::Relaxed);
-            // If this is a small below-cap Pocket Cash add, also send a zero-clamp `+$1` HUD nudge
-            // only if we re-verify exact `next_val` didn't clamp; writing exact `next_val` directly
-            // guarantees zero off-by-1 and 100% Chapter 1 cap bypass!
             refresh_cash_balances(base, rvas);
             return;
         }
     }
-    // No cash item exists yet (e.g. fresh Chapter 1 $0 pocket): seed cleanly with native `+$1`
-    // transaction and schedule direct uncapped write for the full `add_amount` once materialized!
-    if let Some(tx_out) = try_add_cash_via_native_tx(base, rvas, &invs, 1) {
+    // Target slot does not exist in SwissTable yet: seed `+$1` strictly into `target_slot`!
+    let target_slot = target_cash_slot_for_account(rvas, account);
+    let seeded = try_add_cash_to_slot(base, rvas, &invs, target_slot, 1).or_else(|| {
+        if account == 0 {
+            try_add_cash_via_native_tx(base, rvas, &invs, 1)
+        } else {
+            None
+        }
+    });
+    if let Some(tx_out) = seeded {
         DIAG_LAST_CASH_TX.store(tx_out, Ordering::Relaxed);
-        if add_amount > 1
+        if let Some((item_ptr, slot_h, _)) = locate_story_cash_item(base, rvas, &invs, account) {
+            if trainer::safe_write::<i64>((item_ptr + 0x18) as usize, add_amount) {
+                DIAG_LAST_CASH_TX.store(slot_h.max(1), Ordering::Relaxed);
+            }
+        } else if add_amount > 1
             && let Ok(mut g) = PENDING_CASH_OVERRIDE.try_lock()
         {
             *g = Some((account, add_amount, 90));
@@ -14173,12 +14865,12 @@ fn apply_add_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i64,
     refresh_cash_balances(base, rvas);
 }
 
-/// Removes Story Mode cash (`>= 0` safely clamped!) directly from Pocket (`0`), Wallet (`1`), or Bank (`2`).
+/// Removes Story Mode cash (`>= 0` safely clamped!) directly from Pocket (`0`), Wallet / ATM (`1`), or Bank (`2`).
 fn apply_remove_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i64, account: u8) {
     if amount_dollars <= 0 || rvas.currency_cash_hash == 0 {
         return;
     }
-    // If a fresh Ch1 `$0` seed override is still pending for this same account, subtract cleanly in-flight!
+    // If a fresh `$0` seed override is still pending for this same account, subtract cleanly in-flight!
     if HAS_PENDING_CASH_OVERRIDE.load(Ordering::Relaxed)
         && let Ok(mut g) = PENDING_CASH_OVERRIDE.try_lock()
         && let Some((pend_acct, ref mut desired, _)) = *g
@@ -14201,7 +14893,7 @@ fn apply_remove_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i
 }
 
 /// Sets an exact Story Mode cash balance (`0..=2_000_000_000`, bypassing Chapter 1 limits!) on
-/// Pocket (`0`), Wallet (`1`), or Bank (`2`).
+/// Pocket (`0`), Wallet / ATM (`1`), or Bank (`2`).
 fn apply_set_story_cash_account(base: u64, rvas: &RvaTable, target_dollars: i64, account: u8) {
     if rvas.currency_cash_hash == 0 {
         return;
@@ -14218,15 +14910,28 @@ fn apply_set_story_cash_account(base: u64, rvas: &RvaTable, target_dollars: i64,
             return;
         }
     }
-    if clamped > 0
-        && let Some(tx_out) = try_add_cash_via_native_tx(base, rvas, &invs, 1)
-    {
-        DIAG_LAST_CASH_TX.store(tx_out, Ordering::Relaxed);
-        if clamped > 1
-            && let Ok(mut g) = PENDING_CASH_OVERRIDE.try_lock()
-        {
-            *g = Some((account, clamped, 90));
-            HAS_PENDING_CASH_OVERRIDE.store(true, Ordering::Release);
+    if clamped > 0 {
+        let target_slot = target_cash_slot_for_account(rvas, account);
+        let seeded = try_add_cash_to_slot(base, rvas, &invs, target_slot, 1).or_else(|| {
+            if account == 0 {
+                try_add_cash_via_native_tx(base, rvas, &invs, 1)
+            } else {
+                None
+            }
+        });
+        if let Some(tx_out) = seeded {
+            DIAG_LAST_CASH_TX.store(tx_out, Ordering::Relaxed);
+            if let Some((item_ptr, slot_h, _)) = locate_story_cash_item(base, rvas, &invs, account)
+            {
+                if trainer::safe_write::<i64>((item_ptr + 0x18) as usize, clamped) {
+                    DIAG_LAST_CASH_TX.store(slot_h.max(1), Ordering::Relaxed);
+                }
+            } else if clamped > 1
+                && let Ok(mut g) = PENDING_CASH_OVERRIDE.try_lock()
+            {
+                *g = Some((account, clamped, 90));
+                HAS_PENDING_CASH_OVERRIDE.store(true, Ordering::Release);
+            }
         }
     }
     refresh_cash_balances(base, rvas);
@@ -20520,7 +21225,7 @@ fn step_waypoint_settle(base: u64, rvas: &RvaTable) {
         match *g {
             Some((pos, rem)) if rem > 0 => {
                 *g = Some((pos, rem - 1));
-                Some(pos)
+                Some((pos, rem))
             }
             _ => {
                 *g = None;
@@ -20531,20 +21236,23 @@ fn step_waypoint_settle(base: u64, rvas: &RvaTable) {
     } else {
         None
     };
-    let Some(mut target) = cur else { return };
+    let Some((mut target, rem)) = cur else { return };
     let ent = read_current_vehicle(base, rvas).or_else(|| read_local_ped(base, rvas));
     let Some(ent) = ent else { return };
     let Some((_, _, _, live_pos)) = trainer::read_entity_basis_and_pos(ent, rvas) else {
         return;
     };
-    // Refine target Z as high-res tiles & street entities finish streaming around the waypoint!
-    let refined_z = trainer::resolve_safe_waypoint_z(base, rvas, [target[0], target[1], 0.0], target[2]);
-    if refined_z.is_finite() && refined_z > target[2] + 0.5 && refined_z < 1200.0 {
-        target[2] = refined_z;
-        if let Ok(mut g) = PENDING_WP_SETTLE.lock()
-            && let Some((ref mut p, _)) = *g
-        {
-            p[2] = refined_z;
+    // Refine target Z at 1/3 cadence (or immediately when sinking) to cut ground-probe pool reads 3x!
+    if rem % 3 == 0 || live_pos[2] < target[2] - 2.0 {
+        let refined_z =
+            trainer::resolve_safe_waypoint_z(base, rvas, [target[0], target[1], 0.0], target[2]);
+        if refined_z.is_finite() && refined_z > target[2] + 0.5 && refined_z < 1200.0 {
+            target[2] = refined_z;
+            if let Ok(mut g) = PENDING_WP_SETTLE.lock()
+                && let Some((ref mut p, _)) = *g
+            {
+                p[2] = refined_z;
+            }
         }
     }
     // If the player/vehicle started sinking below the surface while collision streamed in, rescue cleanly!
@@ -20555,18 +21263,26 @@ fn step_waypoint_settle(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Auto-Teleport To Waypoint loop: whenever a brand-new map waypoint appears (`> 20m` away from player),
-/// automatically warps the player (and their vehicle) safely onto solid ground once per pin.
-/// Uses the fast non-pool waypoint path by default, only scanning `g_BlipPool` when `scan_blip_pool == true`.
-fn step_auto_tp_waypoint(base: u64, rvas: &RvaTable, scan_budgeted_tables: bool) {
-    let wp_opt = if scan_budgeted_tables {
-        // Strict 8-group POI + 24-slot rolling blip budget (`< 0.5 ms` worst-case!).
-        trainer::read_active_waypoint_budgeted(base, rvas, &BLIP_CUR_AUTO_TP, 24)
-    } else {
-        // Pure O(1) direct scalar checks (`< 0.02 ms`!).
-        trainer::read_active_waypoint_fast(base, rvas)
-    };
-    let Some((wp, _)) = wp_opt else {
+/// Auto-Teleport To Waypoint loop: whenever a brand-new PLAYER-PLACED map waypoint/pin appears
+/// (`> 20m` away from player), automatically warps the player (and their vehicle) onto solid ground
+/// once per pin. Runs O(1) static scalar checks at ~5 Hz (`< 0.01 ms`), separating single-group POI
+/// Swiss-table scans (`tick % 144 == 24`, `max_poi_groups = 1`) and 4-slot blip scans (`tick % 144 == 96`)
+/// onto disjoint low-frequency ticks so cold-page `VirtualQuery` stalls stay near zero!
+fn step_auto_tp_waypoint(base: u64, rvas: &RvaTable, tick: u64) {
+    let scan_poi = tick % 144 == 24;
+    let scan_blip = tick % 144 == 96;
+    let scan_budgeted_tables = scan_poi || scan_blip;
+    let wp_opt = trainer::read_active_waypoint_user_step(
+        base,
+        rvas,
+        &POI_CUR_AUTO_TP,
+        1,
+        &BLIP_CUR_AUTO_TP,
+        4,
+        scan_poi,
+        scan_blip,
+    );
+    let Some((wp, true)) = wp_opt else {
         // Preserve pooled POI/blip dedup latch across fast-only ticks so walking away from an
         // `ADD MARKER` POI never snaps the player back on the next budgeted pass!
         if !LAST_AUTO_WP_FROM_BUDGETED.load(Ordering::Relaxed) {
@@ -28262,10 +28978,18 @@ fn reapply_locked_granular_body_morphs(base: u64, rvas: &RvaTable) {
     if ns == 0 || rvas.fn_set_ped_metaped_expr == 0 || IS_ANIMAL_PLAYER.load(Ordering::Relaxed) {
         return;
     }
+    let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
+    let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
+    let mus_def = f32::from_bits(BODY_MUSCLE_DEF_BITS.load(Ordering::Relaxed));
+    let eff_mus = effective_muscle_expr_value(muscle, mus_def);
+    let has_global = fat.abs() > 0.01 || eff_mus.abs() > 0.01;
     let entries: Vec<(u32, f32)> = match CUSTOM_BODY_MORPHS.try_lock() {
-        Ok(g) if !g.is_empty() => g.clone(),
-        _ => return,
+        Ok(g) => g.clone(),
+        Err(_) => Vec::new(),
     };
+    if !has_global && entries.is_empty() {
+        return;
+    }
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
@@ -28274,6 +28998,10 @@ fn reapply_locked_granular_body_morphs(base: u64, rvas: &RvaTable) {
     }
     let set_expr: extern "system" fn(u64, u64, f32) =
         unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
+    if has_global {
+        let axes = ensure_body_axes(base, rvas);
+        write_body_fat_muscle_keys(rvas, set_expr, ped, &axes, fat, eff_mus);
+    }
     for &(h, v) in &entries {
         set_expr(ped, ns | u64::from(h), v);
     }
@@ -31327,18 +32055,27 @@ extern "system" fn rainbo_veh_create_detour(
     if orig_addr == 0 {
         return 0;
     }
-    if RAINBO_TRAFFIC_ON.load(Ordering::Relaxed) && (params as usize) > 0x10000 {
+    let p_addr = params as usize;
+    if RAINBO_TRAFFIC_ON.load(Ordering::Relaxed)
+        && p_addr > 0x10000
+        && p_addr < 0x0000_7FFF_FFFF_FFFF
+    {
         let model_off = RAINBO_VEH_MODEL_OFF.load(Ordering::Relaxed) as usize;
         let pop_off = RAINBO_VEH_POP_OFF.load(Ordering::Relaxed) as usize;
         let is_loaded_addr = RAINBO_IS_LOADED_FN.load(Ordering::Acquire);
-        if model_off != 0 && pop_off != 0 && is_loaded_addr != 0 {
-            let pop_type = unsafe { *(params.add(pop_off) as *const u32) };
+        if model_off != 0
+            && model_off < 0x800
+            && pop_off != 0
+            && pop_off < 0x800
+            && is_loaded_addr != 0
+        {
+            let pop_type = unsafe { std::ptr::read_unaligned(params.add(pop_off) as *const u32) };
             if rainbo_is_ambient_pop_type(pop_type)
                 && let Some(picked) =
                     pick_loaded_model_from_pool(&RAINBO_VEH_POOL, &RAINBO_VEH_POOL_LEN, is_loaded_addr)
             {
                 unsafe {
-                    *(params.add(model_off) as *mut u32) = picked;
+                    std::ptr::write_unaligned(params.add(model_off) as *mut u32, picked);
                 }
                 RAINBO_TRAFFIC_SWAPS.fetch_add(1, Ordering::Relaxed);
             }
@@ -32325,28 +33062,481 @@ fn read_live_camera_vfov_deg(base: u64, rvas: &RvaTable) -> f32 {
     55.0
 }
 
+/// Standalone `0x740`-byte vehicle creation params buffer matching `CVehicleFactory::CreateAsync`.
+#[repr(C, align(16))]
+struct VehCreationParams([u8; 0x740]);
+
+impl Default for VehCreationParams {
+    fn default() -> Self {
+        Self([0u8; 0x740])
+    }
+}
+
+/// Populates a constructed `VehCreationParams` buffer cleanly for standalone remote Co-Op vehicle creation.
+/// Exact verified layout:
+/// - `+0x630` (`veh_create_model_id_off`, `u32`): `model_id`
+/// - `+0x634` (`veh_create_pop_type_off`, `u32`): `4` (`POPTYPE_MISSION`)
+/// - `+0x638` (`pop_off + 4`, `u32`): `5` (secondary spawn flags/mode)
+/// - `+0x650..+0x68f` (`Mat34V`): right `[c, s, 0, 0]`, fwd `[-s, c, 0, 0]`, up `[0, 0, 1, 0]`, pos `[x, y, z, 0]`
+/// - `+0x691` (`u8`): `1`, `+0x693` (`u16`): `0x0101`
+/// - `+0x6e0` (`veh_create_reason_off`, single byte `u8` ONLY!): `9` (never clobbers `+0x6e1..+0x6e3`!)
+/// - `+0x730` (`u16`): `0x10`
+fn populate_coop_veh_params(
+    params: &mut VehCreationParams,
+    rvas: &RvaTable,
+    model_id: u32,
+    pos: [f32; 3],
+    heading_deg: f32,
+) -> bool {
+    let model_off = if rvas.veh_create_model_id_off != 0 {
+        rvas.veh_create_model_id_off as usize
+    } else {
+        0x630
+    };
+    let pop_off = if rvas.veh_create_pop_type_off != 0 {
+        rvas.veh_create_pop_type_off as usize
+    } else {
+        0x634
+    };
+    let reason_off = if rvas.veh_create_reason_off != 0 {
+        rvas.veh_create_reason_off as usize
+    } else {
+        0x6e0
+    };
+    if model_off > 0x73c || pop_off > 0x738 || reason_off >= 0x740 {
+        return false;
+    }
+    params.0[model_off..model_off + 4].copy_from_slice(&model_id.to_le_bytes());
+    // `movabs rdx, 0x500000004; mov [rsi+0x634], rdx`: POPTYPE_MISSION (4) at +0x634, mode (5) at +0x638!
+    params.0[pop_off..pop_off + 4].copy_from_slice(&4u32.to_le_bytes());
+    params.0[pop_off + 4..pop_off + 8].copy_from_slice(&5u32.to_le_bytes());
+    let rad = heading_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let mat_vals: [f32; 16] = [
+        c, s, 0.0, 0.0,
+        -s, c, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        pos[0], pos[1], pos[2], 0.0,
+    ];
+    for (i, v) in mat_vals.iter().enumerate() {
+        let off = 0x650 + i * 4;
+        params.0[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    params.0[0x691] = 1;
+    params.0[0x693..0x695].copy_from_slice(&0x0101u16.to_le_bytes());
+    // Single-byte spawn reason (`9u8`) at `+0x6e0` — preserves constructor bytes `+0x6e1..+0x6e3`!
+    params.0[reason_off] = 9;
+    params.0[0x730..0x732].copy_from_slice(&0x10u16.to_le_bytes());
+    true
+}
+
+/// Engine 32-byte functor context-copy callback: copies `u64` peer ID into the engine's inline async slot
+/// so zero stack pointers ever dangle after `fn_veh_create_async` returns!
+extern "system" fn coop_copy_u64_ctx(dst: *mut u64, src: *const u64) {
+    let da = dst as usize;
+    let sa = src as usize;
+    if da > 0x10000
+        && da < 0x0000_7FFF_FFFF_FFFF
+        && sa > 0x10000
+        && sa < 0x0000_7FFF_FFFF_FFFF
+    {
+        unsafe {
+            let val = std::ptr::read_unaligned(src);
+            std::ptr::write_unaligned(dst, val);
+        }
+    }
+}
+
+extern "system" fn coop_noop_cb(_a: u64, _b: u64, _c: u64) {}
+
+/// Engine async vehicle creation completion callback (`r8 = CVehicle*`).
+/// Enqueues `(peer_id, veh_ptr)` non-blockingly for main-tick seating & registration.
+extern "system" fn coop_on_veh_spawned(ctx: *const u64, _a2: u64, veh_ptr: u64) {
+    let ca = ctx as usize;
+    if ca <= 0x10000
+        || ca >= 0x0000_7FFF_FFFF_FFFF
+        || veh_ptr <= 0x10000
+        || veh_ptr >= 0x0000_7FFF_FFFF_FFFF
+    {
+        return;
+    }
+    let peer_id = unsafe { std::ptr::read_unaligned(ctx) as u32 };
+    COOP_DIAG_VEH_OK.fetch_add(1, Ordering::Relaxed);
+    if COOP_VEH_INFLIGHT_PEER.load(Ordering::Relaxed) == peer_id {
+        COOP_VEH_INFLIGHT_PEER.store(0, Ordering::Release);
+    }
+    if let Ok(mut q) = COOP_SPAWNED_VEHS.try_lock()
+        && q.len() < 32
+    {
+        q.push((peer_id, veh_ptr));
+        HAS_COOP_SPAWNED_VEHS.store(true, Ordering::Release);
+    }
+}
+
+/// Engine async vehicle creation failure callback (`cb_fail[1]`): records failure & clears in-flight latch.
+extern "system" fn coop_on_veh_failed(ctx: *const u64, _a2: u64, _a3: u64) {
+    COOP_DIAG_VEH_FAIL.fetch_add(1, Ordering::Relaxed);
+    let ca = ctx as usize;
+    if ca > 0x10000 && ca < 0x0000_7FFF_FFFF_FFFF {
+        let peer_id = unsafe { std::ptr::read_unaligned(ctx) as u32 };
+        if COOP_VEH_INFLIGHT_PEER.load(Ordering::Relaxed) == peer_id {
+            COOP_VEH_INFLIGHT_PEER.store(0, Ordering::Release);
+        }
+    } else {
+        COOP_VEH_INFLIGHT_PEER.store(0, Ordering::Release);
+    }
+}
+
+/// Releases all Co-Op streaming pins AND drains any unconsumed async-spawned remote `CVehicle*`
+/// pointers so callers can pass them to `despawn_coop_entities` with zero leaked vehicles!
+fn drain_and_clear_coop_veh_pins(base: u64, rvas: &RvaTable) -> Vec<u64> {
+    COOP_VEH_INFLIGHT_PEER.store(0, Ordering::Release);
+    COOP_VEH_INFLIGHT_TICK.store(0, Ordering::Relaxed);
+    if let Ok(mut pins) = COOP_VEH_PINS.lock() {
+        for &mut (_, _, ref mut tok) in pins.iter_mut() {
+            if *tok != 0 {
+                release_str_request(base, rvas, tok);
+            }
+        }
+        pins.clear();
+    }
+    let mut unconsumed = Vec::new();
+    if let Ok(mut q) = COOP_SPAWNED_VEHS.lock() {
+        for (_, veh_ptr) in q.drain(..) {
+            if veh_ptr > 0x10000 && !unconsumed.contains(&veh_ptr) {
+                unconsumed.push(veh_ptr);
+            }
+        }
+    }
+    HAS_COOP_SPAWNED_VEHS.store(false, Ordering::Release);
+    unconsumed
+}
+
+/// Strictly ordered zero-leak Co-Op entity teardown: ALWAYS detaches & clears tasks on seated remote
+/// peds FIRST, then destroys `CVehicle*` via `call_damage_proof(false) -> fn_delete_vehicle_helper(veh)`
+/// (serialized engine `DELETE_VEHICLE` queue, zero `CVehicleFactory` ring-buffer race!) and `CPed*`
+/// via `fn_destroy_ped_deferred(ped)`, and NEVER touches `local_ped` or `local_veh`!
+fn despawn_coop_entities(
+    base: u64,
+    rvas: &RvaTable,
+    ptrs: &[u64],
+    local_ped: u64,
+    local_veh: u64,
+    active_peer_peds: &[u64],
+) {
+    if ptrs.is_empty()
+        || (rvas.fn_delete_vehicle_helper == 0
+            && rvas.fn_destroy_entity == 0
+            && rvas.fn_destroy_vehicle_now == 0
+            && rvas.fn_destroy_ped_deferred == 0)
+    {
+        return;
+    }
+    let clear_tasks: Option<extern "system" fn(u64)> = (rvas.fn_clear_ped_tasks != 0).then(|| {
+        unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) }
+    });
+    // Pass 1: detach any ped being destroyed OR any remote peer ped currently seated inside a vehicle being destroyed!
+    for &ptr in ptrs {
+        if ptr <= 0x10000 || ptr == local_ped || ptr == local_veh {
+            continue;
+        }
+        if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ptr) {
+            if read_ped_vehicle_ptr(base, rvas, ptr).is_some() {
+                detach_ped_from_vehicle(base, rvas, ptr);
+            }
+            if let Some(clr) = clear_tasks {
+                clr(ptr);
+            }
+        } else if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, ptr) {
+            for &peer_ped in active_peer_peds {
+                if peer_ped > 0x10000
+                    && peer_ped != local_ped
+                    && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, peer_ped)
+                    && read_ped_vehicle_ptr(base, rvas, peer_ped) == Some(ptr)
+                {
+                    detach_ped_from_vehicle(base, rvas, peer_ped);
+                    if let Some(clr) = clear_tasks {
+                        clr(peer_ped);
+                    }
+                }
+            }
+        }
+    }
+    // Pass 2: destroy live entities via dedicated serialized zero-leak vehicle/ped pipelines!
+    let delete_veh_helper: Option<extern "system" fn(u64)> =
+        (rvas.fn_delete_vehicle_helper != 0).then(|| unsafe {
+            std::mem::transmute((base + rvas.fn_delete_vehicle_helper) as usize)
+        });
+    let destroy_fallback: Option<extern "system" fn(u64, u8)> =
+        (rvas.fn_destroy_entity != 0).then(|| unsafe {
+            std::mem::transmute((base + rvas.fn_destroy_entity) as usize)
+        });
+    let destroy_veh_now: Option<extern "system" fn(u64, u8) -> u8> =
+        (rvas.fn_destroy_vehicle_now != 0).then(|| unsafe {
+            std::mem::transmute((base + rvas.fn_destroy_vehicle_now) as usize)
+        });
+    let destroy_ped_def: Option<extern "system" fn(u64)> =
+        (rvas.fn_destroy_ped_deferred != 0).then(|| unsafe {
+            std::mem::transmute((base + rvas.fn_destroy_ped_deferred) as usize)
+        });
+    for &ptr in ptrs {
+        if ptr <= 0x10000 || ptr == local_ped || ptr == local_veh {
+            continue;
+        }
+        if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, ptr) {
+            let _ = call_damage_proof(base, rvas, ptr, false);
+            if let Some(del_veh) = delete_veh_helper {
+                // Exact engine `DELETE_VEHICLE` helper: sets pop_type=5, clears seated occupants,
+                // handles trains/trams, and enqueues cleanly into the serialized deferred-delete ring
+                // drained BEFORE `CVehicleFactory::DrainDestroyQueue` (zero concurrent ring race!).
+                del_veh(ptr);
+            } else {
+                if let Some(vtable) = trainer::safe_read::<u64>(ptr as usize)
+                    && vtable > 0x10000
+                    && let Some(set_pop_addr) = trainer::safe_read::<u64>((vtable + 0x310) as usize)
+                    && set_pop_addr > 0x10000
+                {
+                    let set_pop: extern "system" fn(u64, u32) =
+                        unsafe { std::mem::transmute(set_pop_addr as usize) };
+                    set_pop(ptr, 5u32);
+                }
+                if let Some(d) = destroy_fallback {
+                    d(ptr, 0);
+                } else if let Some(dv) = destroy_veh_now {
+                    // Never pass `force=0` outside serialized task-graph phase; use fast-path `force=1`!
+                    let _ = dv(ptr, 1u8);
+                }
+            }
+        } else if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ptr) {
+            if let Some(dp) = destroy_ped_def {
+                dp(ptr);
+            } else if let Some(d) = destroy_fallback {
+                d(ptr, 0);
+            }
+        }
+    }
+}
+
 fn apply_coop_leave_lobby(base: u64, rvas: &RvaTable) {
+    let unconsumed_vehs = drain_and_clear_coop_veh_pins(base, rvas);
     if let Ok(mut p) = COOP_PREV_LOCAL_POS.lock() {
         *p = None;
     }
-    let to_despawn = crate::coop::leave_lobby();
-    if to_despawn.is_empty() || rvas.fn_destroy_entity == 0 {
+    let mut to_despawn = crate::coop::leave_lobby();
+    for veh_ptr in unconsumed_vehs {
+        if veh_ptr > 0x10000 && !to_despawn.contains(&veh_ptr) {
+            to_despawn.push(veh_ptr);
+        }
+    }
+    if to_despawn.is_empty() {
         return;
     }
     let local_ped = read_local_ped(base, rvas).unwrap_or(0);
     let local_veh = read_current_vehicle(base, rvas).unwrap_or(0);
-    let destroy: extern "system" fn(u64, u8) =
-        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-    for ptr in to_despawn {
-        if ptr > 0x10000
-            && ptr != local_ped
-            && ptr != local_veh
-            && (trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ptr)
-                || trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, ptr))
+    despawn_coop_entities(base, rvas, &to_despawn, local_ped, local_veh, &[]);
+}
+
+/// Standalone non-blocking remote peer vehicle spawn via verified `fn_veh_params_ctor` +
+/// `rainbo_veh_orig_target` (bypasses Rainbow Traffic callsite patches & never touches `cheat_vehicle_handle`!).
+fn request_coop_peer_vehicle_spawn(
+    base: u64,
+    rvas: &RvaTable,
+    peer_id: u32,
+    veh_model_hash64: u64,
+    pos: [f32; 3],
+    heading_deg: f32,
+    tick: u64,
+) -> bool {
+    if veh_model_hash64 == 0
+        || rvas.rainbo_veh_orig_target == 0
+        || rvas.fn_veh_params_ctor == 0
+        || rvas.fn_veh_params_dtor == 0
+        || rvas.fn_is_model_loaded_by_id == 0
+    {
+        return false;
+    }
+    // Avoid spamming duplicate async requests while one is already in flight (auto-clears after 3s).
+    let inflight = COOP_VEH_INFLIGHT_PEER.load(Ordering::Acquire);
+    let inflight_t = COOP_VEH_INFLIGHT_TICK.load(Ordering::Relaxed);
+    if inflight == peer_id && tick.saturating_sub(inflight_t) < 180 {
+        return false;
+    }
+    if !trainer::vehicle_pool_has_headroom(base, rvas, 5) {
+        return false;
+    }
+    let mid = resolve_model_id_any(base, rvas, veh_model_hash64);
+    if (mid & 0x3F_FFFF) == 0x3F_FFFF {
+        return false;
+    }
+    let is_loaded: extern "system" fn(u32) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_is_model_loaded_by_id) as usize) };
+    if is_loaded(mid) == 0 {
+        // Pin & request asynchronous model stream once per `(peer_id, veh_model)` so we never spam requests.
+        if rvas.fn_request_model_by_id != 0
+            && let Ok(mut pins) = COOP_VEH_PINS.try_lock()
+            && !pins.iter().any(|&(pid, vm, _)| pid == peer_id && vm == veh_model_hash64)
+            && pins.len() < 16
         {
-            destroy(ptr, 0);
+            let mut tok = 0u32;
+            let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
+                unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
+            req(&mut tok, mid);
+            if tok != 0 {
+                pins.push((peer_id, veh_model_hash64, tok));
+            }
+        }
+        return false;
+    }
+
+    let mut params = VehCreationParams::default();
+    let ctor: extern "system" fn(*mut u8) -> *mut u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_params_ctor) as usize) };
+    let _ = ctor(params.0.as_mut_ptr());
+    if !populate_coop_veh_params(&mut params, rvas, mid, pos, heading_deg) {
+        let dtor: extern "system" fn(*mut u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_params_dtor) as usize) };
+        unsafe { dtor(params.0.as_mut_ptr().add(0x280)) };
+        return false;
+    }
+
+    let peer_ctx: u64 = u64::from(peer_id);
+    let cb_ok: [u64; 4] = [
+        &peer_ctx as *const u64 as u64,
+        coop_on_veh_spawned as *const () as usize as u64,
+        coop_copy_u64_ctx as *const () as usize as u64,
+        coop_noop_cb as *const () as usize as u64,
+    ];
+    let cb_fail: [u64; 4] = [
+        &peer_ctx as *const u64 as u64,
+        coop_on_veh_failed as *const () as usize as u64,
+        coop_copy_u64_ctx as *const () as usize as u64,
+        coop_noop_cb as *const () as usize as u64,
+    ];
+    let cb_3: [u64; 4] = [0u64; 4];
+    COOP_VEH_INFLIGHT_PEER.store(peer_id, Ordering::Release);
+    COOP_VEH_INFLIGHT_TICK.store(tick, Ordering::Relaxed);
+    COOP_DIAG_VEH_REQ.fetch_add(1, Ordering::Relaxed);
+    let create_async: extern "system" fn(*const [u64; 4], *const [u64; 4], *const u8, *const [u64; 4]) -> i32 =
+        unsafe { std::mem::transmute((base + rvas.rainbo_veh_orig_target) as usize) };
+    let _ = create_async(&cb_ok, &cb_fail, params.0.as_ptr(), &cb_3);
+
+    // Defensively invoke sub-struct destructor at `+0x280` (verified safe no-op when `+0x2c0 == 0`),
+    // THEN release our streaming pin AFTER `create_async` has queued its internal reference!
+    let dtor: extern "system" fn(*mut u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_params_dtor) as usize) };
+    unsafe { dtor(params.0.as_mut_ptr().add(0x280)) };
+    if let Ok(mut pins) = COOP_VEH_PINS.try_lock() {
+        let mut i = 0;
+        while i < pins.len() {
+            if pins[i].0 == peer_id {
+                let mut tok = pins.remove(i).2;
+                if tok != 0 {
+                    release_str_request(base, rvas, &mut tok);
+                }
+            } else {
+                i += 1;
+            }
         }
     }
+    true
+}
+
+/// Moves a live remote Co-Op entity (`CPed*` or `CVehicle*`) smoothly with O(1) pool liveness check
+/// right before `SetMatrix(vtable+0x170)` (zero UAF window, `< 50 ns` liveness check!).
+fn move_coop_entity_smooth(
+    base: u64,
+    rvas: &RvaTable,
+    ent_ptr: u64,
+    pool_rva: u64,
+    target_pos: [f32; 3],
+    target_heading: f32,
+) -> bool {
+    if ent_ptr <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, pool_rva, ent_ptr) {
+        return false;
+    }
+    let move_info = if let Some((_, cur_fwd, _, cur_pos)) =
+        trainer::read_entity_basis_and_pos(ent_ptr, rvas)
+    {
+        let d_sq = (cur_pos[0] - target_pos[0]).powi(2)
+            + (cur_pos[1] - target_pos[1]).powi(2)
+            + (cur_pos[2] - target_pos[2]).powi(2);
+        let cur_h = (-cur_fwd[0]).atan2(cur_fwd[1]).to_degrees();
+        let mut dh = (cur_h - target_heading).abs() % 360.0;
+        if dh > 180.0 {
+            dh = 360.0 - dh;
+        }
+        if d_sq > 0.0025 || dh > 1.5 {
+            Some(d_sq)
+        } else {
+            None
+        }
+    } else {
+        Some(100.0)
+    };
+    if let Some(d_sq) = move_info {
+        let rad = target_heading.to_radians();
+        let (s, c) = rad.sin_cos();
+        let right = [c, s, 0.0];
+        let fwd_v = [-s, c, 0.0];
+        if d_sq <= 25.0
+            && let Some(vtable) = trainer::safe_read::<u64>(ent_ptr as usize)
+            && vtable > 0x10000
+            && let Some(set_mat_addr) = trainer::safe_read::<u64>((vtable + 0x170) as usize)
+            && set_mat_addr > 0x10000
+        {
+            let mat = trainer::Mat34V {
+                right: [right[0], right[1], right[2], 0.0],
+                forward: [fwd_v[0], fwd_v[1], fwd_v[2], 0.0],
+                up: [0.0, 0.0, 1.0, 0.0],
+                pos_packed: trainer::pack_sector_pos(target_pos),
+            };
+            let upd_phys = u8::from(d_sq > 4.0);
+            let set_mat: extern "system" fn(u64, *const trainer::Mat34V, u8, u8, u8) =
+                unsafe { std::mem::transmute(set_mat_addr as usize) };
+            set_mat(ent_ptr, &mat, upd_phys, 1, 0);
+            if upd_phys != 0 {
+                set_entity_velocity_native(base, rvas, ent_ptr, [0.0, 0.0, 0.0]);
+            }
+        } else {
+            let _ = teleport_entity_native(
+                base,
+                rvas,
+                ent_ptr,
+                target_pos,
+                Some((right, fwd_v)),
+                false,
+            );
+            set_entity_velocity_native(base, rvas, ent_ptr, [0.0, 0.0, 0.0]);
+        }
+    }
+    true
+}
+
+/// Syncs a remote Co-Op peer's held weapon on change only (100% scrThread-free & hash-validated).
+fn sync_coop_peer_weapon(base: u64, rvas: &RvaTable, peer_ped: u64, weapon_hash: u32) -> u32 {
+    if peer_ped <= 0x10000 {
+        return 0;
+    }
+    if weapon_hash == 0
+        || (rvas.weapon_unarmed_human != 0 && weapon_hash == rvas.weapon_unarmed_human)
+    {
+        if rvas.fn_equip_ped_weapon != 0 && rvas.weapon_unarmed_human != 0 {
+            let equip: extern "system" fn(u64, u32, u8, u8, u8, u8, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_equip_ped_weapon) as usize) };
+            equip(peer_ped, rvas.weapon_unarmed_human, 1, 0, 1, 1, 0);
+        }
+        return weapon_hash;
+    }
+    // Pre-validate hash via `get_weapon_info` (`tls=[]`, returns 0 cleanly on unknown/garbage hashes!).
+    if rvas.fn_get_weapon_info != 0 {
+        let get_info: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_weapon_info) as usize) };
+        if get_info(weapon_hash) <= 0x10000 {
+            return weapon_hash;
+        }
+    }
+    let _ = arm_ped_with_weapon(base, rvas, peer_ped, weapon_hash);
+    weapon_hash
 }
 
 fn apply_coop_start_loopback_peer(base: u64, rvas: &RvaTable) {
@@ -32445,14 +33635,15 @@ fn spawn_coop_peer_ped(
             unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
         clr(new_ped);
     }
+    COOP_DIAG_PED_SPAWNED.fetch_add(1, Ordering::Relaxed);
     new_ped
 }
 
 /// Main-thread tick pump for Experimental IPv6 / UDP P2P Free-Roam Co-Op (`0.00 ms` when OFF,
-/// `< 0.3 ms` when connected: throttled camera/world reads, cached liveness, stationary-pose skip!).
+/// called at 20 Hz matching UDP TX/RX rate, `< 0.35 ms` avg when connected!).
 fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
-    // Only sample camera for 3D nametags at ~20 Hz AND only when at least 1 peer is connected!
-    if tick % 3 == 0
+    // Only sample camera for 3D nametags at ~10 Hz (matching 100 ms nametag redraw gate!) when peers exist!
+    if tick % 6 == 0
         && crate::coop::should_draw_nametags()
         && let Some((cr, cf, cu, cp)) = trainer::read_camera_mat34(base, rvas)
     {
@@ -32484,32 +33675,21 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     };
 
     let heading_deg = (-fwd[0]).atan2(fwd[1]).to_degrees();
-    let ped_model = {
-        let m = read_entity_model_hash64(ped);
-        if m != 0 {
-            m
-        } else {
-            CURRENT_PLAYER_SKIN_HASH64.load(Ordering::Relaxed)
-        }
-    };
-    let cur_veh = read_current_vehicle(base, rvas);
-    let (in_vehicle, veh_model, veh_pos, veh_heading_deg) = if let Some(v) = cur_veh
-        && let Some((_, vfwd, _, vpos)) = trainer::read_entity_basis_and_pos(v, rvas)
-    {
-        (
-            true,
-            read_entity_model_hash64(v),
-            vpos,
-            (-vfwd[0]).atan2(vfwd[1]).to_degrees(),
-        )
-    } else {
-        (false, 0, pos, heading_deg)
-    };
-    // Cache weapon/clock/weather at ~20 Hz (`tick % 3 == 0`) matching UDP TX rate!
+    static CACHED_COOP_PED_MODEL: AtomicU64 = AtomicU64::new(0);
     static CACHED_COOP_WPN: AtomicU32 = AtomicU32::new(0);
     static CACHED_COOP_HM: AtomicU32 = AtomicU32::new((12 << 8) | 0);
     static CACHED_COOP_WEATHER: AtomicI32 = AtomicI32::new(-1);
-    if tick % 3 == 0 {
+    let refresh_slow_meta = tick % 15 == 0 || CACHED_COOP_PED_MODEL.load(Ordering::Relaxed) == 0;
+    if refresh_slow_meta {
+        let m = read_entity_model_hash64(ped);
+        let eff_m = if m != 0 {
+            m
+        } else {
+            CURRENT_PLAYER_SKIN_HASH64.load(Ordering::Relaxed)
+        };
+        if eff_m != 0 {
+            CACHED_COOP_PED_MODEL.store(eff_m, Ordering::Relaxed);
+        }
         let wpn = get_active_weapon_mgr_and_cur(base, rvas)
             .and_then(|(_, cur)| {
                 (cur > 0x10000 && rvas.item_info_hash != 0)
@@ -32542,6 +33722,39 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             CACHED_COOP_WEATHER.store(wid, Ordering::Relaxed);
         }
     }
+    let ped_model = CACHED_COOP_PED_MODEL.load(Ordering::Relaxed);
+    static CACHED_COOP_VEH_PTR: AtomicU64 = AtomicU64::new(0);
+    static CACHED_COOP_VEH_MODEL: AtomicU64 = AtomicU64::new(0);
+    let cur_veh = read_current_vehicle(base, rvas);
+    let (in_vehicle, veh_model, veh_pos, veh_heading_deg) = if let Some(v) = cur_veh
+        && let Some((_, vfwd, _, vpos)) = trainer::read_entity_basis_and_pos(v, rvas)
+    {
+        let vm = if CACHED_COOP_VEH_PTR.load(Ordering::Relaxed) == v {
+            let cached = CACHED_COOP_VEH_MODEL.load(Ordering::Relaxed);
+            if cached != 0 {
+                cached
+            } else {
+                let m = read_entity_model_hash64(v);
+                CACHED_COOP_VEH_MODEL.store(m, Ordering::Relaxed);
+                m
+            }
+        } else {
+            let m = read_entity_model_hash64(v);
+            CACHED_COOP_VEH_PTR.store(v, Ordering::Relaxed);
+            CACHED_COOP_VEH_MODEL.store(m, Ordering::Relaxed);
+            m
+        };
+        (
+            true,
+            vm,
+            vpos,
+            (-vfwd[0]).atan2(vfwd[1]).to_degrees(),
+        )
+    } else {
+        CACHED_COOP_VEH_PTR.store(0, Ordering::Relaxed);
+        CACHED_COOP_VEH_MODEL.store(0, Ordering::Relaxed);
+        (false, 0, pos, heading_deg)
+    };
     let weapon_hash = CACHED_COOP_WPN.load(Ordering::Relaxed);
     let hm = CACHED_COOP_HM.load(Ordering::Relaxed);
     let hour = ((hm >> 8) & 0xFF).min(23) as u8;
@@ -32562,7 +33775,48 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         hour,
         minute,
     };
-    let actions = crate::coop::tick_network_and_peers(&local_frame);
+    let mut actions = crate::coop::tick_network_and_peers(&local_frame);
+    let local_veh = cur_veh.unwrap_or(0);
+
+    // Drain any async standalone Co-Op vehicle creations returned from `coop_on_veh_spawned`!
+    if HAS_COOP_SPAWNED_VEHS.swap(false, Ordering::AcqRel)
+        && let Ok(mut q) = COOP_SPAWNED_VEHS.try_lock()
+    {
+        for (pid, veh_ptr) in q.drain(..) {
+            if veh_ptr <= 0x10000
+                || veh_ptr == local_veh
+                || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh_ptr)
+            {
+                continue;
+            }
+            if let Some(peer) = actions.peers.iter_mut().find(|p| p.peer_id == pid)
+                && peer.in_vehicle
+            {
+                if peer.spawned_veh_ptr > 0x10000 && peer.spawned_veh_ptr != veh_ptr {
+                    actions.despawn_entities.push(peer.spawned_veh_ptr);
+                }
+                call_damage_proof(base, rvas, veh_ptr, true);
+                ensure_warped_vehicle_ready(base, rvas, veh_ptr);
+                if peer.spawned_ped_ptr > 0x10000
+                    && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, peer.spawned_ped_ptr)
+                {
+                    let _ = warp_any_ped_into_vehicle(base, rvas, peer.spawned_ped_ptr, veh_ptr, 0);
+                }
+                peer.spawned_veh_ptr = veh_ptr;
+                peer.spawned_veh_model = peer.veh_model;
+                crate::coop::set_peer_synced_state(
+                    peer.peer_id,
+                    peer.spawned_ped_ptr,
+                    veh_ptr,
+                    peer.veh_model,
+                    peer.applied_weapon_hash,
+                );
+            } else {
+                // Peer disconnected or exited vehicle before async create completed -> immediate zero-leak destroy!
+                actions.despawn_entities.push(veh_ptr);
+            }
+        }
+    }
 
     if let Some((h, m)) = actions.sync_clock
         && (h.rem_euclid(24) != i32::from(hour) || m.rem_euclid(60) != i32::from(minute))
@@ -32586,121 +33840,141 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             let _ = trainer::direct_set_weather(base, rvas, wid, true);
         }
     }
-    if !actions.despawn_entities.is_empty() && rvas.fn_destroy_entity != 0 {
-        let local_veh = cur_veh.unwrap_or(0);
-        let destroy: extern "system" fn(u64, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-        for ptr in actions.despawn_entities {
-            if ptr > 0x10000
-                && ptr != ped
-                && ptr != local_veh
-                && (trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ptr)
-                    || trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, ptr))
-            {
-                destroy(ptr, 0);
-            }
-        }
+    if !actions.despawn_entities.is_empty() {
+        let active_peds: Vec<u64> = actions
+            .peers
+            .iter()
+            .filter_map(|p| (p.spawned_ped_ptr > 0x10000).then_some(p.spawned_ped_ptr))
+            .collect();
+        despawn_coop_entities(
+            base,
+            rvas,
+            &actions.despawn_entities,
+            ped,
+            local_veh,
+            &active_peds,
+        );
     }
 
-    let check_pool_liveness = tick % 15 == 0;
     for peer in actions.peers {
-        let target_pos = if peer.in_vehicle {
-            peer.interp_veh_pos
-        } else {
-            peer.interp_pos
-        };
-        let target_heading = if peer.in_vehicle {
-            peer.interp_veh_heading_deg
-        } else {
-            peer.interp_heading_deg
-        };
         let mut p_ptr = peer.spawned_ped_ptr;
-        let is_live = if p_ptr > 0x10000 && p_ptr != ped {
-            if check_pool_liveness {
-                trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p_ptr)
-            } else {
-                trainer::read_entity_basis_and_pos(p_ptr, rvas).is_some()
-            }
-        } else {
-            false
-        };
-        if !is_live {
+        let mut v_ptr = peer.spawned_veh_ptr;
+        let mut v_model = peer.spawned_veh_model;
+        let mut applied_wep = peer.applied_weapon_hash;
+        let mut state_dirty = false;
+
+        // O(1) pool liveness check (< 50 ns) eliminates any 1s UAF window before touching entity pointers!
+        let p_live = p_ptr > 0x10000
+            && p_ptr != ped
+            && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p_ptr);
+        if !p_live {
             if p_ptr > 0x10000 {
-                crate::coop::set_peer_entity_ptrs(peer.peer_id, 0, 0);
+                p_ptr = 0;
+                applied_wep = 0;
+                state_dirty = true;
             }
             // Backoff failed spawns to once per second (`tick % 60 == 0`) to prevent spawn storms!
             if tick % 60 == 0 {
+                let spawn_pos = if peer.in_vehicle {
+                    peer.interp_veh_pos
+                } else {
+                    peer.interp_pos
+                };
+                let spawn_hdg = if peer.in_vehicle {
+                    peer.interp_veh_heading_deg
+                } else {
+                    peer.interp_heading_deg
+                };
                 p_ptr = spawn_coop_peer_ped(
                     base,
                     rvas,
                     ped,
                     peer.ped_model,
-                    target_pos,
-                    target_heading,
+                    spawn_pos,
+                    spawn_hdg,
                 );
-                crate::coop::set_peer_entity_ptrs(peer.peer_id, p_ptr, 0);
-            } else {
-                continue;
+                applied_wep = 0;
+                state_dirty = true;
             }
         }
-        if p_ptr > 0x10000 && tick % 6 == 0 {
-            // Throttle moving remote-peer pose sync to ~10 Hz and use zero-broadphase
-            // `CEntity::SetMatrix(..., bUpdatePhys=0, bUpdateWorld=1, bWarp=0)` for local steps
-            // (`<= 2m`), `bUpdatePhys=1, bWarp=0` for `2..5m`, and full warp only for `> 5m`!
-            let move_info = if let Some((_, cur_fwd, _, cur_pos)) =
-                trainer::read_entity_basis_and_pos(p_ptr, rvas)
-            {
-                let d_sq = (cur_pos[0] - target_pos[0]).powi(2)
-                    + (cur_pos[1] - target_pos[1]).powi(2)
-                    + (cur_pos[2] - target_pos[2]).powi(2);
-                let cur_h = (-cur_fwd[0]).atan2(cur_fwd[1]).to_degrees();
-                let mut dh = (cur_h - target_heading).abs() % 360.0;
-                if dh > 180.0 {
-                    dh = 360.0 - dh;
+        let v_live = v_ptr > 0x10000
+            && v_ptr != local_veh
+            && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v_ptr);
+        if !v_live && v_ptr > 0x10000 {
+            v_ptr = 0;
+            v_model = 0;
+            state_dirty = true;
+        }
+        if state_dirty {
+            crate::coop::set_peer_synced_state(peer.peer_id, p_ptr, v_ptr, v_model, applied_wep);
+        }
+        if p_ptr <= 0x10000 {
+            continue;
+        }
+
+        // Sync remote peer held weapon cleanly on change only!
+        if peer.weapon_hash != applied_wep && tick % 6 == 0 {
+            applied_wep = sync_coop_peer_weapon(base, rvas, p_ptr, peer.weapon_hash);
+            crate::coop::set_peer_synced_state(peer.peer_id, p_ptr, v_ptr, v_model, applied_wep);
+        }
+
+        if peer.in_vehicle {
+            if !v_live && peer.veh_model != 0 && tick % 60 == 0 {
+                let _ = request_coop_peer_vehicle_spawn(
+                    base,
+                    rvas,
+                    peer.peer_id,
+                    peer.veh_model,
+                    peer.interp_veh_pos,
+                    peer.interp_veh_heading_deg,
+                    tick,
+                );
+            }
+            if v_live {
+                // Ensure remote ped stays seated in their vehicle (check at 4 Hz), then move ONLY `v_ptr`!
+                if tick % 15 == 0 && read_ped_vehicle_ptr(base, rvas, p_ptr) != Some(v_ptr) {
+                    let _ = warp_any_ped_into_vehicle(base, rvas, p_ptr, v_ptr, 0);
                 }
-                if d_sq > 0.0025 || dh > 1.5 {
-                    Some(d_sq)
-                } else {
-                    None
-                }
-            } else {
-                Some(100.0)
-            };
-            if let Some(d_sq) = move_info {
-                let rad = target_heading.to_radians();
-                let (s, c) = rad.sin_cos();
-                let right = [c, s, 0.0];
-                let fwd_v = [-s, c, 0.0];
-                if d_sq <= 25.0
-                    && let Some(vtable) = trainer::safe_read::<u64>(p_ptr as usize)
-                    && vtable > 0x10000
-                    && let Some(set_mat_addr) = trainer::safe_read::<u64>((vtable + 0x170) as usize)
-                    && set_mat_addr > 0x10000
-                {
-                    let mat = trainer::Mat34V {
-                        right: [right[0], right[1], right[2], 0.0],
-                        forward: [fwd_v[0], fwd_v[1], fwd_v[2], 0.0],
-                        up: [0.0, 0.0, 1.0, 0.0],
-                        pos_packed: trainer::pack_sector_pos(target_pos),
-                    };
-                    let upd_phys = u8::from(d_sq > 4.0);
-                    let set_mat: extern "system" fn(u64, *const trainer::Mat34V, u8, u8, u8) =
-                        unsafe { std::mem::transmute(set_mat_addr as usize) };
-                    set_mat(p_ptr, &mat, upd_phys, 1, 0);
-                    if upd_phys != 0 {
-                        set_entity_velocity_native(base, rvas, p_ptr, [0.0, 0.0, 0.0]);
-                    }
-                } else {
-                    let _ = teleport_entity_native(
+                if tick % 6 == 0 {
+                    let _ = move_coop_entity_smooth(
                         base,
                         rvas,
-                        p_ptr,
-                        target_pos,
-                        Some((right, fwd_v)),
-                        false,
+                        v_ptr,
+                        rvas.vehicle_pool,
+                        peer.interp_veh_pos,
+                        peer.interp_veh_heading_deg,
                     );
-                    set_entity_velocity_native(base, rvas, p_ptr, [0.0, 0.0, 0.0]);
                 }
+            } else if tick % 6 == 0 {
+                // Vehicle is still streaming/spawning — keep ped synced cleanly at peer's vehicle coords.
+                let _ = move_coop_entity_smooth(
+                    base,
+                    rvas,
+                    p_ptr,
+                    rvas.ped_pool,
+                    peer.interp_veh_pos,
+                    peer.interp_veh_heading_deg,
+                );
+            }
+        } else {
+            // Peer is on foot: check & detach at 4 Hz if still seated from an earlier vehicle, then move ped!
+            if tick % 15 == 0 && read_ped_vehicle_ptr(base, rvas, p_ptr).is_some() {
+                detach_ped_from_vehicle(base, rvas, p_ptr);
+                if rvas.fn_clear_ped_tasks != 0 {
+                    let clr: extern "system" fn(u64) =
+                        unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+                    clr(p_ptr);
+                }
+            }
+            if tick % 6 == 0 {
+                let _ = move_coop_entity_smooth(
+                    base,
+                    rvas,
+                    p_ptr,
+                    rvas.ped_pool,
+                    peer.interp_pos,
+                    peer.interp_heading_deg,
+                );
             }
         }
     }
@@ -33334,6 +34608,12 @@ fn apply_ped_vocalize(base: u64, rvas: &RvaTable, style_idx: u8, pain_type: u32)
     }
 }
 
+/// Maps true Gym Muscle Level (`1..=5`) to native `gcmuscle*` Muscle Definition (`0.0..=1.35`).
+pub(crate) fn map_gym_muscle_level_to_def(muscle_lvl: i32) -> f32 {
+    const MUSCLE_DEF: [f32; 5] = [0.0, 0.35, 0.70, 1.00, 1.35];
+    MUSCLE_DEF[(muscle_lvl.clamp(1, 5) - 1) as usize]
+}
+
 /// Pure Feature #4 mapping from true Gym Levels (`1..=5`) to realistic anatomical
 /// `(fat_weight, fat_belly, muscle_expr, metab_norm)` (calibrated so Lv. 1..5 never create
 /// stick figures, hulks, or cartoon sumo silhouettes!).
@@ -33426,22 +34706,31 @@ fn apply_gym_fitness_levels(
 
     if sync_body && !IS_ANIMAL_PLAYER.load(Ordering::Relaxed) {
         let (fat_w, fat_belly, mus_w, metab_norm) = map_gym_level_to_morph(f_lvl, m_lvl);
+        let mus_def = map_gym_muscle_level_to_def(m_lvl);
+        let eff_mus = effective_muscle_expr_value(mus_w, mus_def);
+        BODY_MUSCLE_DEF_BITS.store(mus_def.to_bits(), Ordering::Relaxed);
         apply_body_fat_muscle(base, rvas, fat_w, mus_w);
-        if rvas.fn_set_ped_metaped_expr != 0 {
+        if rvas.fn_set_ped_metaped_expr != 0 && ped_has_metaped(base, rvas, ped) {
             let ns = metaped_expr_ns(rvas);
             if ns != 0 {
                 let axes = ensure_body_axes(base, rvas);
                 let set_expr: extern "system" fn(u64, u64, f32) =
                     unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
-                for &id in &axes.belly_ids {
-                    set_expr(ped, ns | u64::from(id), fat_belly);
-                }
-                if rvas.fn_apply_ped_metaped_exprs != 0 {
-                    let apply_fn: extern "system" fn(u64) = unsafe {
-                        std::mem::transmute((base + rvas.fn_apply_ped_metaped_exprs) as usize)
-                    };
-                    apply_fn(ped);
-                }
+                let write_gym_keys = || {
+                    for &id in &axes.fat_ids {
+                        set_expr(ped, ns | u64::from(id), fat_w);
+                    }
+                    for &id in &axes.belly_ids {
+                        set_expr(ped, ns | u64::from(id), fat_belly);
+                    }
+                    for &id in &axes.muscle_ids {
+                        set_expr(ped, ns | u64::from(id), eff_mus);
+                    }
+                };
+                // Write BEFORE + AFTER `rebind_ped_metaped_exprs` so rebind never wipes gym muscle/belly back to defaults!
+                write_gym_keys();
+                rebind_ped_metaped_exprs(base, rvas, ped);
+                write_gym_keys();
             }
         }
         if rvas.fn_ped_set_metabolism_full != 0 {
@@ -35660,6 +36949,7 @@ mod tests {
 
     #[test]
     fn wave10_community_prop_locate_queue_and_keep_weapons_flag() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Multi-prop async map-reload locate queue preserves multiple simultaneous props + attach specs!
         {
             let mut q = PENDING_PROP_LOCATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -35935,6 +37225,7 @@ mod tests {
 
     #[test]
     fn v310_animal_jump_and_freecam_mouse_look_math_and_clamps() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 1. FreeCam orthonormal basis check across yaw/pitch quadrants
         for &(yaw, pitch) in &[
             (0.0f32, 0.0f32),
@@ -36008,6 +37299,59 @@ mod tests {
         assert!(dz_peak > 1.2, "expected animal jump arc peak > 1.2m, got {dz_peak}");
         assert!(animal_jump_arc_height(0.40).is_none());
         assert!(animal_jump_arc_height(-0.1).is_none());
+    }
+
+    #[test]
+    fn v314_noclip_center_lock_orbit_and_heading_math() {
+        let anchor = [125.5f32, -430.25, 42.0];
+        for &in_veh in &[false, true] {
+            let expected_dist = if in_veh { 6.8f32 } else { 3.8f32 };
+            let target_z = if in_veh { 1.0f32 } else { 0.65f32 };
+            let target = [anchor[0], anchor[1], anchor[2] + target_z];
+            for &(yaw, pitch) in &[
+                (0.0f32, 0.0f32),
+                (std::f32::consts::FRAC_PI_2, 0.35),
+                (-1.25, -0.75),
+                (2.6, 1.40),
+                (-2.9, -1.40),
+            ] {
+                let (_r, f, _u) = freecam_basis_from_yaw_pitch(yaw, pitch);
+                let cam = noclip_orbit_cam_pos(anchor, f, in_veh);
+                let to_target = [target[0] - cam[0], target[1] - cam[1], target[2] - cam[2]];
+                let d = (to_target[0] * to_target[0]
+                    + to_target[1] * to_target[1]
+                    + to_target[2] * to_target[2])
+                    .sqrt();
+                assert!(
+                    (d - expected_dist).abs() < 1e-4,
+                    "orbit distance mismatch: got {d}, expected {expected_dist}"
+                );
+                let dir = [to_target[0] / d, to_target[1] / d, to_target[2] / d];
+                let align = dir[0] * f[0] + dir[1] * f[1] + dir[2] * f[2];
+                assert!(
+                    align > 0.9999,
+                    "flying character must stay dead-center along cam forward (dot={align})"
+                );
+            }
+        }
+
+        // Right-handed horizontal heading basis: orthonormal, cross(hr, hf) == +Z, smooth 180-deg turn!
+        let (hr, hf) = noclip_smooth_horizontal_basis([0.0, 1.0, 0.0], [1.0, 0.0, 0.3], 1.0)
+            .expect("valid horizontal heading");
+        assert!((hf[0] - 1.0).abs() < 1e-5 && hf[1].abs() < 1e-5 && hf[2] == 0.0);
+        assert!(hr[0].abs() < 1e-5 && (hr[1] + 1.0).abs() < 1e-5 && hr[2] == 0.0);
+        let cz = hr[0] * hf[1] - hr[1] * hf[0];
+        assert!((cz - 1.0).abs() < 1e-5, "cross(hr, hf).z must be +1, got {cz}");
+
+        // 180-degree opposite heading must smoothly rotate without collapsing to zero!
+        let (hr_mid, hf_mid) = noclip_smooth_horizontal_basis([0.0, 1.0, 0.0], [0.0, -1.0, 0.0], 0.5)
+            .expect("180-deg smooth turn");
+        assert!((hf_mid[0].hypot(hf_mid[1]) - 1.0).abs() < 1e-5);
+        assert!((hr_mid[0] * hf_mid[0] + hr_mid[1] * hf_mid[1]).abs() < 1e-5);
+        assert!(hf_mid[0].abs() > 0.9, "halfway through 180-deg turn should point sideways");
+
+        // Looking straight up/down returns None (prevents gimbal spin!)
+        assert!(noclip_smooth_horizontal_basis([0.0, 1.0, 0.0], [0.01, 0.01, 0.999], 0.5).is_none());
     }
 
     #[test]
@@ -36152,6 +37496,7 @@ mod tests {
 
     #[test]
     fn v311_mega_wave_strip_clothing_r3_voice_and_lod_fallback_tests() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 1. Base-body category protection prevents floating head during Strip All Clothes.
         let mut r = RvaTable::default();
         r.metaped_cat_bodyuppers = 0x1111_0001;
@@ -36329,6 +37674,7 @@ mod tests {
 
     #[test]
     fn v311_community_wave_sea_level_unflinchable_cash_and_gym_tests() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::{AtomicU32, Ordering};
 
         // 1. Native sea level height offset invokes `fn_set_water_height_offset` cleanly and clamps [-50, 120].
@@ -37105,5 +38451,235 @@ mod tests {
         let parsed = RvaTable::load(&dir);
         assert_eq!(parsed.fn_set_ped_can_be_knocked_off_vehicle, 0x04c0_3500);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v314_schema_v33_veh_cam_autocenter_and_coop_v2_veh_params_functor_test() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        VEH_CAM_AUTOCENTER_OFF_ACTIVE.store(false, Ordering::Release);
+        if let Ok(mut g) = VEH_CAM_AUTOCENTER_ORIG.lock() {
+            *g = None;
+        }
+
+        // 1. Schema v33 parses all 4 new RVAs cleanly!
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_schema_v33_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create v33 dir");
+        std::fs::write(
+            dir.join("rvas.json"),
+            r#"{"schema_version": 33, "globals": {"veh_cam_autocenter_base": "0x00112200", "veh_cam_autocenter_air": "0x00112210"}, "functions": {"veh_params_ctor": "0x00334400", "veh_params_dtor": "0x00334410"}}"#,
+        )
+        .expect("write v33 json");
+        let parsed = RvaTable::load(&dir);
+        assert_eq!(parsed.veh_cam_autocenter_base, 0x0011_2200);
+        assert_eq!(parsed.veh_cam_autocenter_air, 0x0011_2210);
+        assert_eq!(parsed.fn_veh_params_ctor, 0x0033_4400);
+        assert_eq!(parsed.fn_veh_params_dtor, 0x0033_4410);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Native Disable Vehicle Camera Auto-Center snapshots 6 vehicle-only i32s, zeroes them
+        //    without touching neighbors, re-zeroes after Pause->Settings rewrite, and restores losslessly!
+        let mut fake_globals = vec![99i32; 32];
+        // Layout: [0..=1] air-slot neighbors, [2..=3] air slots (defaults 5,5), [4..=7] neighbors,
+        //         [8..=11] base slots (defaults 10,10,4,4), [12..] neighbors!
+        fake_globals[2] = 7;
+        fake_globals[3] = 6;
+        fake_globals[8] = 10;
+        fake_globals[9] = 9;
+        fake_globals[10] = 4;
+        fake_globals[11] = 3;
+        let base = fake_globals.as_ptr() as u64;
+        let mut r = RvaTable::default();
+        r.loaded = true;
+        r.veh_cam_autocenter_air = 2 * 4;
+        r.veh_cam_autocenter_base = 8 * 4;
+
+        apply_disable_veh_cam_autocenter(base, &r, true);
+        assert_eq!(&fake_globals[2..4], &[0, 0]);
+        assert_eq!(&fake_globals[8..12], &[0, 0, 0, 0]);
+        // Neighbors must remain 100% untouched!
+        assert_eq!(fake_globals[1], 99);
+        assert_eq!(fake_globals[4], 99);
+        assert_eq!(fake_globals[7], 99);
+        assert_eq!(fake_globals[12], 99);
+
+        // Simulate Pause -> Settings rewriting slots; periodic tick re-zeroes without losing snapshot!
+        fake_globals[8] = 10;
+        fake_globals[2] = 5;
+        apply_disable_veh_cam_autocenter(base, &r, true);
+        assert_eq!(&fake_globals[2..4], &[0, 0]);
+        assert_eq!(&fake_globals[8..12], &[0, 0, 0, 0]);
+
+        // Turning OFF restores exact original 6 custom values!
+        apply_disable_veh_cam_autocenter(base, &r, false);
+        assert_eq!(&fake_globals[2..4], &[7, 6]);
+        assert_eq!(&fake_globals[8..12], &[10, 9, 4, 3]);
+        assert!(!VEH_CAM_AUTOCENTER_OFF_ACTIVE.load(Ordering::Relaxed));
+
+        // 3. Co-Op v2 `VehCreationParams` ABI layout with REAL Schema v33 offsets
+        //    (`model_id=0x630`, `pop_type=0x634`, `mode=0x638`, `reason_byte=0x6e0`) & 32-byte functors!
+        assert_eq!(std::mem::size_of::<VehCreationParams>(), 0x740);
+        assert_eq!(std::mem::align_of::<VehCreationParams>(), 16);
+        r.veh_create_model_id_off = 0x630;
+        r.veh_create_pop_type_off = 0x634;
+        r.veh_create_reason_off = 0x6e0;
+        let mut vp = VehCreationParams::default();
+        // Sentinel constructor bytes at `+0x6e1..+0x6e4` MUST remain untouched (single-byte write at `+0x6e0`!).
+        vp.0[0x6e1] = 0xAA;
+        vp.0[0x6e2] = 0xBB;
+        vp.0[0x6e3] = 0xCC;
+        assert!(populate_coop_veh_params(
+            &mut vp,
+            &r,
+            0x1234,
+            [12.5, -34.0, 8.25],
+            90.0
+        ));
+        assert_eq!(u32::from_le_bytes(vp.0[0x630..0x634].try_into().unwrap()), 0x1234);
+        assert_eq!(u32::from_le_bytes(vp.0[0x634..0x638].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(vp.0[0x638..0x63c].try_into().unwrap()), 5);
+        assert_eq!(vp.0[0x691], 1);
+        assert_eq!(u16::from_le_bytes(vp.0[0x693..0x695].try_into().unwrap()), 0x0101);
+        assert_eq!(vp.0[0x6e0], 9);
+        assert_eq!(
+            &vp.0[0x6e1..0x6e4],
+            &[0xAA, 0xBB, 0xCC],
+            "single-byte spawn reason at +0x6e0 must NOT clobber ctor bytes +0x6e1..+0x6e3!"
+        );
+        assert_eq!(u16::from_le_bytes(vp.0[0x730..0x732].try_into().unwrap()), 0x10);
+        let px = f32::from_le_bytes(vp.0[0x680..0x684].try_into().unwrap());
+        let py = f32::from_le_bytes(vp.0[0x684..0x688].try_into().unwrap());
+        let pz = f32::from_le_bytes(vp.0[0x688..0x68c].try_into().unwrap());
+        assert!((px - 12.5).abs() < 1e-4 && (py + 34.0).abs() < 1e-4 && (pz - 8.25).abs() < 1e-4);
+
+        // Context copy functor copies peer ID safely without dangling pointers, and ok/fail callbacks update diag!
+        let src_id: u64 = 0x5566_7788;
+        let mut dst_id: u64 = 0;
+        coop_copy_u64_ctx(&mut dst_id as *mut u64, &src_id as *const u64);
+        assert_eq!(dst_id, 0x5566_7788);
+        coop_copy_u64_ctx(std::ptr::null_mut(), &src_id as *const u64); // null-safe!
+
+        if let Ok(mut q) = COOP_SPAWNED_VEHS.lock() {
+            q.clear();
+        }
+        HAS_COOP_SPAWNED_VEHS.store(false, Ordering::Release);
+        let before_diag = coop_veh_diag();
+        COOP_VEH_INFLIGHT_PEER.store(0x5566_7788, Ordering::Release);
+        coop_on_veh_spawned(&dst_id as *const u64, 0, 0x0000_0002_DEAD_0000);
+        assert_eq!(COOP_VEH_INFLIGHT_PEER.load(Ordering::Relaxed), 0);
+        assert!(HAS_COOP_SPAWNED_VEHS.load(Ordering::Acquire));
+        let drained: Vec<(u32, u64)> = COOP_SPAWNED_VEHS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        HAS_COOP_SPAWNED_VEHS.store(false, Ordering::Release);
+        assert_eq!(drained, vec![(0x5566_7788, 0x0000_0002_DEAD_0000)]);
+        COOP_VEH_INFLIGHT_PEER.store(0x5566_7788, Ordering::Release);
+        coop_on_veh_failed(&dst_id as *const u64, 0, 0);
+        assert_eq!(COOP_VEH_INFLIGHT_PEER.load(Ordering::Relaxed), 0);
+        let after_diag = coop_veh_diag();
+        assert_eq!(after_diag.1, before_diag.1 + 1);
+        assert_eq!(after_diag.2, before_diag.2 + 1);
+
+        // 4. Vehicle pool headroom guard (`max_count - active_count >= 5`).
+        let mut pool_buf = vec![0u8; 0x80];
+        let pool_ptr = pool_buf.as_ptr() as u64;
+        let mut ptr_holder = vec![0u8; 0x40];
+        ptr_holder[0x10..0x18].copy_from_slice(&pool_ptr.to_le_bytes());
+        let pbase = ptr_holder.as_ptr() as u64;
+        let mut pr = RvaTable::default();
+        pr.loaded = true;
+        pr.vehicle_pool = 0x10;
+        pr.pool_max_count = 0x20;
+        pr.pool_active_count = 0x24;
+        pool_buf[0x20..0x24].copy_from_slice(&100u32.to_le_bytes());
+        pool_buf[0x24..0x28].copy_from_slice(&95u32.to_le_bytes());
+        assert!(trainer::vehicle_pool_has_headroom(pbase, &pr, 5));
+        pool_buf[0x24..0x28].copy_from_slice(&96u32.to_le_bytes());
+        assert!(!trainer::vehicle_pool_has_headroom(pbase, &pr, 5));
+    }
+
+    #[test]
+    fn v314_schema_v34_cash_slot_muscle_def_and_coop_teardown_abi() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 1. Target A: InlineCashSlotVec & CashAddReqBuf ABI layout + strict slot selection (ZERO Pocket fallback!)
+        assert_eq!(std::mem::size_of::<InlineCashSlotVec>(), 0xF0);
+        assert_eq!(std::mem::align_of::<InlineCashSlotVec>(), 16);
+        assert_eq!(std::mem::offset_of!(InlineCashSlotVec, cap), 0x00);
+        assert_eq!(std::mem::offset_of!(InlineCashSlotVec, len), 0x04);
+        assert_eq!(std::mem::offset_of!(InlineCashSlotVec, ptr), 0x08);
+        assert_eq!(std::mem::offset_of!(InlineCashSlotVec, inline), 0x10);
+        assert_eq!(std::mem::size_of::<CashAddReqBuf>(), 0x200);
+        assert_eq!(std::mem::align_of::<CashAddReqBuf>(), 16);
+
+        let mut rvas = RvaTable::default();
+        rvas.cash_pocket_slot = 0x1001;
+        rvas.cash_wallet_slot = 0x2002;
+        rvas.cash_bank_slot = 0x3003;
+        rvas.cash_safe_slot = 0x4004;
+        assert_eq!(target_cash_slot_for_account(&rvas, 0), 0x1001);
+        assert_eq!(target_cash_slot_for_account(&rvas, 1), 0x2002);
+        assert_eq!(target_cash_slot_for_account(&rvas, 2), 0x3003);
+
+        // When only Pocket Cash exists in SwissTable, Wallet (1) and Bank (2) MUST return None (never Pocket!)
+        let guid_pocket = [1u8; 16];
+        let guid_wallet = [2u8; 16];
+        let guid_bank = [3u8; 16];
+        let pocket_only = vec![(guid_pocket, 0x1111_0000u64, 0xA001u32, 500i64)];
+        assert_eq!(
+            select_story_cash_item_by_targets(&pocket_only, &[], &[0xA001, 0x1001]),
+            Some((0x1111_0000, 0xA001, 500))
+        );
+        assert_eq!(
+            select_story_cash_item_by_targets(&pocket_only, &[], &[0xB002, 0x2002]),
+            None
+        );
+        assert_eq!(
+            select_story_cash_item_by_targets(&pocket_only, &[], &[0xC003, 0x3003]),
+            None
+        );
+
+        // When all slots exist (including leaf hashes distinct from SlotDef group hashes & GUID exact matches!),
+        // each account selects ONLY its own exact item!
+        let all_slots = vec![
+            (guid_pocket, 0x1111_0000u64, 0xA001u32, 500i64),
+            (guid_wallet, 0x2222_0000u64, 0xB002u32, 1200i64),
+            (guid_bank, 0x4444_0000u64, 0xA001u32, 9000i64), // same leaf hash, disambiguated by exact GUID!
+        ];
+        assert_eq!(
+            select_story_cash_item_by_targets(&all_slots, &[], &[0x2002, 0xB002]),
+            Some((0x2222_0000, 0xB002, 1200))
+        );
+        assert_eq!(
+            select_story_cash_item_by_targets(&all_slots, &[guid_bank], &[0x3003, 0xA001]),
+            Some((0x4444_0000, 0xA001, 9000))
+        );
+
+        // 2. Target B: Muscle Definition curve & effective_muscle_expr_value
+        assert!((map_gym_muscle_level_to_def(1) - 0.0).abs() < 1e-5);
+        assert!((map_gym_muscle_level_to_def(2) - 0.35).abs() < 1e-5);
+        assert!((map_gym_muscle_level_to_def(3) - 0.70).abs() < 1e-5);
+        assert!((map_gym_muscle_level_to_def(4) - 1.00).abs() < 1e-5);
+        assert!((map_gym_muscle_level_to_def(5) - 1.35).abs() < 1e-5);
+        assert!((effective_muscle_expr_value(0.0, 1.0) - 1.0).abs() < 1e-5);
+        assert!((effective_muscle_expr_value(0.8, 0.0) - 0.8).abs() < 1e-5);
+        assert!((effective_muscle_expr_value(-0.3, 0.0) + 0.3).abs() < 1e-5);
+        assert!((effective_muscle_expr_value(0.4, 1.35) - 1.35).abs() < 1e-5);
+
+        // 3. Bonus #460: drain_and_clear_coop_veh_pins returns unconsumed async vehicles before clearing!
+        if let Ok(mut q) = COOP_SPAWNED_VEHS.lock() {
+            q.clear();
+            q.push((1, 0x0000_0002_BEEF_0010));
+            q.push((2, 0x0000_0002_BEEF_0020));
+            q.push((1, 0x0000_0002_BEEF_0010)); // duplicate deduped!
+        }
+        HAS_COOP_SPAWNED_VEHS.store(true, Ordering::Release);
+        let unconsumed = drain_and_clear_coop_veh_pins(0, &rvas);
+        assert_eq!(unconsumed, vec![0x0000_0002_BEEF_0010, 0x0000_0002_BEEF_0020]);
+        assert!(!HAS_COOP_SPAWNED_VEHS.load(Ordering::Acquire));
     }
 }

@@ -578,6 +578,17 @@
     "---Quick Nightlife & Club Teleports---": "---Teleportes Clubes Nocturnos---",
     "Open Teleport Atlas & Bookmarks": "Abrir Atlas y Marcadores",
     "---Quick Featured Characters (Spawn / Become)---": "---Personajes Destacados---",
-    "Scan Live Ped Catalog": "Escanear Catálogo de NPCs"
+    "Scan Live Ped Catalog": "Escanear Catálogo de NPCs",
+    "Disable Vehicle Camera Auto-Center": "Desactivar Autocentrado Cámara Vehículo",
+    "Free-Roam": "Modo Libre",
+    "Story Only": "Solo Historia",
+    "Vehicle Camera": "Cámara del Vehículo",
+    "Auto-Center OFF": "Autocentro OFF",
+    "Auto-Center ON": "Autocentro ON",
+    "No Vehicle Camera Auto-Center": "Sin Autocentrado Cámara Vehículo",
+    "Wallet / ATM Account": "Cartera / Cuenta ATM",
+    "Muscle Definition (Abs/Flex)": "Definición Muscular (Abs/Flex)",
+    "Wallet / ATM": "Cartera / ATM",
+    "Bank / Savings": "Banco / Ahorros"
   }
 }

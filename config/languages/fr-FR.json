@@ -578,6 +578,17 @@
     "---Quick Nightlife & Club Teleports---": "---Téléports Clubs & Boîtes---",
     "Open Teleport Atlas & Bookmarks": "Ouvrir Atlas et Favoris",
     "---Quick Featured Characters (Spawn / Become)---": "---Personnages en Vedette---",
-    "Scan Live Ped Catalog": "Scanner Catalogue de PNJ"
+    "Scan Live Ped Catalog": "Scanner Catalogue de PNJ",
+    "Disable Vehicle Camera Auto-Center": "Désactiver Recentrage Caméra Véhicule",
+    "Free-Roam": "Mode Libre",
+    "Story Only": "Histoire Seule",
+    "Vehicle Camera": "Caméra Véhicule",
+    "Auto-Center OFF": "Recentrage OFF",
+    "Auto-Center ON": "Recentrage ON",
+    "No Vehicle Camera Auto-Center": "Sans Recentrage Caméra Véhicule",
+    "Wallet / ATM Account": "Portefeuille / Compte ATM",
+    "Muscle Definition (Abs/Flex)": "Définition Musculaire (Abs)",
+    "Wallet / ATM": "Portefeuille / ATM",
+    "Bank / Savings": "Banque / Épargne"
   }
 }
