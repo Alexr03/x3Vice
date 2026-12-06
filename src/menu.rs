@@ -1307,7 +1307,23 @@ pub enum Action {
     // Wave 10 Community Upgrades: Keep Weapons on Swap, TRUE Rainbomizer v2 & P2P Co-Op
     ToggleKeepWeaponsOnSwap,
     ToggleRainboInPlace,
+    ToggleRainboExistingCars,
+    ToggleRainboNpcOutfits,
+    RainboRandomizePlayerAndOutfit,
     RainboSwapStreetNow,
+    // v3.1.6 Superpowers: Super Punch, Random Prop Above Crosshair & Control-Style Telekinesis
+    ToggleSuperPunch,
+    SpawnRandomPropAtCrosshair,
+    ToggleTelekinesis,
+    // v3.1.6 Schema v36: Sky Color Customizer, Wind Speed/Direction & Rainbomizer Sky/Weather
+    ToggleSkyColor,
+    AdjustSkyColorPreset,
+    AdjustSkyColorChannel(u8),
+    RandomizeSkyColorNow,
+    ToggleRainboSky,
+    AdjustWindSpeed,
+    AdjustWindDirection,
+    RandomizeFullWeatherAndWind,
     CoopHostLobby,
     CoopLeaveLobby,
     CoopCopyLanIpv4,
@@ -1857,10 +1873,57 @@ pub fn format_classic_paint_name(id: u8) -> String {
     format!("#{idx} {}", CLASSIC_PAINT_NAMES[idx])
 }
 
+/// Resolves an LSC / Preset Composites item value label via pre-resolved `cached_name` (from
+/// `names.json` + runtime `fn_get_text_by_hash`), falling back to `crate::names::lookup_mod_item`
+/// and then `Item #N/M (0x...)`, returning `(short_badge, full_name)`.
+pub(crate) fn format_lsc_item_value_label(
+    item_hash: u32,
+    cached_name: Option<&str>,
+    cur_pos: usize,
+    total: usize,
+) -> (String, Option<String>) {
+    let resolved = cached_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| crate::names::lookup_mod_item(item_hash));
+    if let Some(name) = resolved {
+        let short = truncate_menu_label(&name, 20);
+        (format!("{short} ({cur_pos}/{total})"), Some(name))
+    } else if item_hash != 0 {
+        (format!("Item #{cur_pos}/{total} (0x{item_hash:08X})"), None)
+    } else {
+        (format!("#{cur_pos} / {total}"), None)
+    }
+}
+
+const SKY_COLOR_PRESETS: [(&str, [u8; 3]); 9] = [
+    ("Synthwave Pink", [255, 42, 160]),
+    ("Tropical Sunset", [255, 108, 36]),
+    ("Blood Crimson", [242, 20, 26]),
+    ("Emerald Aurora", [26, 235, 122]),
+    ("Deep Violet", [124, 30, 245]),
+    ("Electric Cyan", [16, 214, 255]),
+    ("Toxic Lime", [140, 255, 20]),
+    ("Midnight Indigo", [30, 42, 174]),
+    ("Solar Gold", [255, 204, 30]),
+];
+
+fn wind_compass_label(deg: f32) -> &'static str {
+    const DIRS: [&str; 16] = [
+        "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW",
+        "NW", "NNW",
+    ];
+    let idx = (((deg.rem_euclid(360.0) + 11.25) / 22.5) as usize) % 16;
+    DIRS[idx]
+}
+
 /// Self-explanatory description for every live LSC / MetaVehicle modification category.
 fn describe_lsc_category(label: &str) -> &'static str {
     let lo = label.to_ascii_lowercase();
-    if lo.contains("spoiler") {
+    if lo.contains("preset") || lo.contains("composite") {
+        "1-click built-in widebody, custom, rally & military composite builds!"
+    } else if lo.contains("spoiler") {
         "Rear aerodynamic wing & spoiler styling on trunk/decklid"
     } else if lo.contains("front bumper") || lo.contains("splitter") {
         "Front bumper, chin lip & aero splitter customization"
@@ -2389,6 +2452,18 @@ pub struct MenyooState {
     pub rainbo_peds_animals: bool,
     pub rainbo_traffic_colors: bool,
     pub rainbo_in_place_on: bool,
+    pub rainbo_existing_cars: bool,
+    pub rainbo_npc_outfits: bool,
+    pub rainbo_sky_on: bool,
+    // v3.1.6 Superpowers: Super Punch & Control-Style Telekinesis
+    pub player_super_punch: bool,
+    pub player_telekinesis: bool,
+    // v3.1.6 Schema v36: Sky Color Customizer & Wind Speed/Direction Overrides
+    pub sky_color_enabled: bool,
+    pub sky_color_preset_idx: usize,
+    pub sky_color_rgb: [u8; 3],
+    pub wind_speed_override: Option<f32>,
+    pub wind_dir_override_deg: Option<f32>,
     // Wave 10 Community Part 2 (Schema v23) & v3.1.0 UI state
     pub gym_fat_level: i32,
     pub vocalize_style_idx: u8,
@@ -2904,6 +2979,16 @@ impl MenyooState {
             rainbo_peds_animals: false,
             rainbo_traffic_colors: false,
             rainbo_in_place_on: false,
+            rainbo_existing_cars: false,
+            rainbo_npc_outfits: false,
+            rainbo_sky_on: false,
+            player_super_punch: false,
+            player_telekinesis: false,
+            sky_color_enabled: false,
+            sky_color_preset_idx: 0,
+            sky_color_rgb: SKY_COLOR_PRESETS[0].1,
+            wind_speed_override: None,
+            wind_dir_override_deg: None,
             gym_fat_level: 3,
             vocalize_style_idx: 0,
             vocalize_pain_type: 0,
@@ -3314,6 +3399,8 @@ impl MenyooState {
         if self.disable_cinematic_slowmo { mask_ex |= hook::LOOP_EX_NO_CINEMATIC_SLOWMO; }
         if self.disable_veh_cam_autocenter { mask_ex |= hook::LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER; }
         if self.unlock_cash_caps { mask_ex |= hook::LOOP_EX_UNLOCK_CASH_CAPS; }
+        if self.player_super_punch { mask_ex |= hook::LOOP_EX_SUPER_PUNCH; }
+        if self.player_telekinesis { mask_ex |= hook::LOOP_EX_TELEKINESIS; }
         hook::set_loop_mask_ex(mask_ex);
         hook::set_first_person_params(
             self.fp_eye_z,
@@ -6286,9 +6373,11 @@ impl MenyooState {
             self.dirty = true;
         }
 
-        // Glare sweep animation while open + globe enabled (throttled to <= 6 Hz / 166 ms).
+        // Glare sweep animation while open + globe enabled (Classic UI only — Modern UI does not
+        // draw the Classic glare sweep, eliminating 6 Hz idle re-rasters & GPU uploads while open!).
         if self.is_open
             && self.cfg.titlebox_globe
+            && !self.cfg.modern_ui
             && now.duration_since(self.last_glare_tick) >= Duration::from_millis(166)
         {
             self.last_glare_tick = now;
@@ -6975,6 +7064,9 @@ impl MenyooState {
                 items.push(MenuItem::option("Randomize Wardrobe", Action::RandomizeWardrobe, "LIVE native SetPedRandomVariation on local player ped!", true));
 
                 items.push(MenuItem::sep("---Superpowers & Scale (LIVE)---"));
+                items.push(MenuItem::toggle("Super Punch (Ragdoll Launch)", self.player_super_punch, Action::ToggleSuperPunch, "Unarmed/melee punches ragdoll & launch nearby NPCs/cars flying (42 m/s, zero self-damage)!", true));
+                items.push(MenuItem::toggle("Telekinesis (RMB Hold / Wheel / LMB)", self.player_telekinesis, Action::ToggleTelekinesis, "Control-style levitation: Aim grabs, Mouse Wheel/LB/RB sets distance (4-28m), Fire launches at 65 m/s!", true));
+                items.push(MenuItem::option("Spawn Random Prop Above Crosshair", Action::SpawnRandomPropAtCrosshair, "Drops a random small dynamic world prop 2.5m above your crosshair target!", true));
                 items.push(MenuItem::option("Orbital Strike At Crosshair", Action::OrbitalStrikeAtCrosshair, "Drops a 5-stage sky-to-ground orbital beam directly on your crosshair target!", true));
                 items.push(MenuItem::option("Hulk Ground Slam Now", Action::HulkGroundSlamNow, "Blasts a 44m radial shockwave + perimeter impact ring launching cars & NPCs skyward!", true));
                 items.push(MenuItem::toggle("Hulk Slam Hotkey (Space+E / LB+X)", self.hulk_slam_loop, Action::ToggleHulkSlamLoop, "Press Space+E or LB+X on foot anytime to unleash a Hulk Ground Slam!", true));
@@ -9748,20 +9840,25 @@ impl MenyooState {
                                     .unwrap_or(0)
                                     % (cat.items.len() + 1)
                             });
-                        let val_lbl = if cur_pos == 0 {
-                            format!("Stock / None (0/{})", cat.items.len())
+                        let (val_lbl, named_opt) = if cur_pos == 0 {
+                            (format!("Stock / None (0/{})", cat.items.len()), None)
                         } else {
-                            format!("#{cur_pos} / {}", cat.items.len())
+                            let item_h = cat.items.get(cur_pos - 1).copied().unwrap_or(0);
+                            let cached_nm = cat.item_names.get(cur_pos - 1).map(String::as_str);
+                            format_lsc_item_value_label(item_h, cached_nm, cur_pos, cat.items.len())
                         };
                         let part_desc = describe_lsc_category(&cat.label);
+                        let desc = if let Some(full_nm) = named_opt {
+                            let item_h = cat.items.get(cur_pos - 1).copied().unwrap_or(0);
+                            format!("{full_nm} (0x{item_h:08X}) — Left/Right cycles all {} live parts!", cat.items.len())
+                        } else {
+                            format!("{part_desc} — Left/Right cycles all {} live parts (0 = Stock)!", cat.items.len())
+                        };
                         items.push(MenuItem::slider(
                             &truncate_menu_label(&cat.label, 30),
                             val_lbl,
                             Action::CycleVehicleLscCatItem(idx),
-                            &format!(
-                                "{part_desc} — Left/Right cycles all {} live parts (0 = Stock)!",
-                                cat.items.len()
-                            ),
+                            &desc,
                             true,
                         ));
                     }
@@ -11112,7 +11209,29 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Lock Engine Weather", self.engine_weather_locked, Action::ToggleEngineWeatherLock, "Sets g_Weather force-lock byte to freeze transitions", true));
                 items.push(MenuItem::option("Set Weather Now", Action::ApplyEngineWeatherNow, "Applies selected weather & lock via main-thread ForceWeather", true));
                 items.push(MenuItem::option("Cycle Weather", Action::CycleEngineWeatherLive, "Triggers built-in Cheat #6 weather cycle on main thread", true));
-                items.push(MenuItem::slider("Weather / Wind Intensity", format!("{:.2}x", self.weather_intensity), Action::AdjustWeatherIntensity, "Native weather_set_intensity + world_set_wind_or_scale (0.00 Calm - 2.00 Hurricane)!", true));
+                items.push(MenuItem::slider("Weather / Wind Intensity", format!("{:.2}x", self.weather_intensity), Action::AdjustWeatherIntensity, "Native weather_set_intensity rain/storm density (0.00 Calm - 2.00 Storm)!", true));
+                let wind_spd_lbl = match self.wind_speed_override {
+                    Some(v) => format!("{v:.0} m/s"),
+                    None => "Off (Vanilla)".into(),
+                };
+                items.push(MenuItem::slider("Custom Wind Speed", wind_spd_lbl, Action::AdjustWindSpeed, "Live CWind override (Off = Vanilla, 0 Calm - 40 m/s Hurricane)!", true));
+                let wind_dir_lbl = match self.wind_dir_override_deg {
+                    Some(d) => format!("{:.0} deg ({})", d, wind_compass_label(d)),
+                    None => "Auto (Vanilla)".into(),
+                };
+                items.push(MenuItem::slider("Wind Direction", wind_dir_lbl, Action::AdjustWindDirection, "Live CWind compass direction (Auto = Vanilla, 0-345 deg)!", true));
+                items.push(MenuItem::option("Full Random Weather & Wind", Action::RandomizeFullWeatherAndWind, "Randomizes live Weather, Wind Speed & Wind Direction in one click!", true));
+                items.push(MenuItem::sep("---Sky & Atmosphere Color (LIVE)---"));
+                items.push(MenuItem::toggle("Custom Sky Color (Reversible)", self.sky_color_enabled, Action::ToggleSkyColor, "Live CTimeCycle sky/haze/cloud RGB tint (OFF instantly restores vanilla sky)!", true));
+                let sky_preset_lbl = SKY_COLOR_PRESETS
+                    .get(self.sky_color_preset_idx)
+                    .map(|(nm, _)| (*nm).to_owned())
+                    .unwrap_or_else(|| "Custom RGB".into());
+                items.push(MenuItem::slider("Sky Color Preset", sky_preset_lbl, Action::AdjustSkyColorPreset, "Cycle vibrant atmospheric sky presets or fine-tune R/G/B below!", true));
+                items.push(MenuItem::slider("Sky Red (R)", format!("{}", self.sky_color_rgb[0]), Action::AdjustSkyColorChannel(0), "Custom Sky Red intensity (0 - 255)", true));
+                items.push(MenuItem::slider("Sky Green (G)", format!("{}", self.sky_color_rgb[1]), Action::AdjustSkyColorChannel(1), "Custom Sky Green intensity (0 - 255)", true));
+                items.push(MenuItem::slider("Sky Blue (B)", format!("{}", self.sky_color_rgb[2]), Action::AdjustSkyColorChannel(2), "Custom Sky Blue intensity (0 - 255)", true));
+                items.push(MenuItem::option("Randomize Sky Color Now", Action::RandomizeSkyColorNow, "Picks a vivid random RGB sky color and applies it live!", true));
                 items.push(MenuItem::toggle("Native Engine Night Vision FX", self.native_nightvision, Action::ToggleNativeNightVision, "Native Sandbox Engine engine gfx_set_nightvision_fx hardware night-vision toggle!", true));
                 items.push(MenuItem::toggle("Native Engine Thermal FX", self.native_thermalvision, Action::ToggleNativeThermalVision, "Native Sandbox Engine engine gfx_set_thermal_fx hardware FLIR heat-vision toggle!", true));
                 items.push(MenuItem::option("Launch Firework Show! (6 Bursts)", Action::LaunchFireworkShow, "Fires a celebratory 6-burst EXP_TAG_FIREWORK (21) show into the Vice sky!", true));
@@ -11502,10 +11621,10 @@ impl MenyooState {
                 items.push(MenuItem::tag(
                     "Ped Hooks / Loaded Pool / Swaps",
                     format!(
-                        "{}/4 | {} Models | {} Swaps",
+                        "{}/7 | {} Models | {} Swaps",
                         w10.rainbo_ped_hooks, w10.rainbo_ped_pool_len, w10.rainbo_ped_swaps
                     ),
-                    "Live ambient CPedPopulation + Traffic Driver hooks (loaded-only models, zero streaming stalls!)",
+                    "All 7 spawn-time ambient street, crowd, scenario & traffic driver ped hooks (loaded-only, zero stalls)!",
                     true,
                 ));
                 items.push(MenuItem::tag(
@@ -11556,13 +11675,46 @@ impl MenyooState {
                     "In-Place World Swap (Continuous)",
                     self.rainbo_in_place_on,
                     Action::ToggleRainboInPlace,
-                    "Continuously replaces already-spawned nearby street cars & NPCs 1-for-1 in-place (never deletes your vehicle or bodyguards)!",
+                    "Continuously randomizes nearby street NPCs (skips occupied street cars while spawn-time hooks are ON)!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Swap Existing Street Cars (Opt-In)",
+                    self.rainbo_existing_cars,
+                    Action::ToggleRainboExistingCars,
+                    "OFF (default): never kicks drivers out of already-spawned cars when spawn-time Traffic hooks are active!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Randomize Street NPC Outfits",
+                    self.rainbo_npc_outfits,
+                    Action::ToggleRainboNpcOutfits,
+                    "Randomizes nearby street pedestrian clothing, hair & accessories without deleting or interrupting NPCs!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Random Sky Color (Rainbomizer)",
+                    self.rainbo_sky_on,
+                    Action::ToggleRainboSky,
+                    "Continuously cycles vivid random atmospheric sky colors every ~4s (OFF restores vanilla sky)!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Randomize Weather & Wind Now",
+                    Action::RandomizeFullWeatherAndWind,
+                    "Randomizes live Weather, Wind Speed & Wind Direction in one click!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Randomize Player & Outfit",
+                    Action::RainboRandomizePlayerAndOutfit,
+                    "1-click swaps your character to a random loaded human ped and rolls a random wardrobe variation!",
                     true,
                 ));
                 items.push(MenuItem::option(
                     "Randomize Current Street Now",
                     Action::RainboSwapStreetNow,
-                    "Immediately replaces nearby already-spawned street cars & pedestrians 1-for-1 in-place right in front of you!",
+                    "Immediately randomizes nearby street NPCs (and street cars only when Swap Existing Cars is ON)!",
                     true,
                 ));
                 items.push(MenuItem::option(
@@ -16116,6 +16268,9 @@ impl MenyooState {
                     self.gravity_gun_force,
                     self.gravity_gun_include_props,
                 );
+                if self.gravity_gun_mode && self.player_telekinesis {
+                    self.player_telekinesis = false;
+                }
                 self.sync_hook_loops();
                 self.push_toast(
                     "Gravity Gun",
@@ -18225,6 +18380,178 @@ impl MenyooState {
                 self.weather_intensity = self.weather_intensity.clamp(0.0, 2.0);
                 let _ = hook::enqueue(MainThreadCmd::SetWeatherIntensity(self.weather_intensity));
             }
+            Action::ToggleSkyColor => {
+                self.sky_color_enabled = !self.sky_color_enabled;
+                if !self.sky_color_enabled {
+                    self.rainbo_sky_on = false;
+                    let _ = hook::enqueue(MainThreadCmd::SetRainbomizerSky(false));
+                }
+                let rgb = [
+                    f32::from(self.sky_color_rgb[0]) / 255.0,
+                    f32::from(self.sky_color_rgb[1]) / 255.0,
+                    f32::from(self.sky_color_rgb[2]) / 255.0,
+                ];
+                let _ = hook::enqueue(MainThreadCmd::SetSkyColor {
+                    enabled: self.sky_color_enabled,
+                    rgb,
+                });
+                self.push_toast(
+                    "Sky Color",
+                    if self.sky_color_enabled { "Custom Sky ON" } else { "Vanilla Sky Restored" },
+                    if self.sky_color_enabled {
+                        "Live CTimeCycle sky tint active!"
+                    } else {
+                        "Vanilla atmospheric sky colors restored!"
+                    },
+                    Duration::from_secs(3),
+                    self.sky_color_enabled,
+                );
+            }
+            Action::AdjustSkyColorPreset => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                let n = SKY_COLOR_PRESETS.len() as i32;
+                let cur = self.sky_color_preset_idx.min(SKY_COLOR_PRESETS.len() - 1) as i32;
+                let next = ((cur + d).rem_euclid(n)) as usize;
+                self.sky_color_preset_idx = next;
+                self.sky_color_rgb = SKY_COLOR_PRESETS[next].1;
+                self.sky_color_enabled = true;
+                let rgb = [
+                    f32::from(self.sky_color_rgb[0]) / 255.0,
+                    f32::from(self.sky_color_rgb[1]) / 255.0,
+                    f32::from(self.sky_color_rgb[2]) / 255.0,
+                ];
+                let _ = hook::enqueue(MainThreadCmd::SetSkyColor { enabled: true, rgb });
+            }
+            Action::AdjustSkyColorChannel(ch) => {
+                let idx = usize::from(ch).min(2);
+                let d = if step_dir == 0 { 1 } else { step_dir } * 15;
+                let next = (i32::from(self.sky_color_rgb[idx]) + d).clamp(0, 255) as u8;
+                self.sky_color_rgb[idx] = next;
+                self.sky_color_preset_idx = SKY_COLOR_PRESETS.len();
+                self.sky_color_enabled = true;
+                let rgb = [
+                    f32::from(self.sky_color_rgb[0]) / 255.0,
+                    f32::from(self.sky_color_rgb[1]) / 255.0,
+                    f32::from(self.sky_color_rgb[2]) / 255.0,
+                ];
+                let _ = hook::enqueue(MainThreadCmd::SetSkyColor { enabled: true, rgb });
+            }
+            Action::RandomizeSkyColorNow => {
+                let ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos())
+                    .unwrap_or(1337);
+                let hue = ((ns.wrapping_mul(2654435761) >> 16) % 360) as f32;
+                let rgb = trainer::hsv_to_rgb_f32(hue, 0.90, 0.96);
+                self.sky_color_rgb = [
+                    (rgb[0] * 255.0).round() as u8,
+                    (rgb[1] * 255.0).round() as u8,
+                    (rgb[2] * 255.0).round() as u8,
+                ];
+                self.sky_color_preset_idx = SKY_COLOR_PRESETS.len();
+                self.sky_color_enabled = true;
+                let _ = hook::enqueue(MainThreadCmd::SetSkyColor { enabled: true, rgb });
+                self.push_toast(
+                    "Sky Color",
+                    "Sky Randomized!",
+                    &format!(
+                        "Applied RGB({}, {}, {}) live!",
+                        self.sky_color_rgb[0], self.sky_color_rgb[1], self.sky_color_rgb[2]
+                    ),
+                    Duration::from_secs(2),
+                    true,
+                );
+            }
+            Action::ToggleRainboSky => {
+                self.rainbo_sky_on = !self.rainbo_sky_on;
+                self.sky_color_enabled = self.rainbo_sky_on;
+                let _ = hook::enqueue(MainThreadCmd::SetRainbomizerSky(self.rainbo_sky_on));
+                self.push_toast(
+                    "TRUE Rainbomizer",
+                    if self.rainbo_sky_on { "Random Sky ON" } else { "Random Sky OFF" },
+                    if self.rainbo_sky_on {
+                        "Cycling vivid random sky colors every ~4 seconds!"
+                    } else {
+                        "Restored vanilla sky colors."
+                    },
+                    Duration::from_secs(3),
+                    self.rainbo_sky_on,
+                );
+            }
+            Action::AdjustWindSpeed => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                let next = match self.wind_speed_override {
+                    None if d > 0 => Some(0.0),
+                    None => Some(40.0),
+                    Some(v) => {
+                        let nv = v + (d as f32) * 2.0;
+                        if nv < 0.0 || nv > 40.0 {
+                            None
+                        } else {
+                            Some(nv.round())
+                        }
+                    }
+                };
+                self.wind_speed_override = next;
+                let _ = hook::enqueue(MainThreadCmd::SetWindSpeed(next));
+            }
+            Action::AdjustWindDirection => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                let next = match self.wind_dir_override_deg {
+                    None if d > 0 => Some(0.0),
+                    None => Some(345.0),
+                    Some(v) => {
+                        let nv = v + (d as f32) * 15.0;
+                        if nv < 0.0 || nv >= 360.0 {
+                            None
+                        } else {
+                            Some(nv)
+                        }
+                    }
+                };
+                self.wind_dir_override_deg = next;
+                let _ = hook::enqueue(MainThreadCmd::SetWindDirection(next));
+            }
+            Action::RandomizeFullWeatherAndWind => {
+                let ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0x5A17_9E37);
+                let mut rng = ns ^ 0x9E37_79B9_7F4A_7C15;
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                if !self.live_weathers.is_empty() {
+                    let wi = (rng as usize) % self.live_weathers.len();
+                    let w = &self.live_weathers[wi];
+                    self.engine_weather_id = w.id;
+                    let _ = hook::enqueue(MainThreadCmd::ForceWeather {
+                        prev: w.id,
+                        next: w.id,
+                        interp: 0.0,
+                        lock: self.engine_weather_locked,
+                    });
+                } else {
+                    let _ = hook::enqueue(MainThreadCmd::CycleWeather);
+                }
+                let spd = ((rng >> 16) % 17) as f32 * 2.0; // 0..32 m/s
+                let dir = (((rng >> 24) % 24) as f32) * 15.0; // 0..345 deg
+                self.wind_speed_override = Some(spd);
+                self.wind_dir_override_deg = Some(dir);
+                let _ = hook::enqueue(MainThreadCmd::SetWindSpeed(Some(spd)));
+                let _ = hook::enqueue(MainThreadCmd::SetWindDirection(Some(dir)));
+                self.push_toast(
+                    "Weather & Wind",
+                    "Randomized!",
+                    &format!(
+                        "Weather updated + Wind {:.0} m/s ({})!",
+                        spd,
+                        wind_compass_label(dir)
+                    ),
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
             Action::ToggleNativeNightVision => {
                 self.native_nightvision = !self.native_nightvision;
                 let _ = hook::enqueue(MainThreadCmd::SetNativeVisionFx { kind: 0, enable: self.native_nightvision });
@@ -18629,6 +18956,21 @@ impl MenyooState {
                             cat_hash: cat.cat_hash,
                             item_hash,
                         });
+                        let item_name = cat
+                            .item_names
+                            .get(next - 1)
+                            .filter(|s| !s.is_empty())
+                            .cloned()
+                            .or_else(|| crate::names::lookup_mod_item(item_hash));
+                        if let Some(item_name) = item_name {
+                            self.push_toast(
+                                &cat.label,
+                                &item_name,
+                                &format!("Applied {item_name} (0x{item_hash:08X}) live!"),
+                                Duration::from_secs(2),
+                                true,
+                            );
+                        }
                     }
                 }
             }
@@ -19046,6 +19388,10 @@ impl MenyooState {
                 self.rainbo_peds_on = false;
                 self.rainbo_traffic_colors = false;
                 self.rainbo_in_place_on = false;
+                self.rainbo_existing_cars = false;
+                self.rainbo_npc_outfits = false;
+                self.rainbo_sky_on = false;
+                self.sky_color_enabled = false;
                 let _ = hook::enqueue(MainThreadCmd::SetRainbomizerTraffic {
                     enabled: false,
                     include_all: self.rainbo_traffic_all,
@@ -19056,6 +19402,9 @@ impl MenyooState {
                 });
                 let _ = hook::enqueue(MainThreadCmd::SetRainbomizerTrafficColors(false));
                 let _ = hook::enqueue(MainThreadCmd::SetRainbomizerInPlace(false));
+                let _ = hook::enqueue(MainThreadCmd::SetRainbomizerExistingCars(false));
+                let _ = hook::enqueue(MainThreadCmd::SetRainbomizerNpcOutfits(false));
+                let _ = hook::enqueue(MainThreadCmd::SetRainbomizerSky(false));
                 self.push_toast(
                     "TRUE Rainbomizer",
                     "All Restored",
@@ -19101,6 +19450,109 @@ impl MenyooState {
                     },
                     Duration::from_secs(3),
                     self.rainbo_in_place_on,
+                );
+            }
+            Action::ToggleRainboExistingCars => {
+                self.rainbo_existing_cars = !self.rainbo_existing_cars;
+                let _ = hook::enqueue(MainThreadCmd::SetRainbomizerExistingCars(
+                    self.rainbo_existing_cars,
+                ));
+                self.push_toast(
+                    "TRUE Rainbomizer",
+                    if self.rainbo_existing_cars {
+                        "Swap Existing Cars ON"
+                    } else {
+                        "Swap Existing Cars OFF"
+                    },
+                    if self.rainbo_existing_cars {
+                        "In-Place Swap will also replace already-spawned street vehicles."
+                    } else {
+                        "Protected! Drivers stay in their cars while spawn-time hooks randomize new traffic."
+                    },
+                    Duration::from_secs(3),
+                    self.rainbo_existing_cars,
+                );
+            }
+            Action::ToggleRainboNpcOutfits => {
+                self.rainbo_npc_outfits = !self.rainbo_npc_outfits;
+                let _ = hook::enqueue(MainThreadCmd::SetRainbomizerNpcOutfits(
+                    self.rainbo_npc_outfits,
+                ));
+                self.push_toast(
+                    "TRUE Rainbomizer",
+                    if self.rainbo_npc_outfits {
+                        "NPC Outfits ON"
+                    } else {
+                        "NPC Outfits OFF"
+                    },
+                    if self.rainbo_npc_outfits {
+                        "Randomizing nearby street pedestrian outfits & accessories cleanly!"
+                    } else {
+                        "Stopped street NPC outfit randomization."
+                    },
+                    Duration::from_secs(3),
+                    self.rainbo_npc_outfits,
+                );
+            }
+            Action::RainboRandomizePlayerAndOutfit => {
+                let _ = hook::enqueue(MainThreadCmd::RainboRandomizePlayerAndOutfit);
+                self.push_toast(
+                    "TRUE Rainbomizer",
+                    "Player Randomized!",
+                    "Swapping to a random loaded human ped + random wardrobe variation!",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::ToggleSuperPunch => {
+                self.player_super_punch = !self.player_super_punch;
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Superpowers",
+                    if self.player_super_punch {
+                        "Super Punch ON"
+                    } else {
+                        "Super Punch OFF"
+                    },
+                    if self.player_super_punch {
+                        "Unarmed/melee punches ragdoll & send nearby NPCs/cars flying (42 m/s, zero self-damage)!"
+                    } else {
+                        "Super Punch disabled."
+                    },
+                    Duration::from_secs(3),
+                    self.player_super_punch,
+                );
+            }
+            Action::SpawnRandomPropAtCrosshair => {
+                let _ = hook::enqueue(MainThreadCmd::SpawnRandomPropAtCrosshair);
+                self.push_toast(
+                    "Superpowers",
+                    "Prop Dropped!",
+                    "Spawning a random small dynamic prop 2.5m above your crosshair!",
+                    Duration::from_secs(2),
+                    true,
+                );
+            }
+            Action::ToggleTelekinesis => {
+                self.player_telekinesis = !self.player_telekinesis;
+                if self.player_telekinesis && self.gravity_gun_mode {
+                    self.gravity_gun_mode = false;
+                }
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Superpowers",
+                    if self.player_telekinesis {
+                        "Telekinesis ON"
+                    } else {
+                        "Telekinesis OFF"
+                    },
+                    if self.player_telekinesis {
+                        "Aim (RMB/LT) to levitate, Mouse Wheel or LB/RB for distance (4-28m), Fire to launch!"
+                    } else {
+                        "Telekinesis disabled."
+                    },
+                    Duration::from_secs(3),
+                    self.player_telekinesis,
                 );
             }
             Action::RainboSwapStreetNow => {
@@ -20215,6 +20667,8 @@ impl MenyooState {
         self.bird_flight_boost = false;
         self.hulk_slam_loop = false;
         self.grapple_pull_mode = false;
+        self.player_super_punch = false;
+        self.player_telekinesis = false;
         self.active_skin_label = "Original Story Character".into();
 
         // 2. Camera, FreeCam & Vision
@@ -20326,6 +20780,12 @@ impl MenyooState {
         self.rainbo_peds_animals = false;
         self.rainbo_traffic_colors = false;
         self.rainbo_in_place_on = false;
+        self.rainbo_existing_cars = false;
+        self.rainbo_npc_outfits = false;
+        self.rainbo_sky_on = false;
+        self.sky_color_enabled = false;
+        self.wind_speed_override = None;
+        self.wind_dir_override_deg = None;
         self.chaos_master = false;
         self.chaos_street_vehs = false;
         self.chaos_npc_weapons = false;
@@ -21992,5 +22452,107 @@ mod tests {
         s.reset_all_to_vanilla();
         assert!(!s.unlock_cash_caps);
         assert_eq!(hook::active_loop_mask_ex() & hook::LOOP_EX_UNLOCK_CASH_CAPS, 0);
+    }
+
+    #[test]
+    fn v316_superpowers_rainbo_v3_and_named_lsc_items() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        hook::set_loop_mask(0);
+        hook::set_loop_mask_ex(0);
+        let mut s = MenyooState::new();
+
+        // 1. Player Options Superpowers row lengths & toggles + Gravity Gun/Telekinesis mutual exclusion.
+        s.enter_sub(SubmenuId::PlayerOptions);
+        let p_items = s.build_items();
+        assert!(p_items.iter().any(|it| it.label == "Super Punch (Ragdoll Launch)"));
+        assert!(p_items.iter().any(|it| it.label == "Telekinesis (RMB Hold / Wheel / LMB)"));
+        assert!(p_items.iter().any(|it| it.label == "Spawn Random Prop Above Crosshair"));
+        for label in [
+            "Super Punch (Ragdoll Launch)",
+            "Telekinesis (RMB Hold / Wheel / LMB)",
+            "Spawn Random Prop Above Crosshair",
+        ] {
+            assert!(label.chars().count() <= 40, "row '{label}' too wide");
+        }
+        s.execute(Action::ToggleSuperPunch, 0);
+        assert!(s.player_super_punch);
+        assert_ne!(hook::active_loop_mask_ex() & hook::LOOP_EX_SUPER_PUNCH, 0);
+        s.execute(Action::ToggleGravityGun, 0);
+        assert!(s.gravity_gun_mode);
+        s.execute(Action::ToggleTelekinesis, 0);
+        assert!(s.player_telekinesis);
+        assert!(!s.gravity_gun_mode, "Telekinesis must disarm Gravity Gun cleanly");
+        assert_ne!(hook::active_loop_mask_ex() & hook::LOOP_EX_TELEKINESIS, 0);
+        assert_eq!(hook::active_loop_mask_ex() & hook::LOOP_EX_GRAVITY_GUN, 0);
+
+        // 2. TRUE Rainbomizer v3 rows & StopAllRainbomizer reset.
+        s.enter_sub(SubmenuId::Rainbomizer);
+        let r_items = s.build_items();
+        assert!(r_items.iter().any(|it| it.label == "Swap Existing Street Cars (Opt-In)"));
+        assert!(r_items.iter().any(|it| it.label == "Randomize Street NPC Outfits"));
+        assert!(r_items.iter().any(|it| it.label == "Randomize Player & Outfit"));
+        assert!(!s.rainbo_existing_cars, "Swap Existing Street Cars must default OFF");
+        s.execute(Action::ToggleRainboExistingCars, 0);
+        s.execute(Action::ToggleRainboNpcOutfits, 0);
+        assert!(s.rainbo_existing_cars && s.rainbo_npc_outfits);
+        s.execute(Action::StopAllRainbomizer, 0);
+        assert!(!s.rainbo_existing_cars && !s.rainbo_npc_outfits);
+
+        // 3. Named LSC mod item cached + fallback formatting.
+        let (lbl_named, opt_named) =
+            format_lsc_item_value_label(0x1234_5678, Some("Widebody Custom Stage 3"), 1, 3);
+        assert_eq!(opt_named.as_deref(), Some("Widebody Custom Stage 3"));
+        assert!(lbl_named.ends_with(" (1/3)"));
+        let (lbl, opt) = format_lsc_item_value_label(0x1234_5678, None, 2, 5);
+        assert!(opt.is_none());
+        assert_eq!(lbl, "Item #2/5 (0x12345678)");
+
+        // 4. Weather & Sky Color controls + Rainbomizer Sky + reset_all_to_vanilla!
+        s.enter_sub(SubmenuId::WeatherLighting);
+        let w_items = s.build_items();
+        for label in [
+            "Custom Wind Speed",
+            "Wind Direction",
+            "Full Random Weather & Wind",
+            "Custom Sky Color (Reversible)",
+            "Sky Color Preset",
+            "Randomize Sky Color Now",
+        ] {
+            assert!(w_items.iter().any(|it| it.label == label), "missing Weather row '{label}'");
+            assert!(label.chars().count() <= 38, "Weather row '{label}' too wide");
+        }
+        s.execute(Action::ToggleSkyColor, 0);
+        s.execute(Action::AdjustWindSpeed, 1);
+        s.execute(Action::AdjustWindDirection, 1);
+        assert!(s.sky_color_enabled && s.wind_speed_override.is_some() && s.wind_dir_override_deg.is_some());
+        s.execute(Action::ToggleRainboSky, 0);
+        assert!(s.rainbo_sky_on);
+
+        // 5. Modern UI open-menu idle guard (`#514` item 4): Classic `titlebox_globe` glare tick
+        //    must NOT trigger 6 Hz re-rasters when `modern_ui == true`!
+        s.cfg.modern_ui = true;
+        s.cfg.titlebox_globe = true;
+        s.cfg.rainbow_mode = false;
+        s.cfg.display_clock = false;
+        s.cfg.display_xyzh = false;
+        s.cfg.display_fps = false;
+        s.cfg.display_telemetry = false;
+        s.is_open = true;
+        s.toasts.clear();
+        s.search_btn_glint_at = None;
+        s.search_btn_click_at = None;
+        s.search_btn_hovered = false;
+        s.search_btn_hover_t = 0.0;
+        s.last_glare_tick = Instant::now() - Duration::from_secs(1);
+        s.dirty = false;
+        s.tick_animations(Instant::now());
+        assert!(!s.dirty, "Modern UI must not fire 6 Hz Classic glare redraws while idle");
+
+        // 6. Master reset clears all v3.1.6 superpowers, Sky/Wind & Rainbomizer v3 state cleanly.
+        s.reset_all_to_vanilla();
+        assert!(!s.player_super_punch && !s.player_telekinesis);
+        assert!(!s.sky_color_enabled && !s.rainbo_sky_on);
+        assert!(s.wind_speed_override.is_none() && s.wind_dir_override_deg.is_none());
+        assert_eq!(hook::active_loop_mask_ex() & (hook::LOOP_EX_SUPER_PUNCH | hook::LOOP_EX_TELEKINESIS), 0);
     }
 }

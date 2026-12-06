@@ -991,6 +991,11 @@ static DIAG_FIRST_MENU_OPEN_DRAW_LOGGED: AtomicBool = AtomicBool::new(false);
 static DIAG_OPEN_KEY_SEEN_LOGGED: AtomicBool = AtomicBool::new(false);
 static DIAG_SL_UNWRAP_LOGGED: AtomicBool = AtomicBool::new(false);
 static DIAG_SL_BACK_UNWRAP_LOGGED: AtomicBool = AtomicBool::new(false);
+/// Frame counter when the overlay first became idle (`!want_overlay`); once idle for
+/// `OVERLAY_IDLE_RECLAIM_FRAMES` (~5-10s) and GPU fences have retired non-blocking, we drop
+/// `GpuSurface` (~25 MB VRAM) back to `0.0 MB` while keeping compiled `d3d12_quad` PSOs warm!
+static OVERLAY_IDLE_SINCE_FRAME: AtomicU64 = AtomicU64::new(0);
+const OVERLAY_IDLE_RECLAIM_FRAMES: u64 = 300;
 
 /// Official NVIDIA Streamline proxy base interface IID (`{ADEC44E2-61F0-45C3-AD9F-1B37379284FF}`).
 /// Standard COM `QueryInterface` returns the underlying native interface with a proper `+1` COM
@@ -1803,6 +1808,37 @@ fn transition_barrier(
     }
 }
 
+fn try_reclaim_idle_overlay_surface(sc_raw: *mut c_void) {
+    let Some(lock) = SWAPCHAINS.get() else {
+        return;
+    };
+    let Ok(mut reg) = lock.try_lock() else {
+        return;
+    };
+    let Some(key) = reg.resolve_key(sc_raw) else {
+        return;
+    };
+    let Some(dev_ptr) = reg.ctxs.get(&key).map(|c| c.device.as_raw() as usize) else {
+        return;
+    };
+    // Strictly non-blocking GPU retirement check across ALL swapchains sharing `dev_ptr`!
+    let all_retired = reg
+        .ctxs
+        .values()
+        .filter(|c| (c.device.as_raw() as usize) == dev_ptr)
+        .all(|c| {
+            c.fence_val == 0 || {
+                let done = unsafe { c.fence.GetCompletedValue() };
+                done == u64::MAX || done >= c.fence_val
+            }
+        });
+    drop(reg);
+    if all_retired {
+        menyoo_dx12::gpu::release_idle_surface(dev_ptr);
+        OVERLAY_IDLE_SINCE_FRAME.store(0, Ordering::Relaxed);
+    }
+}
+
 fn composite_on_swapchain(sc_raw: *mut c_void) -> bool {
     menyoo_dx12::note_present_frame();
     if !FIRST_PRESENT_LOGGED.load(Ordering::Relaxed)
@@ -1819,7 +1855,19 @@ fn composite_on_swapchain(sc_raw: *mut c_void) -> bool {
     // Ultra-fast 0.00 ms closed-menu passthrough: ZERO mutex locks, ZERO OS memory queries,
     // and ZERO Direct-queue `ExecuteCommandLists` / `Signal` submits (preserves Smooth Motion / FG!).
     if !want_postfx && !want_overlay && !want_fps {
+        if menyoo_dx12::gpu::has_live_surface() {
+            let cur_frame = menyoo_dx12::menu::BRIDGE.frame_count.load(Ordering::Relaxed);
+            let idle_since = OVERLAY_IDLE_SINCE_FRAME.load(Ordering::Relaxed);
+            if idle_since == 0 {
+                OVERLAY_IDLE_SINCE_FRAME.store(cur_frame.max(1), Ordering::Relaxed);
+            } else if cur_frame.saturating_sub(idle_since) >= OVERLAY_IDLE_RECLAIM_FRAMES {
+                try_reclaim_idle_overlay_surface(sc_raw);
+            }
+        }
         return true;
+    }
+    if want_overlay && OVERLAY_IDLE_SINCE_FRAME.load(Ordering::Relaxed) != 0 {
+        OVERLAY_IDLE_SINCE_FRAME.store(0, Ordering::Relaxed);
     }
 
     let Ok(mut reg) = swapchains().lock() else {
@@ -2366,10 +2414,17 @@ unsafe extern "system" fn proxy_wndproc(
         menyoo_dx12::notify_focus_lost();
     }
 
-    if msg == WM_MOUSEWHEEL && menyoo_dx12::is_open() {
-        let delta = ((wparam >> 16) as u16) as i16 as i32;
-        menyoo_dx12::notify_mouse_wheel(delta);
-        return 0;
+    if msg == WM_MOUSEWHEEL {
+        if menyoo_dx12::is_open() {
+            let delta = ((wparam >> 16) as u16) as i16 as i32;
+            menyoo_dx12::notify_mouse_wheel(delta);
+            return 0;
+        }
+        if menyoo_dx12::telekinesis_wheel_capture_active() {
+            let delta = ((wparam >> 16) as u16) as i16 as i32;
+            menyoo_dx12::notify_telekinesis_wheel(delta);
+            return 0;
+        }
     }
     if let Some((btn_bit, is_up)) = wndproc_mouse_btn_bit(msg, wparam) {
         if is_up {
@@ -3558,6 +3613,14 @@ unsafe fn filter_raw_input_packet(p_data: *mut c_void, pkt_len: usize) {
             }
             pkt.mouse.ul_buttons = (pkt.mouse.ul_buttons & 0xFFFF_0000) | u32::from(flags);
         }
+        if !block_all && menyoo_dx12::telekinesis_wheel_capture_active() {
+            const RI_MOUSE_WHEEL: u32 = 0x0400;
+            if (pkt.mouse.ul_buttons & RI_MOUSE_WHEEL) != 0 {
+                // Keep mouse aim (`l_last_x/y`) and LMB/RMB clicks 100% live while stripping ONLY
+                // vertical wheel so Telekinesis push/pull never cycles weapons in RawInput games.
+                pkt.mouse.ul_buttons &= !(RI_MOUSE_WHEEL | 0xFFFF_0000);
+            }
+        }
     } else if hdr.dw_type == RIM_TYPEKEYBOARD && pkt_len >= std::mem::size_of::<RawInputKeyboardPacket>() {
         let pkt = unsafe { &mut *(p_data as *mut RawInputKeyboardPacket) };
         let vkey = u32::from(pkt.keyboard.vkey);
@@ -4439,9 +4502,13 @@ unsafe fn should_swallow_sdl_event(ev_ptr: *const c_void, is_v2: bool, consume: 
             }
             false
         }
-        SDL_EVENT_MOUSE_MOTION
-        | SDL_EVENT_MOUSE_WHEEL
-        | SDL_EVENT_JOYSTICK_AXIS_MOTION => menyoo_dx12::blocks_game_all_analog_and_mouse(),
+        SDL_EVENT_MOUSE_WHEEL => {
+            menyoo_dx12::blocks_game_all_analog_and_mouse()
+                || menyoo_dx12::telekinesis_wheel_capture_active()
+        }
+        SDL_EVENT_MOUSE_MOTION | SDL_EVENT_JOYSTICK_AXIS_MOTION => {
+            menyoo_dx12::blocks_game_all_analog_and_mouse()
+        }
         t if (!is_v2 && t == SDL3_EVENT_GAMEPAD_REMOVED)
             || (is_v2 && t == SDL2_EVENT_CONTROLLER_REMOVED) =>
         {
@@ -7848,6 +7915,109 @@ mod tests {
         ORIG_CLOSE_HANDLE.store(0, Ordering::Release);
         reset_direct_hid_tracking_tables();
         clear_all_swallowed_input_bitmaps();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v316_telekinesis_closed_menu_mouse_wheel_capture_and_rawinput_aim_isolation() {
+        let _guard = TEST_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "menyoo_proxy_v316_tk_wheel_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        assert!(menyoo_dx12::enable_proxy_mode(Some(tmp.clone())));
+        const RB_LEFT: u32 = 0x800 | 0x100;
+        if menyoo_dx12::is_open() {
+            let _ = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
+            let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        }
+        assert!(!menyoo_dx12::is_open());
+        menyoo_dx12::set_telekinesis_wheel_capture(false);
+
+        static TK_WHEEL_FWD: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "system" fn mock_tk_wndproc(
+            _hwnd: HWND,
+            msg: u32,
+            _wp: WPARAM,
+            _lp: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_MOUSEWHEEL {
+                TK_WHEEL_FWD.fetch_add(1, Ordering::Relaxed);
+            }
+            99
+        }
+        let fake_hwnd = 0x3333_4444usize as HWND;
+        if let Ok(mut map) = orig_wndprocs().lock() {
+            map.insert(fake_hwnd as usize, mock_tk_wndproc as *const () as isize);
+        }
+        FAST_WNDPROC_FN.store(mock_tk_wndproc as *const () as usize, Ordering::Relaxed);
+        FAST_WNDPROC_HWND.store(fake_hwnd as usize, Ordering::Release);
+        TK_WHEEL_FWD.store(0, Ordering::Relaxed);
+
+        // 1. Capture OFF: closed-menu `WM_MOUSEWHEEL` + RawInput `RI_MOUSE_WHEEL` pass straight through!
+        assert_eq!(unsafe { proxy_wndproc(fake_hwnd, WM_MOUSEWHEEL, (120u16 as usize) << 16, 0) }, 99);
+        assert_eq!(TK_WHEEL_FWD.load(Ordering::Relaxed), 1);
+        assert_eq!(menyoo_dx12::take_telekinesis_wheel_delta(), 0);
+
+        let mut mp = RawInputMousePacket {
+            header: RawInputHeader {
+                dw_type: RIM_TYPEMOUSE,
+                dw_size: std::mem::size_of::<RawInputMousePacket>() as u32,
+                h_device: std::ptr::null_mut(),
+                w_param: 0,
+            },
+            mouse: RawMouse {
+                us_flags: 0,
+                _pad: 0,
+                ul_buttons: ((120u32) << 16) | 0x0400 | 0x0001, // RI_MOUSE_WHEEL + LMB down
+                ul_raw_buttons: 0,
+                l_last_x: 18,
+                l_last_y: -9,
+                ul_extra_information: 0,
+            },
+        };
+        unsafe {
+            filter_raw_input_packet(
+                (&mut mp as *mut RawInputMousePacket).cast(),
+                std::mem::size_of::<RawInputMousePacket>(),
+            );
+        }
+        assert_eq!(mp.mouse.ul_buttons & 0x0400, 0x0400, "RawInput wheel untouched when Telekinesis capture OFF");
+
+        // 2. Capture ON (levitating entity while menu closed):
+        //    - `WM_MOUSEWHEEL` swallowed (`0`) & accumulated into `take_telekinesis_wheel_delta()`!
+        //    - `RawInput` strips ONLY `RI_MOUSE_WHEEL` while keeping aim (`l_last_x/y`) & LMB click 100% live!
+        //    - `SDL_EVENT_MOUSE_WHEEL` swallowed cleanly!
+        menyoo_dx12::set_telekinesis_wheel_capture(true);
+        assert_eq!(unsafe { proxy_wndproc(fake_hwnd, WM_MOUSEWHEEL, (120u16 as usize) << 16, 0) }, 0);
+        let neg_wp = ((-120i16 as u16) as usize) << 16;
+        assert_eq!(unsafe { proxy_wndproc(fake_hwnd, WM_MOUSEWHEEL, neg_wp, 0) }, 0);
+        assert_eq!(unsafe { proxy_wndproc(fake_hwnd, WM_MOUSEWHEEL, (240u16 as usize) << 16, 0) }, 0);
+        assert_eq!(TK_WHEEL_FWD.load(Ordering::Relaxed), 1, "Telekinesis wheel must not leak to game WndProc");
+        assert_eq!(menyoo_dx12::take_telekinesis_wheel_delta(), 240);
+
+        unsafe {
+            filter_raw_input_packet(
+                (&mut mp as *mut RawInputMousePacket).cast(),
+                std::mem::size_of::<RawInputMousePacket>(),
+            );
+        }
+        assert_eq!(mp.mouse.ul_buttons, 0x0001, "RI_MOUSE_WHEEL stripped while LMB throw click stays intact");
+        assert_eq!((mp.mouse.l_last_x, mp.mouse.l_last_y), (18, -9), "mouse aiming stays 100% live");
+
+        let mut ev_w = [0u8; SDL3_EVENT_STRIDE];
+        ev_w[0..4].copy_from_slice(&SDL_EVENT_MOUSE_WHEEL.to_le_bytes());
+        assert!(unsafe { should_swallow_sdl_event(ev_w.as_ptr().cast(), false, true) });
+
+        // 3. Capture OFF again: normal game scroll resumes immediately!
+        menyoo_dx12::set_telekinesis_wheel_capture(false);
+        assert_eq!(unsafe { proxy_wndproc(fake_hwnd, WM_MOUSEWHEEL, (120u16 as usize) << 16, 0) }, 99);
+        assert_eq!(TK_WHEEL_FWD.load(Ordering::Relaxed), 2);
+        assert!(!unsafe { should_swallow_sdl_event(ev_w.as_ptr().cast(), false, true) });
+
+        // Cleanup
+        let _ = remove_wndproc_entry(fake_hwnd as usize);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
