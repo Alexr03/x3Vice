@@ -142,6 +142,7 @@ pub const LOOP_EX_DISABLE_TRACKER: u64 = 1 << 45;
 pub const LOOP_EX_NO_HIT_REACTIONS: u64 = 1 << 46;
 pub const LOOP_EX_NO_CINEMATIC_SLOWMO: u64 = 1 << 47;
 pub const LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER: u64 = 1 << 48;
+pub const LOOP_EX_UNLOCK_CASH_CAPS: u64 = 1 << 49;
 
 /// Verified `ePedScriptConfigFlags` pairs `(flag_id, value_when_unflinchable)` for
 /// `No Hit Reactions (Unflinchable)` (`PCF_DisableMeleeHitReactions`, `PCF_PedIgnoresAnimInterruptEvents`,
@@ -758,11 +759,13 @@ pub enum MainThreadCmd {
         amount: i64,
         account: u8,
     },
-    /// v3.1.3 Community: Set exact Story Mode cash (`0..=2B`, bypasses Chapter 1 cap) on Pocket (0), Wallet (1), or Bank (2).
+    /// v3.1.3 Community: Set exact Story Mode cash (`0..=2B`, native cap-unlock) on Pocket (0), Wallet/ATM (1), or Safe (2).
     SetStoryCashAccount {
         amount: i64,
         account: u8,
     },
+    /// v3.1.5: Toggle reversible native `$2B` Chapter 1 cash cap unlock (restores exact vanilla caps on OFF).
+    SetUnlockCashCaps(bool),
     /// v3.1.3 Community: 1-click Become Nearest NPC (resolves live nearest NPC model hash64 & swaps player ped!).
     BecomeNearestNpc,
     /// v3.1.4 Schema v33: Native Disable Vehicle Camera Auto-Center (zeroes/restores 6 vehicle-only auto-center globals).
@@ -1210,27 +1213,32 @@ static SKIN_MTX_LOD_ORIG_TARGET: AtomicU64 = AtomicU64::new(0);
 static SKIN_MTX_MP_ORIG_TARGET: AtomicU64 = AtomicU64::new(0);
 static SKIN_MTX_PED_ORIG_TARGET: AtomicU64 = AtomicU64::new(0);
 
-// Real-time GPU skinning-matrix physique sculptor state (zero heap allocs & minimal stack on worker threads).
+// Real-time GPU skinning-matrix physique sculptor & uniform height/scale state
+// (zero heap allocs & minimal stack on worker threads; never touches `CPed::m_matrix` or physics!).
 const MAX_BODY_BONES: usize = 1024;
+const MAX_UNIFORM_SLOTS: usize = 4096;
 static BODY_SKEL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BODY_SKEL_SPIN: AtomicBool = AtomicBool::new(false);
 static BODY_SKEL_TARGET_PED: AtomicU64 = AtomicU64::new(0);
 static BODY_SKEL_TARGET_PTR: AtomicU64 = AtomicU64::new(0);
 static BODY_SKEL_COUNT: AtomicUsize = AtomicUsize::new(0);
+static BODY_SKEL_UNIFORM_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static BODY_SKEL_UNIFORM_PIVOT_Z_BITS: AtomicU32 = AtomicU32::new((-0.98f32).to_bits());
 static BODY_SKEL_HIT_COUNT: AtomicU64 = AtomicU64::new(0);
 static BODY_SKEL_LOD_HIT_COUNT: AtomicU64 = AtomicU64::new(0);
 static BODY_SKEL_LAST_APPLIED: AtomicUsize = AtomicUsize::new(0);
 static BODY_SKEL_LAST_NBONES: AtomicU32 = AtomicU32::new(0);
 static BODY_SKEL_LAST_NSLOTS: AtomicU32 = AtomicU32::new(0);
 static BODY_SKEL_LAST_MODE: AtomicU32 = AtomicU32::new(0);
-static BODY_SKEL_CACHED_KEY: Mutex<(u64, u32, u32, u32, u64)> = Mutex::new((0, 0, 0, 0, 0));
+static BODY_SKEL_CACHED_KEY: Mutex<(u64, u32, u32, u32, u32, u64)> =
+    Mutex::new((0, 0, 0, 0, 0, 0));
 static BODY_SKEL_BONE_IDX: [AtomicU16; MAX_BODY_BONES] = [const { AtomicU16::new(0) }; MAX_BODY_BONES];
 static BODY_SKEL_PARENT_ENTRY: [AtomicI16; MAX_BODY_BONES] = [const { AtomicI16::new(-1) }; MAX_BODY_BONES];
 static BODY_SKEL_SX: [AtomicU32; MAX_BODY_BONES] = [const { AtomicU32::new(0x3f80_0000) }; MAX_BODY_BONES];
 static BODY_SKEL_SY: [AtomicU32; MAX_BODY_BONES] = [const { AtomicU32::new(0x3f80_0000) }; MAX_BODY_BONES];
 static BODY_SKEL_SZ: [AtomicU32; MAX_BODY_BONES] = [const { AtomicU32::new(0x3f80_0000) }; MAX_BODY_BONES];
 
-// Scratch buffers strictly guarded by `BODY_SKEL_SPIN` so worker-thread stack usage stays tiny (~128 B).
+// Scratch buffers strictly guarded by `BODY_SKEL_SPIN` so worker-thread stack usage stays tiny (~640 B).
 struct BodySkelScratch {
     valid: [bool; MAX_BODY_BONES],
     orig_q: [[f32; 4]; MAX_BODY_BONES],
@@ -1240,6 +1248,9 @@ struct BodySkelScratch {
     saved_ptr: [usize; MAX_BODY_BONES],
     saved_pos: [[f32; 3]; MAX_BODY_BONES],
     saved_scale: [[f32; 3]; MAX_BODY_BONES],
+    uniform_slot: [u16; MAX_UNIFORM_SLOTS],
+    uniform_saved_pos: [[f32; 3]; MAX_UNIFORM_SLOTS],
+    uniform_saved_scale: [[f32; 3]; MAX_UNIFORM_SLOTS],
 }
 
 static mut BODY_SKEL_SCRATCH: BodySkelScratch = BodySkelScratch {
@@ -1251,6 +1262,9 @@ static mut BODY_SKEL_SCRATCH: BodySkelScratch = BodySkelScratch {
     saved_ptr: [0; MAX_BODY_BONES],
     saved_pos: [[0.0; 3]; MAX_BODY_BONES],
     saved_scale: [[1.0; 3]; MAX_BODY_BONES],
+    uniform_slot: [0; MAX_UNIFORM_SLOTS],
+    uniform_saved_pos: [[0.0; 3]; MAX_UNIFORM_SLOTS],
+    uniform_saved_scale: [[1.0; 3]; MAX_UNIFORM_SLOTS],
 };
 
 thread_local! {
@@ -3031,8 +3045,25 @@ static PENDING_SPAWN: Mutex<Option<PendingSpawn>> = Mutex::new(None);
 static PENDING_VEH_DROP: Mutex<Option<PendingVehDrop>> = Mutex::new(None);
 static PENDING_SAVED_VEH_REQ: Mutex<Option<trainer::SavedCustomVehicle>> = Mutex::new(None);
 static PENDING_SAVED_VEH_POST: Mutex<Option<trainer::SavedCustomVehicle>> = Mutex::new(None);
-static PENDING_CASH_OVERRIDE: Mutex<Option<(u8, i64, u8)>> = Mutex::new(None);
-static HAS_PENDING_CASH_OVERRIDE: AtomicBool = AtomicBool::new(false);
+// v3.1.5 Reversible Native `$2B` Cash Cap Unlocker (Cap #2 i64 + Cap #3 i32 backups for exact vanilla restore).
+const CASH_CAP_UNLOCKED_I64: i64 = 2_000_000_000;
+const CASH_CAP_UNLOCKED_I32: i32 = 2_000_000_000;
+static CASH_CAPS_I64_BACKUP: Mutex<Vec<(usize, i64)>> = Mutex::new(Vec::new());
+static CASH_CAPS_I32_BACKUP: Mutex<Vec<(usize, i32)>> = Mutex::new(Vec::new());
+static CASH_CAPS_RAISED_COUNT: AtomicU32 = AtomicU32::new(0);
+static CASH_CAPS_AUTO_UNLOCKED: AtomicBool = AtomicBool::new(false);
+static CASH_BOOT_OVERCAP_CHECKED: AtomicBool = AtomicBool::new(false);
+
+/// Returns how many live engine cash cap entries (Cap #2 `i64` + Cap #3 `i32`) are currently raised to `$2B`.
+pub fn cash_caps_raised_count() -> u32 {
+    CASH_CAPS_RAISED_COUNT.load(Ordering::Relaxed)
+}
+
+/// Returns whether native `$2B` cash cap unlock is currently active (either manually toggled or auto-engaged).
+pub fn cash_caps_unlocked() -> bool {
+    CASH_CAPS_AUTO_UNLOCKED.load(Ordering::Relaxed)
+        || (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_UNLOCK_CASH_CAPS) != 0
+}
 
 thread_local! {
     static SAVED_VEH_TARGET_OVERRIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -5277,6 +5308,52 @@ fn quat_rot_inv(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     quat_rot([-q[0], -q[1], -q[2], q[3]], v)
 }
 
+/// Computes the ground-plane `z` pivot in ped-local skeleton coordinates from foot/toe bind poses
+/// (falling back cleanly to the minimum valid `part0` bone bind `z` or `-0.98 m` standard sole height)
+/// so uniform render-time height scaling keeps the character's soles planted on the ground at any scale!
+pub(crate) fn compute_skeleton_ground_pivot_z(
+    toe_zs: &[f32],
+    foot_zs: &[f32],
+    min_part0_z: Option<f32>,
+) -> f32 {
+    let finite_min = |xs: &[f32]| -> Option<f32> {
+        xs.iter()
+            .copied()
+            .filter(|v| v.is_finite() && (-1.50..=0.50).contains(v))
+            .reduce(f32::min)
+    };
+    if let Some(tz) = finite_min(toe_zs) {
+        return (tz - 0.03).clamp(-1.35, 0.15);
+    }
+    if let Some(fz) = finite_min(foot_zs) {
+        return (fz - 0.09).clamp(-1.35, 0.15);
+    }
+    if let Some(mz) = min_part0_z.filter(|v| v.is_finite() && (-1.50..=0.50).contains(v)) {
+        return (mz - 0.04).clamp(-1.35, 0.15);
+    }
+    -0.98
+}
+
+/// Applies uniform render-time character height/scale `scale` around ground-plane `z_pivot` in
+/// ped-local object space (`P_new = [x*s, y*s, z_pivot + (z - z_pivot)*s]`, `sc_new = sc * s`)
+/// without modifying `CPed::m_matrix` or physics collision capsules.
+#[inline(always)]
+pub(crate) fn scale_skeleton_slot_uniform(
+    pos: [f32; 3],
+    sc: [f32; 3],
+    scale: f32,
+    z_pivot: f32,
+) -> ([f32; 3], [f32; 3]) {
+    (
+        [
+            pos[0] * scale,
+            pos[1] * scale,
+            z_pivot + (pos[2] - z_pivot) * scale,
+        ],
+        [sc[0] * scale, sc[1] * scale, sc[2] * scale],
+    )
+}
+
 #[inline(always)]
 fn with_scaled_player_skeleton<F: FnOnce()>(skel: u64, is_lod: bool, f: F) {
     if !BODY_SKEL_ACTIVE.load(Ordering::Acquire)
@@ -5288,7 +5365,7 @@ fn with_scaled_player_skeleton<F: FnOnce()>(skel: u64, is_lod: bool, f: F) {
         return;
     }
     IN_BODY_SKEL_WRAP.with(|c| c.set(true));
-    // Serialize concurrent skin-matrix jobs on the single player skeleton only (~2-4 us).
+    // Serialize concurrent skin-matrix jobs on the single player skeleton only (~2-12 us).
     while BODY_SKEL_SPIN
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
@@ -5296,12 +5373,18 @@ fn with_scaled_player_skeleton<F: FnOnce()>(skel: u64, is_lod: bool, f: F) {
         std::hint::spin_loop();
     }
     let mut applied = 0usize;
+    let mut u_applied = 0usize;
+    let mut u_obj_base = 0usize;
     let count = BODY_SKEL_COUNT.load(Ordering::Relaxed).min(MAX_BODY_BONES);
+    let u_scale = f32::from_bits(BODY_SKEL_UNIFORM_SCALE_BITS.load(Ordering::Relaxed));
+    let uniform_active = u_scale.is_finite() && (u_scale - 1.0).abs() > 0.01;
+    let z_pivot = f32::from_bits(BODY_SKEL_UNIFORM_PIVOT_Z_BITS.load(Ordering::Relaxed));
+    let z_pivot = if z_pivot.is_finite() { z_pivot } else { -0.98 };
     if BODY_SKEL_ACTIVE.load(Ordering::Relaxed)
         && BODY_SKEL_TARGET_PTR.load(Ordering::Relaxed) == skel
         && skel > 0x10000
         && skel < 0x0000_7FFF_FFFF_FFFF
-        && count > 0
+        && (count > 0 || uniform_active)
     {
         unsafe {
             let scratch = &mut *std::ptr::addr_of_mut!(BODY_SKEL_SCRATCH);
@@ -5319,99 +5402,161 @@ fn with_scaled_player_skeleton<F: FnOnce()>(skel: u64, is_lod: bool, f: F) {
             {
                 let obj_base = buf + ((n_slots as usize) + 1) * 0x30;
                 let map_base = buf + (n_slots as usize) * 0x60 + 0x30;
-                let mut slot_seen = [0u64; 64];
-                for i in 0..count {
-                    scratch.valid[i] = false;
-                    let b_idx = BODY_SKEL_BONE_IDX[i].load(Ordering::Relaxed) as usize;
-                    if b_idx >= n_bones as usize {
-                        continue;
+                // Step 1 (when uniform height/scale active): snapshot EVERY unique mapped bone slot
+                // before any sculpt or scale mutation so restore is 100% lossless across all slots!
+                if uniform_active {
+                    u_obj_base = obj_base;
+                    let mut u_seen = [0u64; 64];
+                    for b_idx in 0..(n_bones as usize) {
+                        let slot = std::ptr::read_unaligned((map_base + b_idx * 2) as *const i16);
+                        if slot < 0 || (slot as i32) >= n_slots {
+                            continue;
+                        }
+                        let su = slot as usize;
+                        let word = su >> 6;
+                        let bit = 1u64 << (su & 63);
+                        if word < u_seen.len()
+                            && (u_seen[word] & bit) == 0
+                            && u_applied < MAX_UNIFORM_SLOTS
+                        {
+                            u_seen[word] |= bit;
+                            let tptr = obj_base + su * 0x30;
+                            let pptr = (tptr + 0x10) as *const f32;
+                            let sptr = (tptr + 0x20) as *const f32;
+                            scratch.uniform_slot[u_applied] = su as u16;
+                            scratch.uniform_saved_pos[u_applied] =
+                                [*pptr, *pptr.add(1), *pptr.add(2)];
+                            scratch.uniform_saved_scale[u_applied] =
+                                [*sptr, *sptr.add(1), *sptr.add(2)];
+                            u_applied += 1;
+                        }
                     }
-                    let slot = std::ptr::read_unaligned((map_base + b_idx * 2) as *const i16);
-                    if slot < 0 || (slot as i32) >= n_slots {
-                        continue;
-                    }
-                    let su = slot as usize;
-                    let tptr = obj_base + su * 0x30;
-                    let qptr = tptr as *const f32;
-                    let pptr = (tptr + 0x10) as *mut f32;
-                    let sptr = (tptr + 0x20) as *mut f32;
+                }
+                // Step 2 (when fat/muscle/granular body sculpt active): hierarchical local sculpt pass.
+                if count > 0 {
+                    let mut slot_seen = [0u64; 64];
+                    for i in 0..count {
+                        scratch.valid[i] = false;
+                        let b_idx = BODY_SKEL_BONE_IDX[i].load(Ordering::Relaxed) as usize;
+                        if b_idx >= n_bones as usize {
+                            continue;
+                        }
+                        let slot = std::ptr::read_unaligned((map_base + b_idx * 2) as *const i16);
+                        if slot < 0 || (slot as i32) >= n_slots {
+                            continue;
+                        }
+                        let su = slot as usize;
+                        let tptr = obj_base + su * 0x30;
+                        let qptr = tptr as *const f32;
+                        let pptr = (tptr + 0x10) as *mut f32;
+                        let sptr = (tptr + 0x20) as *mut f32;
 
-                    let mut q = [*qptr, *qptr.add(1), *qptr.add(2), *qptr.add(3)];
-                    let qlen2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
-                    if !qlen2.is_finite() || qlen2 < 1e-6 {
-                        q = [0.0, 0.0, 0.0, 1.0];
-                    } else if (qlen2 - 1.0).abs() > 0.02 {
-                        let inv = qlen2.sqrt().recip();
-                        q = [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv];
-                    }
-                    let pos0 = [*pptr, *pptr.add(1), *pptr.add(2)];
-                    let sc0 = [*sptr, *sptr.add(1), *sptr.add(2)];
-                    let mul = [
-                        f32::from_bits(BODY_SKEL_SX[i].load(Ordering::Relaxed)),
-                        f32::from_bits(BODY_SKEL_SY[i].load(Ordering::Relaxed)),
-                        f32::from_bits(BODY_SKEL_SZ[i].load(Ordering::Relaxed)),
-                    ];
-
-                    scratch.orig_q[i] = q;
-                    scratch.orig_pos[i] = pos0;
-                    scratch.mul[i] = mul;
-
-                    let mut pos_new = pos0;
-                    let pe = BODY_SKEL_PARENT_ENTRY[i].load(Ordering::Relaxed);
-                    if pe >= 0 && (pe as usize) < i && scratch.valid[pe as usize] {
-                        let pi = pe as usize;
-                        let v_ped = [
-                            pos0[0] - scratch.orig_pos[pi][0],
-                            pos0[1] - scratch.orig_pos[pi][1],
-                            pos0[2] - scratch.orig_pos[pi][2],
+                        let mut q = [*qptr, *qptr.add(1), *qptr.add(2), *qptr.add(3)];
+                        let qlen2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+                        if !qlen2.is_finite() || qlen2 < 1e-6 {
+                            q = [0.0, 0.0, 0.0, 1.0];
+                        } else if (qlen2 - 1.0).abs() > 0.02 {
+                            let inv = qlen2.sqrt().recip();
+                            q = [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv];
+                        }
+                        let pos0 = [*pptr, *pptr.add(1), *pptr.add(2)];
+                        let sc0 = [*sptr, *sptr.add(1), *sptr.add(2)];
+                        let mul = [
+                            f32::from_bits(BODY_SKEL_SX[i].load(Ordering::Relaxed)),
+                            f32::from_bits(BODY_SKEL_SY[i].load(Ordering::Relaxed)),
+                            f32::from_bits(BODY_SKEL_SZ[i].load(Ordering::Relaxed)),
                         ];
-                        let pm = scratch.mul[pi];
-                        let p_scaled = (pm[0] - 1.0).abs() > 0.002
-                            || (pm[1] - 1.0).abs() > 0.002
-                            || (pm[2] - 1.0).abs() > 0.002;
-                        let v_out = if p_scaled {
-                            let vl = quat_rot_inv(scratch.orig_q[pi], v_ped);
-                            quat_rot(scratch.orig_q[pi], [vl[0] * pm[0], vl[1] * pm[1], vl[2] * pm[2]])
-                        } else {
-                            v_ped
-                        };
-                        pos_new = [
-                            scratch.new_pos[pi][0] + v_out[0],
-                            scratch.new_pos[pi][1] + v_out[1],
-                            scratch.new_pos[pi][2] + v_out[2],
-                        ];
-                    }
-                    scratch.new_pos[i] = pos_new;
-                    scratch.valid[i] = true;
 
-                    let word = su >> 6;
-                    let bit = 1u64 << (su & 63);
-                    if word < slot_seen.len() && (slot_seen[word] & bit) == 0 {
-                        let sc_new = [sc0[0] * mul[0], sc0[1] * mul[1], sc0[2] * mul[2]];
-                        let changed = (pos_new[0] - pos0[0]).abs() > 1e-5
-                            || (pos_new[1] - pos0[1]).abs() > 1e-5
-                            || (pos_new[2] - pos0[2]).abs() > 1e-5
-                            || (sc_new[0] - sc0[0]).abs() > 1e-5
-                            || (sc_new[1] - sc0[1]).abs() > 1e-5
-                            || (sc_new[2] - sc0[2]).abs() > 1e-5;
-                        if changed && applied < MAX_BODY_BONES {
-                            slot_seen[word] |= bit;
-                            scratch.saved_ptr[applied] = tptr;
-                            scratch.saved_pos[applied] = pos0;
-                            scratch.saved_scale[applied] = sc0;
-                            applied += 1;
-                            *pptr = pos_new[0];
-                            *pptr.add(1) = pos_new[1];
-                            *pptr.add(2) = pos_new[2];
-                            *sptr = sc_new[0];
-                            *sptr.add(1) = sc_new[1];
-                            *sptr.add(2) = sc_new[2];
+                        scratch.orig_q[i] = q;
+                        scratch.orig_pos[i] = pos0;
+                        scratch.mul[i] = mul;
+
+                        let mut pos_new = pos0;
+                        let pe = BODY_SKEL_PARENT_ENTRY[i].load(Ordering::Relaxed);
+                        if pe >= 0 && (pe as usize) < i && scratch.valid[pe as usize] {
+                            let pi = pe as usize;
+                            let v_ped = [
+                                pos0[0] - scratch.orig_pos[pi][0],
+                                pos0[1] - scratch.orig_pos[pi][1],
+                                pos0[2] - scratch.orig_pos[pi][2],
+                            ];
+                            let pm = scratch.mul[pi];
+                            let p_scaled = (pm[0] - 1.0).abs() > 0.002
+                                || (pm[1] - 1.0).abs() > 0.002
+                                || (pm[2] - 1.0).abs() > 0.002;
+                            let v_out = if p_scaled {
+                                let vl = quat_rot_inv(scratch.orig_q[pi], v_ped);
+                                quat_rot(
+                                    scratch.orig_q[pi],
+                                    [vl[0] * pm[0], vl[1] * pm[1], vl[2] * pm[2]],
+                                )
+                            } else {
+                                v_ped
+                            };
+                            pos_new = [
+                                scratch.new_pos[pi][0] + v_out[0],
+                                scratch.new_pos[pi][1] + v_out[1],
+                                scratch.new_pos[pi][2] + v_out[2],
+                            ];
+                        }
+                        scratch.new_pos[i] = pos_new;
+                        scratch.valid[i] = true;
+
+                        let word = su >> 6;
+                        let bit = 1u64 << (su & 63);
+                        if word < slot_seen.len() && (slot_seen[word] & bit) == 0 {
+                            let sc_new = [sc0[0] * mul[0], sc0[1] * mul[1], sc0[2] * mul[2]];
+                            let changed = (pos_new[0] - pos0[0]).abs() > 1e-5
+                                || (pos_new[1] - pos0[1]).abs() > 1e-5
+                                || (pos_new[2] - pos0[2]).abs() > 1e-5
+                                || (sc_new[0] - sc0[0]).abs() > 1e-5
+                                || (sc_new[1] - sc0[1]).abs() > 1e-5
+                                || (sc_new[2] - sc0[2]).abs() > 1e-5;
+                            if changed && (uniform_active || applied < MAX_BODY_BONES) {
+                                slot_seen[word] |= bit;
+                                if !uniform_active {
+                                    scratch.saved_ptr[applied] = tptr;
+                                    scratch.saved_pos[applied] = pos0;
+                                    scratch.saved_scale[applied] = sc0;
+                                    applied += 1;
+                                }
+                                *pptr = pos_new[0];
+                                *pptr.add(1) = pos_new[1];
+                                *pptr.add(2) = pos_new[2];
+                                *sptr = sc_new[0];
+                                *sptr.add(1) = sc_new[1];
+                                *sptr.add(2) = sc_new[2];
+                            }
+                        }
+                    }
+                }
+                // Step 3 (when uniform height/scale active): scale ALL mapped bone slots (body,
+                // head, hands, feet, facial, hair, and attached clothing sub-skeletons) around
+                // ground sole pivot `z_pivot` so the entire character scales proportionally with
+                // soles planted on the ground and zero physics movement freeze!
+                if uniform_active && u_applied > 0 {
+                    for k in 0..u_applied {
+                        let su = scratch.uniform_slot[k] as usize;
+                        let tptr = obj_base + su * 0x30;
+                        let pptr = (tptr + 0x10) as *mut f32;
+                        let sptr = (tptr + 0x20) as *mut f32;
+                        let cur_pos = [*pptr, *pptr.add(1), *pptr.add(2)];
+                        let cur_sc = [*sptr, *sptr.add(1), *sptr.add(2)];
+                        if cur_pos.iter().chain(&cur_sc).all(|v| v.is_finite()) {
+                            let (new_pos, new_sc) =
+                                scale_skeleton_slot_uniform(cur_pos, cur_sc, u_scale, z_pivot);
+                            *pptr = new_pos[0];
+                            *pptr.add(1) = new_pos[1];
+                            *pptr.add(2) = new_pos[2];
+                            *sptr = new_sc[0];
+                            *sptr.add(1) = new_sc[1];
+                            *sptr.add(2) = new_sc[2];
                         }
                     }
                 }
             }
         }
-        BODY_SKEL_LAST_APPLIED.store(applied, Ordering::Relaxed);
+        BODY_SKEL_LAST_APPLIED.store(if uniform_active { u_applied } else { applied }, Ordering::Relaxed);
         if is_lod {
             BODY_SKEL_LOD_HIT_COUNT.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -5421,16 +5566,31 @@ fn with_scaled_player_skeleton<F: FnOnce()>(skel: u64, is_lod: bool, f: F) {
     f();
     unsafe {
         let scratch = &*std::ptr::addr_of!(BODY_SKEL_SCRATCH);
-        for k in 0..applied {
-            let tptr = scratch.saved_ptr[k];
-            let pptr = (tptr + 0x10) as *mut f32;
-            let sptr = (tptr + 0x20) as *mut f32;
-            *pptr = scratch.saved_pos[k][0];
-            *pptr.add(1) = scratch.saved_pos[k][1];
-            *pptr.add(2) = scratch.saved_pos[k][2];
-            *sptr = scratch.saved_scale[k][0];
-            *sptr.add(1) = scratch.saved_scale[k][1];
-            *sptr.add(2) = scratch.saved_scale[k][2];
+        if uniform_active && u_obj_base != 0 {
+            for k in 0..u_applied {
+                let su = scratch.uniform_slot[k] as usize;
+                let tptr = u_obj_base + su * 0x30;
+                let pptr = (tptr + 0x10) as *mut f32;
+                let sptr = (tptr + 0x20) as *mut f32;
+                *pptr = scratch.uniform_saved_pos[k][0];
+                *pptr.add(1) = scratch.uniform_saved_pos[k][1];
+                *pptr.add(2) = scratch.uniform_saved_pos[k][2];
+                *sptr = scratch.uniform_saved_scale[k][0];
+                *sptr.add(1) = scratch.uniform_saved_scale[k][1];
+                *sptr.add(2) = scratch.uniform_saved_scale[k][2];
+            }
+        } else {
+            for k in 0..applied {
+                let tptr = scratch.saved_ptr[k];
+                let pptr = (tptr + 0x10) as *mut f32;
+                let sptr = (tptr + 0x20) as *mut f32;
+                *pptr = scratch.saved_pos[k][0];
+                *pptr.add(1) = scratch.saved_pos[k][1];
+                *pptr.add(2) = scratch.saved_pos[k][2];
+                *sptr = scratch.saved_scale[k][0];
+                *sptr.add(1) = scratch.saved_scale[k][1];
+                *sptr.add(2) = scratch.saved_scale[k][2];
+            }
         }
     }
     BODY_SKEL_SPIN.store(false, Ordering::Release);
@@ -5806,6 +5966,8 @@ pub fn uninstall() -> Result<(), &'static str> {
     BODY_MUSCLE_DEF_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     LAST_BODY_EXPR_PED.store(0, Ordering::Relaxed);
     LAST_BODY_EXPR_OUTFIT.store(0, Ordering::Relaxed);
+    restore_cash_caps_vanilla();
+    CASH_BOOT_OVERCAP_CHECKED.store(false, Ordering::Relaxed);
     apply_disable_veh_cam_autocenter(h.base, &h.rvas, false);
     let mut coop_despawn = crate::coop::leave_lobby();
     for veh_ptr in drain_and_clear_coop_veh_pins(h.base, &h.rvas) {
@@ -6284,7 +6446,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || RAPID_FIRE_ACTIVE.load(Ordering::Relaxed)
         || ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed)
         || HAS_PENDING_BAG_GUID.load(Ordering::Relaxed)
-        || HAS_PENDING_CASH_OVERRIDE.load(Ordering::Relaxed)
+        || (CASH_CAPS_AUTO_UNLOCKED.load(Ordering::Relaxed) && tick % 120 == 0)
+        || (!CASH_BOOT_OVERCAP_CHECKED.load(Ordering::Relaxed) && tick >= 90 && tick % 30 == 0)
         || (PRESET_VEH_ACTIVE.load(Ordering::Relaxed) && tick % 15 == 0)
         || (PRESET_WATCH_PED_SWAP.load(Ordering::Relaxed) && tick % 30 == 0)
         || !BASELINE_MISSION_CAPTURED.load(Ordering::Relaxed);
@@ -7572,9 +7735,11 @@ fn step_extra_powers_and_photo_freeze(
         let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
         let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
         let mus_def = f32::from_bits(BODY_MUSCLE_DEF_BITS.load(Ordering::Relaxed));
+        let p_scale = f32::from_bits(PLAYER_SCALE_BITS.load(Ordering::Relaxed));
         let has_body_override = fat.abs() > 0.01
             || muscle.abs() > 0.01
             || mus_def > 0.005
+            || (p_scale.is_finite() && (p_scale - 1.0).abs() > 0.01)
             || HAS_CUSTOM_BODY_MORPHS.load(Ordering::Relaxed);
         if has_body_override {
             let pt0 = prof.then(Instant::now);
@@ -7886,8 +8051,17 @@ fn step_extra_powers_and_photo_freeze(
     if ANIMAL_JUMP_ARC_START_MS.load(Ordering::Relaxed) != 0 {
         step_animal_jump_arc(base, rvas);
     }
-    if HAS_PENDING_CASH_OVERRIDE.load(Ordering::Relaxed) && tick % 2 == 0 {
-        step_pending_cash_override(base, rvas);
+    // v3.1.5 Boot over-cap auto-unbrick (runs ONCE after spawn; rescues v3.1.4 saves with >$14K so shops work immediately!).
+    if !CASH_BOOT_OVERCAP_CHECKED.load(Ordering::Relaxed) && tick >= 90 && tick % 30 == 0 {
+        step_boot_overcap_cash_check(base, rvas);
+    }
+    if ((loops_ex & LOOP_EX_UNLOCK_CASH_CAPS) != 0 || CASH_CAPS_AUTO_UNLOCKED.load(Ordering::Relaxed))
+        && tick % 120 == 0
+    {
+        let invs = collect_local_ped_inventories(base, rvas);
+        if !invs.is_empty() {
+            let _ = ensure_cash_caps_raised(base, rvas, &invs);
+        }
     }
 
     if menu_open {
@@ -8986,7 +9160,13 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             apply_player_alpha(base, rvas, alpha);
         }
         MainThreadCmd::SetPlayerScale(scale) => {
-            apply_player_scale(base, rvas, scale);
+            let sc = if scale.is_finite() {
+                scale.clamp(0.35, 3.0)
+            } else {
+                1.0
+            };
+            BODY_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
+            apply_player_scale(base, rvas, sc);
         }
         MainThreadCmd::IgniteSelfOrNearby { nearby } => {
             apply_ignite_self_or_nearby(base, rvas, nearby);
@@ -9757,6 +9937,17 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::SetStoryCashAccount { amount, account } => {
             apply_set_story_cash_account(base, rvas, amount, account);
         }
+        MainThreadCmd::SetUnlockCashCaps(enable) => {
+            if enable {
+                CASH_CAPS_AUTO_UNLOCKED.store(true, Ordering::Release);
+                let invs = collect_local_ped_inventories(base, rvas);
+                if !invs.is_empty() {
+                    let _ = ensure_cash_caps_raised(base, rvas, &invs);
+                }
+            } else {
+                restore_cash_caps_vanilla();
+            }
+        }
         MainThreadCmd::BecomeNearestNpc => {
             apply_become_nearest_npc(base, rvas);
         }
@@ -10023,10 +10214,7 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     apply_disable_veh_cam_autocenter(base, rvas, false);
     reset_detached_cam_seed();
     CARRIED_PED_PTR.store(0, Ordering::Relaxed);
-    HAS_PENDING_CASH_OVERRIDE.store(false, Ordering::Relaxed);
-    if let Ok(mut g) = PENDING_CASH_OVERRIDE.try_lock() {
-        *g = None;
-    }
+    restore_cash_caps_vanilla();
 
     // 3. Restore Player God Mode, Invisibility, Ignored, Seatbelt, No-Ragdoll, Freeze,
     //    No Hit Reactions, Scale, Granular Body Morphs & Tasks.
@@ -10152,11 +10340,13 @@ fn clear_player_body_skeleton() {
     }
     BODY_SKEL_ACTIVE.store(false, Ordering::Release);
     BODY_SKEL_COUNT.store(0, Ordering::Release);
+    BODY_SKEL_UNIFORM_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Release);
+    BODY_SKEL_UNIFORM_PIVOT_Z_BITS.store((-0.98f32).to_bits(), Ordering::Release);
     BODY_SKEL_TARGET_PED.store(0, Ordering::Release);
     BODY_SKEL_TARGET_PTR.store(0, Ordering::Release);
     BODY_SKEL_SPIN.store(false, Ordering::Release);
     if let Ok(mut ck) = BODY_SKEL_CACHED_KEY.lock() {
-        *ck = (0, 0, 0, 0, 0);
+        *ck = (0, 0, 0, 0, 0, 0);
     }
 }
 
@@ -10353,28 +10543,38 @@ fn project_rule_to_bone_local(rule: BoneScaleRule, c0: [f32; 3], c1: [f32; 3], c
     out
 }
 
-/// Recomputes per-bone local `(sx, sy, sz)` multipliers for the local player's live `crSkeleton`
-/// directly from its bind-pose matrices (`invBindPose`), automatically adapting to any humanoid
-/// character skin (protagonists, swapped models, and outfits) while leaving head, hands, and feet
-/// strictly at 1.0x natural scale and clamping torso/limbs to realistic human proportions.
+/// Recomputes per-bone local `(sx, sy, sz)` multipliers AND uniform height/scale parameters for
+/// the local player's live `crSkeleton` directly from its bind-pose matrices (`invBindPose`).
+/// Automatically adapts to any character skin (protagonists, swapped models, animals, and outfits)
+/// while keeping `CPed::m_matrix` 100% unit-orthonormal so physics and movement are never frozen!
 fn sync_player_body_skeleton(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) {
     let fat_v = fat.clamp(-1.0, 1.0);
     let mus_v = muscle.clamp(-0.5, 1.0);
+    let raw_p_scale = f32::from_bits(PLAYER_SCALE_BITS.load(Ordering::Relaxed));
+    let p_scale = if raw_p_scale.is_finite() {
+        raw_p_scale.clamp(0.35, 3.0)
+    } else {
+        1.0
+    };
+    let has_uniform_scale = (p_scale - 1.0).abs() > 0.01;
     // Compute morph signature WITHOUT cloning `Vec` on the common cached-hit path!
     let (morphs_empty, sculpt_sig) = match CUSTOM_BODY_MORPHS.try_lock() {
         Ok(g) => (g.is_empty(), hash_custom_body_morphs(&g)),
         Err(_) => (true, 0u64),
     };
-    if fat_v.abs() < 0.01 && mus_v.abs() < 0.01 && morphs_empty {
+    let has_body_sculpt = fat_v.abs() >= 0.01 || mus_v.abs() >= 0.01 || !morphs_empty;
+    if !has_body_sculpt && !has_uniform_scale {
         clear_player_body_skeleton();
         return;
     }
-    if (SKIN_MTX_ORIG_TARGET.load(Ordering::Relaxed) == 0
+    if SKIN_MTX_ORIG_TARGET.load(Ordering::Relaxed) == 0
         && SKIN_MTX_LOD_ORIG_TARGET.load(Ordering::Relaxed) == 0
         && SKIN_MTX_MP_ORIG_TARGET.load(Ordering::Relaxed) == 0
-        && SKIN_MTX_PED_ORIG_TARGET.load(Ordering::Relaxed) == 0)
-        || rvas.fn_skel_bone_id_to_idx == 0
+        && SKIN_MTX_PED_ORIG_TARGET.load(Ordering::Relaxed) == 0
     {
+        return;
+    }
+    if !has_uniform_scale && rvas.fn_skel_bone_id_to_idx == 0 {
         return;
     }
     let Some(ped) = read_local_ped(base, rvas) else {
@@ -10390,6 +10590,7 @@ fn sync_player_body_skeleton(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) 
         total_bones_peek.max(0) as u32,
         fat_v.to_bits(),
         mus_v.to_bits(),
+        p_scale.to_bits(),
         sculpt_sig,
     );
     if let Ok(ck) = BODY_SKEL_CACHED_KEY.lock()
@@ -10399,6 +10600,94 @@ fn sync_player_body_skeleton(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) 
         BODY_SKEL_TARGET_PED.store(ped, Ordering::Release);
         return;
     }
+    let part0 = trainer::safe_read::<u64>((skel + 0x18) as usize).filter(|&p| p > 0x10000);
+    let part0_bones = trainer::safe_read::<i32>((skel + 0x1d0) as usize).unwrap_or(0);
+    let total_bones = trainer::safe_read::<i32>((skel + 0x1d4) as usize).unwrap_or(part0_bones);
+    let valid_part0 = part0.is_some()
+        && (16..=1024).contains(&part0_bones)
+        && (16..=1536).contains(&total_bones);
+    let inv_bind_p0 = part0
+        .and_then(|p0| trainer::safe_read::<u64>((p0 + 0x30) as usize))
+        .filter(|&p| p > 0x10000);
+
+    // Calibrate the exact ground-plane `z_pivot` directly from the live skeleton's `invBindPose`
+    // (toe bones -> foot/ankle bones -> lowest part0 bone -> `-0.98 m` fallback) so soles stay
+    // planted on the ground for both pelvis-origin and ground-origin skeletons at any scale!
+    let mut z_pivot = -0.98f32;
+    if has_uniform_scale && valid_part0 && let Some(ib_p0) = inv_bind_p0 {
+        let p0_nb = part0_bones as usize;
+        let nb = (total_bones as usize).max(p0_nb);
+        let inv_bind_sub = trainer::safe_read::<u64>((skel + 0x1a0) as usize).unwrap_or(0);
+        let read_ib = |b_idx: usize| -> Option<([f32; 3], [f32; 3], [f32; 3], [f32; 3])> {
+            if b_idx < p0_nb {
+                read_inv_bind_cols(ib_p0, b_idx)
+            } else if inv_bind_sub > 0x10000 {
+                read_inv_bind_cols(inv_bind_sub, b_idx - p0_nb)
+            } else {
+                None
+            }
+        };
+        let mut toe_zs = [f32::NAN; 2];
+        let mut foot_zs = [f32::NAN; 2];
+        if rvas.fn_skel_bone_id_to_idx != 0 {
+            let lookup_fn: extern "system" fn(u64, u32, *mut i32) -> bool =
+                unsafe { std::mem::transmute((base + rvas.fn_skel_bone_id_to_idx) as usize) };
+            let read_bone_z = |name: &[u8]| -> f32 {
+                let mut out_idx = -1i32;
+                if lookup_fn(skel, joaat_lower_const(name), &mut out_idx)
+                    && out_idx >= 0
+                    && (out_idx as usize) < nb
+                    && let Some((c0, c1, c2, c3)) = read_ib(out_idx as usize)
+                {
+                    bind_pos_from_inv(c0, c1, c2, c3)[2]
+                } else {
+                    f32::NAN
+                }
+            };
+            toe_zs[0] = read_bone_z(b"SKEL_L_Toe0");
+            toe_zs[1] = read_bone_z(b"SKEL_R_Toe0");
+            foot_zs[0] = read_bone_z(b"SKEL_L_Foot");
+            foot_zs[1] = read_bone_z(b"SKEL_R_Foot");
+        }
+        let mut min_p0_z: Option<f32> = None;
+        if !toe_zs.iter().any(|v| v.is_finite()) && !foot_zs.iter().any(|v| v.is_finite()) {
+            for b_idx in 0..p0_nb {
+                if let Some((c0, c1, c2, c3)) = read_inv_bind_cols(ib_p0, b_idx) {
+                    let p = bind_pos_from_inv(c0, c1, c2, c3);
+                    if p[2].is_finite()
+                        && (p[0].abs() + p[1].abs() + p[2].abs()) > 0.02
+                        && (-1.50..=0.50).contains(&p[2])
+                    {
+                        min_p0_z = Some(min_p0_z.map_or(p[2], |cur| cur.min(p[2])));
+                    }
+                }
+            }
+        }
+        z_pivot = compute_skeleton_ground_pivot_z(&toe_zs, &foot_zs, min_p0_z);
+    }
+
+    // Fast path: uniform height/scale ONLY (no fat/muscle/granular sculpt). Skip torso/limb rule
+    // solving and tree sorting completely — works on protagonists, NPCs, AND non-humanoid animals!
+    if !has_body_sculpt {
+        while BODY_SKEL_SPIN
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        BODY_SKEL_COUNT.store(0, Ordering::Release);
+        BODY_SKEL_UNIFORM_SCALE_BITS.store(p_scale.to_bits(), Ordering::Release);
+        BODY_SKEL_UNIFORM_PIVOT_Z_BITS.store(z_pivot.to_bits(), Ordering::Release);
+        BODY_SKEL_TARGET_PED.store(ped, Ordering::Release);
+        BODY_SKEL_TARGET_PTR.store(skel, Ordering::Release);
+        BODY_SKEL_ACTIVE.store(true, Ordering::Release);
+        BODY_SKEL_SPIN.store(false, Ordering::Release);
+        if let Ok(mut ck) = BODY_SKEL_CACHED_KEY.lock() {
+            *ck = key;
+        }
+        return;
+    }
+
     let sculpt_entries: Vec<(u32, f32)> = if morphs_empty {
         Vec::new()
     } else {
@@ -10413,19 +10702,33 @@ fn sync_player_body_skeleton(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) 
         compute_granular_body_sculpt(&sculpt_entries, &crate::names::body_morphs())
     };
 
-    let Some(part0) = trainer::safe_read::<u64>((skel + 0x18) as usize).filter(|&p| p > 0x10000) else {
-        return;
-    };
-    let part0_bones = trainer::safe_read::<i32>((skel + 0x1d0) as usize).unwrap_or(0);
-    let total_bones = trainer::safe_read::<i32>((skel + 0x1d4) as usize).unwrap_or(part0_bones);
-    if !(16..=1024).contains(&part0_bones) || !(16..=1536).contains(&total_bones) {
+    if !valid_part0 || inv_bind_p0.is_none() || rvas.fn_skel_bone_id_to_idx == 0 {
+        if has_uniform_scale {
+            while BODY_SKEL_SPIN
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                std::hint::spin_loop();
+            }
+            BODY_SKEL_COUNT.store(0, Ordering::Release);
+            BODY_SKEL_UNIFORM_SCALE_BITS.store(p_scale.to_bits(), Ordering::Release);
+            BODY_SKEL_UNIFORM_PIVOT_Z_BITS.store(z_pivot.to_bits(), Ordering::Release);
+            BODY_SKEL_TARGET_PED.store(ped, Ordering::Release);
+            BODY_SKEL_TARGET_PTR.store(skel, Ordering::Release);
+            BODY_SKEL_ACTIVE.store(true, Ordering::Release);
+            BODY_SKEL_SPIN.store(false, Ordering::Release);
+            if let Ok(mut ck) = BODY_SKEL_CACHED_KEY.lock() {
+                *ck = key;
+            }
+        }
         return;
     }
+    let Some(part0) = part0 else {
+        return;
+    };
     let p0_nb = part0_bones as usize;
     let nb = (total_bones as usize).max(p0_nb);
-    let Some(inv_bind_p0) =
-        trainer::safe_read::<u64>((part0 + 0x30) as usize).filter(|&p| p > 0x10000)
-    else {
+    let Some(inv_bind_p0) = inv_bind_p0 else {
         return;
     };
     let inv_bind_sub = trainer::safe_read::<u64>((skel + 0x1a0) as usize).unwrap_or(0);
@@ -10726,9 +11029,18 @@ fn sync_player_body_skeleton(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) 
         BODY_SKEL_SZ[i].store(sc[2].to_bits(), Ordering::Relaxed);
     }
     BODY_SKEL_COUNT.store(entries.len(), Ordering::Release);
+    BODY_SKEL_UNIFORM_SCALE_BITS.store(
+        if has_uniform_scale {
+            p_scale.to_bits()
+        } else {
+            1.0f32.to_bits()
+        },
+        Ordering::Release,
+    );
+    BODY_SKEL_UNIFORM_PIVOT_Z_BITS.store(z_pivot.to_bits(), Ordering::Release);
     BODY_SKEL_TARGET_PED.store(ped, Ordering::Release);
     BODY_SKEL_TARGET_PTR.store(skel, Ordering::Release);
-    BODY_SKEL_ACTIVE.store(!entries.is_empty(), Ordering::Release);
+    BODY_SKEL_ACTIVE.store(!entries.is_empty() || has_uniform_scale, Ordering::Release);
     BODY_SKEL_SPIN.store(false, Ordering::Release);
     if let Ok(mut ck) = BODY_SKEL_CACHED_KEY.lock() {
         *ck = key;
@@ -14366,7 +14678,8 @@ fn read_local_ped_inventory_primary(base: u64, rvas: &RvaTable) -> Option<u64> {
     None
 }
 
-/// Reads live Story Mode Wallet/ATM, Bank/Safe & Pocket `CURRENCY_CASH` balances via `inv_get_currency_balance`.
+/// Reads live Story Mode Pocket (`cash_pocket_slot`), Wallet/ATM (`cash_wallet_slot + cash_bank_slot`,
+/// matching the HUD Wallet total 1:1), and Safe/Stash Bag (`cash_safe_slot`, matching the HUD Safe total 1:1) balances!
 fn refresh_cash_balances(base: u64, rvas: &RvaTable) {
     if rvas.fn_inv_get_currency_balance == 0 || rvas.currency_cash_hash == 0 {
         return;
@@ -14379,23 +14692,19 @@ fn refresh_cash_balances(base: u64, rvas: &RvaTable) {
         unsafe { std::mem::transmute((base + rvas.fn_inv_get_currency_balance) as usize) };
     if rvas.cash_wallet_slot != 0 {
         let mut w = get_bal(inv, rvas.currency_cash_hash, rvas.cash_wallet_slot);
-        if rvas.cash_holding_slot != 0 {
-            w = w.saturating_add(get_bal(inv, rvas.currency_cash_hash, rvas.cash_holding_slot));
-        }
-        if rvas.cash_atm_alt_slot != 0 {
-            w = w.saturating_add(get_bal(inv, rvas.currency_cash_hash, rvas.cash_atm_alt_slot));
+        if rvas.cash_bank_slot != 0 {
+            w = w.saturating_add(get_bal(inv, rvas.currency_cash_hash, rvas.cash_bank_slot));
         }
         DIAG_CASH_WALLET.store(w, Ordering::Relaxed);
     }
-    if rvas.cash_bank_slot != 0 || rvas.cash_safe_slot != 0 {
-        let mut b = 0i64;
-        if rvas.cash_bank_slot != 0 {
-            b = b.saturating_add(get_bal(inv, rvas.currency_cash_hash, rvas.cash_bank_slot));
-        }
-        if rvas.cash_safe_slot != 0 {
-            b = b.saturating_add(get_bal(inv, rvas.currency_cash_hash, rvas.cash_safe_slot));
-        }
-        DIAG_CASH_BANK.store(b, Ordering::Relaxed);
+    let safe_slot = if rvas.cash_safe_slot != 0 {
+        rvas.cash_safe_slot
+    } else {
+        rvas.cash_bank_slot
+    };
+    if safe_slot != 0 {
+        let s = get_bal(inv, rvas.currency_cash_hash, safe_slot);
+        DIAG_CASH_BANK.store(s, Ordering::Relaxed);
     }
     if rvas.cash_pocket_slot != 0 {
         let p = get_bal(inv, rvas.currency_cash_hash, rvas.cash_pocket_slot);
@@ -14430,21 +14739,330 @@ struct CashAddReqBuf([u8; 0x200]);
 #[repr(C, align(16))]
 struct AlignedGuid([u8; 16]);
 
-/// Maps UI account index (`0` = Pocket Cash, `1` = Wallet / ATM Account, `2` = Bank / Safe) to its
-/// exact target `CInventorySlotDef` hash without ever substituting Pocket Cash for Wallet or Bank.
+/// Maps UI account index (`0` = Pocket Cash, `1` = Wallet / ATM Account, `2` = Safe / Stash Bag) to its
+/// exact target `CInventorySlotDef` hash (1:1 with the 3 live HUD cash icons; zero dead slots!).
 pub(crate) fn target_cash_slot_for_account(rvas: &RvaTable, account: u8) -> u32 {
     match account {
         0 => rvas.cash_pocket_slot,
         1 => rvas.cash_wallet_slot,
         2 => {
-            if rvas.cash_bank_slot != 0 {
-                rvas.cash_bank_slot
-            } else {
+            if rvas.cash_safe_slot != 0 {
                 rvas.cash_safe_slot
+            } else {
+                rvas.cash_bank_slot
             }
         }
         _ => 0,
     }
+}
+
+fn backup_and_raise_cap_i64(addr: usize, target: i64) -> bool {
+    if addr <= 0x10000 {
+        return false;
+    }
+    let Some(cur) = trainer::safe_read::<i64>(addr) else {
+        return false;
+    };
+    if cur <= 0 || cur >= target {
+        return false;
+    }
+    if let Ok(mut bk) = CASH_CAPS_I64_BACKUP.lock()
+        && !bk.iter().any(|&(a, _)| a == addr)
+    {
+        bk.push((addr, cur));
+    }
+    trainer::safe_write::<i64>(addr, target)
+}
+
+fn backup_and_raise_cap_i32(addr: usize, target: i32) -> bool {
+    if addr <= 0x10000 {
+        return false;
+    }
+    let Some(cur) = trainer::safe_read::<i32>(addr) else {
+        return false;
+    };
+    if cur <= 0 || cur >= target {
+        return false;
+    }
+    if let Ok(mut bk) = CASH_CAPS_I32_BACKUP.lock()
+        && !bk.iter().any(|&(a, _)| a == addr)
+    {
+        bk.push((addr, cur));
+    }
+    trainer::safe_write::<i32>(addr, target)
+}
+
+/// Cap #2 Priority 1: walks `CInventory`'s per-inventory cap override SwissTable (`[inv+0x178]` groups,
+/// `[inv+0x180]` table, stride `0x190`, entries stride `0x20` with `+0x18: i64 cap_override`) and raises
+/// any `currency_cash_hash` cap in `1..$2B` to `$2B` cleanly while backing up the original value!
+pub(crate) fn raise_cap2_inv_override_table(inv: u64, currency_cash_hash: u32) -> u32 {
+    if inv <= 0x10000 || currency_cash_hash == 0 {
+        return 0;
+    }
+    let mut reader = trainer::FastSafeReader::new();
+    let (Some(groups), Some(table)) = (
+        reader.read::<u32>((inv + 0x178) as usize),
+        reader.read::<u64>((inv + 0x180) as usize),
+    ) else {
+        return 0;
+    };
+    if groups == 0 || groups > 4096 || table <= 0x10000 {
+        return 0;
+    }
+    let mut raised = 0u32;
+    for g in 0..u64::from(groups) {
+        let g_addr = table + g * 0x190;
+        let Some(ctrl) = reader.read::<[u8; 16]>(g_addr as usize) else {
+            break;
+        };
+        for (s, &c) in ctrl.iter().enumerate() {
+            if (c & 0x80) != 0 {
+                continue;
+            }
+            let slot_addr = g_addr + 0x10 + (s as u64) * 0x18;
+            if reader.read::<u32>(slot_addr as usize) != Some(currency_cash_hash) {
+                continue;
+            }
+            let (Some(entries), Some(count)) = (
+                reader.read::<u64>((slot_addr + 0x08) as usize),
+                reader.read::<u16>((slot_addr + 0x10) as usize),
+            ) else {
+                continue;
+            };
+            if entries <= 0x10000 || count == 0 {
+                continue;
+            }
+            for k in 0..u64::from(count.min(256)) {
+                let cap_addr = (entries + k * 0x20 + 0x18) as usize;
+                if backup_and_raise_cap_i64(cap_addr, CASH_CAP_UNLOCKED_I64) {
+                    raised += 1;
+                }
+            }
+        }
+    }
+    raised
+}
+
+/// Cap #2 Priority 2: walks `CItemInfo`'s default cap array (`[item_info+0x40]` ptr, `[item_info+0x48]` u16
+/// count, stride `0x10`, `+0x00: i64 max_qty`) for `currency_cash_hash` and raises `1..$2B` -> `$2B`!
+pub(crate) fn raise_cap2_catalog_item_info(item_info: u64) -> u32 {
+    if item_info <= 0x10000 {
+        return 0;
+    }
+    let (Some(arr), Some(cnt)) = (
+        trainer::safe_read::<u64>((item_info + 0x40) as usize),
+        trainer::safe_read::<u16>((item_info + 0x48) as usize),
+    ) else {
+        return 0;
+    };
+    if arr <= 0x10000 || cnt == 0 {
+        return 0;
+    }
+    let mut raised = 0u32;
+    for i in 0..u64::from(cnt.min(256)) {
+        let cap_addr = (arr + i * 0x10) as usize;
+        if backup_and_raise_cap_i64(cap_addr, CASH_CAP_UNLOCKED_I64) {
+            raised += 1;
+        }
+    }
+    raised
+}
+
+/// Cap #3: locates `parent_guid` in `inv`'s SwissTable (`[inv+0x10]+0x60/0x68`), follows
+/// `meta (+0x38) -> def (+0x00) -> arr (+0x18), cnt (+0x20)` (stride `0x0C`: `+0x00: u32 slot_hash`,
+/// `+0x08: i32 max_qty`), and raises ONLY entries matching cash's resolved `leaf_slot_hash` to `$2B`!
+pub(crate) fn raise_cap3_container_slot_max(
+    inv: u64,
+    parent_guid: [u8; 16],
+    leaf_slot_hash: u32,
+) -> u32 {
+    if inv <= 0x10000 || leaf_slot_hash == 0 || !parent_guid.iter().any(|&b| b != 0) {
+        return 0;
+    }
+    let mut reader = trainer::FastSafeReader::new();
+    let Some(inner) = reader.read::<u64>((inv + 0x10) as usize) else {
+        return 0;
+    };
+    if inner <= 0x10000 {
+        return 0;
+    }
+    let (Some(groups), Some(table)) = (
+        reader.read::<u32>((inner + 0x60) as usize),
+        reader.read::<u64>((inner + 0x68) as usize),
+    ) else {
+        return 0;
+    };
+    if groups == 0 || groups > 4096 || table <= 0x10000 {
+        return 0;
+    }
+    let mut parent_item: u64 = 0;
+    'outer: for g in 0..u64::from(groups) {
+        let g_addr = table + g * 0x190;
+        let Some(ctrl) = reader.read::<[u8; 16]>(g_addr as usize) else {
+            break;
+        };
+        for (s, &c) in ctrl.iter().enumerate() {
+            if (c & 0x80) != 0 {
+                continue;
+            }
+            let slot_addr = g_addr + 0x10 + (s as u64) * 0x18;
+            if reader.read::<[u8; 16]>(slot_addr as usize) == Some(parent_guid)
+                && let Some(ptr) = reader.read::<u64>((slot_addr + 0x10) as usize)
+                && ptr > 0x10000
+            {
+                parent_item = ptr;
+                break 'outer;
+            }
+        }
+    }
+    if parent_item <= 0x10000 {
+        return 0;
+    }
+    let Some(meta) = reader.read::<u64>((parent_item + 0x38) as usize).filter(|&p| p > 0x10000)
+    else {
+        return 0;
+    };
+    let Some(def) = reader.read::<u64>(meta as usize).filter(|&p| p > 0x10000) else {
+        return 0;
+    };
+    let (Some(arr), Some(cnt)) = (
+        reader.read::<u64>((def + 0x18) as usize),
+        reader.read::<u16>((def + 0x20) as usize),
+    ) else {
+        return 0;
+    };
+    if arr <= 0x10000 || cnt == 0 {
+        return 0;
+    }
+    let mut raised = 0u32;
+    for i in 0..u64::from(cnt.min(256)) {
+        let entry_addr = (arr + i * 0x0C) as usize;
+        if reader.read::<u32>(entry_addr) == Some(leaf_slot_hash)
+            && backup_and_raise_cap_i32(entry_addr + 0x08, CASH_CAP_UNLOCKED_I32)
+        {
+            raised += 1;
+        }
+    }
+    raised
+}
+
+fn sync_cash_caps_raised_diag() {
+    let c64 = CASH_CAPS_I64_BACKUP.lock().map(|v| v.len()).unwrap_or(0);
+    let c32 = CASH_CAPS_I32_BACKUP.lock().map(|v| v.len()).unwrap_or(0);
+    CASH_CAPS_RAISED_COUNT.store((c64 + c32).min(u32::MAX as usize) as u32, Ordering::Relaxed);
+}
+
+/// Raises ALL 3 engine cash cap layers (Cap #2 Inv Override SwissTable, Cap #2 Catalog `CItemInfo`,
+/// and Cap #3 Container Slot Max Qty for cash leaves) to `$2B` so native `CInventoryTransaction`
+/// adds, removes, HUD/Phone updates, and shop purchases all pass the engine max-cap validator cleanly!
+fn ensure_cash_caps_raised(base: u64, rvas: &RvaTable, invs: &[u64]) -> u32 {
+    if rvas.currency_cash_hash == 0 {
+        return 0;
+    }
+    let mut raised = 0u32;
+    // 1. Cap #2 Priority 1: per-inventory override SwissTable on every live ped inventory.
+    for &inv in invs {
+        raised += raise_cap2_inv_override_table(inv, rvas.currency_cash_hash);
+    }
+    // 2. Cap #2 Priority 2: catalog `CItemInfo` default cap array.
+    if base > 0x10000 && rvas.inv_catalog_db != 0 && rvas.fn_inv_lookup_catalog_item != 0 {
+        if let Some(cat_db) = trainer::safe_read::<u64>((base + rvas.inv_catalog_db) as usize)
+            && cat_db > 0x10000
+        {
+            let lookup_cat: extern "system" fn(u64, u32) -> u64 = unsafe {
+                std::mem::transmute((base + rvas.fn_inv_lookup_catalog_item) as usize)
+            };
+            let item_info = lookup_cat(cat_db, rvas.currency_cash_hash);
+            raised += raise_cap2_catalog_item_info(item_info);
+        }
+    }
+    // 3. Cap #3: parent container slot max_qty ONLY for cash's resolved leaf_slot_hash(es).
+    if base > 0x10000 && rvas.fn_inv_lookup_slot_def != 0 && rvas.fn_inv_find_slots_for_item != 0 {
+        let all_defs = [
+            rvas.cash_pocket_slot,
+            rvas.cash_wallet_slot,
+            rvas.cash_safe_slot,
+            rvas.cash_bank_slot,
+            rvas.cash_holding_slot,
+            rvas.cash_atm_alt_slot,
+        ];
+        let lookup_slot_def: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_inv_lookup_slot_def) as usize) };
+        let find_slots: extern "system" fn(u64, u32, i64, *mut InlineCashSlotVec, u64, u64) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_inv_find_slots_for_item) as usize) };
+        for &def_hash in &all_defs {
+            if def_hash == 0 {
+                continue;
+            }
+            let slot_def = lookup_slot_def(def_hash);
+            if slot_def <= 0x10000 {
+                continue;
+            }
+            for &inv in invs {
+                if inv <= 0x10000 {
+                    continue;
+                }
+                let mut slot_vec = InlineCashSlotVec::default();
+                slot_vec.ptr = slot_vec.inline.as_mut_ptr();
+                let _ok = find_slots(inv, rvas.currency_cash_hash, 1, &mut slot_vec, slot_def, 0);
+                if slot_vec.len > 0 && !slot_vec.ptr.is_null() {
+                    let cnt = slot_vec.len.min(slot_vec.cap).min(4) as usize;
+                    for i in 0..cnt {
+                        let entry_addr = (slot_vec.ptr as usize) + i * 0x38;
+                        let p_guid =
+                            trainer::safe_read::<[u8; 16]>(entry_addr).unwrap_or([0u8; 16]);
+                        let leaf_h = trainer::safe_read::<u32>(entry_addr + 0x30).unwrap_or(0);
+                        if leaf_h != 0 && p_guid.iter().any(|&b| b != 0) {
+                            raised += raise_cap3_container_slot_max(inv, p_guid, leaf_h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sync_cash_caps_raised_diag();
+    raised
+}
+
+/// Losslessly restores every modified Cap #2 (`i64`) and Cap #3 (`i32`) cash cap entry back to its
+/// exact original Chapter 1 vanilla value (called on toggle OFF, `ResetAllToVanilla`, and `uninstall`).
+pub(crate) fn restore_cash_caps_vanilla() {
+    if let Ok(mut bk) = CASH_CAPS_I64_BACKUP.lock() {
+        for (addr, orig) in bk.drain(..) {
+            let _ = trainer::safe_write::<i64>(addr, orig);
+        }
+    }
+    if let Ok(mut bk) = CASH_CAPS_I32_BACKUP.lock() {
+        for (addr, orig) in bk.drain(..) {
+            let _ = trainer::safe_write::<i32>(addr, orig);
+        }
+    }
+    CASH_CAPS_RAISED_COUNT.store(0, Ordering::Relaxed);
+    CASH_CAPS_AUTO_UNLOCKED.store(false, Ordering::Release);
+}
+
+/// Runs ONCE after spawn (`tick >= 90`): if any live cash slot already holds `> $14,000` (e.g. a
+/// `v3.1.4` save with over-cap poked cash), automatically raises Cap #2 & Cap #3 so shops unbrick immediately!
+fn step_boot_overcap_cash_check(base: u64, rvas: &RvaTable) {
+    let invs = collect_local_ped_inventories(base, rvas);
+    if invs.is_empty() {
+        return;
+    }
+    CASH_BOOT_OVERCAP_CHECKED.store(true, Ordering::Release);
+    refresh_cash_balances(base, rvas);
+    let p = DIAG_CASH_POCKET.load(Ordering::Relaxed);
+    let w = DIAG_CASH_WALLET.load(Ordering::Relaxed);
+    let s = DIAG_CASH_BANK.load(Ordering::Relaxed);
+    if p > 14_000 || w > 14_000 || s > 14_000 {
+        CASH_CAPS_AUTO_UNLOCKED.store(true, Ordering::Release);
+        let _ = ensure_cash_caps_raised(base, rvas, &invs);
+    }
+}
+
+/// Pure delta helper for `Set Exact Cash` (`0..=$2B`): `> 0` routes to native ADD, `< 0` routes to native REMOVE!
+pub(crate) fn compute_cash_set_delta(cur_val: i64, target_dollars: i64) -> i64 {
+    let clamped = target_dollars.clamp(0, CASH_CAP_UNLOCKED_I64);
+    clamped.saturating_sub(cur_val.max(0))
 }
 
 /// Resolves all valid `(existing_item_guid, leaf_slot_hash)` targets belonging to `slot_def_hashes`
@@ -14709,26 +15327,25 @@ pub(crate) fn select_story_cash_item_by_targets(
 }
 
 /// Scans all live `CInventoryCurrencyItem` (`CURRENCY_CASH`) entries across `invs` and picks the
-/// exact `(item_ptr, slot_hash, cur_val)` matching `account` (`0` = Pocket, `1` = Wallet / ATM, `2` = Bank / Safe)
-/// by resolving the account's `CInventorySlotDef` into true `(existing_item_guid, leaf_slot_hash)` targets.
-/// Returns `None` when the target slot has no SwissTable entry yet so explicit-slot seeding creates it cleanly!
+/// exact `(owner_inv, item_guid, item_ptr, slot_hash, cur_val)` matching `account`
+/// (`0` = Pocket Cash, `1` = Wallet / ATM Account, `2` = Safe / Stash Bag) by resolving the account's
+/// `CInventorySlotDef` into true `(existing_item_guid, leaf_slot_hash)` targets.
 fn locate_story_cash_item(
     base: u64,
     rvas: &RvaTable,
     invs: &[u64],
     account: u8,
-) -> Option<(u64, u32, i64)> {
-    let slot_defs: [u32; 2] = match account {
-        0 => [rvas.cash_pocket_slot, 0],
-        1 => [rvas.cash_wallet_slot, 0],
-        2 => [rvas.cash_bank_slot, rvas.cash_safe_slot],
-        _ => return None,
-    };
-    let (item_guids, leaf_hashes) = resolve_cash_slot_def_targets(base, rvas, invs, &slot_defs);
+) -> Option<(u64, [u8; 16], u64, u32, i64)> {
+    let target_def = target_cash_slot_for_account(rvas, account);
+    if target_def == 0 {
+        return None;
+    }
+    let (item_guids, leaf_hashes) = resolve_cash_slot_def_targets(base, rvas, invs, &[target_def]);
     if item_guids.is_empty() && leaf_hashes.is_empty() {
         return None;
     }
     let mut cash_items: Vec<([u8; 16], u64, u32, i64)> = Vec::new();
+    let mut item_owners: Vec<(u64, u64, [u8; 16])> = Vec::new();
     let mut reader = trainer::FastSafeReader::new();
     for &inv in invs {
         let Some(inner) = reader.read::<u64>((inv + 0x10) as usize) else {
@@ -14771,170 +15388,153 @@ fn locate_story_cash_item(
                     let val = reader.read::<i64>((item_ptr + 0x18) as usize).unwrap_or(0);
                     if !cash_items.iter().any(|&(_, p, _, _)| p == item_ptr) {
                         cash_items.push((item_guid, item_ptr, slot_h, val));
+                        item_owners.push((item_ptr, inv, item_guid));
                     }
                 }
             }
         }
     }
-    select_story_cash_item_by_targets(&cash_items, &item_guids, &leaf_hashes)
+    let (item_ptr, slot_h, cur_val) =
+        select_story_cash_item_by_targets(&cash_items, &item_guids, &leaf_hashes)?;
+    let (owner_inv, item_guid) = item_owners
+        .iter()
+        .find(|&&(p, _, _)| p == item_ptr)
+        .map(|&(_, inv, guid)| (inv, guid))?;
+    Some((owner_inv, item_guid, item_ptr, slot_h, cur_val))
 }
 
-/// Retries writing a desired uncapped cash total once a newly-seeded `$0 -> $1`
-/// `CInventoryCurrencyItem` materializes in the SwissTable (bypasses Chapter 1 story cash limit!).
-fn step_pending_cash_override(base: u64, rvas: &RvaTable) {
-    let job = match PENDING_CASH_OVERRIDE.try_lock() {
-        Ok(mut g) => g.take(),
-        Err(_) => return,
-    };
-    let Some((account, desired_total, retries)) = job else {
-        HAS_PENDING_CASH_OVERRIDE.store(false, Ordering::Relaxed);
-        return;
-    };
-    let invs = collect_local_ped_inventories(base, rvas);
-    if let Some((item_ptr, slot_h, _)) = locate_story_cash_item(base, rvas, &invs, account) {
-        if trainer::safe_write::<i64>((item_ptr + 0x18) as usize, desired_total) {
-            DIAG_LAST_CASH_TX.store(slot_h.max(1), Ordering::Relaxed);
-            refresh_cash_balances(base, rvas);
-        }
-        HAS_PENDING_CASH_OVERRIDE.store(false, Ordering::Relaxed);
-        return;
+/// Reads the live current balance of `account` (`0` = Pocket, `1` = Wallet/ATM, `2` = Safe/Stash Bag).
+fn read_account_cash_balance(base: u64, rvas: &RvaTable, invs: &[u64], account: u8) -> i64 {
+    if let Some((_, _, _, _, val)) = locate_story_cash_item(base, rvas, invs, account) {
+        return val.max(0);
     }
-    if retries > 1
-        && let Ok(mut g) = PENDING_CASH_OVERRIDE.try_lock()
+    let target_slot = target_cash_slot_for_account(rvas, account);
+    if target_slot != 0
+        && rvas.fn_inv_get_currency_balance != 0
+        && rvas.currency_cash_hash != 0
+        && let Some(inv) = read_local_ped_inventory_primary(base, rvas)
     {
-        *g = Some((account, desired_total, retries - 1));
-    } else {
-        HAS_PENDING_CASH_OVERRIDE.store(false, Ordering::Relaxed);
+        let get_bal: extern "system" fn(u64, u32, u32) -> i64 =
+            unsafe { std::mem::transmute((base + rvas.fn_inv_get_currency_balance) as usize) };
+        return get_bal(inv, rvas.currency_cash_hash, target_slot).max(0);
     }
+    0
 }
 
-/// Adds Story Mode cash (`CURRENCY_CASH`, stored in whole dollars at `[CInventoryCurrencyItem + 0x18]`).
-/// Writes directly to `[item_ptr + 0x18]` when the exact target account slot exists so Chapter 1's
-/// native cap never clamps `+$100K`/`+$1M`/`+$10M`; when missing, seeds `+$1` into the **EXACT**
-/// target slot via `try_add_cash_to_slot` (NEVER falling back to Pocket Cash for Wallet/Bank!) and
-/// writes the exact uncapped dollar total as soon as the item materializes!
+/// Adds Story Mode cash (`CURRENCY_CASH`) 100% natively via `CInventoryTransaction`:
+/// 1. Raises Cap #2 (`i64`) & Cap #3 (`i32`) to `$2B` cleanly so `find_slots`, transaction commit,
+///    AND all shop purchases pass the engine max-cap validator without `OVER_CAPACITY` rollbacks!
+/// 2. Submits the full clamped delta natively via `try_add_cash_to_slot` (ZERO raw `[item_ptr+0x18]`
+///    pokes!) so `OnCurrencyTxComplete` automatically updates Top-Right HUD & Phone Banking!
 fn apply_add_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i64, account: u8) {
     if amount_dollars <= 0 || rvas.currency_cash_hash == 0 {
         return;
     }
-    let add_amount = amount_dollars.clamp(1, 100_000_000);
-    // If a seed transaction for this same account is already in-flight, accumulate into it cleanly!
-    if HAS_PENDING_CASH_OVERRIDE.load(Ordering::Relaxed)
-        && let Ok(mut g) = PENDING_CASH_OVERRIDE.try_lock()
-        && let Some((pend_acct, ref mut desired, ref mut retries)) = *g
-        && pend_acct == account
-    {
-        *desired = desired.saturating_add(add_amount).min(2_000_000_000);
-        *retries = (*retries).max(90);
-        return;
-    }
     let invs = collect_local_ped_inventories(base, rvas);
     if invs.is_empty() {
         return;
     }
-    if let Some((item_ptr, slot_h, cur_val)) = locate_story_cash_item(base, rvas, &invs, account) {
-        let next_val = cur_val.saturating_add(add_amount).min(2_000_000_000);
-        if trainer::safe_write::<i64>((item_ptr + 0x18) as usize, next_val) {
-            DIAG_LAST_CASH_TX.store(slot_h.max(1), Ordering::Relaxed);
-            refresh_cash_balances(base, rvas);
-            return;
-        }
+    // Always unlock Cap #2 & Cap #3 before submitting so full `$2B` headroom is natively spendable!
+    CASH_CAPS_AUTO_UNLOCKED.store(true, Ordering::Release);
+    let _ = ensure_cash_caps_raised(base, rvas, &invs);
+
+    let cur_val = read_account_cash_balance(base, rvas, &invs, account);
+    let clamped_add = amount_dollars
+        .clamp(1, CASH_CAP_UNLOCKED_I64)
+        .min(CASH_CAP_UNLOCKED_I64.saturating_sub(cur_val));
+    if clamped_add <= 0 {
+        refresh_cash_balances(base, rvas);
+        return;
     }
-    // Target slot does not exist in SwissTable yet: seed `+$1` strictly into `target_slot`!
+
     let target_slot = target_cash_slot_for_account(rvas, account);
-    let seeded = try_add_cash_to_slot(base, rvas, &invs, target_slot, 1).or_else(|| {
+    let tx_res = try_add_cash_to_slot(base, rvas, &invs, target_slot, clamped_add).or_else(|| {
         if account == 0 {
-            try_add_cash_via_native_tx(base, rvas, &invs, 1)
+            try_add_cash_via_native_tx(base, rvas, &invs, clamped_add)
         } else {
             None
         }
     });
-    if let Some(tx_out) = seeded {
+    if let Some(tx_out) = tx_res {
         DIAG_LAST_CASH_TX.store(tx_out, Ordering::Relaxed);
-        if let Some((item_ptr, slot_h, _)) = locate_story_cash_item(base, rvas, &invs, account) {
-            if trainer::safe_write::<i64>((item_ptr + 0x18) as usize, add_amount) {
-                DIAG_LAST_CASH_TX.store(slot_h.max(1), Ordering::Relaxed);
-            }
-        } else if add_amount > 1
-            && let Ok(mut g) = PENDING_CASH_OVERRIDE.try_lock()
-        {
-            *g = Some((account, add_amount, 90));
-            HAS_PENDING_CASH_OVERRIDE.store(true, Ordering::Release);
-        }
     }
     refresh_cash_balances(base, rvas);
 }
 
-/// Removes Story Mode cash (`>= 0` safely clamped!) directly from Pocket (`0`), Wallet / ATM (`1`), or Bank (`2`).
+/// Removes Story Mode cash (`>= 0` safely clamped!) 100% natively via `fn_inv_remove_item_by_guid`,
+/// firing native HUD & Phone Banking updates cleanly!
 fn apply_remove_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i64, account: u8) {
-    if amount_dollars <= 0 || rvas.currency_cash_hash == 0 {
-        return;
-    }
-    // If a fresh `$0` seed override is still pending for this same account, subtract cleanly in-flight!
-    if HAS_PENDING_CASH_OVERRIDE.load(Ordering::Relaxed)
-        && let Ok(mut g) = PENDING_CASH_OVERRIDE.try_lock()
-        && let Some((pend_acct, ref mut desired, _)) = *g
-        && pend_acct == account
+    if amount_dollars <= 0
+        || rvas.currency_cash_hash == 0
+        || rvas.fn_inv_remove_item_by_guid == 0
     {
-        *desired = desired.saturating_sub(amount_dollars).max(0);
         return;
     }
     let invs = collect_local_ped_inventories(base, rvas);
     if invs.is_empty() {
         return;
     }
-    if let Some((item_ptr, slot_h, cur_val)) = locate_story_cash_item(base, rvas, &invs, account) {
-        let next_val = cur_val.saturating_sub(amount_dollars).max(0);
-        if trainer::safe_write::<i64>((item_ptr + 0x18) as usize, next_val) {
-            DIAG_LAST_CASH_TX.store(slot_h.max(1), Ordering::Relaxed);
+    // Raise caps first so partial removals on over-cap saves pass post-deduction validation cleanly!
+    let _ = ensure_cash_caps_raised(base, rvas, &invs);
+
+    let Some((owner_inv, item_guid_raw, _item_ptr, _slot_h, cur_val)) =
+        locate_story_cash_item(base, rvas, &invs, account)
+    else {
+        refresh_cash_balances(base, rvas);
+        return;
+    };
+    let rem = amount_dollars.min(cur_val.max(0));
+    if rem <= 0 {
+        refresh_cash_balances(base, rvas);
+        return;
+    }
+    let invalid_tx = if rvas.inv_invalid_tx_id != 0 {
+        trainer::safe_read::<u32>((base + rvas.inv_invalid_tx_id) as usize).unwrap_or(0)
+    } else {
+        0
+    };
+    let item_guid = AlignedGuid(item_guid_raw);
+    let rem_guid: extern "system" fn(u64, *mut u32, *const [u8; 16], i64, u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_inv_remove_item_by_guid) as usize) };
+    let reasons = [
+        rvas.remove_weapon_reason,
+        rvas.add_item_reason,
+        rvas.give_loadout_reason,
+    ];
+    for &reason in &reasons {
+        if reason == 0 {
+            continue;
+        }
+        let mut tx_out: u32 = 0;
+        rem_guid(owner_inv, &mut tx_out, &item_guid.0, rem, reason);
+        if tx_out != 0 && (invalid_tx == 0 || tx_out != invalid_tx) {
+            DIAG_LAST_CASH_TX.store(tx_out, Ordering::Relaxed);
+            break;
         }
     }
     refresh_cash_balances(base, rvas);
 }
 
-/// Sets an exact Story Mode cash balance (`0..=2_000_000_000`, bypassing Chapter 1 limits!) on
-/// Pocket (`0`), Wallet / ATM (`1`), or Bank (`2`).
+/// Sets an exact Story Mode cash balance (`0..=$2B`) 100% natively on Pocket (`0`),
+/// Wallet / ATM (`1`), or Safe / Stash Bag (`2`) by routing positive deltas to native ADD and
+/// negative deltas (including `Zero Out`) to native `fn_inv_remove_item_by_guid` REMOVE!
 fn apply_set_story_cash_account(base: u64, rvas: &RvaTable, target_dollars: i64, account: u8) {
     if rvas.currency_cash_hash == 0 {
         return;
     }
-    let clamped = target_dollars.clamp(0, 2_000_000_000);
     let invs = collect_local_ped_inventories(base, rvas);
     if invs.is_empty() {
         return;
     }
-    if let Some((item_ptr, slot_h, _cur_val)) = locate_story_cash_item(base, rvas, &invs, account) {
-        if trainer::safe_write::<i64>((item_ptr + 0x18) as usize, clamped) {
-            DIAG_LAST_CASH_TX.store(slot_h.max(1), Ordering::Relaxed);
-            refresh_cash_balances(base, rvas);
-            return;
-        }
+    let cur_val = read_account_cash_balance(base, rvas, &invs, account);
+    let delta = compute_cash_set_delta(cur_val, target_dollars);
+    if delta > 0 {
+        apply_add_story_cash_account(base, rvas, delta, account);
+    } else if delta < 0 {
+        apply_remove_story_cash_account(base, rvas, delta.saturating_neg(), account);
+    } else {
+        refresh_cash_balances(base, rvas);
     }
-    if clamped > 0 {
-        let target_slot = target_cash_slot_for_account(rvas, account);
-        let seeded = try_add_cash_to_slot(base, rvas, &invs, target_slot, 1).or_else(|| {
-            if account == 0 {
-                try_add_cash_via_native_tx(base, rvas, &invs, 1)
-            } else {
-                None
-            }
-        });
-        if let Some(tx_out) = seeded {
-            DIAG_LAST_CASH_TX.store(tx_out, Ordering::Relaxed);
-            if let Some((item_ptr, slot_h, _)) = locate_story_cash_item(base, rvas, &invs, account)
-            {
-                if trainer::safe_write::<i64>((item_ptr + 0x18) as usize, clamped) {
-                    DIAG_LAST_CASH_TX.store(slot_h.max(1), Ordering::Relaxed);
-                }
-            } else if clamped > 1
-                && let Ok(mut g) = PENDING_CASH_OVERRIDE.try_lock()
-            {
-                *g = Some((account, clamped, 90));
-                HAS_PENDING_CASH_OVERRIDE.store(true, Ordering::Release);
-            }
-        }
-    }
-    refresh_cash_balances(base, rvas);
 }
 
 /// Writes live Underglow Neon RGB via verified native `SET_VEHICLE_NEON_LIGHTS_COLOUR`
@@ -20008,17 +20608,39 @@ fn apply_entity_basis_scale(ent: u64, rvas: &RvaTable, scale: f32) {
     }
 }
 
+/// One-time safety recovery: if a ped's `m_matrix` basis vectors are ever non-unit (e.g. from an
+/// external mod or older session), restore a clean unit-orthonormal basis once so physics stays unlocked.
+fn ensure_ped_unit_basis(ped: u64, rvas: &RvaTable) {
+    if ped < 0x10000 {
+        return;
+    }
+    let Some((r, f, u, _pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let len = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if (len(r) - 1.0).abs() > 0.05 || (len(f) - 1.0).abs() > 0.05 || (len(u) - 1.0).abs() > 0.05 {
+        apply_entity_basis_scale(ped, rvas, 1.0);
+    }
+}
+
+/// Applies uniform character height/scale (`0.35x..=3.00x`) strictly at GPU skin-matrix render time
+/// via `sync_player_body_skeleton` + `with_scaled_player_skeleton`. NEVER calls `CEntity::SetMatrix`
+/// (`bUpdatePhys=1, bWarp=1`) on the player ped, guaranteeing 100% normal walking/sprinting/jumping!
 fn apply_player_scale(base: u64, rvas: &RvaTable, scale: f32) {
-    let sc = scale.clamp(0.35, 3.0);
-    PLAYER_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
-    if (sc - 1.0).abs() <= 0.02 {
-        LOOP_MASK_EX.fetch_and(!LOOP_EX_PLAYER_SCALE, Ordering::AcqRel);
+    let sc = if scale.is_finite() {
+        scale.clamp(0.35, 3.0)
     } else {
-        LOOP_MASK_EX.fetch_or(LOOP_EX_PLAYER_SCALE, Ordering::AcqRel);
-    }
+        1.0
+    };
+    PLAYER_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
+    // Explicitly clear legacy `LOOP_EX_PLAYER_SCALE` physics-warp bit so movement is NEVER locked.
+    LOOP_MASK_EX.fetch_and(!LOOP_EX_PLAYER_SCALE, Ordering::AcqRel);
     if let Some(ped) = read_local_ped(base, rvas) {
-        apply_entity_basis_scale(ped, rvas, sc);
+        ensure_ped_unit_basis(ped, rvas);
     }
+    let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
+    let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
+    sync_player_body_skeleton(base, rvas, fat, muscle);
 }
 
 fn apply_ignite_self_or_nearby(base: u64, rvas: &RvaTable, nearby: bool) {
@@ -22149,15 +22771,9 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         }
     }
 
-    // 17b. Continuous Player Basis Scale Lock when != 1.0x!
-    if (ex & LOOP_EX_PLAYER_SCALE) != 0 && read_current_vehicle(base, rvas).is_none() {
-        let sc = f32::from_bits(PLAYER_SCALE_BITS.load(Ordering::Relaxed));
-        if (sc - 1.0).abs() > 0.02
-            && let Some(ped) = read_local_ped(base, rvas)
-        {
-            apply_entity_basis_scale(ped, rvas, sc);
-        }
-    }
+    // 17b. Player height/scale is now applied strictly at GPU skin-matrix render time inside
+    // `with_scaled_player_skeleton` (leaving `CPed::m_matrix` 100% unit-orthonormal so walking,
+    // sprinting, jumping, and vehicle entry are NEVER frozen!).
 
     // 18. Spooner Ped Task Sequence Runner (cycles multi-step AI tasks every ~5 seconds!)
     if (ex & LOOP_EX_SPOONER_TASK_SEQ) != 0 && tick % 180 == 0 {
@@ -25538,6 +26154,7 @@ fn apply_ped_height_cm(base: u64, rvas: &RvaTable, cm: u32) {
         let _ = set_cm(&aligned_h, clamped);
     }
     let scale = (clamped as f32 / 180.0).clamp(0.65, 1.35);
+    BODY_SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
     apply_ped_physique_scale(base, rvas, scale);
     apply_player_scale(base, rvas, scale);
     DIAG_W4_LAST_HEIGHT_CM.store(clamped, Ordering::Relaxed);
@@ -36755,12 +37372,14 @@ mod tests {
         assert_eq!(hash_custom_body_morphs(&[]), 0);
         assert_ne!(hash_custom_body_morphs(&entries), 0);
         // Player scale active guard reflects PLAYER_SCALE_BITS cleanly
+        let _scale_guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         PLAYER_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
         assert!(!player_scale_is_active());
         PLAYER_SCALE_BITS.store(1.167f32.to_bits(), Ordering::Relaxed);
         assert!(player_scale_is_active());
         PLAYER_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
         assert!(!player_scale_is_active());
+        drop(_scale_guard);
         // Main-tick re-entrancy guard prevents resolve_text_hashes_blocking from ever blocking
         IN_MAIN_TICK.with(|c| c.set(true));
         let _g = MainTickReentrancyGuard;
@@ -38623,7 +39242,7 @@ mod tests {
         rvas.cash_safe_slot = 0x4004;
         assert_eq!(target_cash_slot_for_account(&rvas, 0), 0x1001);
         assert_eq!(target_cash_slot_for_account(&rvas, 1), 0x2002);
-        assert_eq!(target_cash_slot_for_account(&rvas, 2), 0x3003);
+        assert_eq!(target_cash_slot_for_account(&rvas, 2), 0x4004);
 
         // When only Pocket Cash exists in SwissTable, Wallet (1) and Bank (2) MUST return None (never Pocket!)
         let guid_pocket = [1u8; 16];
@@ -38681,5 +39300,225 @@ mod tests {
         let unconsumed = drain_and_clear_coop_veh_pins(0, &rvas);
         assert_eq!(unconsumed, vec![0x0000_0002_BEEF_0010, 0x0000_0002_BEEF_0020]);
         assert!(!HAS_COOP_SPAWNED_VEHS.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn v315_native_cash_caps_raise_restore_and_delta_routing() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        restore_cash_caps_vanilla();
+        assert_eq!(cash_caps_raised_count(), 0);
+
+        const TEST_CASH_HASH: u32 = 0x7777_1234;
+        const TEST_LEAF_CASH: u32 = 0xAAAA_5555;
+        const TEST_LEAF_OTHER: u32 = 0xBBBB_6666;
+        let parent_guid = [0x42u8; 16];
+
+        // 1. Cap #2 Priority 1: per-inventory override SwissTable (`[inv+0x178]` groups, `[inv+0x180]` table).
+        let mut cap2_entries = vec![0u8; 0x20 * 2];
+        cap2_entries[0x18..0x20].copy_from_slice(&20_000i64.to_le_bytes()); // Pocket Ch1 cap
+        cap2_entries[0x38..0x40].copy_from_slice(&15_000i64.to_le_bytes()); // Wallet Ch1 cap
+        let mut cap2_table = vec![0x80u8; 0x190];
+        cap2_table[2] = 0x11; // active ctrl byte at slot 2
+        let slot2 = 0x10 + 2 * 0x18;
+        cap2_table[slot2..slot2 + 4].copy_from_slice(&TEST_CASH_HASH.to_le_bytes());
+        cap2_table[slot2 + 8..slot2 + 16].copy_from_slice(&(cap2_entries.as_ptr() as u64).to_le_bytes());
+        cap2_table[slot2 + 16..slot2 + 18].copy_from_slice(&2u16.to_le_bytes());
+
+        // 2. Cap #3: container slot max_qty (`inv+0x10 -> inner+0x60/68 -> parent_item+0x38 -> meta+0x0 -> def+0x18/20`).
+        let mut cap3_arr = vec![0u8; 0x0C * 2];
+        // Entry 0: matching cash leaf slot (`20_000i32` -> raised!)
+        cap3_arr[0..4].copy_from_slice(&TEST_LEAF_CASH.to_le_bytes());
+        cap3_arr[8..12].copy_from_slice(&20_000i32.to_le_bytes());
+        // Entry 1: unrelated non-cash slot (`5i32` -> MUST stay untouched!)
+        cap3_arr[12..16].copy_from_slice(&TEST_LEAF_OTHER.to_le_bytes());
+        cap3_arr[20..24].copy_from_slice(&5i32.to_le_bytes());
+
+        let mut def_buf = vec![0u8; 0x30];
+        def_buf[0x18..0x20].copy_from_slice(&(cap3_arr.as_ptr() as u64).to_le_bytes());
+        def_buf[0x20..0x22].copy_from_slice(&2u16.to_le_bytes());
+        let mut meta_buf = vec![0u8; 0x10];
+        meta_buf[0x00..0x08].copy_from_slice(&(def_buf.as_ptr() as u64).to_le_bytes());
+        let mut parent_item_buf = vec![0u8; 0x50];
+        parent_item_buf[0x38..0x40].copy_from_slice(&(meta_buf.as_ptr() as u64).to_le_bytes());
+
+        let mut item_table = vec![0x80u8; 0x190];
+        item_table[1] = 0x22;
+        let islot1 = 0x10 + 0x18;
+        item_table[islot1..islot1 + 16].copy_from_slice(&parent_guid);
+        item_table[islot1 + 16..islot1 + 24]
+            .copy_from_slice(&(parent_item_buf.as_ptr() as u64).to_le_bytes());
+        let mut inner_buf = vec![0u8; 0x80];
+        inner_buf[0x60..0x64].copy_from_slice(&1u32.to_le_bytes());
+        inner_buf[0x68..0x70].copy_from_slice(&(item_table.as_ptr() as u64).to_le_bytes());
+
+        let mut inv_buf = vec![0u8; 0x1A0];
+        inv_buf[0x10..0x18].copy_from_slice(&(inner_buf.as_ptr() as u64).to_le_bytes());
+        inv_buf[0x178..0x17C].copy_from_slice(&1u32.to_le_bytes());
+        inv_buf[0x180..0x188].copy_from_slice(&(cap2_table.as_ptr() as u64).to_le_bytes());
+        let inv_ptr = inv_buf.as_ptr() as u64;
+
+        // 3. Cap #2 Priority 2: catalog `CItemInfo` default cap array (`+0x40` ptr, `+0x48` u16, stride `0x10`).
+        let mut cat_arr = vec![0u8; 0x10 * 2];
+        cat_arr[0x00..0x08].copy_from_slice(&15_000i64.to_le_bytes()); // Ch1 default -> raised!
+        cat_arr[0x10..0x18].copy_from_slice(&(-1i64).to_le_bytes()); // unlimited (-1) -> untouched!
+        let mut item_info_buf = vec![0u8; 0x60];
+        item_info_buf[0x40..0x48].copy_from_slice(&(cat_arr.as_ptr() as u64).to_le_bytes());
+        item_info_buf[0x48..0x4A].copy_from_slice(&2u16.to_le_bytes());
+
+        assert_eq!(raise_cap2_inv_override_table(inv_ptr, TEST_CASH_HASH), 2);
+        assert_eq!(raise_cap2_catalog_item_info(item_info_buf.as_ptr() as u64), 1);
+        assert_eq!(raise_cap3_container_slot_max(inv_ptr, parent_guid, TEST_LEAF_CASH), 1);
+        sync_cash_caps_raised_diag();
+        assert_eq!(cash_caps_raised_count(), 4);
+
+        // Verify all 4 targeted caps raised to $2B while unlimited (-1) and non-cash slot (5) stayed untouched!
+        assert_eq!(i64::from_le_bytes(cap2_entries[0x18..0x20].try_into().expect("8b")), 2_000_000_000);
+        assert_eq!(i64::from_le_bytes(cap2_entries[0x38..0x40].try_into().expect("8b")), 2_000_000_000);
+        assert_eq!(i64::from_le_bytes(cat_arr[0x00..0x08].try_into().expect("8b")), 2_000_000_000);
+        assert_eq!(i64::from_le_bytes(cat_arr[0x10..0x18].try_into().expect("8b")), -1);
+        assert_eq!(i32::from_le_bytes(cap3_arr[8..12].try_into().expect("4b")), 2_000_000_000);
+        assert_eq!(i32::from_le_bytes(cap3_arr[20..24].try_into().expect("4b")), 5);
+
+        // Idempotent second pass raises 0 more & preserves exact original backup values!
+        assert_eq!(raise_cap2_inv_override_table(inv_ptr, TEST_CASH_HASH), 0);
+        assert_eq!(raise_cap2_catalog_item_info(item_info_buf.as_ptr() as u64), 0);
+        assert_eq!(raise_cap3_container_slot_max(inv_ptr, parent_guid, TEST_LEAF_CASH), 0);
+
+        // Lossless vanilla restore restores exact original Ch1 caps!
+        restore_cash_caps_vanilla();
+        assert_eq!(cash_caps_raised_count(), 0);
+        assert_eq!(i64::from_le_bytes(cap2_entries[0x18..0x20].try_into().expect("8b")), 20_000);
+        assert_eq!(i64::from_le_bytes(cap2_entries[0x38..0x40].try_into().expect("8b")), 15_000);
+        assert_eq!(i64::from_le_bytes(cat_arr[0x00..0x08].try_into().expect("8b")), 15_000);
+        assert_eq!(i32::from_le_bytes(cap3_arr[8..12].try_into().expect("4b")), 20_000);
+        assert_eq!(i32::from_le_bytes(cap3_arr[20..24].try_into().expect("4b")), 5);
+
+        // 4. Native Set Exact delta routing (positive -> ADD, negative -> REMOVE, zero-out -> -cur_val, $2B clamp!)
+        assert_eq!(compute_cash_set_delta(20_000, 500_000), 480_000);
+        assert_eq!(compute_cash_set_delta(500_000, 400_000), -100_000);
+        assert_eq!(compute_cash_set_delta(500_000, 0), -500_000);
+        assert_eq!(compute_cash_set_delta(500_000, 500_000), 0);
+        assert_eq!(compute_cash_set_delta(0, 9_999_999_999), 2_000_000_000);
+        assert_eq!(compute_cash_set_delta(10_000, -500), -10_000);
+    }
+
+    #[test]
+    fn v315_player_scale_uses_skeleton_not_physics_warp_lock() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rvas = RvaTable::default();
+        // 1. Applying non-default player height/scale MUST NOT arm `LOOP_EX_PLAYER_SCALE` physics-warp lock!
+        LOOP_MASK_EX.fetch_or(LOOP_EX_PLAYER_SCALE, Ordering::AcqRel);
+        apply_player_scale(0, &rvas, 1.35);
+        assert!(player_scale_is_active());
+        assert_eq!(LOOP_MASK_EX.load(Ordering::Acquire) & LOOP_EX_PLAYER_SCALE, 0);
+        assert!((f32::from_bits(PLAYER_SCALE_BITS.load(Ordering::Relaxed)) - 1.35).abs() < 1e-4);
+        apply_player_scale(0, &rvas, 1.0);
+        assert!(!player_scale_is_active());
+        assert_eq!(LOOP_MASK_EX.load(Ordering::Acquire) & LOOP_EX_PLAYER_SCALE, 0);
+
+        // 2. Ground pivot `z` self-calibrates for pelvis-origin, ground-origin, ankle-only, and animal skeletons.
+        assert!((compute_skeleton_ground_pivot_z(&[-0.96, -0.95], &[-0.90, -0.90], None) - (-0.99)).abs() < 1e-4);
+        assert!((compute_skeleton_ground_pivot_z(&[0.03, 0.03], &[0.09, 0.09], None) - 0.0).abs() < 1e-4);
+        assert!((compute_skeleton_ground_pivot_z(&[f32::NAN], &[-0.90, -0.89], None) - (-0.99)).abs() < 1e-4);
+        assert!((compute_skeleton_ground_pivot_z(&[], &[], Some(-0.62)) - (-0.66)).abs() < 1e-4);
+        assert!((compute_skeleton_ground_pivot_z(&[], &[], None) - (-0.98)).abs() < 1e-4);
+
+        // 3. Uniform slot scaling keeps soles planted at `z_pivot` while scaling full height & bone scale!
+        let z_piv = -1.0f32;
+        let (sole_big, sc_big) = scale_skeleton_slot_uniform([0.10, 0.0, -1.0], [1.0, 1.0, 1.0], 1.5, z_piv);
+        assert!((sole_big[2] - (-1.0)).abs() < 1e-5);
+        assert!((sole_big[0] - 0.15).abs() < 1e-5);
+        assert!((sc_big[0] - 1.5).abs() < 1e-5 && (sc_big[2] - 1.5).abs() < 1e-5);
+        let (head_big, _) = scale_skeleton_slot_uniform([0.0, 0.0, 0.70], [1.0, 1.0, 1.0], 1.5, z_piv);
+        assert!(((head_big[2] - z_piv) - 1.5 * (0.70 - z_piv)).abs() < 1e-5);
+        let (head_tiny, sc_tiny) = scale_skeleton_slot_uniform([0.0, 0.0, 0.70], [1.0, 1.0, 1.0], 0.5, z_piv);
+        assert!(((head_tiny[2] - z_piv) - 0.5 * (0.70 - z_piv)).abs() < 1e-5);
+        assert!((sc_tiny[1] - 0.5).abs() < 1e-5);
+
+        // 4. End-to-end synthetic `crSkeleton` buffer round-trip through `with_scaled_player_skeleton`:
+        //    proves ALL mapped slots scale during GPU upload `f()` and restore byte-for-byte afterwards!
+        let n_bones: i32 = 3;
+        let n_slots: i32 = 3;
+        let obj_off = ((n_slots as usize) + 1) * 0x30;
+        let map_off = (n_slots as usize) * 0x60 + 0x30;
+        let mut skel_buf = vec![0u8; map_off + (n_bones as usize) * 2 + 16];
+        let orig_positions: [[f32; 3]; 3] = [
+            [0.0, 0.0, -1.0], // foot sole
+            [0.0, 0.0, 0.0],  // pelvis
+            [0.0, 0.0, 0.70], // head
+        ];
+        for (slot, pos) in orig_positions.iter().enumerate() {
+            let base = obj_off + slot * 0x30;
+            // Identity quaternion [0, 0, 0, 1]
+            skel_buf[base + 0x0C..base + 0x10].copy_from_slice(&1.0f32.to_le_bytes());
+            for a in 0..3 {
+                skel_buf[base + 0x10 + a * 4..base + 0x14 + a * 4]
+                    .copy_from_slice(&pos[a].to_le_bytes());
+                skel_buf[base + 0x20 + a * 4..base + 0x24 + a * 4]
+                    .copy_from_slice(&1.0f32.to_le_bytes());
+            }
+            skel_buf[map_off + slot * 2..map_off + slot * 2 + 2]
+                .copy_from_slice(&(slot as i16).to_le_bytes());
+        }
+        let mut skel_hdr = vec![0u8; 0x200];
+        let buf_ptr = skel_buf.as_mut_ptr() as u64;
+        skel_hdr[0x00..0x08].copy_from_slice(&buf_ptr.to_le_bytes());
+        skel_hdr[0x1d4..0x1d8].copy_from_slice(&n_bones.to_le_bytes());
+        skel_hdr[0x1d8..0x1dc].copy_from_slice(&n_slots.to_le_bytes());
+        let skel_ptr = skel_hdr.as_ptr() as u64;
+
+        BODY_SKEL_COUNT.store(0, Ordering::Release);
+        BODY_SKEL_UNIFORM_SCALE_BITS.store(1.40f32.to_bits(), Ordering::Release);
+        BODY_SKEL_UNIFORM_PIVOT_Z_BITS.store((-1.0f32).to_bits(), Ordering::Release);
+        BODY_SKEL_TARGET_PTR.store(skel_ptr, Ordering::Release);
+        BODY_SKEL_ACTIVE.store(true, Ordering::Release);
+
+        let mut seen_during_upload = [[0.0f32; 6]; 3];
+        with_scaled_player_skeleton(skel_ptr, false, || {
+            for (slot, dst) in seen_during_upload.iter_mut().enumerate() {
+                let base = obj_off + slot * 0x30;
+                for a in 0..3 {
+                    dst[a] = f32::from_le_bytes(
+                        skel_buf[base + 0x10 + a * 4..base + 0x14 + a * 4]
+                            .try_into()
+                            .expect("4b"),
+                    );
+                    dst[3 + a] = f32::from_le_bytes(
+                        skel_buf[base + 0x20 + a * 4..base + 0x24 + a * 4]
+                            .try_into()
+                            .expect("4b"),
+                    );
+                }
+            }
+        });
+        clear_player_body_skeleton();
+
+        // Inside `f()`: foot stays at -1.0, pelvis lifts to +0.40, head lifts to +1.38, all scales = 1.40!
+        assert!((seen_during_upload[0][2] - (-1.0)).abs() < 1e-5);
+        assert!((seen_during_upload[1][2] - 0.40).abs() < 1e-5);
+        assert!((seen_during_upload[2][2] - 1.38).abs() < 1e-5);
+        for slot in 0..3 {
+            assert!((seen_during_upload[slot][3] - 1.40).abs() < 1e-5);
+            assert!((seen_during_upload[slot][4] - 1.40).abs() < 1e-5);
+            assert!((seen_during_upload[slot][5] - 1.40).abs() < 1e-5);
+        }
+        // After `f()` returns: ALL slots restored byte-for-byte to original unscaled values!
+        for (slot, orig) in orig_positions.iter().enumerate() {
+            let base = obj_off + slot * 0x30;
+            for a in 0..3 {
+                let p = f32::from_le_bytes(
+                    skel_buf[base + 0x10 + a * 4..base + 0x14 + a * 4]
+                        .try_into()
+                        .expect("4b"),
+                );
+                let s = f32::from_le_bytes(
+                    skel_buf[base + 0x20 + a * 4..base + 0x24 + a * 4]
+                        .try_into()
+                        .expect("4b"),
+                );
+                assert!((p - orig[a]).abs() < 1e-6);
+                assert!((s - 1.0).abs() < 1e-6);
+            }
+        }
     }
 }

@@ -1662,6 +1662,7 @@ pub struct StartupPreset {
     pub reveal_full_map: bool,
     pub disable_cinematic_slowmo: bool,
     pub disable_veh_cam_autocenter: bool,
+    pub unlock_cash_caps: bool,
     pub auto_tp_waypoint: bool,
     pub world_gravity: f32,
     pub moon_gravity: bool,
@@ -1769,6 +1770,7 @@ impl Default for StartupPreset {
             reveal_full_map: false,
             disable_cinematic_slowmo: false,
             disable_veh_cam_autocenter: false,
+            unlock_cash_caps: false,
             auto_tp_waypoint: false,
             world_gravity: 1.0,
             moon_gravity: false,
@@ -2056,6 +2058,7 @@ impl StartupPreset {
                         p.sea_level_offset = val;
                     }
                 }
+                ("cheats", "unlock_cash_caps") => p.unlock_cash_caps = b(),
                 _ => {}
             }
         }
@@ -2170,7 +2173,8 @@ impl StartupPreset {
              world_gravity = {:.2}\n\
              moon_gravity = {}\n\
              world_time_scale = {:.2}\n\
-             sea_level_offset = {:.2}\n",
+             sea_level_offset = {:.2}\n\
+             unlock_cash_caps = {}\n",
             self.lod_scale.clamp(0.10, 3.00),
             self.ped_density.clamp(0.0, 3.0),
             self.veh_density.clamp(0.0, 3.0),
@@ -2273,6 +2277,7 @@ impl StartupPreset {
             b(self.moon_gravity),
             self.world_time_scale.clamp(0.10, 2.00),
             self.sea_level_offset.clamp(-50.0, 120.0),
+            b(self.unlock_cash_caps),
         )
     }
 }
@@ -2459,6 +2464,7 @@ mod tests {
             player_super_swim: true,
             player_seatbelt: true,
             body_muscle_def: 1.0,
+            unlock_cash_caps: true,
             veh_auto_repair: true,
             veh_rainbow: true,
             wep_one_hit: true,

@@ -589,6 +589,15 @@
     "Wallet / ATM Account": "Cartera / Cuenta ATM",
     "Muscle Definition (Abs/Flex)": "Definición Muscular (Abs/Flex)",
     "Wallet / ATM": "Cartera / ATM",
-    "Bank / Savings": "Banco / Ahorros"
+    "Bank / Savings": "Banco / Ahorros",
+    "Unlock Cash Caps ($2B Spendable)": "Desbloquear Tope ($2B Gastable)",
+    "Safe / Stash Bag": "Caja Fuerte / Bolsa",
+    "Safe / Bag": "Caja / Bolsa",
+    "---Direct Safe / Stash Shortcuts---": "---Atajos Directos (Caja / Bolsa)---",
+    "Deposit $100,000 to Safe / Stash Bag": "Depositar $100.000 en Caja / Bolsa",
+    "Deposit $1,000,000 to Safe / Stash Bag": "Depositar $1.000.000 en Caja / Bolsa",
+    "Preset Composites": "Preajustes Compuestos",
+    "Cash Caps Unlocked ($2B)": "Topes de Dinero Liberados ($2B)",
+    "Vanilla Cash Caps Restored": "Topes Originales Restaurados"
   }
 }

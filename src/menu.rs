@@ -645,6 +645,7 @@ pub enum Action {
     AddStoryCash { amount: i64, bank: bool },
     CycleCashAccount,
     AddStoryCashSelected(i64),
+    ToggleUnlockCashCaps,
     RefreshCashBalances,
     AdjustWardrobeSeed,
     ApplyWardrobeSeed,
@@ -2404,8 +2405,10 @@ pub struct MenyooState {
     pub global_menu_search_query: String,
     pub global_search_active: bool,
     pub global_search_hits: Vec<GlobalSearchHit>,
-    /// Selected Cash Account target in `Cash & Bank` (`0` = Pocket Cash, `1` = Wallet, `2` = Family Savings).
+    /// Selected Cash Account target in `Cash & Bank` (`0` = Pocket Cash, `1` = Wallet / ATM, `2` = Safe / Stash Bag).
     pub cash_account_idx: u8,
+    /// Native reversible `$2B` Chapter 1 cash cap unlock toggle (auto-enabled on cash add / over-cap saves).
+    pub unlock_cash_caps: bool,
     /// Discovered same-Wi-Fi LAN hosts (`UDP 27016`, polled ONLY while inside `CoopOnline`).
     pub coop_lan_hosts: Vec<crate::coop::LanHostInfo>,
     pub coop_lan_last_poll: Option<Instant>,
@@ -2915,6 +2918,7 @@ impl MenyooState {
             global_search_active: false,
             global_search_hits: Vec::new(),
             cash_account_idx: 0,
+            unlock_cash_caps: false,
             coop_lan_hosts: Vec::new(),
             coop_lan_last_poll: None,
             lsc_last_scanned_veh_ptr: 0,
@@ -3264,9 +3268,8 @@ impl MenyooState {
             | hook::LOOP_EX_SPOONER_TASK_SEQ
             | hook::LOOP_EX_SIX_STAR_LOCK;
         let mut mask_ex = hook::active_loop_mask_ex() & DYNAMIC_EX_BITS;
-        if hook::player_scale_is_active() {
-            mask_ex |= hook::LOOP_EX_PLAYER_SCALE;
-        }
+        // Player height/scale now runs strictly at GPU skin-matrix render time (never arms
+        // `LOOP_EX_PLAYER_SCALE` physics-warp lock so character movement stays 100% unlocked!).
         if self.player_breathe_fire { mask_ex |= hook::LOOP_EX_BREATHE_FIRE; }
         if self.player_ghost_rider { mask_ex |= hook::LOOP_EX_GHOST_RIDER; }
         if self.player_forcefield { mask_ex |= hook::LOOP_EX_FORCEFIELD; }
@@ -3310,6 +3313,7 @@ impl MenyooState {
         if self.player_no_hit_reactions { mask_ex |= hook::LOOP_EX_NO_HIT_REACTIONS; }
         if self.disable_cinematic_slowmo { mask_ex |= hook::LOOP_EX_NO_CINEMATIC_SLOWMO; }
         if self.disable_veh_cam_autocenter { mask_ex |= hook::LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER; }
+        if self.unlock_cash_caps { mask_ex |= hook::LOOP_EX_UNLOCK_CASH_CAPS; }
         hook::set_loop_mask_ex(mask_ex);
         hook::set_first_person_params(
             self.fp_eye_z,
@@ -4981,7 +4985,7 @@ impl MenyooState {
                     let acct_lbl = match acct {
                         0 => "Pocket Cash",
                         1 => "Wallet / ATM Account",
-                        _ => "Bank / Family Savings",
+                        _ => "Safe / Stash Bag",
                     };
                     let _ = hook::enqueue(MainThreadCmd::RemoveStoryCashAccount {
                         amount,
@@ -5014,8 +5018,12 @@ impl MenyooState {
                     let acct_lbl = match acct {
                         0 => "Pocket Cash",
                         1 => "Wallet / ATM Account",
-                        _ => "Bank / Family Savings",
+                        _ => "Safe / Stash Bag",
                     };
+                    if clamped > 0 {
+                        self.unlock_cash_caps = true;
+                        self.sync_hook_loops();
+                    }
                     let _ = hook::enqueue(MainThreadCmd::SetStoryCashAccount {
                         amount: clamped,
                         account: acct,
@@ -5485,6 +5493,7 @@ impl MenyooState {
             reveal_full_map: self.cfg.reveal_full_map,
             disable_cinematic_slowmo: self.disable_cinematic_slowmo,
             disable_veh_cam_autocenter: self.disable_veh_cam_autocenter,
+            unlock_cash_caps: self.unlock_cash_caps || hook::cash_caps_unlocked(),
             auto_tp_waypoint: self.auto_tp_waypoint,
             world_gravity: self.world_gravity,
             moon_gravity: self.moon_gravity,
@@ -5801,6 +5810,10 @@ impl MenyooState {
         let _ = hook::enqueue(MainThreadCmd::SetDisableVehCamAutoCenter(
             self.disable_veh_cam_autocenter,
         ));
+        self.unlock_cash_caps = p.unlock_cash_caps;
+        if self.unlock_cash_caps {
+            let _ = hook::enqueue(MainThreadCmd::SetUnlockCashCaps(true));
+        }
         self.auto_tp_waypoint = p.auto_tp_waypoint;
         self.moon_gravity = p.moon_gravity;
         self.world_gravity = if self.moon_gravity {
@@ -7152,18 +7165,25 @@ impl MenyooState {
                     format!("{sign}${formatted}")
                 };
                 items.push(MenuItem::sep("---Live Story Mode Balances---"));
-                items.push(MenuItem::tag("Pocket Cash", fmt_dollars(d.cash_pocket), "Live Story Mode pocket CURRENCY_CASH balance (matches top-right HUD)", true));
-                items.push(MenuItem::tag("Wallet / ATM Account", fmt_dollars(d.cash_wallet), "Live Story Mode checking / ATM + holding CURRENCY_CASH balance", true));
-                items.push(MenuItem::tag("Bank Account", fmt_dollars(d.cash_bank), "Live Story Mode bank + safe CURRENCY_CASH balance", true));
+                items.push(MenuItem::tag("Pocket Cash", fmt_dollars(d.cash_pocket), "Live Story Mode pocket CURRENCY_CASH balance (shop-spendable, top-right green icon)", true));
+                items.push(MenuItem::tag("Wallet / ATM Account", fmt_dollars(d.cash_wallet), "Live Story Mode checking / ATM CURRENCY_CASH balance (shop-spendable, top-right purple icon)", true));
+                items.push(MenuItem::tag("Safe / Stash Bag", fmt_dollars(d.cash_bank), "Live Story Mode safe / stash bag CURRENCY_CASH balance (top-right green bag icon)", true));
                 items.push(MenuItem::tag(
                     "Total Net Cash",
                     fmt_dollars(d.cash_wallet.saturating_add(d.cash_bank).saturating_add(d.cash_pocket)),
-                    "Combined Pocket + Wallet / ATM + Bank currency balance",
+                    "Combined Pocket + Wallet / ATM + Safe / Stash Bag currency balance",
                     true,
                 ));
                 items.push(MenuItem::option("Refresh Live Balances", Action::RefreshCashBalances, "Queries CInventory::GetCurrencyBalance on main simulation thread", true));
-                let acct_names = ["Pocket Cash", "Wallet / ATM Account", "Bank / Family Savings"];
-                let acct_short = ["Pocket Cash", "Wallet / ATM", "Bank / Savings"];
+                items.push(MenuItem::toggle(
+                    "Unlock Cash Caps ($2B Spendable)",
+                    self.unlock_cash_caps || hook::cash_caps_unlocked(),
+                    Action::ToggleUnlockCashCaps,
+                    "Raises Ch1 $15K/$20K cash caps to $2B so money updates HUD/Phone & spends everywhere!",
+                    true,
+                ));
+                let acct_names = ["Pocket Cash", "Wallet / ATM Account", "Safe / Stash Bag"];
+                let acct_short = ["Pocket Cash", "Wallet / ATM", "Safe / Bag"];
                 let acct_idx = (self.cash_account_idx as usize) % acct_names.len();
                 let acct_lbl = acct_names[acct_idx];
                 let acct_tag = acct_short[acct_idx];
@@ -7172,24 +7192,24 @@ impl MenyooState {
                     "Cash Account",
                     acct_lbl.into(),
                     Action::CycleCashAccount,
-                    "Choose target Story Mode account: Pocket Cash, Wallet / ATM Account, or Bank / Family Savings (bypasses Chapter 1 cap)!",
+                    "Choose target Story Mode account: Pocket Cash, Wallet / ATM Account, or Safe / Stash Bag (100% native & spendable)!",
                     true,
                 ));
-                items.push(MenuItem::option(&format!("Add $1,000 ({acct_tag})"), Action::AddStoryCashSelected(1_000), "Adds +$1,000 directly into the selected account slot (bypasses Chapter 1 cap)!", true));
-                items.push(MenuItem::option(&format!("Add $10,000 ({acct_tag})"), Action::AddStoryCashSelected(10_000), "Adds +$10,000 directly into the selected account slot (bypasses Chapter 1 cap)!", true));
-                items.push(MenuItem::option(&format!("Add $100,000 ({acct_tag})"), Action::AddStoryCashSelected(100_000), "Adds +$100,000 directly into the selected account slot (bypasses Chapter 1 cap)!", true));
-                items.push(MenuItem::option(&format!("Add $1,000,000 ({acct_tag})"), Action::AddStoryCashSelected(1_000_000), "Adds +$1,000,000 directly into the selected account slot (bypasses Chapter 1 cap)!", true));
-                items.push(MenuItem::option(&format!("Add $10,000,000 ({acct_tag})"), Action::AddStoryCashSelected(10_000_000), "Adds +$10,000,000 directly into the selected account slot (bypasses Chapter 1 cap)!", true));
-                items.push(MenuItem::option(&format!("Set Exact Cash... ({acct_tag})"), Action::OpenTextPrompt(TextPromptKind::SetCustomCash), "Type an exact dollar balance (0 - 2B) for the selected account — bypasses Chapter 1 story limit!", true));
+                items.push(MenuItem::option(&format!("Add $1,000 ({acct_tag})"), Action::AddStoryCashSelected(1_000), "Adds +$1,000 natively into the selected account slot (updates HUD & shops)!", true));
+                items.push(MenuItem::option(&format!("Add $10,000 ({acct_tag})"), Action::AddStoryCashSelected(10_000), "Adds +$10,000 natively into the selected account slot (updates HUD & shops)!", true));
+                items.push(MenuItem::option(&format!("Add $100,000 ({acct_tag})"), Action::AddStoryCashSelected(100_000), "Adds +$100,000 natively into the selected account slot (updates HUD & shops)!", true));
+                items.push(MenuItem::option(&format!("Add $1,000,000 ({acct_tag})"), Action::AddStoryCashSelected(1_000_000), "Adds +$1,000,000 natively into the selected account slot (updates HUD & shops)!", true));
+                items.push(MenuItem::option(&format!("Add $10,000,000 ({acct_tag})"), Action::AddStoryCashSelected(10_000_000), "Adds +$10,000,000 natively into the selected account slot (updates HUD & shops)!", true));
+                items.push(MenuItem::option(&format!("Set Exact Cash... ({acct_tag})"), Action::OpenTextPrompt(TextPromptKind::SetCustomCash), "Type an exact dollar balance (0 - 2B) for the selected account — 100% native & spendable!", true));
                 items.push(MenuItem::sep("---Remove Story Mode Cash (LIVE)---"));
-                items.push(MenuItem::option(&format!("Remove $1,000 ({acct_tag})"), Action::RemoveStoryCashSelected(1_000), "Subtracts -$1,000 from the selected account (safely clamped >= $0)!", true));
-                items.push(MenuItem::option(&format!("Remove $10,000 ({acct_tag})"), Action::RemoveStoryCashSelected(10_000), "Subtracts -$10,000 from the selected account (safely clamped >= $0)!", true));
-                items.push(MenuItem::option(&format!("Remove $100,000 ({acct_tag})"), Action::RemoveStoryCashSelected(100_000), "Subtracts -$100,000 from the selected account (safely clamped >= $0)!", true));
-                items.push(MenuItem::option(&format!("Remove Custom Cash... ({acct_tag})"), Action::OpenTextPrompt(TextPromptKind::RemoveCustomCash), "Type a custom dollar amount to subtract from the selected account (clamped >= $0)!", true));
+                items.push(MenuItem::option(&format!("Remove $1,000 ({acct_tag})"), Action::RemoveStoryCashSelected(1_000), "Subtracts -$1,000 natively from the selected account (safely clamped >= $0)!", true));
+                items.push(MenuItem::option(&format!("Remove $10,000 ({acct_tag})"), Action::RemoveStoryCashSelected(10_000), "Subtracts -$10,000 natively from the selected account (safely clamped >= $0)!", true));
+                items.push(MenuItem::option(&format!("Remove $100,000 ({acct_tag})"), Action::RemoveStoryCashSelected(100_000), "Subtracts -$100,000 natively from the selected account (safely clamped >= $0)!", true));
+                items.push(MenuItem::option(&format!("Remove Custom Cash... ({acct_tag})"), Action::OpenTextPrompt(TextPromptKind::RemoveCustomCash), "Type a custom dollar amount to subtract natively from the selected account (clamped >= $0)!", true));
                 items.push(MenuItem::option(&format!("Zero Out Account ({acct_tag})"), Action::ZeroStoryCashSelected, "Resets the selected Story Mode account balance cleanly to $0!", true));
-                items.push(MenuItem::sep("---Direct Family Savings Shortcuts---"));
-                items.push(MenuItem::option("Deposit $100,000 to Family Savings", Action::AddStoryCash { amount: 100_000, bank: true }, "Deposits +$100,000 directly into live Story Mode Family Savings / Bank!", true));
-                items.push(MenuItem::option("Deposit $1,000,000 to Family Savings", Action::AddStoryCash { amount: 1_000_000, bank: true }, "Deposits +$1,000,000 directly into live Story Mode Family Savings / Bank!", true));
+                items.push(MenuItem::sep("---Direct Safe / Stash Shortcuts---"));
+                items.push(MenuItem::option("Deposit $100,000 to Safe / Stash Bag", Action::AddStoryCash { amount: 100_000, bank: true }, "Deposits +$100,000 natively into live Story Mode Safe / Stash Bag!", true));
+                items.push(MenuItem::option("Deposit $1,000,000 to Safe / Stash Bag", Action::AddStoryCash { amount: 1_000_000, bank: true }, "Deposits +$1,000,000 natively into live Story Mode Safe / Stash Bag!", true));
             }
 
             SubmenuId::WardrobeOutfits => {
@@ -12886,17 +12906,36 @@ impl MenyooState {
                 }
             }
             Action::AddStoryCash { amount, bank } => {
+                self.unlock_cash_caps = true;
+                self.sync_hook_loops();
                 if hook::enqueue(MainThreadCmd::AddStoryCash { amount, bank }) {
                     self.push_toast(
                         "Cash & Bank",
-                        if bank { "Family Savings" } else { "Pocket Cash" },
-                        &format!("Added +${amount} directly to Story Mode inventory!"),
+                        if bank { "Safe / Stash Bag" } else { "Pocket Cash" },
+                        &format!("Added +${amount} natively (cap unlocked & spendable)!"),
                         Duration::from_secs(4),
                         true,
                     );
                 } else {
                     self.push_toast("Cash & Bank", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
+            }
+            Action::ToggleUnlockCashCaps => {
+                let next = !(self.unlock_cash_caps || hook::cash_caps_unlocked());
+                self.unlock_cash_caps = next;
+                self.sync_hook_loops();
+                let _ = hook::enqueue(MainThreadCmd::SetUnlockCashCaps(next));
+                self.push_toast(
+                    "Cash & Bank",
+                    if next { "Cash Caps Unlocked ($2B)" } else { "Vanilla Cash Caps Restored" },
+                    if next {
+                        "Chapter 1 $15K/$20K limits raised to $2B — added money updates HUD & spends in all shops!"
+                    } else {
+                        "Restored original Chapter 1 vanilla cash limits."
+                    },
+                    Duration::from_secs(4),
+                    next,
+                );
             }
             Action::CycleCashAccount => {
                 self.cash_account_idx = if dir < 0 {
@@ -12910,13 +12949,15 @@ impl MenyooState {
                 let acct_lbl = match acct {
                     0 => "Pocket Cash",
                     1 => "Wallet / ATM Account",
-                    _ => "Bank / Family Savings",
+                    _ => "Safe / Stash Bag",
                 };
+                self.unlock_cash_caps = true;
+                self.sync_hook_loops();
                 if hook::enqueue(MainThreadCmd::AddStoryCashAccount { amount, account: acct }) {
                     self.push_toast(
                         "Cash & Bank",
                         acct_lbl,
-                        &format!("Added +${amount} directly to {acct_lbl} (Ch1 cap bypass)!"),
+                        &format!("Added +${amount} natively to {acct_lbl} ($2B cap unlocked)!"),
                         Duration::from_secs(4),
                         true,
                     );
@@ -12929,13 +12970,13 @@ impl MenyooState {
                 let acct_lbl = match acct {
                     0 => "Pocket Cash",
                     1 => "Wallet / ATM Account",
-                    _ => "Bank / Family Savings",
+                    _ => "Safe / Stash Bag",
                 };
                 if hook::enqueue(MainThreadCmd::RemoveStoryCashAccount { amount, account: acct }) {
                     self.push_toast(
                         "Cash & Bank",
                         acct_lbl,
-                        &format!("Removed -${amount} from {acct_lbl} (clamped >= $0)!"),
+                        &format!("Removed -${amount} natively from {acct_lbl} (clamped >= $0)!"),
                         Duration::from_secs(4),
                         true,
                     );
@@ -12948,7 +12989,7 @@ impl MenyooState {
                 let acct_lbl = match acct {
                     0 => "Pocket Cash",
                     1 => "Wallet / ATM Account",
-                    _ => "Bank / Family Savings",
+                    _ => "Safe / Stash Bag",
                 };
                 if hook::enqueue(MainThreadCmd::SetStoryCashAccount { amount: 0, account: acct }) {
                     self.push_toast(
@@ -20187,6 +20228,7 @@ impl MenyooState {
         self.native_thermalvision = false;
         self.disable_cinematic_slowmo = false;
         self.disable_veh_cam_autocenter = false;
+        self.unlock_cash_caps = false;
         self.bullet_time_on_aim = false;
         self.timescale = 1.0;
         self.world_time_scale = 1.0;
@@ -21918,5 +21960,37 @@ mod tests {
         assert!((s.search_btn_hover_t - 0.0).abs() < 1e-6);
         assert!(s.search_btn_click_at.is_none());
         assert!(s.search_btn_glint_at.is_none());
+    }
+
+    #[test]
+    fn v315_cash_caps_toggle_and_account_row_lengths() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        hook::set_loop_mask(0);
+        hook::set_loop_mask_ex(0);
+        let mut s = MenyooState::new();
+        s.enter_sub(SubmenuId::CashEditor);
+        for acct in 0..3u8 {
+            s.cash_account_idx = acct;
+            let items = s.build_items();
+            for it in &items {
+                if !it.is_break {
+                    assert!(
+                        it.label.chars().count() <= 38,
+                        "CashEditor row '{}' ({} chars) exceeds 38-char safe budget",
+                        it.label,
+                        it.label.chars().count()
+                    );
+                }
+            }
+        }
+        assert!(!s.unlock_cash_caps);
+        s.execute(Action::ToggleUnlockCashCaps, 0);
+        assert!(s.unlock_cash_caps);
+        assert_ne!(hook::active_loop_mask_ex() & hook::LOOP_EX_UNLOCK_CASH_CAPS, 0);
+        let preset = s.capture_startup_preset();
+        assert!(preset.unlock_cash_caps);
+        s.reset_all_to_vanilla();
+        assert!(!s.unlock_cash_caps);
+        assert_eq!(hook::active_loop_mask_ex() & hook::LOOP_EX_UNLOCK_CASH_CAPS, 0);
     }
 }

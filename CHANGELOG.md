@@ -2,6 +2,22 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v3.1.5 — 100% Native Spendable Cash & Reversible `$2B` Cap Unlock, Fixed Player Height / Scale Movement Freeze & Schema v35 `Preset Composites`
+
+### Native Spendable Cash, Movement-Safe Player Height Scaling & 1-Click Composite Vehicle Presets (Schema v35 — `1,014` Active RVAs, `211` Curated LSC Categories, `15,901` Catalog Entries)
+- **100% Native Spendable Cash & Reversible `$2B` Cap Unlock (`Cash & Bank` — `src/hook.rs`, `src/config.rs`, `src/menu.rs`):**
+  - **Root Cause Fixed:** Direct-poking currency quantities above early-chapter caps (`$15K` / `$20K`) bypassed the engine transaction completion event (leaving the Top-Right HUD & Phone Banking App frozen) and caused shop purchases to fail the engine's post-deduction max-cap validator (`OVER_CAPACITY` rollback).
+  - **Reversible 3-Layer Cap Unlocker (`Unlock Cash Caps ($2B Spendable)`):** Cleanly raises all 3 engine cash-cap layers — Per-Inventory Override SwissTable (`i64`), Catalog `CItemInfo` default cap array (`i64`), and Container Slot max qty (`i32`, cash leaf slot only) — to **`$2,000,000,000`**, while saving every original address for exact vanilla restore on toggle OFF, **`Reset Everything to Default (Vanilla)`**, and shutdown (`uninstall()`). Includes automatic one-shot boot unbrick for any existing over-cap save + periodic maintenance while active (`0.000 ms` idle when OFF; persisted in `StartupPreset`).
+  - **100% Native Engine ADD & REMOVE Transactions + Exact 1:1 HUD Accounts:** Deleted all raw quantity pokes and pending override patches; `Add`, `Remove`, `Set Exact`, and `Zero Out` now run through native inventory ADD (`try_add_cash_to_slot`) and REMOVE (`inv_remove_item_by_guid`) transactions across **`Pocket Cash`** (top-right green pocket), **`Wallet / ATM Account`** (top-right purple icon & Phone checking), and **`Safe / Stash Bag`** (top-right green bag icon) so added money updates the Top-Right HUD & Phone Banking App live and **spends cleanly in every shop, LSC, and ATM** even in Chapter 1.
+- **Fixed Player Height / Scale Movement Freeze (`Body Height / Scale` — `src/hook.rs`, `src/menu.rs`):**
+  - Removed the per-tick `CEntity::SetMatrix(..., bUpdatePhys=1, bWarp=1)` physics-warp loop that locked player movement whenever height was changed (`CPed::m_matrix` stays 100% unit orthonormal at all times, with automatic one-time orthonormal recovery if an older session left a scaled matrix).
+  - Switched uniform player height scaling (`0.35x–3.00x` / `120–240 cm`) cleanly into the render-time bone scaler (`with_scaled_player_skeleton`) around a self-calibrated ground-plane `z_pivot` so soles stay planted on the ground while walking, sprinting, jumping, climbing, and driving work at full speed (composes cleanly with Fat, Muscle, and Granular Body Sculpt and restores every bone byte-for-byte after GPU upload; `0.000 ms` idle at `1.0x`).
+- **Schema v35 — 1-Click `Preset Composites` (`211` Curated Vehicle Mod Categories) & i18n Parity (`config/rvas.example.json`, `config/languages/*.json`):**
+  - Added **`Preset Composites`** at slot #1 of `veh_mod_categories` (`210 -> 211`), surfacing 1-click built-in widebody / custom / military composite presets right at the top of **`Menyoo Customs → Vehicle LSC Mods`** on compatible vehicles (`Install-Menyoo.cmd` auto-upgrades existing `v3.1.4` `rvas.json` via Schema `34 -> 35`).
+  - Synced `pt-BR`, `fr-FR`, and `es-ES` language packs to **`597` strings each** (`100%` parity, `0` row labels `> 42` chars, PS 5.1 JSON OK); trimmed 2-line footer descriptions cleanly; **`152/152` full parallel release tests PASS (`0` warnings, `0` flakes)**.
+
+---
+
 ## v3.1.4 — Direct-HID DualSense/DS4 Phone Isolation, `Block ALL Game Input` Default ON, Animated Header Search Button, Native `No Vehicle Camera Auto-Center`, Real Gym `Muscle Definition (Abs/Flex)`, Center-Locked No-Clip, Explicit-Slot Cash, Co-Op v2 Driving & Full-Stack Optimization
 
 ### Controller Direct-HID Isolation, Header Search Button, Community Feature Pack & Full-Stack Optimization (Schema v34 — `1,014` Active RVAs, `210` Curated LSC Categories, `15,901` Catalog Entries)
