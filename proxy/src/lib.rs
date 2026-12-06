@@ -935,7 +935,13 @@ static WRAPPED_SC_LOGGED: AtomicBool = AtomicBool::new(false);
 static DIAG_RESOLVE_MISS_LOGGED: AtomicBool = AtomicBool::new(false);
 static DIAG_GETBUF_ERR_LOGGED: AtomicBool = AtomicBool::new(false);
 static DIAG_RESET_ERR_LOGGED: AtomicBool = AtomicBool::new(false);
+static DIAG_CLOSE_ERR_LOGGED: AtomicBool = AtomicBool::new(false);
+static DIAG_OVERLAY_FAIL_LOGGED: AtomicBool = AtomicBool::new(false);
+static DIAG_FIRST_DRAW_LOGGED: AtomicBool = AtomicBool::new(false);
+static DIAG_FIRST_MENU_OPEN_DRAW_LOGGED: AtomicBool = AtomicBool::new(false);
+static DIAG_OPEN_KEY_SEEN_LOGGED: AtomicBool = AtomicBool::new(false);
 static DIAG_SL_UNWRAP_LOGGED: AtomicBool = AtomicBool::new(false);
+static DIAG_SL_BACK_UNWRAP_LOGGED: AtomicBool = AtomicBool::new(false);
 
 type SlGetNativeInterfaceFn = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
 
@@ -1119,22 +1125,34 @@ fn maybe_run_proxy_verify(base: usize) {
     };
     let dir = PathBuf::from(dir);
     let _ = std::fs::create_dir_all(&dir);
-    // Wait for live 3D gameplay ticks & valid player ped before capturing proof screenshots.
-    let deadline = Instant::now() + Duration::from_secs(90);
-    while Instant::now() < deadline {
-        let ticks = menyoo_dx12::hook::tick_count();
-        let stuff = menyoo_dx12::config::resolve_stuff_dir();
-        let rvas = menyoo_dx12::trainer::RvaTable::load(&stuff);
-        let has_ped = base != 0
-            && rvas.local_player_ped != 0
-            && menyoo_dx12::trainer::safe_read::<u64>(base + rvas.local_player_ped as usize)
-                .is_some_and(|p| p > 0x10000);
-        if ticks >= 180 && has_ped {
-            break;
+    // Wait for live 3D gameplay ticks & valid player ped before capturing proof screenshots,
+    // unless `MENYOO_DX12_PROXY_VERIFY_IMMEDIATE=1` asks for immediate title-screen overlay proof.
+    let immediate = std::env::var("MENYOO_DX12_PROXY_VERIFY_IMMEDIATE")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if immediate {
+        let dl = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < dl && !FIRST_PRESENT_LOGGED.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(150));
         }
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_secs(2));
+    } else {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while Instant::now() < deadline {
+            let ticks = menyoo_dx12::hook::tick_count();
+            let stuff = menyoo_dx12::config::resolve_stuff_dir();
+            let rvas = menyoo_dx12::trainer::RvaTable::load(&stuff);
+            let has_ped = base != 0
+                && rvas.local_player_ped != 0
+                && menyoo_dx12::trainer::safe_read::<u64>(base + rvas.local_player_ped as usize)
+                    .is_some_and(|p| p > 0x10000);
+            if ticks >= 180 && has_ped {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        std::thread::sleep(Duration::from_secs(4));
     }
-    std::thread::sleep(Duration::from_secs(4));
 
     const RB_LEFT: u32 = 0x800 | 0x100;
     const BTN_A: u32 = 0x4;
@@ -1166,6 +1184,10 @@ fn maybe_run_proxy_verify(base: usize) {
     let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
     let reopen = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
     let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+    if immediate {
+        // Leave Menyoo open briefly so external HWND window capture verifies actual screen presentation!
+        std::thread::sleep(Duration::from_secs(8));
+    }
     let _ = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
     let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
 
@@ -1500,6 +1522,7 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
         proxy_log("[Menyoo DX12] queue.GetDevice returned null ID3D12Device.");
         return;
     };
+    let raw_device_raw = raw_device.as_raw();
     let device = if let Some(nat_dev) = try_unwrap_streamline_raw(raw_device.as_raw())
         && let Some(nat_unk) = (unsafe { IUnknown::from_raw_borrowed(&nat_dev) })
         && let Ok(unwrapped_dev) = nat_unk.cast::<ID3D12Device>()
@@ -1508,6 +1531,7 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
     } else {
         raw_device
     };
+    let sl_dev_unwrapped = device.as_raw() != raw_device_raw;
     let Some(sc_unk) = (unsafe { IUnknown::from_raw_borrowed(&sc_raw) }) else {
         return;
     };
@@ -1680,6 +1704,15 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
                 mem_last_time: now - Duration::from_secs(1),
             },
         );
+        proxy_log(&format!(
+            "[Menyoo DX12] SwapChain registered: sc=0x{:X} canon=0x{:X} hwnd=0x{:X} sl_q={} sl_dev={} ctxs={}",
+            sc_raw as usize,
+            canon_key,
+            hwnd_key,
+            unwrapped_q.is_some(),
+            sl_dev_unwrapped,
+            reg.ctxs.len(),
+        ));
     }
 }
 
@@ -1702,7 +1735,7 @@ fn transition_barrier(
     }
 }
 
-fn composite_on_swapchain(sc_raw: *mut c_void) {
+fn composite_on_swapchain(sc_raw: *mut c_void) -> bool {
     menyoo_dx12::note_present_frame();
     if !FIRST_PRESENT_LOGGED.swap(true, Ordering::Relaxed) {
         // Re-scan lazily loaded input DLLs (e.g. SDL3.dll / SDL2.dll loaded after DXGI attach).
@@ -1716,11 +1749,11 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
     // Ultra-fast 0.00 ms closed-menu passthrough: ZERO mutex locks, ZERO OS memory queries,
     // and ZERO Direct-queue `ExecuteCommandLists` / `Signal` submits (preserves Smooth Motion / FG!).
     if !want_postfx && !want_overlay && !want_fps {
-        return;
+        return true;
     }
 
     let Ok(mut reg) = swapchains().lock() else {
-        return;
+        return false;
     };
     let Some(key) = reg.resolve_key(sc_raw) else {
         if !DIAG_RESOLVE_MISS_LOGGED.swap(true, Ordering::Relaxed) {
@@ -1731,10 +1764,10 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
                 detect_loaded_graphics_layers(),
             ));
         }
-        return;
+        return false;
     };
     let Some(ctx) = reg.ctxs.get_mut(&key) else {
-        return;
+        return false;
     };
 
     if want_fps {
@@ -1772,46 +1805,60 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
     }
 
     if !want_postfx && !want_overlay {
-        return;
+        return true;
     }
 
     let slot = ctx.frame_idx % NUM_ALLOCS;
     ctx.wait_for(ctx.alloc_fence[slot]);
 
     let Some(sc_unk) = (unsafe { IUnknown::from_raw_borrowed(&sc_raw) }) else {
-        return;
+        return true;
     };
     let Ok(swapchain3) = sc_unk.cast::<IDXGISwapChain3>() else {
-        return;
+        return true;
     };
     let back_idx = unsafe { swapchain3.GetCurrentBackBufferIndex() };
-    let back = match unsafe { swapchain3.GetBuffer::<ID3D12Resource>(back_idx) } {
+    let raw_back = match unsafe { swapchain3.GetBuffer::<ID3D12Resource>(back_idx) } {
         Ok(b) => b,
         Err(e) => {
             if !DIAG_GETBUF_ERR_LOGGED.swap(true, Ordering::Relaxed) {
                 proxy_log(&format!("[Menyoo DX12] swapchain3.GetBuffer({back_idx}) failed: {e}"));
             }
-            return;
+            return true;
         }
+    };
+    let sl_back_unwrapped;
+    let back = if let Some(nat_back) = try_unwrap_streamline_raw(raw_back.as_raw())
+        && let Some(nat_unk) = (unsafe { IUnknown::from_raw_borrowed(&nat_back) })
+        && let Ok(unwrapped_res) = nat_unk.cast::<ID3D12Resource>()
+    {
+        sl_back_unwrapped = true;
+        if !DIAG_SL_BACK_UNWRAP_LOGGED.swap(true, Ordering::Relaxed) {
+            proxy_log("[Menyoo DX12] Unwrapped Streamline proxy backbuffer ID3D12Resource via slGetNativeInterface.");
+        }
+        unwrapped_res
+    } else {
+        sl_back_unwrapped = false;
+        raw_back
     };
     let desc = unsafe { back.GetDesc() };
     let format = menyoo_dx12::d3d12_quad::normalize_rtv_format(desc.Format);
     let size = (desc.Width as u32, desc.Height);
     if size.0 == 0 || size.1 == 0 {
-        return;
+        return true;
     }
 
     if let Err(e) = unsafe { ctx.allocs[slot].Reset() } {
         if !DIAG_RESET_ERR_LOGGED.swap(true, Ordering::Relaxed) {
             proxy_log(&format!("[Menyoo DX12] CommandAllocator.Reset failed: {e}"));
         }
-        return;
+        return true;
     }
     if let Err(e) = unsafe { ctx.cmd_list.Reset(&ctx.allocs[slot], None) } {
         if !DIAG_RESET_ERR_LOGGED.swap(true, Ordering::Relaxed) {
             proxy_log(&format!("[Menyoo DX12] CommandList.Reset failed: {e}"));
         }
-        return;
+        return true;
     }
 
     let b_in = transition_barrier(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -1822,13 +1869,58 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
         drew |= menyoo_dx12::record_present_postfx(&ctx.device, &ctx.cmd_list, &back, format);
     }
     if want_overlay {
-        drew |= menyoo_dx12::record_present_overlay(&ctx.device, &ctx.cmd_list, &back, format, size);
+        let ov_ok = menyoo_dx12::record_present_overlay(&ctx.device, &ctx.cmd_list, &back, format, size);
+        // Only log an error when `has_overlay_to_draw()` is STILL true (avoids false positives on
+        // natural startup-toast timeout where `has_visible_hud()` flipped false inside `tick_animations`).
+        if !ov_ok
+            && menyoo_dx12::has_overlay_to_draw()
+            && !DIAG_OVERLAY_FAIL_LOGGED.swap(true, Ordering::Relaxed)
+        {
+            proxy_log(&format!(
+                "[Menyoo DX12] ERROR: record_present_overlay returned false (raw_fmt={} norm_fmt={} size={}x{} back_idx={} sl_back={})",
+                desc.Format.0, format.0, size.0, size.1, back_idx, sl_back_unwrapped
+            ));
+        }
+        drew |= ov_ok;
     }
 
     let b_out = transition_barrier(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     unsafe { ctx.cmd_list.ResourceBarrier(&[b_out]) };
 
-    if unsafe { ctx.cmd_list.Close() }.is_ok() && drew {
+    let close_res = unsafe { ctx.cmd_list.Close() };
+    if let Err(ref e) = close_res {
+        if !DIAG_CLOSE_ERR_LOGGED.swap(true, Ordering::Relaxed) {
+            proxy_log(&format!("[Menyoo DX12] ERROR: CommandList.Close failed: {e}"));
+        }
+    }
+    if want_overlay && !DIAG_FIRST_DRAW_LOGGED.swap(true, Ordering::Relaxed) {
+        proxy_log(&format!(
+            "[Menyoo DX12] First overlay composite: sc=0x{:X} back_idx={} fmt={}->{} size={}x{} sl_back={} drew={} close_ok={}",
+            sc_raw as usize,
+            back_idx,
+            desc.Format.0,
+            format.0,
+            size.0,
+            size.1,
+            sl_back_unwrapped,
+            drew,
+            close_res.is_ok(),
+        ));
+    }
+    if want_overlay && menyoo_dx12::is_open() && !DIAG_FIRST_MENU_OPEN_DRAW_LOGGED.swap(true, Ordering::Relaxed) {
+        proxy_log(&format!(
+            "[Menyoo DX12] First open-menu frame drawn: sc=0x{:X} back_idx={} fmt={}->{} size={}x{} drew={} close_ok={}",
+            sc_raw as usize,
+            back_idx,
+            desc.Format.0,
+            format.0,
+            size.0,
+            size.1,
+            drew,
+            close_res.is_ok(),
+        ));
+    }
+    if close_res.is_ok() && drew {
         let lists: [Option<ID3D12CommandList>; 1] = [Some(ctx.cmd_list.clone().into())];
         unsafe { ctx.queue.ExecuteCommandLists(&lists) };
         ctx.fence_val = ctx.fence_val.wrapping_add(1);
@@ -1836,6 +1928,7 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
         ctx.alloc_fence[slot] = ctx.fence_val;
         ctx.frame_idx = ctx.frame_idx.wrapping_add(1);
     }
+    true
 }
 
 /// Hybrid sleep + micro-spin frame pacer honoring Menyoo's universal Frame Rate Cap
@@ -1887,16 +1980,19 @@ unsafe extern "system" fn hooked_present(
     let orig: PresentFn = unsafe { std::mem::transmute(orig_ptr) };
 
     let is_test = (flags & DXGI_PRESENT_TEST_FLAG) != 0;
-    let was_in = IN_PRESENT.with(|c| {
-        let prev = c.get();
-        c.set(true);
-        prev
-    });
+    let was_in = IN_PRESENT.with(|c| c.get());
+    let mut matched = false;
     if !was_in && !is_test {
-        composite_on_swapchain(this);
+        IN_PRESENT.with(|c| c.set(true));
+        matched = composite_on_swapchain(this);
+        if !matched {
+            IN_PRESENT.with(|c| c.set(false));
+        }
     }
     let hr = unsafe { orig(this, sync_interval, flags) };
-    IN_PRESENT.with(|c| c.set(was_in));
+    if matched {
+        IN_PRESENT.with(|c| c.set(was_in));
+    }
     if !was_in && !is_test && hr.is_ok() {
         pace_fps_cap();
     }
@@ -1925,16 +2021,19 @@ unsafe extern "system" fn hooked_present1(
     let orig: Present1Fn = unsafe { std::mem::transmute(orig_ptr) };
 
     let is_test = (flags & DXGI_PRESENT_TEST_FLAG) != 0;
-    let was_in = IN_PRESENT.with(|c| {
-        let prev = c.get();
-        c.set(true);
-        prev
-    });
+    let was_in = IN_PRESENT.with(|c| c.get());
+    let mut matched = false;
     if !was_in && !is_test {
-        composite_on_swapchain(this);
+        IN_PRESENT.with(|c| c.set(true));
+        matched = composite_on_swapchain(this);
+        if !matched {
+            IN_PRESENT.with(|c| c.set(false));
+        }
     }
     let hr = unsafe { orig(this, sync_interval, flags, present_params) };
-    IN_PRESENT.with(|c| c.set(was_in));
+    if matched {
+        IN_PRESENT.with(|c| c.set(was_in));
+    }
     if !was_in && !is_test && hr.is_ok() {
         pace_fps_cap();
     }
@@ -1993,7 +2092,7 @@ unsafe extern "system" fn hooked_resize_buffers1(
         return HRESULT(-2147467259i32);
     }
     let orig: ResizeBuffers1Fn = unsafe { std::mem::transmute(orig_ptr) };
-    unsafe {
+    let hr = unsafe {
         orig(
             this,
             buffer_count,
@@ -2004,7 +2103,25 @@ unsafe extern "system" fn hooked_resize_buffers1(
             p_creation_node_mask,
             pp_present_queue,
         )
+    };
+    // If `ResizeBuffers1` reassigned the swapchain's command queue (e.g. interposer / FG pacing),
+    // update `ctx.queue` cleanly so subsequent overlay submits stay synchronized on the active queue!
+    if hr.is_ok() && !pp_present_queue.is_null() {
+        let raw_q = unsafe { *pp_present_queue };
+        if !raw_q.is_null() {
+            let q_src = try_unwrap_streamline_raw(raw_q).unwrap_or(raw_q);
+            if let Some(unk) = (unsafe { IUnknown::from_raw_borrowed(&q_src) })
+                && let Ok(new_q) = unk.cast::<ID3D12CommandQueue>()
+                && unsafe { new_q.GetDesc().Type } == D3D12_COMMAND_LIST_TYPE_DIRECT
+                && let Ok(mut reg) = swapchains().lock()
+                && let Some(key) = reg.resolve_key(this)
+                && let Some(ctx) = reg.ctxs.get_mut(&key)
+            {
+                ctx.queue = new_q;
+            }
+        }
     }
+    hr
 }
 
 // ---------------------------------------------------------------------------
@@ -2055,6 +2172,9 @@ unsafe extern "system" fn proxy_wndproc(
             return 0;
         }
     }
+    if (0x0200..=0x020E).contains(&msg) && menyoo_dx12::blocks_game_all_analog_and_mouse() {
+        return 0;
+    }
     if msg == WM_SETFOCUS
         || (matches!(msg, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
             && (wparam & 0xFFFF) == 0x14)
@@ -2065,7 +2185,26 @@ unsafe extern "system" fn proxy_wndproc(
         }
     }
     if matches!(msg, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP) {
-        if menyoo_dx12::blocks_game_vk((wparam & 0xFFFF) as u32) {
+        let vk = (wparam & 0xFFFF) as u32;
+        let open_vk = menyoo_dx12::open_key_vk();
+        // Forward fresh (non-repeat) open-key edges directly from the game's HWND so `F7` works
+        // reliably even on `< 8 ms` taps or unusual `GetForegroundWindow()` focus setups!
+        if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)
+            && open_vk != 0
+            && vk == open_vk
+            && ((lparam as usize) & (1usize << 30)) == 0
+        {
+            let ctrl_held = resolve_real_user32_get_key_state()
+                .is_some_and(|gks| unsafe { gks(0x11) < 0 });
+            menyoo_dx12::notify_wndproc_open_key(ctrl_held);
+            if !DIAG_OPEN_KEY_SEEN_LOGGED.swap(true, Ordering::Relaxed) {
+                proxy_log(&format!(
+                    "[Menyoo DX12] Open key WM_KEYDOWN seen on hwnd=0x{:X} (vk=0x{vk:02X}, ctrl={ctrl_held}).",
+                    hwnd as usize,
+                ));
+            }
+        }
+        if menyoo_dx12::blocks_game_vk(vk) {
             return 0;
         }
     }
@@ -2141,6 +2280,10 @@ static ORIG_HIDP_GET_USAGE_VALUE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_HIDP_GET_USAGES: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL3_GET_GAMEPAD_BUTTON: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL2_GET_GAMEPAD_BUTTON: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SDL3_GET_GAMEPAD_AXIS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SDL2_GET_GAMEPAD_AXIS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SDL_GET_MOUSE_STATE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SDL_GET_REL_MOUSE_STATE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL3_POLL_EVENT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL2_POLL_EVENT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL3_PEEP_EVENTS: AtomicUsize = AtomicUsize::new(0);
@@ -2196,6 +2339,8 @@ type HidPGetUsagesFn = unsafe extern "system" fn(
     u32,
 ) -> i32;
 type SdlGetGamepadButtonFn = unsafe extern "C" fn(*mut c_void, i32) -> u8;
+type SdlGetGamepadAxisFn = unsafe extern "C" fn(*mut c_void, i32) -> i16;
+type SdlGetMouseStateFn = unsafe extern "C" fn(*mut u32, *mut u32) -> u32;
 type SdlPollEventFn = unsafe extern "C" fn(*mut c_void) -> i32;
 type SdlPeepEventsFn = unsafe extern "C" fn(*mut c_void, i32, i32, u32, u32) -> i32;
 type SdlGetKeyboardStateFn = unsafe extern "C" fn(*mut i32) -> *const u8;
@@ -2208,6 +2353,7 @@ const HID_USAGE_PAGE_BUTTON: u16 = 0x09;
 const HID_HATSWITCH_NEUTRAL: u32 = 8;
 
 const RID_INPUT: u32 = 0x1000_0003;
+const RIM_TYPEMOUSE: u32 = 0;
 const RIM_TYPEKEYBOARD: u32 = 1;
 const RIM_TYPEHID: u32 = 2;
 const RIDI_DEVICEINFO: u32 = 0x2000_000B;
@@ -2219,8 +2365,18 @@ const XINPUT_RB: u16 = 0x0200;
 const SDL_EVENT_KEY_DOWN: u32 = 0x300;
 const SDL_EVENT_KEY_UP: u32 = 0x301;
 const SDL_EVENT_TEXT_INPUT: u32 = 0x303;
+const SDL_EVENT_MOUSE_MOTION: u32 = 0x400;
+const SDL_EVENT_MOUSE_BUTTON_DOWN: u32 = 0x401;
+const SDL_EVENT_MOUSE_BUTTON_UP: u32 = 0x402;
+const SDL_EVENT_MOUSE_WHEEL: u32 = 0x403;
+const SDL_EVENT_JOYSTICK_AXIS_MOTION: u32 = 0x600;
+const SDL_EVENT_JOYSTICK_HAT_MOTION: u32 = 0x602;
+const SDL_EVENT_JOYSTICK_BUTTON_DOWN: u32 = 0x603;
+const SDL_EVENT_JOYSTICK_BUTTON_UP: u32 = 0x604;
+const SDL3_EVENT_GAMEPAD_AXIS_MOTION: u32 = 0x652;
 const SDL3_EVENT_GAMEPAD_BUTTON_DOWN: u32 = 0x653;
 const SDL3_EVENT_GAMEPAD_BUTTON_UP: u32 = 0x654;
+const SDL2_EVENT_CONTROLLER_AXIS_MOTION: u32 = 0x650;
 const SDL2_EVENT_CONTROLLER_BUTTON_DOWN: u32 = 0x651;
 const SDL2_EVENT_CONTROLLER_BUTTON_UP: u32 = 0x652;
 const SDL3_EVENT_STRIDE: usize = 128;
@@ -2348,12 +2504,24 @@ fn norm_hid_u8_axis(raw: u8, invert: bool) -> f32 {
     }
 }
 
-/// Parses standard Sony PS5 DualSense & PS4 DualShock 4 USB / Bluetooth HID input reports into
-/// `(bridge_buttons_mask, lt, rt, lx, ly, buttons0_idx, buttons1_idx)`.
-fn parse_sony_hid_report(
-    kind: SonyHidKind,
-    report: &[u8],
-) -> Option<(u32, u8, u8, f32, f32, usize, usize)> {
+struct SonyHidParsed {
+    mask: u32,
+    lt: u8,
+    rt: u8,
+    lx: f32,
+    ly: f32,
+    lx_i: usize,
+    ly_i: usize,
+    rx_i: usize,
+    ry_i: usize,
+    lt_i: usize,
+    rt_i: usize,
+    b0_i: usize,
+    b1_i: usize,
+}
+
+/// Parses standard Sony PS5 DualSense & PS4 DualShock 4 USB / Bluetooth HID input reports.
+fn parse_sony_hid_report(kind: SonyHidKind, report: &[u8]) -> Option<SonyHidParsed> {
     if report.is_empty() {
         return None;
     }
@@ -2370,6 +2538,8 @@ fn parse_sony_hid_report(
         (SonyHidKind::DualShock4, 0x11, len) if len >= 12 => (3, 4, 10, 11, 7, 8),
         _ => return None,
     };
+    let rx_i = lx_i + 2;
+    let ry_i = ly_i + 2;
     let b0 = report[b0_i];
     let b1 = report[b1_i];
     let mut mask = 0u32;
@@ -2398,7 +2568,21 @@ fn parse_sony_hid_report(
     let rt = report[rt_i];
     let lx = norm_hid_u8_axis(report[lx_i], false);
     let ly = norm_hid_u8_axis(report[ly_i], true);
-    Some((mask, lt, rt, lx, ly, b0_i, b1_i))
+    Some(SonyHidParsed {
+        mask,
+        lt,
+        rt,
+        lx,
+        ly,
+        lx_i,
+        ly_i,
+        rx_i,
+        ry_i,
+        lt_i,
+        rt_i,
+        b0_i,
+        b1_i,
+    })
 }
 
 #[repr(C)]
@@ -2407,6 +2591,23 @@ struct RawInputHeader {
     dw_size: u32,
     h_device: *mut c_void,
     w_param: usize,
+}
+
+#[repr(C)]
+struct RawMouse {
+    us_flags: u16,
+    _pad: u16,
+    ul_buttons: u32,
+    ul_raw_buttons: u32,
+    l_last_x: i32,
+    l_last_y: i32,
+    ul_extra_information: u32,
+}
+
+#[repr(C)]
+struct RawInputMousePacket {
+    header: RawInputHeader,
+    mouse: RawMouse,
 }
 
 #[repr(C)]
@@ -2502,29 +2703,47 @@ unsafe extern "system" fn hook_get_keyboard_state(lp_key_state: *mut u8) -> i32 
 ///   leaving Square (`0x10`), Triangle (`0x80`), L1/R1, L2/R2, sticks & triggers untouched!
 /// - Closed toggle-chord / post-close release latch: masks hat and any still-latched Cross/Circle.
 fn filter_sony_hid_report_in_place(kind: SonyHidKind, rep: &mut [u8]) {
-    let Some((mask, lt, rt, lx, ly, b0_i, b1_i)) = parse_sony_hid_report(kind, rep) else {
+    let Some(p) = parse_sony_hid_report(kind, rep) else {
         return;
     };
-    menyoo_dx12::note_raw_hid_gamepad(mask, lt, rt, lx, ly, menyoo_dx12::PAD_KIND_PLAYSTATION);
+    menyoo_dx12::note_raw_hid_gamepad(
+        p.mask,
+        p.lt,
+        p.rt,
+        p.lx,
+        p.ly,
+        menyoo_dx12::PAD_KIND_PLAYSTATION,
+    );
+    if menyoo_dx12::blocks_game_all_analog_and_mouse() {
+        rep[p.lx_i] = 128;
+        rep[p.ly_i] = 128;
+        rep[p.rx_i] = 128;
+        rep[p.ry_i] = 128;
+        rep[p.lt_i] = 0;
+        rep[p.rt_i] = 0;
+        rep[p.b0_i] = 0x08;
+        rep[p.b1_i] = 0;
+        return;
+    }
     let block_capture = menyoo_dx12::blocks_game_pad_capture();
     let menu_open = menyoo_dx12::is_open();
     let block_dpad = menyoo_dx12::blocks_game_dpad();
-    let toggle_chord = (mask & (0x0800 | 0x0100)) == (0x0800 | 0x0100);
+    let toggle_chord = (p.mask & (0x0800 | 0x0100)) == (0x0800 | 0x0100);
     if block_capture {
-        rep[b0_i] = 0x08; // Neutral hat + clear Square/Cross/Circle/Triangle
-        rep[b1_i] &= 0xC0; // Preserve L3/R3, clear L1/R1/L2/R2/Create/Options
+        rep[p.b0_i] = 0x08; // Neutral hat + clear Square/Cross/Circle/Triangle
+        rep[p.b1_i] &= 0xC0; // Preserve L3/R3, clear L1/R1/L2/R2/Create/Options
     } else if menu_open {
         // Neutral hat (0x08) + clear Cross (0x20) & Circle (0x40); keep Square (0x10) & Triangle (0x80)!
-        rep[b0_i] = (rep[b0_i] & 0x90) | 0x08;
+        rep[p.b0_i] = (rep[p.b0_i] & 0x90) | 0x08;
     } else {
         if block_dpad || toggle_chord {
-            rep[b0_i] = (rep[b0_i] & 0xF0) | 0x08;
+            rep[p.b0_i] = (rep[p.b0_i] & 0xF0) | 0x08;
         }
-        if (rep[b0_i] & 0x20) != 0 && menyoo_dx12::blocks_game_sdl_gamepad_button(0) {
-            rep[b0_i] &= !0x20;
+        if (rep[p.b0_i] & 0x20) != 0 && menyoo_dx12::blocks_game_sdl_gamepad_button(0) {
+            rep[p.b0_i] &= !0x20;
         }
-        if (rep[b0_i] & 0x40) != 0 && menyoo_dx12::blocks_game_sdl_gamepad_button(1) {
-            rep[b0_i] &= !0x40;
+        if (rep[p.b0_i] & 0x40) != 0 && menyoo_dx12::blocks_game_sdl_gamepad_button(1) {
+            rep[p.b0_i] &= !0x40;
         }
     }
 }
@@ -2536,7 +2755,16 @@ unsafe fn filter_raw_input_packet(p_data: *mut c_void, pkt_len: usize) {
         return;
     }
     let hdr = unsafe { &*(p_data as *const RawInputHeader) };
-    if hdr.dw_type == RIM_TYPEKEYBOARD && pkt_len >= std::mem::size_of::<RawInputKeyboardPacket>() {
+    if hdr.dw_type == RIM_TYPEMOUSE && pkt_len >= std::mem::size_of::<RawInputMousePacket>() {
+        if menyoo_dx12::blocks_game_all_analog_and_mouse() {
+            let pkt = unsafe { &mut *(p_data as *mut RawInputMousePacket) };
+            pkt.mouse.ul_buttons = 0;
+            pkt.mouse.ul_raw_buttons = 0;
+            pkt.mouse.l_last_x = 0;
+            pkt.mouse.l_last_y = 0;
+            pkt.mouse.ul_extra_information = 0;
+        }
+    } else if hdr.dw_type == RIM_TYPEKEYBOARD && pkt_len >= std::mem::size_of::<RawInputKeyboardPacket>() {
         let pkt = unsafe { &mut *(p_data as *mut RawInputKeyboardPacket) };
         let vkey = u32::from(pkt.keyboard.vkey);
         let suppress = menyoo_dx12::blocks_game_vk(vkey)
@@ -2676,7 +2904,15 @@ unsafe fn xinput_get_state_filtered(
         }
         let suppress_mask =
             menyoo_dx12::xinput_suppressed_buttons_mask_for(dw_user_index, gp.w_buttons);
-        if suppress_mask != 0 {
+        if menyoo_dx12::blocks_game_all_analog_and_mouse() {
+            gp.w_buttons = 0;
+            gp.b_left_trigger = 0;
+            gp.b_right_trigger = 0;
+            gp.s_thumb_lx = 0;
+            gp.s_thumb_ly = 0;
+            gp.s_thumb_rx = 0;
+            gp.s_thumb_ry = 0;
+        } else if suppress_mask != 0 {
             gp.w_buttons &= !suppress_mask;
         } else if (gp.w_buttons & (XINPUT_RB | XINPUT_DPAD_LEFT)) == (XINPUT_RB | XINPUT_DPAD_LEFT) {
             // Suppress D-Pad Left on the exact toggle-chord frame before the 125 Hz poller wakes.
@@ -2753,12 +2989,22 @@ unsafe extern "system" fn hook_hidp_get_usage_value(
     if status == HIDP_STATUS_SUCCESS
         && report_type == HIDP_INPUT_REPORT
         && usage_page == HID_USAGE_PAGE_GENERIC_DESKTOP
-        && usage == HID_USAGE_GENERIC_HATSWITCH
         && !usage_value.is_null()
-        && menyoo_dx12::blocks_game_dpad()
     {
-        unsafe {
-            *usage_value = HID_HATSWITCH_NEUTRAL;
+        if usage == HID_USAGE_GENERIC_HATSWITCH && menyoo_dx12::blocks_game_dpad() {
+            unsafe {
+                *usage_value = HID_HATSWITCH_NEUTRAL;
+            }
+        } else if menyoo_dx12::blocks_game_all_analog_and_mouse() {
+            match usage {
+                0x30 | 0x31 | 0x32 | 0x35 => unsafe {
+                    *usage_value = if *usage_value > 0xFF { 0x8000 } else { 0x80 };
+                },
+                0x33 | 0x34 => unsafe {
+                    *usage_value = 0;
+                },
+                _ => {}
+            }
         }
     }
     status
@@ -2800,7 +3046,7 @@ unsafe extern "system" fn hook_hidp_get_usages(
         && usage_page == HID_USAGE_PAGE_BUTTON
         && !usage_length.is_null()
     {
-        if menyoo_dx12::blocks_game_pad_capture() {
+        if menyoo_dx12::blocks_game_pad_capture() || menyoo_dx12::blocks_game_all_analog_and_mouse() {
             unsafe {
                 *usage_length = 0;
             }
@@ -2864,6 +3110,65 @@ unsafe extern "C" fn hook_sdl2_get_gamepad_button(gamepad: *mut c_void, button: 
     unsafe { sdl_get_gamepad_button_impl(&ORIG_SDL2_GET_GAMEPAD_BUTTON, gamepad, button) }
 }
 
+#[inline]
+unsafe fn sdl_get_gamepad_axis_impl(
+    orig_slot: &AtomicUsize,
+    gamepad: *mut c_void,
+    axis: i32,
+) -> i16 {
+    if menyoo_dx12::blocks_game_all_analog_and_mouse() {
+        return 0;
+    }
+    let orig_ptr = orig_slot.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: SdlGetGamepadAxisFn = unsafe { std::mem::transmute(orig_ptr) };
+    unsafe { orig(gamepad, axis) }
+}
+
+unsafe extern "C" fn hook_sdl3_get_gamepad_axis(gamepad: *mut c_void, axis: i32) -> i16 {
+    unsafe { sdl_get_gamepad_axis_impl(&ORIG_SDL3_GET_GAMEPAD_AXIS, gamepad, axis) }
+}
+
+unsafe extern "C" fn hook_sdl2_get_gamepad_axis(gamepad: *mut c_void, axis: i32) -> i16 {
+    unsafe { sdl_get_gamepad_axis_impl(&ORIG_SDL2_GET_GAMEPAD_AXIS, gamepad, axis) }
+}
+
+unsafe extern "C" fn hook_sdl_get_mouse_state(x: *mut u32, y: *mut u32) -> u32 {
+    let orig_ptr = ORIG_SDL_GET_MOUSE_STATE.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: SdlGetMouseStateFn = unsafe { std::mem::transmute(orig_ptr) };
+    let mask = unsafe { orig(x, y) };
+    if menyoo_dx12::blocks_game_all_analog_and_mouse() {
+        0
+    } else {
+        mask
+    }
+}
+
+unsafe extern "C" fn hook_sdl_get_rel_mouse_state(x: *mut u32, y: *mut u32) -> u32 {
+    let orig_ptr = ORIG_SDL_GET_REL_MOUSE_STATE.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: SdlGetMouseStateFn = unsafe { std::mem::transmute(orig_ptr) };
+    let mask = unsafe { orig(x, y) };
+    if menyoo_dx12::blocks_game_all_analog_and_mouse() {
+        // Bit pattern `0u32` equals both `0i32` (SDL2) and `0.0f32` (SDL3)!
+        if !x.is_null() {
+            unsafe { *x = 0 };
+        }
+        if !y.is_null() {
+            unsafe { *y = 0 };
+        }
+        return 0;
+    }
+    mask
+}
+
 /// Evaluates whether a single `SDL_Event` should be swallowed from the host game, with exact
 /// `DOWN`/`UP` pairing so keys/buttons held BEFORE opening Menyoo never get stuck!
 ///
@@ -2907,6 +3212,19 @@ unsafe fn should_swallow_sdl_event(ev_ptr: *const c_void, is_v2: bool, consume: 
             false
         }
         SDL_EVENT_TEXT_INPUT => menyoo_dx12::blocks_game_char(),
+        SDL_EVENT_MOUSE_MOTION
+        | SDL_EVENT_MOUSE_BUTTON_DOWN
+        | SDL_EVENT_MOUSE_BUTTON_UP
+        | SDL_EVENT_MOUSE_WHEEL
+        | SDL_EVENT_JOYSTICK_AXIS_MOTION
+        | SDL_EVENT_JOYSTICK_HAT_MOTION
+        | SDL_EVENT_JOYSTICK_BUTTON_DOWN
+        | SDL_EVENT_JOYSTICK_BUTTON_UP => menyoo_dx12::blocks_game_all_analog_and_mouse(),
+        t if (!is_v2 && t == SDL3_EVENT_GAMEPAD_AXIS_MOTION)
+            || (is_v2 && t == SDL2_EVENT_CONTROLLER_AXIS_MOTION) =>
+        {
+            menyoo_dx12::blocks_game_all_analog_and_mouse()
+        }
         t if (!is_v2 && t == SDL3_EVENT_GAMEPAD_BUTTON_DOWN)
             || (is_v2 && t == SDL2_EVENT_CONTROLLER_BUTTON_DOWN) =>
         {
@@ -3208,6 +3526,22 @@ unsafe extern "system" fn hook_get_proc_address(
             hook_module_input_iat_once(h_module as usize);
             bind_dynamic_hook(IatHookTarget::Sdl2GetGamepadButton, real_addr)
         }
+        b"SDL_GetGamepadAxis" => {
+            hook_module_input_iat_once(h_module as usize);
+            bind_dynamic_hook(IatHookTarget::Sdl3GetGamepadAxis, real_addr)
+        }
+        b"SDL_GameControllerGetAxis" => {
+            hook_module_input_iat_once(h_module as usize);
+            bind_dynamic_hook(IatHookTarget::Sdl2GetGamepadAxis, real_addr)
+        }
+        b"SDL_GetMouseState" => {
+            hook_module_input_iat_once(h_module as usize);
+            bind_dynamic_hook(IatHookTarget::SdlGetMouseState, real_addr)
+        }
+        b"SDL_GetRelativeMouseState" => {
+            hook_module_input_iat_once(h_module as usize);
+            bind_dynamic_hook(IatHookTarget::SdlGetRelativeMouseState, real_addr)
+        }
         b"SDL_PollEvent" => {
             hook_module_input_iat_once(h_module as usize);
             let is_v2 = unsafe {
@@ -3376,9 +3710,13 @@ enum IatHookTarget {
     Sdl2GetGamepadButton = 17,
     Sdl2PollEvent = 18,
     Sdl2PeepEvents = 19,
+    Sdl3GetGamepadAxis = 20,
+    Sdl2GetGamepadAxis = 21,
+    SdlGetMouseState = 22,
+    SdlGetRelativeMouseState = 23,
 }
 
-const ALL_IAT_TARGETS: [IatHookTarget; 20] = [
+const ALL_IAT_TARGETS: [IatHookTarget; 24] = [
     IatHookTarget::GetAsyncKeyState,
     IatHookTarget::GetKeyState,
     IatHookTarget::GetKeyboardState,
@@ -3399,6 +3737,10 @@ const ALL_IAT_TARGETS: [IatHookTarget; 20] = [
     IatHookTarget::Sdl2GetGamepadButton,
     IatHookTarget::Sdl2PollEvent,
     IatHookTarget::Sdl2PeepEvents,
+    IatHookTarget::Sdl3GetGamepadAxis,
+    IatHookTarget::Sdl2GetGamepadAxis,
+    IatHookTarget::SdlGetMouseState,
+    IatHookTarget::SdlGetRelativeMouseState,
 ];
 
 impl IatHookTarget {
@@ -3509,6 +3851,26 @@ impl IatHookTarget {
                 hook_sdl2_peep_events as *const () as usize,
                 "SDL2.dll!SDL_PeepEvents",
             ),
+            Self::Sdl3GetGamepadAxis => (
+                &ORIG_SDL3_GET_GAMEPAD_AXIS,
+                hook_sdl3_get_gamepad_axis as *const () as usize,
+                "SDL3.dll!SDL_GetGamepadAxis",
+            ),
+            Self::Sdl2GetGamepadAxis => (
+                &ORIG_SDL2_GET_GAMEPAD_AXIS,
+                hook_sdl2_get_gamepad_axis as *const () as usize,
+                "SDL2.dll!SDL_GameControllerGetAxis",
+            ),
+            Self::SdlGetMouseState => (
+                &ORIG_SDL_GET_MOUSE_STATE,
+                hook_sdl_get_mouse_state as *const () as usize,
+                "SDL!SDL_GetMouseState",
+            ),
+            Self::SdlGetRelativeMouseState => (
+                &ORIG_SDL_GET_REL_MOUSE_STATE,
+                hook_sdl_get_rel_mouse_state as *const () as usize,
+                "SDL!SDL_GetRelativeMouseState",
+            ),
         }
     }
 }
@@ -3555,6 +3917,9 @@ fn match_iat_by_name(dll_lower: &str, fn_name: &str) -> Option<IatHookTarget> {
         },
         "sdl3.dll" => match fn_name {
             "SDL_GetGamepadButton" => Some(IatHookTarget::Sdl3GetGamepadButton),
+            "SDL_GetGamepadAxis" => Some(IatHookTarget::Sdl3GetGamepadAxis),
+            "SDL_GetMouseState" => Some(IatHookTarget::SdlGetMouseState),
+            "SDL_GetRelativeMouseState" => Some(IatHookTarget::SdlGetRelativeMouseState),
             "SDL_PollEvent" => Some(IatHookTarget::Sdl3PollEvent),
             "SDL_PeepEvents" => Some(IatHookTarget::Sdl3PeepEvents),
             "SDL_GetKeyboardState" => Some(IatHookTarget::SdlGetKeyboardState),
@@ -3562,6 +3927,9 @@ fn match_iat_by_name(dll_lower: &str, fn_name: &str) -> Option<IatHookTarget> {
         },
         "sdl2.dll" => match fn_name {
             "SDL_GameControllerGetButton" => Some(IatHookTarget::Sdl2GetGamepadButton),
+            "SDL_GameControllerGetAxis" => Some(IatHookTarget::Sdl2GetGamepadAxis),
+            "SDL_GetMouseState" => Some(IatHookTarget::SdlGetMouseState),
+            "SDL_GetRelativeMouseState" => Some(IatHookTarget::SdlGetRelativeMouseState),
             "SDL_PollEvent" => Some(IatHookTarget::Sdl2PollEvent),
             "SDL_PeepEvents" => Some(IatHookTarget::Sdl2PeepEvents),
             "SDL_GetKeyboardState" => Some(IatHookTarget::SdlGetKeyboardState),
@@ -3655,6 +4023,9 @@ fn match_iat_by_resolved_addr(dll_lower: &str, iat_addr: usize) -> Option<IatHoo
         "sdl3.dll" => {
             for (name, target) in [
                 (b"SDL_GetGamepadButton\0".as_slice(), IatHookTarget::Sdl3GetGamepadButton),
+                (b"SDL_GetGamepadAxis\0".as_slice(), IatHookTarget::Sdl3GetGamepadAxis),
+                (b"SDL_GetMouseState\0".as_slice(), IatHookTarget::SdlGetMouseState),
+                (b"SDL_GetRelativeMouseState\0".as_slice(), IatHookTarget::SdlGetRelativeMouseState),
                 (b"SDL_PollEvent\0".as_slice(), IatHookTarget::Sdl3PollEvent),
                 (b"SDL_PeepEvents\0".as_slice(), IatHookTarget::Sdl3PeepEvents),
                 (b"SDL_GetKeyboardState\0".as_slice(), IatHookTarget::SdlGetKeyboardState),
@@ -3668,6 +4039,9 @@ fn match_iat_by_resolved_addr(dll_lower: &str, iat_addr: usize) -> Option<IatHoo
         "sdl2.dll" => {
             for (name, target) in [
                 (b"SDL_GameControllerGetButton\0".as_slice(), IatHookTarget::Sdl2GetGamepadButton),
+                (b"SDL_GameControllerGetAxis\0".as_slice(), IatHookTarget::Sdl2GetGamepadAxis),
+                (b"SDL_GetMouseState\0".as_slice(), IatHookTarget::SdlGetMouseState),
+                (b"SDL_GetRelativeMouseState\0".as_slice(), IatHookTarget::SdlGetRelativeMouseState),
                 (b"SDL_PollEvent\0".as_slice(), IatHookTarget::Sdl2PollEvent),
                 (b"SDL_PeepEvents\0".as_slice(), IatHookTarget::Sdl2PeepEvents),
                 (b"SDL_GetKeyboardState\0".as_slice(), IatHookTarget::SdlGetKeyboardState),
@@ -3938,6 +4312,8 @@ mod tests {
     #[test]
     fn raw_input_and_xinput_struct_layouts_match_win64_abi() {
         assert_eq!(std::mem::size_of::<RawInputHeader>(), 24);
+        assert_eq!(std::mem::size_of::<RawMouse>(), 24);
+        assert_eq!(std::mem::size_of::<RawInputMousePacket>(), 48);
         assert_eq!(std::mem::size_of::<RawKeyboard>(), 16);
         assert_eq!(std::mem::size_of::<RawInputKeyboardPacket>(), 40);
         assert_eq!(std::mem::size_of::<XInputGamepad>(), 12);
@@ -4583,10 +4959,9 @@ mod tests {
         ds_usb[6] = 255; // R2 full
         ds_usb[8] = 0x20 | 6; // Cross + West (D-Pad Left)
         ds_usb[9] = 0x02; // R1
-        let (mask, lt, rt, _lx, _ly, b0_i, b1_i) =
-            parse_sony_hid_report(SonyHidKind::DualSense, &ds_usb).expect("DualSense USB");
-        assert_eq!(mask, 0x0800 | 0x0100 | 0x0004);
-        assert_eq!((lt, rt, b0_i, b1_i), (0, 255, 8, 9));
+        let p = parse_sony_hid_report(SonyHidKind::DualSense, &ds_usb).expect("DualSense USB");
+        assert_eq!(p.mask, 0x0800 | 0x0100 | 0x0004);
+        assert_eq!((p.lt, p.rt, p.b0_i, p.b1_i), (0, 255, 8, 9));
 
         // 2. DualSense Bluetooth Short Mode (Report ID 0x01, 10B): R1 + D-Pad Left + Circle
         let mut ds_bt10 = [0u8; 10];
@@ -4595,10 +4970,9 @@ mod tests {
         ds_bt10[2] = 128;
         ds_bt10[5] = 0x40 | 6; // Circle + West (D-Pad Left)
         ds_bt10[6] = 0x02; // R1
-        let (mask, _, _, _, _, b0_i, b1_i) =
-            parse_sony_hid_report(SonyHidKind::DualSense, &ds_bt10).expect("DualSense BT 10B");
-        assert_eq!(mask, 0x0800 | 0x0100 | 0x0008);
-        assert_eq!((b0_i, b1_i), (5, 6));
+        let p = parse_sony_hid_report(SonyHidKind::DualSense, &ds_bt10).expect("DualSense BT 10B");
+        assert_eq!(p.mask, 0x0800 | 0x0100 | 0x0008);
+        assert_eq!((p.b0_i, p.b1_i), (5, 6));
 
         // 3. DualSense Bluetooth Extended Mode (Report ID 0x31, 78B): R1 + D-Pad Left + Right Stick/LX
         let mut ds_bt78 = [0u8; 78];
@@ -4608,11 +4982,10 @@ mod tests {
         ds_bt78[3] = 128;
         ds_bt78[9] = 6; // D-Pad Left
         ds_bt78[10] = 0x02; // R1
-        let (mask, _, _, lx, _, b0_i, b1_i) =
-            parse_sony_hid_report(SonyHidKind::DualSense, &ds_bt78).expect("DualSense BT 78B");
-        assert_eq!(mask, 0x0800 | 0x0100);
-        assert!(lx > 0.9);
-        assert_eq!((b0_i, b1_i), (9, 10));
+        let p = parse_sony_hid_report(SonyHidKind::DualSense, &ds_bt78).expect("DualSense BT 78B");
+        assert_eq!(p.mask, 0x0800 | 0x0100);
+        assert!(p.lx > 0.9);
+        assert_eq!((p.b0_i, p.b1_i), (9, 10));
 
         // 4. DualShock 4 USB (0x01) and Bluetooth (0x11)
         let mut ds4_usb = [0u8; 64];
@@ -4621,8 +4994,8 @@ mod tests {
         ds4_usb[2] = 128;
         ds4_usb[5] = 0x20 | 0; // Cross + D-Pad Up
         ds4_usb[6] = 0x01; // L1
-        let (mask, ..) = parse_sony_hid_report(SonyHidKind::DualShock4, &ds4_usb).expect("DS4 USB");
-        assert_eq!(mask, 0x0004 | 0x0040 | 0x0400);
+        let p = parse_sony_hid_report(SonyHidKind::DualShock4, &ds4_usb).expect("DS4 USB");
+        assert_eq!(p.mask, 0x0004 | 0x0040 | 0x0400);
 
         let mut ds4_bt = [0u8; 78];
         ds4_bt[0] = 0x11;
@@ -4630,8 +5003,8 @@ mod tests {
         ds4_bt[4] = 128;
         ds4_bt[7] = 6; // D-Pad Left
         ds4_bt[8] = 0x02; // R1
-        let (mask, ..) = parse_sony_hid_report(SonyHidKind::DualShock4, &ds4_bt).expect("DS4 BT");
-        assert_eq!(mask, 0x0800 | 0x0100);
+        let p = parse_sony_hid_report(SonyHidKind::DualShock4, &ds4_bt).expect("DS4 BT");
+        assert_eq!(p.mask, 0x0800 | 0x0100);
     }
 
     #[test]
@@ -5136,5 +5509,153 @@ mod tests {
         // Module size parser works cleanly on our own executable image.
         let main_mod = unsafe { GetModuleHandleW(std::ptr::null()) as usize };
         assert!(module_image_size(main_mod) >= 0x1000);
+    }
+
+    #[test]
+    fn block_all_game_input_while_open_zeroes_analog_mouse_hid_and_sdl_in_proxy() {
+        let _guard = TEST_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "menyoo_proxy_block_all_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        assert!(menyoo_dx12::enable_proxy_mode(Some(tmp.clone())));
+        let prev_block = menyoo_dx12::block_all_game_input_while_open();
+
+        const RB_LEFT: u32 = 0x800 | 0x100;
+        if !menyoo_dx12::is_open() {
+            assert!(menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true));
+            let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        }
+        assert!(menyoo_dx12::is_open());
+
+        menyoo_dx12::set_block_all_game_input_while_open(true);
+        assert!(menyoo_dx12::blocks_game_all_analog_and_mouse());
+
+        // 1. XInput: zeroes ALL buttons, triggers, AND both thumbsticks!
+        unsafe extern "system" fn mock_xinput(_idx: u32, st: *mut XInputState) -> u32 {
+            unsafe {
+                (*st).gamepad = XInputGamepad {
+                    w_buttons: 0xFFFF,
+                    b_left_trigger: 200,
+                    b_right_trigger: 255,
+                    s_thumb_lx: 28000,
+                    s_thumb_ly: -24000,
+                    s_thumb_rx: 19000,
+                    s_thumb_ry: -15000,
+                };
+            }
+            0
+        }
+        ORIG_XINPUT_1_4.store(mock_xinput as *const () as usize, Ordering::Release);
+        let mut st = XInputState {
+            dw_packet_number: 1,
+            gamepad: XInputGamepad {
+                w_buttons: 0,
+                b_left_trigger: 0,
+                b_right_trigger: 0,
+                s_thumb_lx: 0,
+                s_thumb_ly: 0,
+                s_thumb_rx: 0,
+                s_thumb_ry: 0,
+            },
+        };
+        assert_eq!(unsafe { hook_xinput_get_state_1_4(0, &mut st) }, 0);
+        assert_eq!(st.gamepad.w_buttons, 0);
+        assert_eq!(st.gamepad.b_left_trigger, 0);
+        assert_eq!(st.gamepad.b_right_trigger, 0);
+        assert_eq!(st.gamepad.s_thumb_lx, 0);
+        assert_eq!(st.gamepad.s_thumb_ly, 0);
+        assert_eq!(st.gamepad.s_thumb_rx, 0);
+        assert_eq!(st.gamepad.s_thumb_ry, 0);
+
+        // 2. RawInput `RIM_TYPEMOUSE`: zeroes relative motion & mouse button flags!
+        let mut mp = RawInputMousePacket {
+            header: RawInputHeader {
+                dw_type: RIM_TYPEMOUSE,
+                dw_size: std::mem::size_of::<RawInputMousePacket>() as u32,
+                h_device: std::ptr::null_mut(),
+                w_param: 0,
+            },
+            mouse: RawMouse {
+                us_flags: 0,
+                _pad: 0,
+                ul_buttons: 0x0001,
+                ul_raw_buttons: 0x0001,
+                l_last_x: 42,
+                l_last_y: -31,
+                ul_extra_information: 7,
+            },
+        };
+        unsafe {
+            filter_raw_input_packet(
+                (&mut mp as *mut RawInputMousePacket).cast(),
+                std::mem::size_of::<RawInputMousePacket>(),
+            );
+        }
+        assert_eq!(mp.mouse.ul_buttons, 0);
+        assert_eq!(mp.mouse.l_last_x, 0);
+        assert_eq!(mp.mouse.l_last_y, 0);
+
+        // 3. Sony DualSense HID: centers ALL 4 sticks to 128, zeroes L2/R2, clears all buttons!
+        let mut ds = [0u8; 64];
+        ds[0] = 0x01;
+        ds[1] = 250; // LX
+        ds[2] = 10;  // LY
+        ds[3] = 240; // RX
+        ds[4] = 20;  // RY
+        ds[5] = 200; // LT
+        ds[6] = 255; // RT
+        ds[8] = 0xF0; // all face + Up
+        ds[9] = 0xFF; // shoulders/options/L3/R3
+        filter_sony_hid_report_in_place(SonyHidKind::DualSense, &mut ds);
+        assert_eq!([ds[1], ds[2], ds[3], ds[4]], [128, 128, 128, 128]);
+        assert_eq!([ds[5], ds[6]], [0, 0]);
+        assert_eq!(ds[8], 0x08);
+        assert_eq!(ds[9], 0x00);
+
+        // 4. `proxy_wndproc` swallows mouse move & click messages (`0x0200`, `0x0201`).
+        assert_eq!(unsafe { proxy_wndproc(std::ptr::null_mut(), 0x0200, 0, 0) }, 0);
+        assert_eq!(unsafe { proxy_wndproc(std::ptr::null_mut(), 0x0201, 1, 0) }, 0);
+
+        // 5. SDL3 axis, relative mouse, and mouse/axis events are suppressed cleanly!
+        unsafe extern "C" fn mock_sdl_axis(_gp: *mut c_void, _ax: i32) -> i16 {
+            24500
+        }
+        unsafe extern "C" fn mock_sdl_rel(x: *mut u32, y: *mut u32) -> u32 {
+            if !x.is_null() { unsafe { *x = 123 }; }
+            if !y.is_null() { unsafe { *y = 456 }; }
+            1
+        }
+        ORIG_SDL3_GET_GAMEPAD_AXIS.store(mock_sdl_axis as *const () as usize, Ordering::Release);
+        ORIG_SDL_GET_REL_MOUSE_STATE.store(mock_sdl_rel as *const () as usize, Ordering::Release);
+        assert_eq!(unsafe { hook_sdl3_get_gamepad_axis(std::ptr::null_mut(), 0) }, 0);
+        let (mut mx, mut my) = (99u32, 88u32);
+        assert_eq!(unsafe { hook_sdl_get_rel_mouse_state(&mut mx, &mut my) }, 0);
+        assert_eq!((mx, my), (0, 0));
+
+        let mut ev_axis = [0u8; SDL3_EVENT_STRIDE];
+        ev_axis[0..4].copy_from_slice(&SDL3_EVENT_GAMEPAD_AXIS_MOTION.to_le_bytes());
+        assert!(unsafe { should_swallow_sdl_event(ev_axis.as_ptr().cast(), false, true) });
+        let mut ev_mouse = [0u8; SDL3_EVENT_STRIDE];
+        ev_mouse[0..4].copy_from_slice(&SDL_EVENT_MOUSE_MOTION.to_le_bytes());
+        assert!(unsafe { should_swallow_sdl_event(ev_mouse.as_ptr().cast(), false, true) });
+
+        // 6. Turn setting OFF: sticks, triggers, and mouse flow straight through again!
+        menyoo_dx12::set_block_all_game_input_while_open(false);
+        assert_eq!(unsafe { hook_sdl3_get_gamepad_axis(std::ptr::null_mut(), 0) }, 24500);
+        assert_eq!(unsafe { hook_sdl_get_rel_mouse_state(&mut mx, &mut my) }, 1);
+        assert_eq!((mx, my), (123, 456));
+        assert!(!unsafe { should_swallow_sdl_event(ev_axis.as_ptr().cast(), false, true) });
+        assert!(!unsafe { should_swallow_sdl_event(ev_mouse.as_ptr().cast(), false, true) });
+
+        // Cleanup
+        menyoo_dx12::set_block_all_game_input_while_open(prev_block);
+        let _ = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
+        let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        ORIG_XINPUT_1_4.store(0, Ordering::Release);
+        ORIG_SDL3_GET_GAMEPAD_AXIS.store(0, Ordering::Release);
+        ORIG_SDL_GET_REL_MOUSE_STATE.store(0, Ordering::Release);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

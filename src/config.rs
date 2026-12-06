@@ -4,6 +4,21 @@
 //! Includes all 12 official MAFINS themes plus 4 GTA / DirectX 12 revamp themes.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Lock-free atomic flag read by `lib.rs` / `proxy/src/lib.rs` input hooks to block ALL game
+/// keyboard, mouse & controller input while Menyoo is open (`default = false`, persisted in `menyooConfig.ini`).
+pub static BLOCK_ALL_GAME_INPUT_WHILE_OPEN: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub fn block_all_game_input_while_open() -> bool {
+    BLOCK_ALL_GAME_INPUT_WHILE_OPEN.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn set_block_all_game_input_while_open(on: bool) {
+    BLOCK_ALL_GAME_INPUT_WHILE_OPEN.store(on, Ordering::Relaxed);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgba {
@@ -550,6 +565,10 @@ pub struct MenyooConfig {
     pub r3_random_voice: bool,
     /// Unflinchable / No Hit Reactions toggle under `[gameplay]`.
     pub no_hit_reactions: bool,
+    /// Block ALL game keyboard, mouse & controller input while Menyoo is open (`[settings]`, default `false`).
+    pub block_all_game_input_while_open: bool,
+    /// Keep world time scale at `1.0x` during unwanted death/arrest/crash/killcam slow-motion (`[gameplay]`).
+    pub disable_cinematic_slowmo: bool,
     /// FreeCam Mouse-Look toggle & sensitivity (`0.2..=3.0`, default `1.0`) under `[camera]`.
     pub freecam_mouse_look: bool,
     pub freecam_mouse_sens: f32,
@@ -804,6 +823,8 @@ impl Default for MenyooConfig {
             animal_jump: true,
             r3_random_voice: true,
             no_hit_reactions: false,
+            block_all_game_input_while_open: false,
+            disable_cinematic_slowmo: false,
             freecam_mouse_look: true,
             freecam_mouse_sens: 1.0,
             coop_player_name: "Player".to_owned(),
@@ -1214,6 +1235,17 @@ impl MenyooConfig {
                 | ("settings", "no_hit_reactions") => {
                     cfg.no_hit_reactions = b();
                 }
+                ("settings", "block_all_game_input_while_open")
+                | ("gameplay", "block_all_game_input_while_open")
+                | ("controls", "block_all_game_input_while_open")
+                | ("", "block_all_game_input_while_open") => {
+                    cfg.block_all_game_input_while_open = b();
+                }
+                ("gameplay", "disable_cinematic_slowmo")
+                | ("settings", "disable_cinematic_slowmo")
+                | ("", "disable_cinematic_slowmo") => {
+                    cfg.disable_cinematic_slowmo = b();
+                }
                 ("camera", "freecam_mouse_look")
                 | ("freecam", "mouse_look")
                 | ("settings", "freecam_mouse_look") => {
@@ -1377,7 +1409,9 @@ impl MenyooConfig {
              npc_animal_attack_hotkey = {}\n\
              animal_jump = {}\n\
              r3_random_voice = {}\n\
-             no_hit_reactions = {}\n\n\
+             no_hit_reactions = {}\n\
+             disable_cinematic_slowmo = {}\n\
+             block_all_game_input_while_open = {}\n\n\
              [camera]\n\
              freecam_mouse_look = {}\n\
              freecam_mouse_sens = {:.1}\n\n\
@@ -1491,6 +1525,8 @@ impl MenyooConfig {
             b(self.animal_jump),
             b(self.r3_random_voice),
             b(self.no_hit_reactions),
+            b(self.disable_cinematic_slowmo),
+            b(self.block_all_game_input_while_open),
             b(self.freecam_mouse_look),
             self.freecam_mouse_sens.clamp(0.2, 3.0),
             if self.coop_player_name.trim().is_empty() { "Player" } else { self.coop_player_name.trim() },
@@ -1577,6 +1613,7 @@ pub struct StartupPreset {
     pub temp_target_idx: u8,
     pub temp_raw_score: f32,
     pub reveal_full_map: bool,
+    pub disable_cinematic_slowmo: bool,
 }
 
 impl Default for StartupPreset {
@@ -1641,6 +1678,7 @@ impl Default for StartupPreset {
             temp_target_idx: 0,
             temp_raw_score: 0.0,
             reveal_full_map: false,
+            disable_cinematic_slowmo: false,
         }
     }
 }
@@ -1829,6 +1867,10 @@ impl StartupPreset {
                 ("performance", "reveal_full_map") | ("cheats", "reveal_full_map") => {
                     p.reveal_full_map = b();
                 }
+                ("performance", "disable_cinematic_slowmo")
+                | ("cheats", "disable_cinematic_slowmo") => {
+                    p.disable_cinematic_slowmo = b();
+                }
                 _ => {}
             }
         }
@@ -1900,7 +1942,8 @@ impl StartupPreset {
              temp_locked = {}\n\
              temp_target_idx = {}\n\
              temp_raw_score = {:.2}\n\
-             reveal_full_map = {}\n",
+             reveal_full_map = {}\n\
+             disable_cinematic_slowmo = {}\n",
             self.lod_scale.clamp(0.10, 3.00),
             self.ped_density.clamp(0.0, 3.0),
             self.veh_density.clamp(0.0, 3.0),
@@ -1960,6 +2003,7 @@ impl StartupPreset {
             self.temp_target_idx.min(2),
             self.temp_raw_score.clamp(-1000.0, 1000.0),
             b(self.reveal_full_map),
+            b(self.disable_cinematic_slowmo),
         )
     }
 }
@@ -2219,5 +2263,34 @@ mod tests {
         assert!((lo.freecam_mouse_sens - 0.2).abs() < 1e-6);
         let nan = MenyooConfig::parse_ini("[camera]\nfreecam_mouse_sens = NaN\n");
         assert!((nan.freecam_mouse_sens - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn v312_block_all_input_and_disable_cinematic_slowmo_round_trip() {
+        let mut cfg = MenyooConfig::default();
+        assert!(!cfg.block_all_game_input_while_open);
+        assert!(!cfg.disable_cinematic_slowmo);
+
+        cfg.block_all_game_input_while_open = true;
+        cfg.disable_cinematic_slowmo = true;
+        let ini = cfg.format_ini();
+        assert!(ini.contains("block_all_game_input_while_open = true"));
+        assert!(ini.contains("disable_cinematic_slowmo = true"));
+        let parsed = MenyooConfig::parse_ini(&ini);
+        assert!(parsed.block_all_game_input_while_open);
+        assert!(parsed.disable_cinematic_slowmo);
+
+        set_block_all_game_input_while_open(true);
+        assert!(block_all_game_input_while_open());
+        set_block_all_game_input_while_open(false);
+        assert!(!block_all_game_input_while_open());
+
+        let mut p = StartupPreset::default();
+        assert!(!p.disable_cinematic_slowmo);
+        p.disable_cinematic_slowmo = true;
+        let p_ini = p.format_ini();
+        assert!(p_ini.contains("disable_cinematic_slowmo = true"));
+        let p_parsed = StartupPreset::parse_ini(&p_ini);
+        assert!(p_parsed.disable_cinematic_slowmo);
     }
 }

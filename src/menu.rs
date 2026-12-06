@@ -1187,6 +1187,9 @@ pub enum Action {
     ReloadCustomSounds,
     ToggleSyncConfig,
     ToggleProxyLog,
+    ToggleBlockAllGameInput,
+    ToggleDisableCinematicSlowmo,
+    ResetAllToVanilla,
     SaveConfigNow,
     ResetMenuSettings,
     // Wave 6 (`v2.6.0`): Clone Key Bypass, Granular Body Morphs, Tattoo Studio, Pause Mission Controls, Exact RelTempMgr
@@ -1301,6 +1304,10 @@ pub enum Action {
     RainboSwapStreetNow,
     CoopHostLobby,
     CoopLeaveLobby,
+    CoopCopyLanIpv4,
+    CoopCopyIpv6,
+    CoopRefreshLanHosts,
+    CoopJoinLanHost(usize),
     CoopToggleEmptyWorld,
     CoopToggleSyncWorld,
     CoopToggleNametags,
@@ -1764,15 +1771,136 @@ pub const METRO_LOCATIONS: &[(&str, [f32; 3])] = &[
 
 pub const VEHICLE_CATEGORIES: &[&str] = &[
     "All Vehicles",
-    "Built-In Cheats",
-    "Cars",
-    "Bikes & Cycles",
-    "Boats & Watercraft",
-    "Helicopters & Blimps",
+    "Super",
+    "Sports",
+    "Sports Classics",
+    "Muscle",
+    "Coupes",
+    "Sedans",
+    "Compacts",
+    "SUVs",
+    "Off-Road",
+    "Motorcycles",
+    "Cycles",
+    "Vans",
+    "Commercial",
+    "Industrial",
+    "Utility",
+    "Service",
+    "Emergency",
+    "Military",
+    "Armored",
+    "Weaponized",
+    "Boats",
+    "Helicopters",
     "Planes",
     "Trains",
     "Special Vehicles",
+    "Built-In Cheats",
 ];
+
+/// Complete 160-entry classic paint palette (`0..=159`) so paint sliders show clear human names
+/// instead of cryptic `Paint #38` / `Pearl #135` numbers.
+pub const CLASSIC_PAINT_NAMES: [&str; 160] = [
+    "Metallic Black", "Graphite Black", "Black Steel", "Dark Silver", "Silver",
+    "Blue Silver", "Steel Gray", "Shadow Silver", "Stone Silver", "Midnight Silver",
+    "Gun Metal", "Anthracite Grey", "Matte Black", "Matte Gray", "Matte Light Grey",
+    "Util Black", "Util Black Poly", "Util Dark Silver", "Util Silver", "Util Gun Metal",
+    "Util Shadow Silver", "Worn Black", "Worn Graphite", "Worn Silver Grey", "Worn Silver",
+    "Worn Blue Silver", "Worn Shadow Silver", "Torino Red", "Formula Red", "Blaze Red",
+    "Graceful Red", "Garnet Red", "Desert Red", "Cabernet Red", "Candy Red",
+    "Red Orange", "Sunrise Orange", "Classic Gold", "Orange", "Matte Red",
+    "Matte Dark Red", "Matte Orange", "Matte Yellow", "Util Red", "Util Bright Red",
+    "Util Garnet Red", "Worn Red", "Worn Golden Red", "Worn Dark Red", "Dark Green",
+    "Racing Green", "Sea Green", "Olive Green", "Bright Green", "Gasoline Blue Green",
+    "Matte Lime Green", "Util Dark Green", "Util Green", "Worn Dark Green", "Worn Green",
+    "Worn Sea Wash", "Midnight Blue", "Dark Blue", "Saxony Blue", "Blue",
+    "Mariner Blue", "Harbor Blue", "Diamond Blue", "Surf Blue", "Nautical Blue",
+    "Bright Blue", "Purple Blue", "Spinnaker Blue", "Ultra Blue", "Bright Blue (Pearl)",
+    "Util Dark Blue", "Util Midnight Blue", "Util Blue", "Util Sea Foam Blue", "Util Lightning Blue",
+    "Util Maui Blue Poly", "Util Bright Blue", "Matte Dark Blue", "Matte Blue", "Matte Midnight Blue",
+    "Worn Dark Blue", "Worn Blue", "Worn Light Blue", "Taxi Yellow", "Race Yellow",
+    "Bronze", "Yellow Bird", "Lime", "Champagne", "Pueblo Beige",
+    "Dark Ivory", "Choco Brown", "Golden Brown", "Light Brown", "Straw Beige",
+    "Moss Brown", "Biston Brown", "Beechwood", "Dark Beechwood", "Choco Orange",
+    "Beach Sand", "Sun Bleeched Sand", "Cream", "Util Brown", "Util Medium Brown",
+    "Util Light Brown", "Ice White", "Frost White", "Worn Honey Beige", "Worn Brown",
+    "Worn Dark Brown", "Worn Straw Beige", "Brushed Steel", "Brushed Black Steel", "Brushed Aluminium",
+    "Chrome", "Worn Off White", "Util Off White", "Worn Orange", "Worn Light Orange",
+    "Securicor Green", "Worn Taxi Yellow", "Police Car Blue", "Matte Green", "Matte Brown",
+    "Worn Orange (Bright)", "Matte White", "Worn White", "Worn Olive Army Green", "Pure White",
+    "Hot Pink", "Salmon Pink", "Vermillion Pink", "Bright Orange", "Green",
+    "Blue", "Metallic Black Blue", "Black Purple", "Black Red", "Hunter Green",
+    "Metallic Purple", "V Dark Blue", "Modshop Black", "Matte Purple", "Matte Dark Purple",
+    "Lava Red", "Matte Forest Green", "Matte Olive Drab", "Matte Desert Brown", "Matte Desert Tan",
+    "Matte Foliage Green", "Default Alloy", "Epsilon Blue", "Pure Gold", "Brushed Gold",
+];
+
+/// Formats a numeric vehicle paint slot ID (`0..=159`) as `#<id> <Human Paint Name>`.
+pub fn format_classic_paint_name(id: u8) -> String {
+    let idx = usize::from(id).min(CLASSIC_PAINT_NAMES.len() - 1);
+    format!("#{idx} {}", CLASSIC_PAINT_NAMES[idx])
+}
+
+/// Self-explanatory description for every live LSC / MetaVehicle modification category.
+fn describe_lsc_category(label: &str) -> &'static str {
+    let lo = label.to_ascii_lowercase();
+    if lo.contains("spoiler") {
+        "Rear aerodynamic wing & spoiler styling on trunk/decklid"
+    } else if lo.contains("front bumper") || lo.contains("splitter") {
+        "Front bumper, chin lip & aero splitter customization"
+    } else if lo.contains("rear bumper") {
+        "Rear bumper, diffuser & lower valance customization"
+    } else if lo.contains("skirt") {
+        "Lower side skirts & rocker panel aero extensions"
+    } else if lo.contains("exhaust") {
+        "Exhaust pipes, dual/quad tips & side-exit mufflers"
+    } else if lo.contains("hood") || lo.contains("bonnet") {
+        "Hood / bonnet vents, carbon scoop & cowl designs"
+    } else if lo.contains("trunk") || lo.contains("boot") {
+        "Rear trunk / boot lid trim & rear deck modifications"
+    } else if lo.contains("roof") {
+        "Roof scoop, carbon panel, rack or lightbar styling"
+    } else if lo.contains("grill") {
+        "Front radiator grille mesh, chrome & blackout styles"
+    } else if lo.contains("wing") || lo.contains("fender") {
+        "Widebody fenders, wheel arch flares & side vents"
+    } else if lo.contains("mirror") {
+        "Side wing mirror caps & aero mirror replacements"
+    } else if lo.contains("door") {
+        "Custom door panels, trim & hinge accents"
+    } else if lo.contains("engine") {
+        "Engine block tuning & visual bay performance upgrades"
+    } else if lo.contains("brake") {
+        "Upgraded brake rotors, calipers & stopping power"
+    } else if lo.contains("suspension") {
+        "Lowered street/race coilovers & ride height stance"
+    } else if lo.contains("transmission") {
+        "Street/Sports/Race gearbox shift speed upgrade"
+    } else if lo.contains("chassis") || lo.contains("cage") {
+        "Roll cage, strut brace & chassis reinforcement"
+    } else if lo.contains("seat") {
+        "Bucket racing seats & interior upholstery styles"
+    } else if lo.contains("speaker") {
+        "Trunk subwoofers & cabin audio speaker upgrades"
+    } else if lo.contains("livery") || lo.contains("sticker") {
+        "Body wraps, racing stripes & full vehicle decals"
+    } else if lo.contains("rim") || lo.contains("wheel") || lo.contains("tyre") {
+        "Custom wheels, rims & tire sidewall styles"
+    } else if lo.contains("window") || lo.contains("tint") {
+        "Window glass tint & shade styles"
+    } else if lo.contains("plate") || lo.contains("plaque") {
+        "License plate holder, frame & decorative plaques"
+    } else if lo.contains("snorkel") {
+        "Off-road raised air intake snorkel"
+    } else if lo.contains("aerial") {
+        "Roof/fender radio antennas & aerials"
+    } else if lo.contains("tracker") || lo.contains("immobilizer") || lo.contains("alarm") {
+        "Vehicle security tracker, immobilizer & anti-theft hardware"
+    } else {
+        "Equips or removes custom MetaVehicle mod parts live for this slot"
+    }
+}
 
 pub const VEHICLE_CATALOG: &[(&str, &str)] = &[
     ("Cheetah Classic (Vice)", "Sports Classics"),
@@ -2260,6 +2388,13 @@ pub struct MenyooState {
     pub global_search_hits: Vec<GlobalSearchHit>,
     /// Selected Cash Account target in `Cash & Bank` (`0` = Pocket Cash, `1` = Wallet, `2` = Family Savings).
     pub cash_account_idx: u8,
+    /// Discovered same-Wi-Fi LAN hosts (`UDP 27016`, polled ONLY while inside `CoopOnline`).
+    pub coop_lan_hosts: Vec<crate::coop::LanHostInfo>,
+    pub coop_lan_last_poll: Option<Instant>,
+    /// Last vehicle ptr for which LSC mod slots were auto-scanned.
+    pub lsc_last_scanned_veh_ptr: u64,
+    /// Keeps engine time scale at 1.0x during death/arrest/crash/killcam slow-motion.
+    pub disable_cinematic_slowmo: bool,
 }
 
 impl MenyooState {
@@ -2750,9 +2885,15 @@ impl MenyooState {
             global_search_active: false,
             global_search_hits: Vec::new(),
             cash_account_idx: 0,
+            coop_lan_hosts: Vec::new(),
+            coop_lan_last_poll: None,
+            lsc_last_scanned_veh_ptr: 0,
+            disable_cinematic_slowmo: false,
         };
         state.player_no_hit_reactions = state.cfg.no_hit_reactions;
+        state.disable_cinematic_slowmo = state.cfg.disable_cinematic_slowmo;
         state.disable_clone_key = state.cfg.disable_clone_key;
+        crate::config::set_block_all_game_input_while_open(state.cfg.block_all_game_input_while_open);
         state.sync_hook_loops();
         hook::set_keep_weapons_on_swap(state.cfg.keep_weapons_on_model_change);
         hook::set_npc_animal_attack_hotkey(state.cfg.npc_animal_attack_hotkey);
@@ -3130,6 +3271,7 @@ impl MenyooState {
         if self.temp_locked { mask_ex |= hook::LOOP_EX_LOCK_TEMPERAMENT; }
         if self.disable_veh_tracker { mask_ex |= hook::LOOP_EX_DISABLE_TRACKER; }
         if self.player_no_hit_reactions { mask_ex |= hook::LOOP_EX_NO_HIT_REACTIONS; }
+        if self.disable_cinematic_slowmo { mask_ex |= hook::LOOP_EX_NO_CINEMATIC_SLOWMO; }
         hook::set_loop_mask_ex(mask_ex);
         hook::set_first_person_params(
             self.fp_eye_z,
@@ -3982,8 +4124,8 @@ impl MenyooState {
                 format!("Stunt Map #{}", self.spooner_maps.len() + 1),
             ),
             TextPromptKind::CoopJoinAddr => (
-                "Join P2P Co-Op Host ([IPv6]:port or IPv4:port)",
-                "Example: [::1]:7788 (local loopback), [2601::1]:7788, or 192.168.1.50:7788",
+                "Join P2P Co-Op [EXPERIMENTAL] (IPv4, [IPv6]:port, or bare IP)",
+                "Port auto-appended if omitted! Examples: 192.168.1.50, [2601::1]:7788, [::1]:7788",
                 self.cfg.coop_last_peer.clone(),
             ),
             TextPromptKind::SaveOutfit => (
@@ -4316,7 +4458,13 @@ impl MenyooState {
                     Ok(()) => {
                         self.saved_vehicles = trainer::list_saved_vehicles(&self.stuff_dir);
                         sound::play(MenuSound::Select);
-                        self.push_toast("Apex Customs", "Saved Vehicle", val, Duration::from_secs(4), true);
+                        self.push_toast(
+                            "Apex Customs",
+                            "Saved Shareable JSON",
+                            &format!("Saved menyooStuff\\Vehicles\\{val}.json — copy & share with friends!"),
+                            Duration::from_secs(5),
+                            true,
+                        );
                     }
                     Err(_) => sound::play(MenuSound::Error),
                 }
@@ -5072,6 +5220,7 @@ impl MenyooState {
             temp_target_idx: self.temp_target_idx,
             temp_raw_score: self.temp_raw_score,
             reveal_full_map: self.cfg.reveal_full_map,
+            disable_cinematic_slowmo: self.disable_cinematic_slowmo,
         }
     }
 
@@ -5079,6 +5228,8 @@ impl MenyooState {
     /// and the local player ped has spawned (fixes settings dropped before `hook::is_installed()`!).
     pub fn apply_boot_persisted_config(&mut self) {
         self.player_no_hit_reactions = self.cfg.no_hit_reactions;
+        self.disable_cinematic_slowmo = self.cfg.disable_cinematic_slowmo;
+        crate::config::set_block_all_game_input_while_open(self.cfg.block_all_game_input_while_open);
         self.disable_clone_key = self.cfg.disable_clone_key;
         self.disable_all_npcs = self.cfg.disable_all_npcs;
         self.disable_all_traffic = self.cfg.disable_all_traffic;
@@ -5285,6 +5436,8 @@ impl MenyooState {
             self.cfg.reveal_full_map = true;
             let _ = hook::enqueue(MainThreadCmd::SetRevealFullMap(true));
         }
+        self.disable_cinematic_slowmo = p.disable_cinematic_slowmo;
+        self.cfg.disable_cinematic_slowmo = p.disable_cinematic_slowmo;
 
         self.sync_hook_loops();
         self.sync_bridge();
@@ -5478,6 +5631,30 @@ impl MenyooState {
         }
         for (title, sub, body) in crate::scripts::drain_script_toasts() {
             self.push_toast(&title, &sub, &body, Duration::from_secs(4), true);
+        }
+        // Auto-rescan LSC mod slots automatically if player entered a different vehicle while in LSC menu!
+        if self.is_open
+            && self.current_sub == SubmenuId::VehicleLscMods
+            && self.world.current_veh_ptr > 0x10000
+            && self.world.current_veh_ptr != self.lsc_last_scanned_veh_ptr
+        {
+            self.lsc_last_scanned_veh_ptr = self.world.current_veh_ptr;
+            let _ = hook::enqueue(MainThreadCmd::ScanVehicleLscMods);
+            self.dirty = true;
+        }
+        // Lightweight non-blocking LAN discovery poll ONLY while browsing `CoopOnline` (every 1.2s).
+        if self.is_open
+            && self.current_sub == SubmenuId::CoopOnline
+            && self
+                .coop_lan_last_poll
+                .map_or(true, |prev| now.duration_since(prev) >= Duration::from_millis(1200))
+        {
+            self.coop_lan_last_poll = Some(now);
+            let next_hosts = crate::coop::poll_lan_hosts();
+            if next_hosts != self.coop_lan_hosts {
+                self.coop_lan_hosts = next_hosts;
+                self.dirty = true;
+            }
         }
         let before = self.toasts.len();
         self.toasts.retain(|t| t.alpha(now) > 0.005);
@@ -5723,6 +5900,10 @@ impl MenyooState {
     }
 
     pub fn close_menu(&mut self) {
+        if self.current_sub == SubmenuId::CoopOnline {
+            crate::coop::stop_lan_discovery();
+            self.coop_lan_last_poll = None;
+        }
         self.looc_sub = self.current_sub;
         self.is_open = false;
         self.last_mouse_pos = None;
@@ -5835,6 +6016,10 @@ impl MenyooState {
             return;
         }
         if let Some((prev_sub, prev_op)) = self.stack.pop() {
+            if self.current_sub == SubmenuId::CoopOnline && prev_sub != SubmenuId::CoopOnline {
+                crate::coop::stop_lan_discovery();
+                self.coop_lan_last_poll = None;
+            }
             self.current_sub = prev_sub;
             self.current_op = prev_op;
             self.clamp_selection(true);
@@ -5926,7 +6111,11 @@ impl MenyooState {
         } else if next == SubmenuId::SavedVehicles {
             self.saved_vehicles = trainer::list_saved_vehicles(&self.stuff_dir);
         } else if next == SubmenuId::VehicleLscMods {
+            self.lsc_last_scanned_veh_ptr = self.world.current_veh_ptr;
             let _ = hook::enqueue(MainThreadCmd::ScanVehicleLscMods);
+        } else if next == SubmenuId::CoopOnline {
+            self.coop_lan_hosts = crate::coop::poll_lan_hosts();
+            self.coop_lan_last_poll = Some(Instant::now());
         } else if matches!(next, SubmenuId::ObjectSpooner | SubmenuId::SpoonerDatabase | SubmenuId::RvaInspector) {
             if !self.live_props_scanned && self.world.ped_ptr != 0 {
                 self.rescan_live_props(true);
@@ -6076,7 +6265,7 @@ impl MenyooState {
             SubmenuId::SettingsFreeCamBinds => "FreeCam Keybinds".into(),
             SubmenuId::Plugins => "Plugins".into(),
             SubmenuId::Scripts => "Scripts & Macros".into(),
-            SubmenuId::CoopOnline => "Online (P2P Co-Op)".into(),
+            SubmenuId::CoopOnline => "Online (P2P Co-Op) [EXPERIMENTAL]".into(),
             SubmenuId::PluginCustom(id) => {
                 crate::plugins::submenu_title(id).unwrap_or_else(|| "Plugin Menu".into())
             }
@@ -6151,7 +6340,7 @@ impl MenyooState {
                     items.push(MenuItem::submenu("Time Options", SubmenuId::TimeOptions, if proxy { "Live world clock, sunrise/sunset presets & clock HUD" } else { "World clock, Game speed, bullet time & clock HUD" }, true));
                     items.push(MenuItem::submenu("Object Spooner", SubmenuId::ObjectSpooner, "LIVE world prop spawner, move/rotate/freeze/god-mode & deletion", true));
                     items.push(MenuItem::submenu("TRUE Rainbomizer", SubmenuId::Rainbomizer, "Zero-RAM mission-safe ambient traffic vehicle & pedestrian randomizer!", true));
-                    items.push(MenuItem::submenu("Online (P2P Co-Op)", SubmenuId::CoopOnline, "Experimental pure-UDP IPv6/IPv4 P2P Free-Roam Co-Op (zero VPN needed over IPv6!)", true));
+                    items.push(MenuItem::submenu("Online (P2P Co-Op) [EXPERIMENTAL]", SubmenuId::CoopOnline, "Early experimental P2P prototype — LAN/IPv6 alpha; work in progress (0.00 ms when Offline)!", true));
                     items.push(MenuItem::submenu("Misc Options", SubmenuId::MiscOptions, "Meteor Shower, Studio Presets, Vision Hax, Population Density & Tools", true));
                     let s_cnt = crate::scripts::list_scripts().len();
                     let s_lbl = if s_cnt == 0 {
@@ -6260,6 +6449,13 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Super Jump", self.player_super_jump, Action::ToggleSuperJump, "Sets native PLAYER_RESET_FLAG_SUPER_JUMP_ON every frame", true));
                 items.push(MenuItem::toggle("Super Swim + Inf Breath", self.player_super_swim, Action::ToggleSuperSwim, "Hold Shift + W in water for turbo torpedo swim & zero drowning!", true));
                 items.push(MenuItem::toggle("No Ragdoll", self.player_no_ragdoll, Action::ToggleNoRagdoll, "Disables ped ragdoll flag bit on CPed component", true));
+                items.push(MenuItem::toggle(
+                    "Disable Cinematic Slow-Mo Cams",
+                    self.disable_cinematic_slowmo,
+                    Action::ToggleDisableCinematicSlowmo,
+                    "Keeps engine time scale at 1.0x during unwanted death, arrest, crash & killcam slow-motion (persisted)!",
+                    true,
+                ));
                 items.push(MenuItem::toggle(
                     "No Hit Reactions (Unflinchable)",
                     self.player_no_hit_reactions,
@@ -7137,11 +7333,13 @@ impl MenyooState {
                 let temp_preset_lbl = TEMP_PRESETS[(self.criminal_tier.clamp(0, 5) as usize) % TEMP_PRESETS.len()];
                 let live_temp_lbl = if w6.temp_active_char_key != 0 {
                     format!(
-                        "Act HUD {} ({:.0}){} | P1 {:.0} | P2 {:.0}",
+                        "Act HUD {} ({:.0}){} | P1 H{} ({:.0}) | P2 H{} ({:.0})",
                         w6.temp_active_hud,
                         w6.temp_active_score,
                         if w6.temp_active_lock == 3 { " [L]" } else { "" },
+                        w6.temp_p0_hud,
                         w6.temp_p0_score,
+                        w6.temp_p1_hud,
                         w6.temp_p1_score
                     )
                 } else {
@@ -7312,14 +7510,14 @@ impl MenyooState {
                     "Temperament Preset",
                     temp_preset_lbl.into(),
                     Action::AdjustCriminalTier,
-                    "Dynamically probes live engine thresholds to hit the exact HUD tier (0 - 4) or Custom Raw Score!",
+                    "LIVE-applies immediately on Left/Right or Enter! Dynamically probes live engine thresholds for HUD tiers (0 - 4)!",
                     true,
                 ));
                 items.push(MenuItem::slider(
                     "Temperament Raw Score",
                     format!("{:+.0}", self.temp_raw_score),
                     Action::AdjustCriminalScore,
-                    "Direct save-persisted Temperament float score (-250 extreme .. +50 neutral; picked up by HUD on next frame!)",
+                    "LIVE-applies direct save-persisted Temperament float score (-1000 extreme .. +500 neutral) immediately!",
                     true,
                 ));
                 items.push(MenuItem::option(
@@ -8643,7 +8841,20 @@ impl MenyooState {
                 };
                 items.push(MenuItem::option(&scan_lbl, Action::ScanLiveVehicles, "Walks g_ModelInfoHashTable in live RAM to discover ALL Sandbox Engine vehicles!", true));
                 let cat_lbl = VEHICLE_CATEGORIES[self.veh_category_idx % VEHICLE_CATEGORIES.len()];
-                items.push(MenuItem::slider("Vehicle Category", cat_lbl.into(), Action::CycleVehicleCategory, "Filter by Cars, Bikes, Boats, Helicopters, Planes, Trains or Built-Ins", true));
+                let cat_count = if cat_lbl == "All Vehicles" {
+                    self.live_vehicles.len()
+                } else if cat_lbl == "Built-In Cheats" {
+                    self.rvas.builtin_vehicles.len()
+                } else {
+                    self.live_vehicles.iter().filter(|v| v.category == cat_lbl).count()
+                };
+                items.push(MenuItem::slider(
+                    "Vehicle Category",
+                    format!("{cat_lbl} ({cat_count})"),
+                    Action::CycleVehicleCategory,
+                    "Real engine eVehicleClass filter: Super, Sports, Muscle, SUVs, Sedans, Off-Road, Emergency, Military, Motorcycles, Boats, Helicopters, Planes & more!",
+                    true,
+                ));
                 let filter_lbl = if self.vehicle_search.is_empty() {
                     "Search Vehicles...".into()
                 } else {
@@ -8750,14 +8961,130 @@ impl MenyooState {
             }
 
             SubmenuId::VehicleCustoms => {
+                const TINT_NAMES: [&str; 6] = [
+                    "0: Clear / Stock",
+                    "1: Light Smoke",
+                    "2: Dark Smoke",
+                    "3: Limo",
+                    "4: Green Tint",
+                    "5: Pure Black",
+                ];
+                const WHEEL_TYPES: [&str; 13] = [
+                    "0: Sport",
+                    "1: Muscle",
+                    "2: Lowrider",
+                    "3: SUV",
+                    "4: Offroad",
+                    "5: Tuner",
+                    "6: Bike",
+                    "7: High End",
+                    "8: Classic",
+                    "9: Street",
+                    "10: Track",
+                    "11: Heavy",
+                    "12: Custom",
+                ];
+                const SMOKE_PRESETS: [&str; 8] = [
+                    "White",
+                    "Red",
+                    "Electric Blue",
+                    "Neon Green",
+                    "Hot Pink",
+                    "Sunset Orange",
+                    "Gold Yellow",
+                    "Stealth Black",
+                ];
                 let preview = Rgba::new(self.veh_custom_rgb[0], self.veh_custom_rgb[1], self.veh_custom_rgb[2], 255);
                 let preview2 = Rgba::new(self.veh_sec_rgb[0], self.veh_sec_rgb[1], self.veh_sec_rgb[2], 255);
                 let preview_neon = Rgba::new(self.veh_neon_rgb[0], self.veh_neon_rgb[1], self.veh_neon_rgb[2], 255);
-                items.push(MenuItem::option("Max Upgrade & Repair (All)", Action::MaxUpgradeVehicle, "Applies Driving Style, Subwoofer, Neon, 0% wash, full repair & 2.0x engine boost!", true));
-                items.push(MenuItem::option("Fix & Wash Vehicle", Action::VehicleRepair, "Instantly repairs body, engine & washes dirt to 0%", true));
-                items.push(MenuItem::submenu("Tuning & Mod IDs (Numeric)", SubmenuId::VehicleTuningIds, "Full numeric ID tuning: Livery, Bitfield 1/2 Extras (0-31), Paint IDs, Smoke, Neon, Grip & Driving Style!", true));
-                items.push(MenuItem::submenu("Extras (1-13) & Per-Channel Neon", SubmenuId::VehicleExtras, "Toggle Vehicle Extras #1-#13, Subwoofer (bit 25) & L/R/F/B Neon Tubes!", true));
-                items.push(MenuItem::submenu("Saved Vehicles", SubmenuId::SavedVehicles, "Save & load custom vehicle builds to menyooStuff/Vehicles/", true));
+                let (_lsc_ptr, lsc_cats) = hook::lsc_categories_snapshot();
+                items.push(MenuItem::sep("---Quick Actions & Body Mods (LSC)---"));
+                items.push(MenuItem::submenu(
+                    &format!("Body & Performance Mods (LSC - {} Slots)", lsc_cats.len()),
+                    SubmenuId::VehicleLscMods,
+                    "Auto-scans your current vehicle's real Spoiler, Bumpers, Skirts, Exhaust, Hood, Engine, Brakes, Suspension & Livery slots!",
+                    true,
+                ));
+                items.push(MenuItem::option("Max Upgrade & Repair (All)", Action::MaxUpgradeVehicle, "Equips top performance upgrades, washes car to 0% dirt, repairs full damage & boosts engine 2.0x!", true));
+                items.push(MenuItem::option("Fix & Wash Vehicle", Action::VehicleRepair, "Instantly repairs body/engine damage and washes all dirt & mud off!", true));
+                items.push(MenuItem::submenu("Saved Vehicles (Shareable JSON)", SubmenuId::SavedVehicles, "Save & load custom car builds from menyooStuff\\Vehicles\\<name>.json — share JSON files with friends!", true));
+                items.push(MenuItem::toggle("Vehicle Invincibility", self.veh_invincible, Action::ToggleVehInvincible, "Native damage-proof God Mode for your current/last vehicle", true));
+
+                items.push(MenuItem::sep("---Paint Jobs & Respray (160 Named Paints)---"));
+                items.push(MenuItem::slider(
+                    "Primary Paint (Main Body)",
+                    format_classic_paint_name(self.veh_paint_ids[0]),
+                    Action::AdjustVehPaintId(0),
+                    "Main body panels (hood, doors, fenders) — Left/Right cycles all 160 named classic, metallic, matte, chrome & gold paints!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Secondary Paint (Roof / Trim)",
+                    format_classic_paint_name(self.veh_paint_ids[1]),
+                    Action::AdjustVehPaintId(1),
+                    "Secondary body tone (roof, racing stripes, pillars & bumpers on two-tone vehicles)!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Pearlescent Sheen (Sunlight)",
+                    format_classic_paint_name(self.veh_paint_ids[2]),
+                    Action::AdjustVehPaintId(2),
+                    "Color-shift shimmer visible in sunlight over metallic/primary paint (e.g. Black + Hot Pink or Ultra Blue pearl)!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Wheel & Trim Accent Paint",
+                    format_classic_paint_name(self.veh_paint_ids[3]),
+                    Action::AdjustVehPaintId(3),
+                    "Customizes rim finish, calipers & interior trim accent color across all 160 named paints!",
+                    true,
+                ));
+                items.push(MenuItem::slider("Paint Gloss / Clearcoat", format!("{}%", (self.veh_gloss * 100.0).round() as u32), Action::AdjustVehGloss, "Controls wet showroom clearcoat shine (0% Matte Dry - 100% Mirror Gloss)!", true));
+                items.push(MenuItem::slider("Body Livery / Decal Index", format!("Livery #{}", self.veh_livery), Action::AdjustVehLivery, "Cycles vehicle racing decals, police markings & body wrap artwork (0 - 31)!", true));
+                items.push(MenuItem::toggle("Rainbow Paint Mode", self.veh_rainbow, Action::ToggleVehRainbow, "Smooth live HSV rainbow primary paint cycle!", true));
+                items.push(MenuItem::slider("Custom Primary Red", format!("{}", self.veh_custom_rgb[0]), Action::AdjustVehCustomR, "Fine-tune custom RGB primary body Red channel (0 - 255)", true).with_preview(preview));
+                items.push(MenuItem::slider("Custom Primary Green", format!("{}", self.veh_custom_rgb[1]), Action::AdjustVehCustomG, "Fine-tune custom RGB primary body Green channel (0 - 255)", true).with_preview(preview));
+                items.push(MenuItem::slider("Custom Primary Blue", format!("{}", self.veh_custom_rgb[2]), Action::AdjustVehCustomB, "Fine-tune custom RGB primary body Blue channel (0 - 255)", true).with_preview(preview));
+                items.push(MenuItem::slider("Custom Secondary Red", format!("{}", self.veh_sec_rgb[0]), Action::AdjustVehSecR, "Fine-tune custom RGB secondary/trim Red channel (0 - 255)", true).with_preview(preview2));
+                items.push(MenuItem::slider("Custom Secondary Green", format!("{}", self.veh_sec_rgb[1]), Action::AdjustVehSecG, "Fine-tune custom RGB secondary/trim Green channel (0 - 255)", true).with_preview(preview2));
+                items.push(MenuItem::slider("Custom Secondary Blue", format!("{}", self.veh_sec_rgb[2]), Action::AdjustVehSecB, "Fine-tune custom RGB secondary/trim Blue channel (0 - 255)", true).with_preview(preview2));
+
+                items.push(MenuItem::sep("---Performance Upgrades (LIVE)---"));
+                const NAMED_PERF_MODS: &[(u32, &str, &str)] = &[
+                    (24, "Turbo Tuning", "Installs forced-induction turbocharger boost & blow-off valve sound!"),
+                    (23, "Nitrous System", "Enables vehicle Nitrous Oxide boost hardware!"),
+                    (27, "Hydraulics Kit", "Installs lowrider hydraulic suspension hardware!"),
+                    (25, "Subwoofer Audio", "Installs upgraded trunk subwoofer & cabin audio system!"),
+                    (28, "Xenon Headlights", "Upgrades halogen headlights to bright blue-white Xenon HID beams!"),
+                ];
+                for &(bit, lbl, desc) in NAMED_PERF_MODS {
+                    let on = (self.veh_mod_bits_mask & (1u64 << bit)) != 0;
+                    items.push(MenuItem::toggle(lbl, on, Action::ToggleVehModBit(bit), desc, true));
+                }
+                items.push(MenuItem::slider("Engine Power Multiplier", format!("{:.2}x", self.veh_power_mult), Action::AdjustVehPowerMult, "Scales acceleration & top-speed thrust boost (0.5x - 10.0x)", true));
+                items.push(MenuItem::slider("Handling / Driving Style", format!("Style #{}", self.veh_mod_kit), Action::AdjustVehModKit, "Switches vehicle chassis handling & steering response preset (0 - 32)!", true));
+
+                items.push(MenuItem::sep("---Wheels, Tires & Smoke---"));
+                items.push(MenuItem::toggle("Bulletproof Tires", self.veh_bulletproof_tires, Action::ToggleVehBulletproofTires, "Prevents tires from popping from gunfire or spike strips!", true));
+                items.push(MenuItem::toggle("Drift / Low-Grip Tires", self.veh_drift_mode, Action::ToggleVehDriftMode, "Reduces rear traction for effortless smooth drift powerslides!", true));
+                items.push(MenuItem::slider("Tire Grip Multiplier", format!("{:.2}x", self.veh_grip_mult), Action::AdjustVehGripMult, "Scales tire cornering traction (0.25x Slippery - 2.50x Race Slicks)", true));
+                items.push(MenuItem::slider("Tire Compound Preset", WHEEL_TYPES[(self.veh_wheel_type_id as usize) % WHEEL_TYPES.len()].into(), Action::AdjustVehWheelTypeId, "Applies Sport, Track, Offroad or Tuner tire grip compound preset!", true));
+                items.push(MenuItem::slider("Tyre Smoke Colour", SMOKE_PRESETS[self.veh_smoke_preset_idx % SMOKE_PRESETS.len()].into(), Action::CycleVehSmokePreset, "Changes burnout tire smoke color (White, Red, Blue, Green, Hot Pink, Orange, Gold, Black)!", true));
+
+                items.push(MenuItem::sep("---Lights & Underglow Neon---"));
+                items.push(MenuItem::toggle("Headlights", self.veh_headlights_on, Action::ToggleVehHeadlightsNative, "Toggles vehicle headlights ON/OFF live!", true));
+                items.push(MenuItem::toggle("High Beams", self.veh_highbeams_on, Action::ToggleVehHighbeamsNative, "Toggles long-range high-beam headlights ON/OFF live!", true));
+                items.push(MenuItem::toggle("Neon Lights (All 4 Sides)", self.veh_neon_enabled, Action::ToggleVehNeon, "Turns Left, Right, Front & Rear underglow neon tubes ON/OFF together!", true));
+                items.push(MenuItem::toggle("  Neon Tube: Left", self.veh_neon_channels[0], Action::ToggleVehNeonChannel(0), "Toggles Left side underglow neon strip", true));
+                items.push(MenuItem::toggle("  Neon Tube: Right", self.veh_neon_channels[1], Action::ToggleVehNeonChannel(1), "Toggles Right side underglow neon strip", true));
+                items.push(MenuItem::toggle("  Neon Tube: Front", self.veh_neon_channels[2], Action::ToggleVehNeonChannel(2), "Toggles Front bumper underglow neon strip", true));
+                items.push(MenuItem::toggle("  Neon Tube: Back", self.veh_neon_channels[3], Action::ToggleVehNeonChannel(3), "Toggles Rear bumper underglow neon strip", true));
+                items.push(MenuItem::toggle("Rainbow Underglow Neon", self.veh_rainbow_neon, Action::ToggleVehRainbowNeon, "Smooth live rainbow cycle across all 4 underglow tubes!", true));
+                items.push(MenuItem::slider("Neon Red", format!("{}", self.veh_neon_rgb[0]), Action::AdjustVehNeonR, "Underglow neon Red channel (0 - 255)", true).with_preview(preview_neon));
+                items.push(MenuItem::slider("Neon Green", format!("{}", self.veh_neon_rgb[1]), Action::AdjustVehNeonG, "Underglow neon Green channel (0 - 255)", true).with_preview(preview_neon));
+                items.push(MenuItem::slider("Neon Blue", format!("{}", self.veh_neon_rgb[2]), Action::AdjustVehNeonB, "Underglow neon Blue channel (0 - 255)", true).with_preview(preview_neon));
+
+                items.push(MenuItem::sep("---License Plate, Windows & Appearance---"));
                 let (live_plate, _, _) = hook::last_vehicle_plate_diag();
                 let plate_disp = if !live_plate.is_empty() {
                     live_plate
@@ -8766,38 +9093,13 @@ impl MenyooState {
                 };
                 items.push(MenuItem::option(&format!("License Plate Text (LIVE): [{plate_disp}]"), Action::OpenTextPrompt(TextPromptKind::CustomPlate), "Type up to 8 chars (A-Z, 0-9, space) to update front & rear plates LIVE and save with custom builds!", true));
                 items.push(MenuItem::option("Randomize License Plate (LIVE)", Action::RandomizeVehiclePlate, "Generates a fresh randomized license plate on your current/last vehicle immediately!", true));
-                items.push(MenuItem::toggle("Vehicle Invincibility", self.veh_invincible, Action::ToggleVehInvincible, "Native damage-proof God Mode for current/last vehicle", true));
-                items.push(MenuItem::toggle("Rainbow Paint Mode", self.veh_rainbow, Action::ToggleVehRainbow, "Smooth 30 Hz HSV rainbow primary paint cycle!", true));
-                items.push(MenuItem::sep("---Mods, Handling & Wash (LIVE)---"));
-                items.push(MenuItem::slider("Driving Style / Handling ID", format!("Style #{}", self.veh_mod_kit), Action::AdjustVehModKit, "Applies VehicleDrivingStyles handling preset (0 - 32) on road vehicles!", true));
-                items.push(MenuItem::slider("Livery / Trim Index", format!("Liv #{}", self.veh_livery), Action::AdjustVehLivery, "Native vehicle livery variation byte (0 - 31) live!", true));
-                items.push(MenuItem::slider("Paint Gloss / Sheen", format!("{}%", (self.veh_gloss * 100.0).round() as u32), Action::AdjustVehGloss, "Native shader gloss & wet clearcoat finish (0% Dry - 100% Showroom)!", true));
-                items.push(MenuItem::slider("Window / Clearcoat Tint", format!("{}%", (self.veh_tint_param * 100.0).round() as u32), Action::AdjustVehTintParam, "Native veh_set_shader_tint_param window & clearcoat tint (0% - 100%)!", true));
-                items.push(MenuItem::slider("Vehicle Opacity (Alpha)", format!("{}", self.veh_alpha), Action::AdjustVehAlpha, "Live SetEntityAlpha on vehicle (0 Cloaked - 255 Solid)!", true));
-                items.push(MenuItem::toggle("Bulletproof Tires", self.veh_bulletproof_tires, Action::ToggleVehBulletproofTires, "Native SET_VEHICLE_TYRES_CAN_BURST(false) on CVehicleWheelComp!", true));
-                items.push(MenuItem::toggle("Drift / Low-Grip Tires", self.veh_drift_mode, Action::ToggleVehDriftMode, "Native SET_VEHICLE_REDUCE_GRIP(true) for effortless powerslides!", true));
-                items.push(MenuItem::slider("Tire Grip Multiplier", format!("{:.2}x", self.veh_grip_mult), Action::AdjustVehGripMult, "Native CVehicleWheelComp grip scale (0.25x - 2.50x)", true));
-                items.push(MenuItem::slider("Engine Power Multiplier", format!("{:.2}x", self.veh_power_mult), Action::AdjustVehPowerMult, "Acceleration & top-speed thrust boost (0.5x - 10.0x)", true));
-                items.push(MenuItem::slider("Dirt / Mud Level", format!("{}%", (self.veh_dirt_level * 100.0).round() as u32), Action::AdjustVehDirtLevel, "LIVE vehicle dirt & mud shader intensity (0% Clean - 100% Swamp)", true));
-                items.push(MenuItem::sep("---Underglow Neon Kit (LIVE)---"));
-                items.push(MenuItem::toggle("Neon Lights (All 4 Sides)", self.veh_neon_enabled, Action::ToggleVehNeon, "LIVE toggles Left, Right, Front & Back neon underglow channels!", true));
-                items.push(MenuItem::toggle("  Neon Tube: Left", self.veh_neon_channels[0], Action::ToggleVehNeonChannel(0), "Native veh_set_neon_channels Left tube toggle!", true));
-                items.push(MenuItem::toggle("  Neon Tube: Right", self.veh_neon_channels[1], Action::ToggleVehNeonChannel(1), "Native veh_set_neon_channels Right tube toggle!", true));
-                items.push(MenuItem::toggle("  Neon Tube: Front", self.veh_neon_channels[2], Action::ToggleVehNeonChannel(2), "Native veh_set_neon_channels Front tube toggle!", true));
-                items.push(MenuItem::toggle("  Neon Tube: Back", self.veh_neon_channels[3], Action::ToggleVehNeonChannel(3), "Native veh_set_neon_channels Rear tube toggle!", true));
-                items.push(MenuItem::toggle("Rainbow Underglow Neon", self.veh_rainbow_neon, Action::ToggleVehRainbowNeon, "LIVE 30 Hz HSV rainbow neon cycle across all 4 underglow tubes!", true));
-                items.push(MenuItem::slider("Neon Red", format!("{}", self.veh_neon_rgb[0]), Action::AdjustVehNeonR, "Live vehicle underglow neon Red channel (0 - 255)", true).with_preview(preview_neon));
-                items.push(MenuItem::slider("Neon Green", format!("{}", self.veh_neon_rgb[1]), Action::AdjustVehNeonG, "Live vehicle underglow neon Green channel (0 - 255)", true).with_preview(preview_neon));
-                items.push(MenuItem::slider("Neon Blue", format!("{}", self.veh_neon_rgb[2]), Action::AdjustVehNeonB, "Live vehicle underglow neon Blue channel (0 - 255)", true).with_preview(preview_neon));
-                items.push(MenuItem::sep("---Primary Paint RGB (LIVE)---"));
-                items.push(MenuItem::slider("Primary Red", format!("{}", self.veh_custom_rgb[0]), Action::AdjustVehCustomR, "Live vehicle primary paint Red channel (0 - 255)", true).with_preview(preview));
-                items.push(MenuItem::slider("Primary Green", format!("{}", self.veh_custom_rgb[1]), Action::AdjustVehCustomG, "Live vehicle primary paint Green channel (0 - 255)", true).with_preview(preview));
-                items.push(MenuItem::slider("Primary Blue", format!("{}", self.veh_custom_rgb[2]), Action::AdjustVehCustomB, "Live vehicle primary paint Blue channel (0 - 255)", true).with_preview(preview));
-                items.push(MenuItem::sep("---Secondary Paint RGB (LIVE)---"));
-                items.push(MenuItem::slider("Secondary Red", format!("{}", self.veh_sec_rgb[0]), Action::AdjustVehSecR, "Live vehicle secondary paint Red channel (0 - 255)", true).with_preview(preview2));
-                items.push(MenuItem::slider("Secondary Green", format!("{}", self.veh_sec_rgb[1]), Action::AdjustVehSecG, "Live vehicle secondary paint Green channel (0 - 255)", true).with_preview(preview2));
-                items.push(MenuItem::slider("Secondary Blue", format!("{}", self.veh_sec_rgb[2]), Action::AdjustVehSecB, "Live vehicle secondary paint Blue channel (0 - 255)", true).with_preview(preview2));
-                items.push(MenuItem::sep("---Neon Colour Presets---"));
+                items.push(MenuItem::slider("Window Tint Level", TINT_NAMES[(self.veh_tint_id as usize) % TINT_NAMES.len()].into(), Action::AdjustVehTintId, "Cycles glass tint from Crystal Clear -> Light Smoke -> Dark Smoke -> Limo -> Pure Black!", true));
+                items.push(MenuItem::slider("Window Tint Opacity (%)", format!("{}%", (self.veh_tint_param * 100.0).round() as u32), Action::AdjustVehTintParam, "Fine-tune glass & clearcoat shade opacity (0% Clear - 100% Blackout)!", true));
+                items.push(MenuItem::slider("Dirt / Mud Level", format!("{}%", (self.veh_dirt_level * 100.0).round() as u32), Action::AdjustVehDirtLevel, "Live body dirt & mud intensity (0% Showroom Clean - 100% Swamp Mud)", true));
+                items.push(MenuItem::slider("Vehicle Opacity (Alpha)", format!("{}", self.veh_alpha), Action::AdjustVehAlpha, "Live vehicle visibility (0 Invisible Stealth - 255 Solid)!", true));
+                items.push(MenuItem::submenu("Vehicle Doors, Hood & Trunk", SubmenuId::VehicleDoors, "Open, shut, latch or detach individual doors, hood & trunk!", true));
+
+                items.push(MenuItem::sep("---Quick Paint & Neon Swatches---"));
                 for (idx, (name, rgb)) in PRESET_COLOURS.iter().enumerate() {
                     let matched = self.veh_neon_enabled && self.veh_neon_rgb == *rgb;
                     items.push(MenuItem::tick(
@@ -8808,28 +9110,31 @@ impl MenyooState {
                         true,
                     ).with_preview(Rgba::new(rgb[0], rgb[1], rgb[2], 255)));
                 }
-                items.push(MenuItem::sep("---Primary Paint Presets---"));
+                items.push(MenuItem::sep("---Primary RGB Swatches---"));
                 for (idx, (name, rgb)) in PRESET_COLOURS.iter().enumerate() {
                     let matched = !self.veh_rainbow && self.veh_custom_rgb == *rgb;
                     items.push(MenuItem::tick(
                         name,
                         matched,
                         Action::ApplyVehPaintPreset(idx),
-                        "Apply custom Primary RGB paint live to vehicle shader",
+                        "Apply custom Primary RGB paint live to vehicle main body",
                         true,
                     ).with_preview(Rgba::new(rgb[0], rgb[1], rgb[2], 255)));
                 }
-                items.push(MenuItem::sep("---Secondary Paint Presets---"));
+                items.push(MenuItem::sep("---Secondary RGB Swatches---"));
                 for (idx, (name, rgb)) in PRESET_COLOURS.iter().enumerate() {
                     let matched = self.veh_sec_rgb == *rgb;
                     items.push(MenuItem::tick(
                         &format!("2nd: {name}"),
                         matched,
                         Action::ApplyVehSecPreset(idx),
-                        "Apply custom Secondary RGB paint live to vehicle shader",
+                        "Apply custom Secondary RGB paint live to roof/trim/stripes",
                         true,
                     ).with_preview(Rgba::new(rgb[0], rgb[1], rgb[2], 255)));
                 }
+                items.push(MenuItem::sep("---Advanced Dev IDs & Roof Extras---"));
+                items.push(MenuItem::submenu("Extras (1-13) & Per-Channel Neon", SubmenuId::VehicleExtras, "Toggle Roof/Rollbar/Lightbar Extras #1-#13 & Subwoofer!", true));
+                items.push(MenuItem::submenu("Advanced Dev IDs (Bitfields & Raw Slots)", SubmenuId::VehicleTuningIds, "Raw engine numeric IDs for modders: Bitfield 1/2 Slots (0-31), Livery (0-255) & Downforce Gravity!", true));
             }
 
             SubmenuId::VehicleLscMods => {
@@ -8905,14 +9210,13 @@ impl MenyooState {
                         } else {
                             format!("#{cur_pos} / {}", cat.items.len())
                         };
+                        let part_desc = describe_lsc_category(&cat.label);
                         items.push(MenuItem::slider(
                             &truncate_menu_label(&cat.label, 30),
                             val_lbl,
                             Action::CycleVehicleLscCatItem(idx),
                             &format!(
-                                "Left/Right or Enter to equip/remove {} mod items live (0x{:08X}, {} options — incl. Plate Frames & Tint items when supported!)",
-                                cat.label,
-                                cat.cat_hash,
+                                "{part_desc} — Left/Right cycles all {} live parts (0 = Stock)!",
                                 cat.items.len()
                             ),
                             true,
@@ -9009,33 +9313,33 @@ impl MenyooState {
                     "Adjusts tire traction & handling grip compound preset (Sport/Track/Offroad/Drift) on road vehicles!",
                     true,
                 ));
-                items.push(MenuItem::sep("---Paint IDs, Tint, Smoke & Neon---"));
+                items.push(MenuItem::sep("---Named Classic Paint Slots (0-159)---"));
                 items.push(MenuItem::slider(
-                    "Primary Paint ID (0-159)",
-                    format!("Paint #{}", self.veh_paint_ids[0]),
+                    "Primary Paint (Main Body)",
+                    format_classic_paint_name(self.veh_paint_ids[0]),
                     Action::AdjustVehPaintId(0),
-                    "Applies classic numeric Primary Paint ID (0 - 159) via 3-Tier MetaVehicle Paint Shop pipeline!",
+                    "Main body panels (0 - 159 named classic/metallic/matte/chrome/gold paints)!",
                     true,
                 ));
                 items.push(MenuItem::slider(
-                    "Secondary Paint ID (0-159)",
-                    format!("Paint #{}", self.veh_paint_ids[1]),
+                    "Secondary Paint (Roof / Trim)",
+                    format_classic_paint_name(self.veh_paint_ids[1]),
                     Action::AdjustVehPaintId(1),
-                    "Applies classic numeric Secondary Paint ID (0 - 159) via MetaVehicle Secondary Paint Shop slot!",
+                    "Secondary roof, pillars, stripes & trim panels (0 - 159 named paints)!",
                     true,
                 ));
                 items.push(MenuItem::slider(
-                    "Pearl / Sheen Accent ID (0-159)",
-                    format!("Pearl #{}", self.veh_paint_ids[2]),
+                    "Pearlescent Sheen (Sunlight)",
+                    format_classic_paint_name(self.veh_paint_ids[2]),
                     Action::AdjustVehPaintId(2),
-                    "Applies MetaVehicle Tertiary / Pearlescent clearcoat tone (0 - 159) live!",
+                    "Metallic clearcoat sunlight shimmer tone (0 - 159 named paints)!",
                     true,
                 ));
                 items.push(MenuItem::slider(
-                    "Trim / Accent Paint ID (0-159)",
-                    format!("Accent #{}", self.veh_paint_ids[3]),
+                    "Wheel & Trim Accent Paint",
+                    format_classic_paint_name(self.veh_paint_ids[3]),
                     Action::AdjustVehPaintId(3),
-                    "Applies MetaVehicle Trim / Wheel Accent Paint ID (0 - 159) live!",
+                    "Wheel rim & interior accent tone (0 - 159 named paints)!",
                     true,
                 ));
                 items.push(MenuItem::slider(
@@ -9120,7 +9424,13 @@ impl MenyooState {
             }
 
             SubmenuId::SavedVehicles => {
-                items.push(MenuItem::option("Save Current Vehicle Build... (.json)", Action::OpenTextPrompt(TextPromptKind::SaveCustomVehicle), "Saves model, RGB paint, LSC mods, window tint, neon RGB/channels, extras, driving style, grip & bypass flags to menyooStuff/Vehicles/!", true));
+                items.push(MenuItem::option("Save Current Vehicle Build... (.json)", Action::OpenTextPrompt(TextPromptKind::SaveCustomVehicle), "Saves shareable build JSON to menyooStuff\\Vehicles\\<name>.json (paint, LSC mods, tint, neon, plate, grip & tuning)!", true));
+                items.push(MenuItem::tag(
+                    "Shareable Build Folder",
+                    "menyooStuff\\Vehicles\\*.json".into(),
+                    "Drop any friend's .json build file into menyooStuff\\Vehicles\\ to load their custom car in 1 click!",
+                    true,
+                ));
                 items.push(MenuItem::toggle(
                     "Delete Mode (Select To Remove)",
                     self.saved_vehicle_delete_mode,
@@ -9551,7 +9861,18 @@ impl MenyooState {
                 };
                 items.push(MenuItem::option(&scan_w_lbl, Action::ScanLiveWeapons, "Walks g_WeaponInfoTable & g_ItemInfoTable in RAM to list ALL weapons", true));
                 let wcat_lbl = WEAPON_CATEGORIES[self.wep_category_idx % WEAPON_CATEGORIES.len()];
-                items.push(MenuItem::slider("Weapon Category", wcat_lbl.into(), Action::CycleWeaponCategory, "Filter arsenal by Pistols, SMGs, Rifles, Shotguns, Heavy or Melee", true));
+                let wcat_count = if wcat_lbl == "All Weapons" {
+                    self.live_weapons.len()
+                } else {
+                    self.live_weapons.iter().filter(|w| w.category == wcat_lbl).count()
+                };
+                items.push(MenuItem::slider(
+                    "Weapon Category",
+                    format!("{wcat_lbl} ({wcat_count})"),
+                    Action::CycleWeaponCategory,
+                    "Verified engine CWeaponInfoData Group/Flags filter: Pistols & Sidearms, SMGs, Rifles & Snipers, Shotguns, Heavy & Throwables, Melee!",
+                    true,
+                ));
                 let wsearch_lbl = if self.weapon_search.is_empty() {
                     "Search Weapons...".into()
                 } else {
@@ -10334,6 +10655,13 @@ impl MenyooState {
                 items.push(MenuItem::option("1.00x Normal Speed (Reset)", Action::ApplyWorldTimeScalePreset(100), "Restores 1.00x normal time scale!", true));
                 items.push(MenuItem::option("1.50x Fast-Mo", Action::ApplyWorldTimeScalePreset(150), "1.50x sped-up world time via time_scale_max_mode!", true));
                 items.push(MenuItem::option("2.00x Turbo Speed", Action::ApplyWorldTimeScalePreset(200), "2.00x maximum Fast-Mo world time!", true));
+                items.push(MenuItem::toggle(
+                    "Disable Cinematic Slow-Mo Cams",
+                    self.disable_cinematic_slowmo,
+                    Action::ToggleDisableCinematicSlowmo,
+                    "Prevents unwanted death, arrest, crash & shootout slow-motion whenever Menyoo Time Scale is 1.00x (persisted)!",
+                    true,
+                ));
                 if !proxy {
                     items.push(MenuItem::sep("---Game Speed---"));
                     items.push(MenuItem::slider("Game Speed", format!("{:.2}x", self.timescale), Action::AdjustGameSpeed, "Monotonic QueryPerformanceCounter timescale (0.15x - 3.00x)", true));
@@ -10685,48 +11013,93 @@ impl MenyooState {
                     crate::coop::COOP_MODE_CLIENT => "CONNECTED",
                     _ => "OFFLINE",
                 };
-                items.push(MenuItem::sep("---Experimental IPv6 / UDP P2P Free-Roam Co-Op---"));
+                items.push(MenuItem::sep("---[EXPERIMENTAL] P2P Co-Op Alpha (LAN & IPv6)---"));
                 items.push(MenuItem::tag(
-                    "Session Status",
+                    "Status [EXPERIMENTAL]",
                     format!("{mode_str} | {} Peer(s) | TX:{} RX:{}", st.peer_count, st.tx_packets, st.rx_packets),
-                    "Pure std::net::UdpSocket dual-stack IPv6/IPv4 P2P sync (20 Hz, <= 8 peers, 0.00 ms when Offline!)",
+                    "Early experimental P2P prototype — LAN/IPv6 alpha; work in progress (0.00 ms idle, <0.3 ms connected)!",
                     true,
                 ));
-                if !st.bind_display.is_empty() {
+                if st.mode == crate::coop::COOP_MODE_HOST {
+                    if !st.lan_ipv4_display.is_empty() {
+                        items.push(MenuItem::option(
+                            &format!("Copy LAN IPv4 ({})", truncate_menu_label(&st.lan_ipv4_display, 24)),
+                            Action::CoopCopyLanIpv4,
+                            &format!("Same Wi-Fi / LAN address: {} — click to copy to clipboard & menyooStuff/coop_invite.txt!", st.lan_ipv4_display),
+                            true,
+                        ));
+                    }
+                    if !st.ipv6_display.is_empty() {
+                        items.push(MenuItem::option(
+                            "Copy Global IPv6 Address",
+                            Action::CoopCopyIpv6,
+                            &format!("Full Global IPv6 address: {} — click to copy to clipboard & menyooStuff/coop_invite.txt!", st.ipv6_display),
+                            true,
+                        ));
+                    }
+                } else if !st.remote_addr.is_empty() {
                     items.push(MenuItem::tag(
-                        if st.mode == crate::coop::COOP_MODE_HOST {
-                            "Share Host Address"
-                        } else {
-                            "Remote Host"
-                        },
-                        if st.mode == crate::coop::COOP_MODE_HOST {
-                            st.bind_display.clone()
-                        } else {
-                            st.remote_addr.clone()
-                        },
-                        "Give this [IPv6]:port address to friends over IPv6 — no Hamachi or port forwarding needed!",
+                        "Remote Host",
+                        truncate_menu_label(&st.remote_addr, 26),
+                        &format!("Connected to full remote host address: {}", st.remote_addr),
                         true,
                     ));
                 }
                 items.push(MenuItem::option(
-                    &format!("Host Lobby (IPv6 / UDP :{})", self.cfg.coop_port),
+                    &format!("Host Lobby (LAN + IPv6 :{})", self.cfg.coop_port),
                     Action::CoopHostLobby,
-                    "Binds dual-stack [::]:port (IPv4 fallback) and advertises your local routable IPv6 address!",
+                    "Binds IPv6 + paired LAN IPv4 UDP sockets, broadcasts 1-click LAN beacon & writes menyooStuff/coop_invite.txt!",
                     true,
                 ));
                 items.push(MenuItem::option(
-                    &format!("Join Lobby ({})...", self.cfg.coop_last_peer),
+                    &format!("Join by Address ({})...", truncate_menu_label(&self.cfg.coop_last_peer, 22)),
                     Action::OpenTextPrompt(TextPromptKind::CoopJoinAddr),
-                    "Enter a friend's [IPv6]:port or IPv4:port host address to connect directly over UDP!",
+                    &format!("Paste (Ctrl+V) or type LAN IPv4 or [IPv6]:port (up to 64 chars, auto-appends port!). Last: {}", self.cfg.coop_last_peer),
                     true,
                 ));
                 if st.mode != crate::coop::COOP_MODE_OFF {
                     items.push(MenuItem::option(
                         "Leave / Stop Lobby",
                         Action::CoopLeaveLobby,
-                        "Sends clean Bye packet, closes UDP socket & despawns all remote peer proxies cleanly!",
+                        "Sends clean Bye packet, closes UDP sockets & despawns all remote peer proxies cleanly!",
                         true,
                     ));
+                }
+                items.push(MenuItem::sep(&format!(
+                    "---Nearby LAN Hosts ({} on Wi-Fi)---",
+                    self.coop_lan_hosts.len()
+                )));
+                items.push(MenuItem::option(
+                    "Scan / Refresh Nearby LAN Hosts",
+                    Action::CoopRefreshLanHosts,
+                    "Listens non-blocking on UDP 27016 for any Menyoo Host on the same Wi-Fi/LAN — zero IP typing needed!",
+                    true,
+                ));
+                if self.coop_lan_hosts.is_empty() {
+                    items.push(MenuItem::tag(
+                        "No LAN Hosts Found Yet",
+                        "Same Wi-Fi".into(),
+                        "Start 'Host Lobby' on another PC on the same Wi-Fi and it will appear here in ~2 seconds for 1-click join!",
+                        true,
+                    ));
+                } else {
+                    for (idx, h) in self.coop_lan_hosts.iter().enumerate() {
+                        items.push(MenuItem::option(
+                            &format!("Join \"{}\" ({})", truncate_menu_label(&h.host_name, 14), h.addr),
+                            Action::CoopJoinLanHost(idx),
+                            &format!(
+                                "1-click LAN join -> {} ({} peers online){}",
+                                h.addr,
+                                h.peer_count,
+                                if h.ipv6_addr.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" | IPv6: {}", h.ipv6_addr)
+                                }
+                            ),
+                            true,
+                        ));
+                    }
                 }
                 items.push(MenuItem::sep("---Co-Op World & Peers---"));
                 items.push(MenuItem::toggle(
@@ -10744,10 +11117,10 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::toggle(
-                    "Show 3D Peer Nametags",
+                    "Show 3D Peer Nametags (<=10 Hz)",
                     st.show_nametags,
                     Action::CoopToggleNametags,
-                    "Draws floating world-to-screen name & distance badges above every connected peer!",
+                    "Draws floating name & distance badges above connected peers (0.00 ms when 0 peers or OFF!)",
                     true,
                 ));
                 items.push(MenuItem::option(
@@ -10766,6 +11139,12 @@ impl MenyooState {
             }
 
             SubmenuId::MiscOptions => {
+                items.push(MenuItem::option(
+                    "Reset Everything to Default (Vanilla)",
+                    Action::ResetAllToVanilla,
+                    "1-click master reset: clears ALL active cheats/loops, restores vanilla sea level, gravity, time, weather, density, vehicle, body & character!",
+                    true,
+                ));
                 items.push(MenuItem::submenu("Studio Presets", SubmenuId::StudioPresets, "Golden Hour Mode, Geo-Fence Alert, Metro Local News & Panic Button", true));
                 items.push(MenuItem::submenu("Vision Hax", SubmenuId::VisionHax, "Night Vision, Thermal, Vice 80s Neon & Noir screen filters", true));
                 items.push(MenuItem::submenu("HUD Options", SubmenuId::HudOptions, "FPS counter, Speedometer, Analogue Clock, Compass & Bars", true));
@@ -10781,7 +11160,7 @@ impl MenyooState {
                 };
                 items.push(MenuItem::submenu(&ml_lbl, SubmenuId::MissionLauncher, "Non-blocking async story mission launcher with chapter filter, search, shuffle bag & abort!", true));
                 items.push(MenuItem::submenu("TRUE Rainbomizer (Ambient World)", SubmenuId::Rainbomizer, "Zero-RAM mission-safe natural traffic vehicle & pedestrian spawn randomizer!", true));
-                items.push(MenuItem::submenu("Online (P2P Co-Op)", SubmenuId::CoopOnline, "Experimental pure-UDP IPv6/IPv4 P2P Free-Roam Co-Op!", true));
+                items.push(MenuItem::submenu("Online (P2P Co-Op) [EXPERIMENTAL]", SubmenuId::CoopOnline, "Early experimental P2P prototype — LAN/IPv6 alpha; work in progress!", true));
                 items.push(MenuItem::submenu("Chaos Randomizer (RAM-Safe)", SubmenuId::ChaosRandomizer, "Random street cars/boats/planes + paint (<=6 FIFO ring), NPC/cop weapons, police swaps & mission shuffle!", true));
                 items.push(MenuItem::toggle("Mayhem / Aggressive Traffic", self.mayhem_traffic, Action::ToggleMayhemTraffic, "Floors nearby NPC traffic forward at high speed for wild street mayhem!", true));
                 items.push(MenuItem::toggle("Freeze World (Mannequin Photo Mode)", self.freeze_world_photo, Action::ToggleFreezeWorldPhoto, "Freezes nearby NPCs, traffic & world clock mid-action for Photo Cam shots!", true));
@@ -11177,6 +11556,25 @@ impl MenyooState {
 
             SubmenuId::Settings => {
                 let ui_style_lbl = if self.cfg.modern_ui { "Modern Revamp" } else { "Classic" };
+                items.push(MenuItem::option(
+                    "Reset Everything to Default (Vanilla)",
+                    Action::ResetAllToVanilla,
+                    "1-click master reset: disables ALL active gameplay cheats/loops and restores untouched vanilla world, vehicle, camera & character!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Reset Menu Config (menyooConfig.ini) to Defaults",
+                    Action::ResetMenuSettings,
+                    "Resets ONLY menu theme/colours/settings in menyooConfig.ini back to defaults (separate from in-game Vanilla Reset)!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Block ALL Game Input While Menu Open",
+                    self.cfg.block_all_game_input_while_open,
+                    Action::ToggleBlockAllGameInput,
+                    "When ON, blocks ALL game movement, camera, shooting, mouse & controller input while Menyoo is open (default OFF, persisted)!",
+                    true,
+                ));
                 items.push(MenuItem::submenu("Themes", SubmenuId::SettingsThemes, "16 instant themes: Menyoo Classic Cyan, Vice & all 12 MAFINS themes", true));
                 items.push(MenuItem::slider("UI Style", ui_style_lbl.into(), Action::ToggleModernUi, "Switch between Modern Revamp (rounded glass cards & pill highlights) and Classic MenyooSP", true));
                 items.push(MenuItem::submenu("Menu Colours", SubmenuId::SettingsColours, "Customize every RGBA element + live swatch preview & Rainbow Mode", true));
@@ -15636,6 +16034,11 @@ impl MenyooState {
             Action::AdjustRelationshipTier => {
                 let d = if step_dir == 0 { 1 } else { step_dir };
                 self.relationship_tier = (self.relationship_tier + d).rem_euclid(5);
+                let _ = hook::enqueue(MainThreadCmd::ApplyRelationshipStatus {
+                    mode: self.relationship_tier.clamp(0, 4) as u8,
+                    custom_score: self.relationship_score,
+                    locked: self.rel_locked,
+                });
             }
             Action::AdjustRelationshipScore => {
                 let d = if step_dir == 0 { 1 } else { step_dir };
@@ -15645,6 +16048,11 @@ impl MenyooState {
                     let next = self.relationship_score + d * 5;
                     self.relationship_score = if next < 0 { -1 } else { next.min(100) };
                 }
+                let _ = hook::enqueue(MainThreadCmd::ApplyRelationshipStatus {
+                    mode: self.relationship_tier.clamp(0, 4) as u8,
+                    custom_score: self.relationship_score,
+                    locked: self.rel_locked,
+                });
             }
             Action::ApplyRelationshipProfile => {
                 let mode = self.relationship_tier.clamp(0, 4) as u8;
@@ -15677,11 +16085,34 @@ impl MenyooState {
             Action::AdjustCriminalTier => {
                 let d = if step_dir == 0 { 1 } else { step_dir };
                 self.criminal_tier = (self.criminal_tier + d).rem_euclid(6);
+                let preset_hud = if self.criminal_tier <= 4 {
+                    self.criminal_tier as i8
+                } else {
+                    -1
+                };
+                let _ = hook::enqueue(MainThreadCmd::ApplyTemperamentProfile {
+                    target: self.temp_target_idx,
+                    preset_hud,
+                    raw_score: self.temp_raw_score,
+                    locked: self.temp_locked,
+                });
             }
             Action::AdjustCriminalScore => {
                 let d = if step_dir == 0 { 1 } else { step_dir };
-                self.temp_raw_score = (self.temp_raw_score + (d as f32) * 10.0).clamp(-250.0, 50.0);
+                let step = if self.temp_raw_score < -250.0 || self.temp_raw_score > 50.0 {
+                    50.0
+                } else {
+                    10.0
+                };
+                self.temp_raw_score =
+                    (self.temp_raw_score + (d as f32) * step).clamp(-1000.0, 500.0);
                 self.criminal_tier = 5; // Switch to Custom Raw Score when manually dragged
+                let _ = hook::enqueue(MainThreadCmd::ApplyTemperamentProfile {
+                    target: self.temp_target_idx,
+                    preset_hud: -1,
+                    raw_score: self.temp_raw_score,
+                    locked: self.temp_locked,
+                });
             }
             Action::ApplyCriminalProfile => {
                 let preset_hud = if self.criminal_tier <= 4 {
@@ -17882,17 +18313,92 @@ impl MenyooState {
             Action::CoopHostLobby => {
                 match crate::coop::host_lobby(self.cfg.coop_port, &self.cfg.coop_player_name) {
                     Ok(bind_addr) => {
+                        let st = crate::coop::status();
+                        let _ = crate::coop::write_invite_file(
+                            &self.stuff_dir,
+                            &st.lan_ipv4_display,
+                            &st.ipv6_display,
+                        );
                         self.push_toast(
-                            "P2P Co-Op",
+                            "P2P Co-Op [EXPERIMENTAL]",
                             "Lobby Hosting",
-                            &format!("Hosting on {bind_addr} — share with friends over IPv6!"),
+                            &format!("Hosting on {bind_addr} — LAN beacon active & saved menyooStuff/coop_invite.txt!"),
                             Duration::from_secs(6),
                             true,
                         );
                     }
                     Err(e) => {
                         sound::play(MenuSound::Error);
-                        self.push_toast("P2P Co-Op", "Host Failed", &e, Duration::from_secs(5), false);
+                        self.push_toast("P2P Co-Op [EXPERIMENTAL]", "Host Failed", &e, Duration::from_secs(5), false);
+                    }
+                }
+            }
+            Action::CoopCopyLanIpv4 => {
+                let st = crate::coop::status();
+                if !st.lan_ipv4_display.is_empty() {
+                    let ok = crate::coop::copy_text_to_clipboard(&st.lan_ipv4_display);
+                    let _ = crate::coop::write_invite_file(
+                        &self.stuff_dir,
+                        &st.lan_ipv4_display,
+                        &st.ipv6_display,
+                    );
+                    self.push_toast(
+                        "P2P Co-Op [EXPERIMENTAL]",
+                        if ok { "Copied LAN IPv4" } else { "Saved Invite File" },
+                        &format!("{} (also in menyooStuff/coop_invite.txt)", st.lan_ipv4_display),
+                        Duration::from_secs(5),
+                        true,
+                    );
+                }
+            }
+            Action::CoopCopyIpv6 => {
+                let st = crate::coop::status();
+                if !st.ipv6_display.is_empty() {
+                    let ok = crate::coop::copy_text_to_clipboard(&st.ipv6_display);
+                    let _ = crate::coop::write_invite_file(
+                        &self.stuff_dir,
+                        &st.lan_ipv4_display,
+                        &st.ipv6_display,
+                    );
+                    self.push_toast(
+                        "P2P Co-Op [EXPERIMENTAL]",
+                        if ok { "Copied Global IPv6" } else { "Saved Invite File" },
+                        &format!("{} (also in menyooStuff/coop_invite.txt)", st.ipv6_display),
+                        Duration::from_secs(5),
+                        true,
+                    );
+                }
+            }
+            Action::CoopRefreshLanHosts => {
+                self.coop_lan_hosts = crate::coop::poll_lan_hosts();
+                self.coop_lan_last_poll = Some(Instant::now());
+                let n = self.coop_lan_hosts.len();
+                self.push_toast(
+                    "P2P Co-Op [EXPERIMENTAL]",
+                    "LAN Scan Complete",
+                    &format!("Found {n} nearby host(s) on your Wi-Fi / LAN."),
+                    Duration::from_secs(3),
+                    n > 0,
+                );
+            }
+            Action::CoopJoinLanHost(idx) => {
+                if let Some(h) = self.coop_lan_hosts.get(idx).cloned() {
+                    match crate::coop::join_lobby(&h.addr, &self.cfg.coop_player_name) {
+                        Ok(remote) => {
+                            self.cfg.coop_last_peer = h.addr.clone();
+                            let _ = self.cfg.save(&self.stuff_dir);
+                            self.push_toast(
+                                "P2P Co-Op [EXPERIMENTAL]",
+                                "Joined LAN Host",
+                                &format!("Connected 1-click to \"{}\" ({remote})!", h.host_name),
+                                Duration::from_secs(5),
+                                true,
+                            );
+                        }
+                        Err(e) => {
+                            sound::play(MenuSound::Error);
+                            self.push_toast("P2P Co-Op [EXPERIMENTAL]", "LAN Join Failed", &e, Duration::from_secs(5), false);
+                        }
                     }
                 }
             }
@@ -18729,6 +19235,53 @@ impl MenyooState {
                 self.sync_bridge();
                 let _ = self.cfg.save(&self.stuff_dir);
             }
+            Action::ToggleBlockAllGameInput => {
+                self.cfg.block_all_game_input_while_open =
+                    !self.cfg.block_all_game_input_while_open;
+                crate::config::set_block_all_game_input_while_open(
+                    self.cfg.block_all_game_input_while_open,
+                );
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "Input Settings",
+                    if self.cfg.block_all_game_input_while_open {
+                        "Full Input Block ON"
+                    } else {
+                        "Full Input Block OFF"
+                    },
+                    if self.cfg.block_all_game_input_while_open {
+                        "Game movement, aim, mouse & controller blocked whenever Menyoo is open."
+                    } else {
+                        "Normal pass-through restored (you can walk/drive while menu is open)."
+                    },
+                    Duration::from_secs(3),
+                    self.cfg.block_all_game_input_while_open,
+                );
+            }
+            Action::ToggleDisableCinematicSlowmo => {
+                self.disable_cinematic_slowmo = !self.disable_cinematic_slowmo;
+                self.cfg.disable_cinematic_slowmo = self.disable_cinematic_slowmo;
+                self.sync_hook_loops();
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "Time & Camera",
+                    if self.disable_cinematic_slowmo {
+                        "No Cinematic Slow-Mo ON"
+                    } else {
+                        "No Cinematic Slow-Mo OFF"
+                    },
+                    if self.disable_cinematic_slowmo {
+                        "Keeps time scale at 1.0x during unwanted death/arrest/crash/killcam slow-motion!"
+                    } else {
+                        "Restored vanilla cinematic slow-motion cameras."
+                    },
+                    Duration::from_secs(3),
+                    self.disable_cinematic_slowmo,
+                );
+            }
+            Action::ResetAllToVanilla => {
+                self.reset_all_to_vanilla();
+            }
             Action::SaveConfigNow => match self.cfg.save(&self.stuff_dir) {
                 Ok(_) => self.push_toast(
                     "",
@@ -18741,12 +19294,188 @@ impl MenyooState {
             },
             Action::ResetMenuSettings => {
                 self.cfg = MenyooConfig::default();
+                crate::config::set_block_all_game_input_while_open(
+                    self.cfg.block_all_game_input_while_open,
+                );
                 sound::set_enabled(self.cfg.sound_enabled);
                 sound::set_volume(self.cfg.sound_volume);
+                let _ = self.cfg.save(&self.stuff_dir);
                 self.sync_bridge();
-                self.push_toast("", "", "Restored exact 1:1 Menyoo Classic Cyan defaults.", Duration::from_secs(3), true);
+                self.push_toast(
+                    "Menu Config",
+                    "Config Reset",
+                    "Restored menyooConfig.ini defaults (theme, keybinds & input settings).",
+                    Duration::from_secs(3),
+                    true,
+                );
             }
         }
+    }
+
+    /// Master 1-click Reset Everything to Vanilla / Default (`v3.1.2`):
+    /// Zeroes all gameplay loops/cheats and restores world, vehicle, camera, body & original character!
+    pub fn reset_all_to_vanilla(&mut self) {
+        // 1. Player toggles & scales
+        self.player_invincible = false;
+        self.player_inf_stamina = false;
+        self.player_never_wanted = false;
+        self.player_wanted_level = 0;
+        self.player_super_jump = false;
+        self.player_super_run = false;
+        self.player_super_swim = false;
+        self.player_no_ragdoll = false;
+        self.player_no_hit_reactions = false;
+        self.player_seatbelt = false;
+        self.player_invisible = false;
+        self.player_auto_clean = false;
+        self.player_drunk_mode = false;
+        self.player_ignored = false;
+        self.player_inf_cores_special = false;
+        self.player_no_witnesses = false;
+        self.player_one_shot_npcs = false;
+        self.player_never_drown = false;
+        self.player_bulletproof_in_veh = false;
+        self.player_cctv_shield = false;
+        self.player_no_open_carry_panic = false;
+        self.player_breathe_fire = false;
+        self.player_ghost_rider = false;
+        self.player_forcefield = false;
+        self.player_parachute_glide = false;
+        self.player_scuba_dive = false;
+        self.player_eagle_eye = false;
+        self.player_hand_flame_ptfx = false;
+        self.player_scale = 1.0;
+        self.player_alpha = 255;
+        self.body_fat = 0.0;
+        self.body_muscle = 0.0;
+        self.body_physique_scale = 1.0;
+        self.body_height_cm = 180;
+        self.lock_body_physique = false;
+        self.permanent_skin_enabled = false;
+        self.permanent_skin_hash64 = 0;
+        self.bird_flight_boost = false;
+        self.hulk_slam_loop = false;
+        self.grapple_pull_mode = false;
+        self.active_skin_label = "Original Story Character".into();
+
+        // 2. Camera, FreeCam & Vision
+        self.freecam_enabled = false;
+        self.first_person_mode = false;
+        self.detached_cam_mode = false;
+        self.cam_fov_deg = 0.0;
+        self.cam_roll_deg = 0.0;
+        self.cfg.vision_preset = 0;
+        self.native_nightvision = false;
+        self.native_thermalvision = false;
+        self.disable_cinematic_slowmo = false;
+        self.bullet_time_on_aim = false;
+        self.timescale = 1.0;
+        self.world_time_scale = 1.0;
+        self.time_paused = false;
+        self.time_sync_system = false;
+
+        // 3. Weapons & Fun Guns
+        self.wep_inf_ammo = false;
+        self.wep_no_reload = false;
+        self.wep_one_hit = false;
+        self.wep_damage_mult = 1.0;
+        self.wep_explosive = false;
+        self.wep_fire = false;
+        self.wep_explosive_melee = false;
+        self.wep_no_degradation = false;
+        self.wep_engine_rapid_fire = false;
+        self.wep_engine_rapid_fire_mult = 1.0;
+        self.wep_aimbot = false;
+        self.wep_triggerbot = false;
+        self.wep_tranq_rounds = false;
+        self.fun_gun_mode = 0;
+        self.gravity_gun_mode = false;
+        self.car_launch_gun_mode = false;
+
+        // 4. Vehicle toggles & modifiers
+        self.veh_invincible = false;
+        self.veh_auto_repair = false;
+        self.veh_rainbow = false;
+        self.veh_rainbow_neon = false;
+        self.veh_neon_enabled = false;
+        self.veh_neon_channels = [false; 4];
+        self.veh_horn_boost = false;
+        self.veh_fly = false;
+        self.veh_weapons = false;
+        self.veh_inf_fuel = false;
+        self.veh_fuel_rate = 1.0;
+        self.veh_car_jump = false;
+        self.veh_super_brake = false;
+        self.veh_sticky_tires = false;
+        self.veh_auto_flip = false;
+        self.veh_invisible = false;
+        self.veh_drive_on_water = false;
+        self.veh_super_downforce = false;
+        self.veh_ramp_plow = false;
+        self.veh_bulletproof_tires = false;
+        self.veh_drift_mode = false;
+        self.veh_wheel_fire_ptfx = false;
+        self.veh_slipstream = false;
+        self.veh_power_mult = 1.0;
+        self.veh_grip_mult = 1.0;
+        self.veh_alpha = 255;
+        self.veh_slam_z = 0.0;
+        self.veh_max_speed = 0.0;
+        self.disable_clone_key = false;
+        self.disable_veh_tracker = false;
+
+        // 5. World, Chaos, Rainbomizer, Population & Sea Level
+        self.sea_level_offset = 0.0;
+        self.water_sea_state_idx = 0;
+        self.world_gravity = 1.0;
+        self.moon_gravity = false;
+        self.veh_gravity_idx = 0;
+        self.engine_weather_locked = false;
+        self.lod_scale = 1.0;
+        self.ped_density = 1.0;
+        self.veh_density = 1.0;
+        self.decrease_peds = false;
+        self.decrease_vehs = false;
+        self.disable_all_npcs = false;
+        self.disable_all_traffic = false;
+        self.freeze_world_photo = false;
+        self.black_hole_mode = false;
+        self.meteor_shower = false;
+        self.jump_around = false;
+        self.ped_riot_mode = false;
+        self.mayhem_traffic = false;
+        self.anti_grav_traffic = false;
+        self.rainbow_traffic = false;
+        self.zombie_apocalypse_mode = false;
+        self.strip_world_npcs = false;
+        self.auto_tp_waypoint = false;
+        self.spooner_mode = false;
+        self.rainbo_traffic_on = false;
+        self.rainbo_traffic_all = false;
+        self.rainbo_peds_on = false;
+        self.rainbo_peds_animals = false;
+        self.rainbo_traffic_colors = false;
+        self.rainbo_in_place_on = false;
+        self.chaos_street_vehs = false;
+        self.chaos_npc_weapons = false;
+        self.chaos_police_vehs = false;
+        self.chaos_auto_mission = false;
+        self.rel_locked = false;
+        self.temp_locked = false;
+
+        // 6. Push zeroed masks + master vanilla restore command to main thread!
+        hook::set_loop_mask(0);
+        hook::set_loop_mask_ex(0);
+        self.sync_hook_loops();
+        self.sync_bridge();
+        let _ = hook::enqueue(MainThreadCmd::ResetAllToVanilla);
+        self.push_toast(
+            "Vanilla Reset",
+            "Restored Defaults",
+            "Cleared ALL cheats/loops and restored vanilla world, time, weather, sea level, vehicle & character!",
+            Duration::from_secs(5),
+            true,
+        );
     }
     fn pick_humanoid_ped_hash(&self, skip: usize) -> u64 {
         let mut humanoids: Vec<u64> = self
@@ -19842,6 +20571,106 @@ mod tests {
         assert_ne!(lmx & hook::LOOP_EX_NO_HIT_REACTIONS, 0);
         hook::set_loop_mask(0);
         hook::set_loop_mask_ex(0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v312_named_paints_input_block_slowmo_and_reset_all_to_vanilla() {
+        let dir = std::env::temp_dir().join("menyoo_v312_menu_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. All 160 classic paint names are non-empty and formatted clearly.
+        assert_eq!(CLASSIC_PAINT_NAMES.len(), 160);
+        assert!(CLASSIC_PAINT_NAMES.iter().all(|s| !s.is_empty()));
+        assert_eq!(format_classic_paint_name(0), "#0 Metallic Black");
+        assert_eq!(format_classic_paint_name(27), "#27 Torino Red");
+        assert_eq!(format_classic_paint_name(120), "#120 Chrome");
+        assert_eq!(format_classic_paint_name(135), "#135 Hot Pink");
+        assert_eq!(format_classic_paint_name(158), "#158 Pure Gold");
+
+        let mut s = MenyooState::new();
+        s.stuff_dir = dir.clone();
+        // 2. Block ALL Game Input toggle syncs lock-free config atomic & persists.
+        assert!(!s.cfg.block_all_game_input_while_open);
+        assert!(!crate::config::block_all_game_input_while_open());
+        s.execute(Action::ToggleBlockAllGameInput, 0);
+        assert!(s.cfg.block_all_game_input_while_open);
+        assert!(crate::config::block_all_game_input_while_open());
+        s.execute(Action::ToggleBlockAllGameInput, 0);
+        assert!(!crate::config::block_all_game_input_while_open());
+
+        // 3. Disable Cinematic Slow-Mo toggle sets LOOP_EX_NO_CINEMATIC_SLOWMO.
+        s.execute(Action::ToggleDisableCinematicSlowmo, 0);
+        assert!(s.disable_cinematic_slowmo);
+        assert_ne!(hook::active_loop_mask_ex() & hook::LOOP_EX_NO_CINEMATIC_SLOWMO, 0);
+
+        // 4. Master `Reset Everything to Default (Vanilla)` zeroes ALL active loops & restores vanilla state!
+        s.player_invincible = true;
+        s.player_never_wanted = true;
+        s.player_super_run = true;
+        s.player_no_hit_reactions = true;
+        s.player_scale = 1.8;
+        s.body_fat = 0.9;
+        s.body_muscle = 0.8;
+        s.veh_invincible = true;
+        s.veh_rainbow = true;
+        s.veh_power_mult = 5.0;
+        s.veh_grip_mult = 2.0;
+        s.veh_alpha = 80;
+        s.wep_inf_ammo = true;
+        s.wep_engine_rapid_fire = true;
+        s.fun_gun_mode = 4;
+        s.sea_level_offset = 12.0;
+        s.lod_scale = 0.4;
+        s.ped_density = 0.0;
+        s.veh_density = 0.0;
+        s.disable_all_npcs = true;
+        s.disable_all_traffic = true;
+        s.zombie_apocalypse_mode = true;
+        s.black_hole_mode = true;
+        s.freeze_world_photo = true;
+        s.freecam_enabled = true;
+        s.cam_roll_deg = 25.0;
+        s.world_time_scale = 0.25;
+        s.time_paused = true;
+        s.engine_weather_locked = true;
+        s.cfg.vision_preset = 3;
+        s.sync_hook_loops();
+        assert_ne!(hook::active_loop_mask(), 0);
+        assert_ne!(hook::active_loop_mask_ex(), 0);
+
+        s.execute(Action::ResetAllToVanilla, 0);
+        assert_eq!(hook::active_loop_mask(), 0);
+        assert_eq!(hook::active_loop_mask_ex(), 0);
+        assert!(!s.player_invincible && !s.player_never_wanted && !s.player_super_run);
+        assert!(!s.player_no_hit_reactions && !s.disable_cinematic_slowmo);
+        assert!(!s.veh_invincible && !s.veh_rainbow && !s.wep_inf_ammo && !s.wep_engine_rapid_fire);
+        assert!(!s.zombie_apocalypse_mode && !s.black_hole_mode && !s.freeze_world_photo);
+        assert!(!s.disable_all_npcs && !s.disable_all_traffic && !s.freecam_enabled);
+        assert_eq!(s.fun_gun_mode, 0);
+        assert_eq!(s.cfg.vision_preset, 0);
+        assert_eq!(s.veh_alpha, 255);
+        assert!((s.sea_level_offset - 0.0).abs() < 1e-5);
+        assert!((s.world_time_scale - 1.0).abs() < 1e-5);
+        assert!((s.lod_scale - 1.0).abs() < 1e-5);
+        assert!((s.ped_density - 1.0).abs() < 1e-5);
+        assert!((s.veh_density - 1.0).abs() < 1e-5);
+        assert!((s.player_scale - 1.0).abs() < 1e-5);
+        assert!((s.body_fat - 0.0).abs() < 1e-5 && (s.body_muscle - 0.0).abs() < 1e-5);
+        assert!((s.veh_power_mult - 1.0).abs() < 1e-5 && (s.veh_grip_mult - 1.0).abs() < 1e-5);
+        assert!((s.cam_roll_deg - 0.0).abs() < 1e-5);
+        assert!(!s.time_paused && !s.engine_weather_locked);
+
+        // 5. Global Search finds `Reset Everything to Default (Vanilla)`!
+        s.run_global_menu_search("Reset Everything to Default");
+        assert!(
+            s.global_search_hits
+                .iter()
+                .any(|h| h.label.contains("Reset Everything to Default (Vanilla)")),
+            "Global Search must index Reset Everything to Default (Vanilla)"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

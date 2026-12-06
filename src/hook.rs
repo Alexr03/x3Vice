@@ -140,6 +140,7 @@ pub const LOOP_EX_LOCK_RELATIONSHIP: u64 = 1 << 43;
 pub const LOOP_EX_LOCK_TEMPERAMENT: u64 = 1 << 44;
 pub const LOOP_EX_DISABLE_TRACKER: u64 = 1 << 45;
 pub const LOOP_EX_NO_HIT_REACTIONS: u64 = 1 << 46;
+pub const LOOP_EX_NO_CINEMATIC_SLOWMO: u64 = 1 << 47;
 
 /// Verified `ePedScriptConfigFlags` pairs `(flag_id, value_when_unflinchable)` for
 /// `No Hit Reactions (Unflinchable)` (`PCF_DisableMeleeHitReactions`, `PCF_PedIgnoresAnimInterruptEvents`,
@@ -743,6 +744,8 @@ pub enum MainThreadCmd {
         strip_first: bool,
     },
     TakeNearestNpcAppearance,
+    /// Master 1-click Reset Everything to Vanilla / Default (`v3.1.2`).
+    ResetAllToVanilla,
 }
 
 /// Live telemetry snapshot for Wave 6 features (Immobilizer/Keyless Bypass, Granular Body Morphs,
@@ -3011,8 +3014,10 @@ static ZOMBIE_HORDE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static ZOMBIE_HORDE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static ZOMBIE_CONVERTED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 static ZOMBIE_CONVERTED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ZOMBIE_LAST_DAMAGE_PACK_TICK: AtomicU64 = AtomicU64::new(0);
 static ZOMBIE_MODE_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ZOMBIE_ORIG_MAX_WANTED: AtomicI32 = AtomicI32::new(-1);
+static LAST_BG_PLAYER_VEH: AtomicU64 = AtomicU64::new(0);
 static WAVE2_RNG_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 // Wave 3 state: Play As Animals, Permanent Skin Override, Cross-Ped Wardrobe Parts, Animation Player
 static IS_ANIMAL_PLAYER: AtomicBool = AtomicBool::new(false);
@@ -3043,9 +3048,6 @@ static DIAG_ANIMAL_JUMPS: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_MELEE_BURST_TICKS: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_MELEE_TARGET: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_MELEE_PULSE_IDX: AtomicU32 = AtomicU32::new(0);
-static ACTIVE_MELEE_STRIKE_COUNT: AtomicU32 = AtomicU32::new(0);
-static ACTIVE_MELEE_LAST_STRIKE_ELAPSED: AtomicU32 = AtomicU32::new(0);
-static ACTIVE_MELEE_INIT_HP_BITS: AtomicU32 = AtomicU32::new(0);
 static DIAG_LAST_MELEE_STRIKES: AtomicU32 = AtomicU32::new(0);
 static DIAG_LAST_MELEE_INIT_HP_BITS: AtomicU32 = AtomicU32::new(0);
 static DIAG_LAST_MELEE_AFTER_HP_BITS: AtomicU32 = AtomicU32::new(0);
@@ -3149,6 +3151,7 @@ pub fn ensure_read_ped_health(base: u64, rvas: &RvaTable, ped: u64) -> Option<(f
 /// Applies real engine damage onto `target_ped`'s `CHealthComponent` via `health_comp_set_health`
 /// (using `create = 1` so freshly spawned NPCs allocate `CHealthComponent` on first hit!),
 /// re-encoding obfuscated body-part health slots and firing engine health/death callbacks!
+#[cfg(test)]
 fn apply_ped_health_damage(
     base: u64,
     rvas: &RvaTable,
@@ -5616,9 +5619,8 @@ pub fn uninstall() -> Result<(), &'static str> {
     ACTIVE_MELEE_BURST_TICKS.store(0, Ordering::Relaxed);
     ACTIVE_MELEE_TARGET.store(0, Ordering::Relaxed);
     ACTIVE_MELEE_PULSE_IDX.store(0, Ordering::Relaxed);
-    ACTIVE_MELEE_STRIKE_COUNT.store(0, Ordering::Relaxed);
-    ACTIVE_MELEE_LAST_STRIKE_ELAPSED.store(0, Ordering::Relaxed);
-    ACTIVE_MELEE_INIT_HP_BITS.store(0, Ordering::Relaxed);
+    LAST_BG_PLAYER_VEH.store(0, Ordering::Relaxed);
+    ZOMBIE_LAST_DAMAGE_PACK_TICK.store(0, Ordering::Relaxed);
     DIAG_LAST_MELEE_STRIKES.store(0, Ordering::Relaxed);
     DIAG_LAST_MELEE_INIT_HP_BITS.store(0, Ordering::Relaxed);
     DIAG_LAST_MELEE_AFTER_HP_BITS.store(0, Ordering::Relaxed);
@@ -7232,20 +7234,20 @@ fn step_extra_powers_and_photo_freeze(
         }
     }
 
-    // 2. Disable All NPCs / Traffic: dirty-checked density + budgeted 2-entity teardown staggered
-    //    every 20 ticks (`0` / `10`) with rolling pool cursor (<1 ms per tick!).
+    // 2. Disable All NPCs / Traffic: dirty-checked density + budgeted 1-entity teardown staggered
+    //    every 16 ticks (`0` / `8`) with rolling pool cursor (< 0.8 ms per tick!).
     if (loops_ex & (LOOP_EX_DISABLE_NPCS | LOOP_EX_DISABLE_TRAFFIC)) != 0 {
         let pt0 = prof.then(Instant::now);
         if (loops_ex & LOOP_EX_DISABLE_NPCS) != 0 {
             let _ = trainer::direct_set_ped_density(base, rvas, 0.0);
-            if tick % 20 == 0 {
-                apply_clear_area_budgeted(base, rvas, false, true, false, 115.0, 2);
+            if tick % 16 == 0 {
+                apply_clear_area_budgeted(base, rvas, false, true, false, 115.0, 1);
             }
         }
         if (loops_ex & LOOP_EX_DISABLE_TRAFFIC) != 0 {
             let _ = trainer::direct_set_veh_density(base, rvas, 0.0);
-            if tick % 20 == 10 {
-                apply_clear_area_budgeted(base, rvas, true, false, false, 115.0, 2);
+            if tick % 16 == 8 {
+                apply_clear_area_budgeted(base, rvas, true, false, false, 115.0, 1);
             }
         }
         if let Some(t0) = pt0 {
@@ -7451,6 +7453,28 @@ fn step_extra_powers_and_photo_freeze(
     if (loops_ex & LOOP_EX_NO_HIT_REACTIONS) != 0 && tick % 15 == 0 {
         apply_no_hit_reactions(base, rvas, true, LOOP_MASK.load(Ordering::Relaxed));
     }
+    // Disable Cinematic Slow-Mo Cams: keep live engine time scale at 1.0x during unwanted
+    // death/arrest/crash/killcam slow-motion whenever Menyoo's own Slow-Mo slider isn't active!
+    if (loops_ex & LOOP_EX_NO_CINEMATIC_SLOWMO) != 0
+        && tick % 6 == 0
+        && rvas.fw_timer_time_scale != 0
+        && rvas.fn_world_set_wind_or_scale != 0
+    {
+        let target = f32::from_bits(TIME_SCALE_TARGET_BITS.load(Ordering::Relaxed));
+        if (target - 1.0).abs() <= 0.02
+            && let Some(live) = trainer::safe_read::<f32>((base + rvas.fw_timer_time_scale) as usize)
+            && live.is_finite()
+            && live < 0.98
+        {
+            if rvas.time_scale_max_mode != 0 {
+                let _ = trainer::safe_write::<u32>((base + rvas.time_scale_max_mode) as usize, 1);
+            }
+            let set_ts: extern "system" fn(f32) =
+                unsafe { std::mem::transmute((base + rvas.fn_world_set_wind_or_scale) as usize) };
+            set_ts(1.0);
+            TIME_SCALE_LIVE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+        }
+    }
     let sea_off_bits = SEA_LEVEL_OFFSET_BITS.load(Ordering::Relaxed);
     if sea_off_bits != 0 && tick % 30 == 0 {
         let sea_off = f32::from_bits(sea_off_bits);
@@ -7472,6 +7496,7 @@ fn step_extra_powers_and_photo_freeze(
             if let Some(cur_v) = read_current_vehicle(base, rvas) {
                 exclude.push(cur_v);
             }
+            // Smooth staggered cycling: strictly <= 2 vehicles mutated per pass (`< 0.6 ms`!).
             let vehs = trainer::find_nearby_entities_in_pool_budgeted(
                 base,
                 rvas,
@@ -7479,9 +7504,9 @@ fn step_extra_powers_and_photo_freeze(
                 ppos,
                 85.0,
                 &exclude,
-                6,
+                2,
                 &POOL_CUR_MAYHEM,
-                128,
+                64,
             );
             for (_d, v) in vehs {
                 if let Some((_vr, vf, _vu, _vp)) = trainer::read_entity_basis_and_pos(v, rvas) {
@@ -9322,6 +9347,94 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::TakeNearestNpcAppearance => {
             apply_take_nearest_npc_appearance(base, rvas);
         }
+        MainThreadCmd::ResetAllToVanilla => {
+            apply_reset_all_to_vanilla(base, rvas);
+        }
+    }
+}
+
+/// Master 1-click Reset Everything to Vanilla / Default (`v3.1.2`):
+/// Clears every active loop/override and cleanly restores world, player, camera, vehicle,
+/// weapon, weather, sea level, gravity, density, and original story character state!
+fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
+    LOOP_MASK.store(0, Ordering::Release);
+    LOOP_MASK_EX.store(0, Ordering::Release);
+    ACTIVE_MELEE_BURST_TICKS.store(0, Ordering::Release);
+    ACTIVE_MELEE_TARGET.store(0, Ordering::Relaxed);
+    FUN_GUN_MODE.store(0, Ordering::Relaxed);
+    ONE_HIT_KILL_ACTIVE.store(false, Ordering::Relaxed);
+    WEP_DAMAGE_MULT_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+    VEH_POWER_MULT_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+    VEH_MAX_SPEED_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    VEH_SLAM_Z_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    LOD_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+
+    // 1. Stop Rainbomizer, Zombie Apocalypse, Freeze World & Rapid Fire cleanly.
+    apply_set_rainbomizer_traffic(base, rvas, false, false);
+    apply_set_rainbomizer_peds(base, rvas, false, false);
+    RAINBO_TRAFFIC_COLORS_ON.store(false, Ordering::Relaxed);
+    RAINBO_IN_PLACE_ON.store(false, Ordering::Release);
+    step_zombie_apocalypse(base, rvas, false, 0);
+    unfreeze_tracked_world_entities(base, rvas);
+    apply_set_rapid_fire(base, rvas, false, 1.0);
+    apply_weapon_damage_mult(base, rvas, 1.0);
+
+    // 2. Restore Sea Level (lossless!), Gravity (1.0x), Time Scale (1.0x), Clock Pause (OFF),
+    //    Weather Override (OFF), Densities (1.0x), LOD Scale (1.0x) & Camera FOV/Roll!
+    apply_reset_water_and_sea_level(base, rvas);
+    apply_world_gravity(base, rvas, 1.0);
+    apply_time_scale(base, rvas, 1.0);
+    let _ = trainer::direct_set_clock_paused(base, rvas, false);
+    if rvas.weather_struct != 0 && rvas.weather_force_lock != 0 {
+        let _ = trainer::safe_write::<u8>(
+            (base + rvas.weather_struct + rvas.weather_force_lock) as usize,
+            0,
+        );
+    }
+    let _ = trainer::direct_set_ped_density(base, rvas, 1.0);
+    let _ = trainer::direct_set_veh_density(base, rvas, 1.0);
+    if rvas.fn_override_lodscale_this_frame != 0 {
+        let override_lod: extern "system" fn(f32) =
+            unsafe { std::mem::transmute((base + rvas.fn_override_lodscale_this_frame) as usize) };
+        override_lod(1.0);
+    }
+    apply_camera_fov(base, rvas, 0.0);
+    set_cam_roll_deg(0.0);
+
+    // 3. Restore Player God Mode, Invisibility, Ignored, No Hit Reactions, Scale, Body & Tasks.
+    apply_player_god_mode(base, rvas, false);
+    apply_player_invisible(base, rvas, false);
+    apply_ignored_by_all(base, rvas, false);
+    apply_no_hit_reactions(base, rvas, false, 0);
+    apply_player_scale(base, rvas, 1.0);
+    apply_body_fat_muscle(base, rvas, 0.0, 0.0);
+    if let Some(ped) = read_local_ped(base, rvas) {
+        if rvas.fn_clear_ped_tasks != 0 {
+            let clr: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+            clr(ped);
+        }
+        if rvas.fn_reset_entity_alpha != 0 {
+            let reset_a: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
+            reset_a(ped);
+        }
+    }
+
+    // 4. Restore active/last Vehicle defaults (God OFF, Drift OFF, Grip 1.0x, Alpha 255, Neon OFF).
+    apply_vehicle_god_mode(base, rvas, false);
+    apply_vehicle_drift_mode(base, rvas, false);
+    apply_vehicle_grip_mult(base, rvas, 1.0);
+    apply_vehicle_alpha(base, rvas, 255);
+    apply_vehicle_neon_enabled(base, rvas, false);
+    apply_vehicle_neon_channels(base, rvas, [false; 4]);
+
+    // 5. Restore Original Story Character Model if currently transformed (Animal/NPC/Permanent Skin).
+    if IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+        || ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed) != 0
+        || CURRENT_PLAYER_SKIN_HASH64.load(Ordering::Relaxed) != 0
+    {
+        apply_clear_permanent_skin_and_restore(base, rvas);
     }
 }
 
@@ -12539,6 +12652,7 @@ fn apply_clear_area_budgeted(
         let ents = if pool_cap <= 8
             && let Some(cur) = cursor_opt
         {
+            let slice_slots = if pool_cap <= 2 { 64 } else { 128 };
             trainer::find_nearby_entities_in_pool_budgeted(
                 base,
                 rvas,
@@ -12548,7 +12662,7 @@ fn apply_clear_area_budgeted(
                 &exclude,
                 pool_cap,
                 cur,
-                128,
+                slice_slots,
             )
         } else {
             trainer::find_nearby_entities_in_pool(
@@ -14230,7 +14344,7 @@ fn configure_ped_role(
             }
             ZOMBIE_HORDE_COUNT.store(horde.len(), Ordering::Relaxed);
         }
-        convert_ped_to_zombie(base, rvas, npc, player);
+        convert_ped_to_zombie(base, rvas, npc, player, true);
         return;
     }
 
@@ -14848,6 +14962,91 @@ fn finish_ped_spawn_now(
     }
 }
 
+/// Reads the live `CVehicle*` pointer that ANY ped (`CPed*`) is currently seated inside via
+/// verified `fn_get_ped_seat_warp_comp(ped)` (`[comp + 0x10] & 0x20 != 0` -> `[comp + 0x898]`).
+fn read_ped_vehicle_ptr(base: u64, rvas: &RvaTable, ped: u64) -> Option<u64> {
+    if ped <= 0x10000 || rvas.fn_get_ped_seat_warp_comp == 0 {
+        return None;
+    }
+    let get_comp: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_seat_warp_comp) as usize) };
+    let comp = get_comp(ped);
+    if comp <= 0x10000 {
+        return None;
+    }
+    let flags = trainer::safe_read::<u8>((comp + 0x10) as usize)?;
+    if (flags & 0x20) == 0 {
+        return None;
+    }
+    let veh = trainer::safe_read::<u64>((comp + 0x898) as usize)?;
+    (veh > 0x10000).then_some(veh)
+}
+
+/// Seats a ped (e.g. bodyguard) cleanly into the first free usable NON-DRIVER passenger seat of
+/// `veh` via native `fn_set_ped_into_vehicle_direct(ped, veh, find_any_pass=1, 0)`.
+/// Automatically skips the driver seat, skips occupied/unusable seats, and safely no-ops on full or 1-seat vehicles!
+fn seat_ped_in_any_passenger_seat(base: u64, rvas: &RvaTable, ped: u64, veh: u64) -> bool {
+    if ped <= 0x10000 || veh <= 0x10000 || rvas.fn_set_ped_into_vehicle_direct == 0 {
+        return false;
+    }
+    let set_in: extern "system" fn(u64, u64, u8, i32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ped_into_vehicle_direct) as usize) };
+    set_in(ped, veh, 1, 0);
+    read_ped_vehicle_ptr(base, rvas, ped) == Some(veh)
+}
+
+/// Syncs active bodyguards with the player's current vehicle:
+/// - When player enters a vehicle: seats at most 1 nearby unseated bodyguard per pass into an open
+///   passenger seat (`find_any_pass=1`, zero stutter, never overwrites driver!).
+/// - When player exits back on foot: cleanly detaches seated bodyguards beside the player so they
+///   immediately resume escorting & defending on foot!
+fn sync_bodyguards_with_player_vehicle(
+    base: u64,
+    rvas: &RvaTable,
+    pos: [f32; 3],
+    right: [f32; 3],
+    bgs: &[u64],
+) {
+    if bgs.is_empty() {
+        LAST_BG_PLAYER_VEH.store(0, Ordering::Relaxed);
+        return;
+    }
+    if let Some(player_veh) = read_current_vehicle(base, rvas) {
+        LAST_BG_PLAYER_VEH.store(player_veh, Ordering::Relaxed);
+        let mut seated_this_pass = 0usize;
+        for &bg in bgs {
+            if seated_this_pass >= 1 {
+                break;
+            }
+            let bg_veh = read_ped_vehicle_ptr(base, rvas, bg);
+            if bg_veh == Some(player_veh) {
+                continue;
+            }
+            if bg_veh.is_some() {
+                detach_ped_from_vehicle(base, rvas, bg);
+            }
+            if seat_ped_in_any_passenger_seat(base, rvas, bg, player_veh) {
+                seated_this_pass += 1;
+            }
+        }
+    } else {
+        let prev_veh = LAST_BG_PLAYER_VEH.swap(0, Ordering::Relaxed);
+        for (idx, &bg) in bgs.iter().enumerate() {
+            let bg_veh = read_ped_vehicle_ptr(base, rvas, bg);
+            if bg_veh.is_some() && (prev_veh == 0 || bg_veh == Some(prev_veh)) {
+                detach_ped_from_vehicle(base, rvas, bg);
+                let side = if idx % 2 == 0 { 1.0 } else { -1.0 } * (2.2 + (idx / 2) as f32 * 1.1);
+                let exit_pos = [
+                    pos[0] + right[0] * side,
+                    pos[1] + right[1] * side,
+                    pos[2] + 0.15,
+                ];
+                let _ = teleport_entity_native(base, rvas, bg, exit_pos, None, true);
+            }
+        }
+    }
+}
+
 fn step_bodyguards_follow(base: u64, rvas: &RvaTable) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
@@ -14855,11 +15054,19 @@ fn step_bodyguards_follow(base: u64, rvas: &RvaTable) {
     let Some((right, fwd, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
         return;
     };
-    let Ok(mut bgs) = BODYGUARDS.try_lock() else {
+    let bgs: Vec<u64> = if let Ok(mut guard) = BODYGUARDS.try_lock() {
+        guard.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
+        guard.clone()
+    } else {
         return;
     };
-    bgs.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
+    sync_bodyguards_with_player_vehicle(base, rvas, pos, right, &bgs);
+    let player_veh = read_current_vehicle(base, rvas);
     for (idx, &bg) in bgs.iter().enumerate() {
+        // Already riding inside the player's vehicle — never pull them out with foot-follow teleport!
+        if player_veh.is_some() && read_ped_vehicle_ptr(base, rvas, bg) == player_veh {
+            continue;
+        }
         if let Some((_r, _f, _u, bpos)) = trainer::read_entity_basis_and_pos(bg, rvas) {
             let d = (bpos[0] - pos[0]).hypot(bpos[1] - pos[1]);
             if d > 35.0 {
@@ -14875,13 +15082,13 @@ fn step_bodyguards_follow(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Periodic (~1.5s) Squad AI director: keeps Defenders fighting active threats or jogging in formation,
-/// and keeps Attackers aggressively hunting the player & defending squad!
+/// Periodic (~1.5s) Squad AI director: keeps Defenders riding in cars with the player, fighting
+/// active threats, or jogging in formation, and keeps Attackers aggressively hunting the squad!
 fn step_ped_squad_ai(base: u64, rvas: &RvaTable, follow_player: bool) {
     let Some(player) = read_local_ped(base, rvas) else {
         return;
     };
-    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(player, rvas) else {
+    let Some((right, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(player, rvas) else {
         return;
     };
     let bgs: Vec<u64> = if let Ok(mut v) = BODYGUARDS.try_lock() {
@@ -14897,10 +15104,16 @@ fn step_ped_squad_ai(base: u64, rvas: &RvaTable, follow_player: bool) {
         Vec::new()
     };
     if bgs.is_empty() && atks.is_empty() {
+        LAST_BG_PLAYER_VEH.store(0, Ordering::Relaxed);
         let cur = LOOP_MASK.load(Ordering::Relaxed);
         LOOP_MASK.store(cur & !LOOP_PED_SQUAD_AI, Ordering::Release);
         return;
     }
+    // Even if `LOOP_BODYGUARD_FOLLOW` is OFF, let spawned bodyguards ride in vehicles with the player!
+    if !follow_player && !bgs.is_empty() {
+        sync_bodyguards_with_player_vehicle(base, rvas, ppos, right, &bgs);
+    }
+    let player_veh = read_current_vehicle(base, rvas);
     // 1. Keep Attackers actively engaging Player (or closest Defender within 45m).
     for &atk in &atks {
         let mut target = player;
@@ -14918,8 +15131,10 @@ fn step_ped_squad_ai(base: u64, rvas: &RvaTable, follow_player: bool) {
         }
         let _ = issue_task_combat_ped(base, rvas, atk, target);
     }
-    // 2. Keep Defenders engaging active Attackers, or jogging cleanly alongside Player!
+    // 2. Keep Defenders engaging active Attackers, riding in player's car, or jogging alongside Player!
     for (idx, &bg) in bgs.iter().enumerate() {
+        let riding_with_player =
+            player_veh.is_some() && read_ped_vehicle_ptr(base, rvas, bg) == player_veh;
         if let Some((_, _, _, bpos)) = trainer::read_entity_basis_and_pos(bg, rvas) {
             let mut nearest_atk: Option<(f32, u64)> = None;
             for &atk in &atks {
@@ -14932,7 +15147,7 @@ fn step_ped_squad_ai(base: u64, rvas: &RvaTable, follow_player: bool) {
             }
             if let Some((_, atk)) = nearest_atk {
                 let _ = issue_task_combat_ped(base, rvas, bg, atk);
-            } else if follow_player {
+            } else if follow_player && !riding_with_player {
                 let dp = (bpos[0] - ppos[0]).hypot(bpos[1] - ppos[1]);
                 if dp > 6.5 && dp <= 35.0 {
                     let side = if idx % 2 == 0 { 1.8 } else { -1.8 } * (1.0 + (idx / 2) as f32 * 0.6);
@@ -17070,8 +17285,8 @@ fn step_black_hole_vortex(base: u64, rvas: &RvaTable, tick: u64) {
         exclude.extend(bgs.iter().copied());
     }
     let spin = ((tick as f32) * 0.15).sin();
-    // Pull entities onto a non-overlapping 6.0m orbital ring around vortex center (max 4/pool, <=14 m/s)
-    // so Havok broadphase never explodes from 16 rigid bodies overlapping at a 0m singularity!
+    // Pull entities onto a non-overlapping 6.0m orbital ring around vortex center (max 2/pool, <=14 m/s,
+    // 64 pool slots/pass -> smooth staggered cycling with < 1 ms Havok cost!).
     for (pool_rva, cursor) in [
         (rvas.vehicle_pool, &POOL_CUR_BLACKHOLE_V),
         (rvas.ped_pool, &POOL_CUR_BLACKHOLE_P),
@@ -17083,9 +17298,9 @@ fn step_black_hole_vortex(base: u64, rvas: &RvaTable, tick: u64) {
             center,
             55.0,
             &exclude,
-            4,
+            2,
             cursor,
-            96,
+            64,
         );
         for (idx, (_d, ent)) in ents.into_iter().enumerate() {
             if let Some((_er, _ef, _eu, epos)) = trainer::read_entity_basis_and_pos(ent, rvas) {
@@ -18370,9 +18585,9 @@ fn step_anti_grav_traffic(base: u64, rvas: &RvaTable) {
         ppos,
         75.0,
         &exclude,
-        6,
+        2,
         &POOL_CUR_ANTIGRAV,
-        128,
+        64,
     );
     for (_d, v) in vehs {
         set_entity_velocity_native(base, rvas, v, [0.0, 0.0, 3.8]);
@@ -18380,7 +18595,7 @@ fn step_anti_grav_traffic(base: u64, rvas: &RvaTable) {
 }
 
 /// Chaos Mode: Rainbow Traffic cycles vivid RGB across nearby NPC vehicles!
-/// Strictly uses zero-rebuild shader RGB commit (1 car per budgeted pass, <0.5 ms!) so
+/// Strictly uses zero-rebuild shader RGB commit (1 car per budgeted 64-slot pass, <0.4 ms!) so
 /// ambient traffic coloring NEVER triggers synchronous MetaVehicle mesh/material rebuild stalls!
 fn step_rainbow_traffic(base: u64, rvas: &RvaTable) {
     let Some(ped) = read_local_ped(base, rvas) else {
@@ -18403,9 +18618,9 @@ fn step_rainbow_traffic(base: u64, rvas: &RvaTable) {
         ppos,
         75.0,
         &exclude,
-        2,
+        1,
         &POOL_CUR_RAINBOW,
-        128,
+        64,
     );
     for (idx, (_d, v)) in vehs.into_iter().enumerate() {
         let rgb_f = trainer::hsv_to_rgb_f32((hue + (idx as f32) * 90.0) % 360.0, 1.0, 1.0);
@@ -20000,7 +20215,8 @@ fn step_waypoint_settle(base: u64, rvas: &RvaTable) {
 /// Uses the fast non-pool waypoint path by default, only scanning `g_BlipPool` when `scan_blip_pool == true`.
 fn step_auto_tp_waypoint(base: u64, rvas: &RvaTable, scan_blip_pool: bool) {
     let wp_opt = if scan_blip_pool {
-        trainer::read_active_waypoint_budgeted(base, rvas, &BLIP_CUR_AUTO_TP, 256)
+        // Strict 64-slot rolling blip budget (`< 1.5 ms` worst-case!).
+        trainer::read_active_waypoint_budgeted(base, rvas, &BLIP_CUR_AUTO_TP, 64)
     } else {
         trainer::read_active_waypoint_fast(base, rvas)
     };
@@ -20618,7 +20834,7 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
             (rvas.ped_pool, &POOL_CUR_FORCEFIELD_P),
         ] {
             for (_, ent) in trainer::find_nearby_entities_in_pool_budgeted(
-                base, rvas, pool_rva, ppos, 11.0, &ex_list, 4, cursor, 96,
+                base, rvas, pool_rva, ppos, 11.0, &ex_list, 2, cursor, 64,
             ) {
                 if let Some((_, _, _, epos)) = trainer::read_entity_basis_and_pos(ent, rvas) {
                     let dx = epos[0] - ppos[0];
@@ -21644,12 +21860,20 @@ fn apply_zombie_visuals_to_ped(base: u64, rvas: &RvaTable, ped: u64) {
     }
 }
 
-fn convert_ped_to_zombie(base: u64, rvas: &RvaTable, npc: u64, player: u64) {
+fn convert_ped_to_zombie(
+    base: u64,
+    rvas: &RvaTable,
+    npc: u64,
+    player: u64,
+    apply_damage_pack: bool,
+) {
     if npc < 0x10000 || npc == player {
         return;
     }
     remove_ped_weapons_any(base, rvas, npc);
-    apply_zombie_visuals_to_ped(base, rvas, npc);
+    if apply_damage_pack {
+        apply_zombie_visuals_to_ped(base, rvas, npc);
+    }
     set_ped_config_flag(base, rvas, npc, 183, true); // PCF_PedIsEnemyToPlayer
     set_ped_config_flag(base, rvas, npc, 77, true); // PCF_CanAttackNonWantedPlayerAsLaw
     set_ped_config_flag(base, rvas, npc, 193, false); // PCF_DontAttackPlayerWithoutWantedLevel = false
@@ -21702,6 +21926,7 @@ fn step_zombie_apocalypse(base: u64, rvas: &RvaTable, active: bool, tick: u64) {
                 set.clear();
             }
             ZOMBIE_CONVERTED_COUNT.store(0, Ordering::Relaxed);
+            ZOMBIE_LAST_DAMAGE_PACK_TICK.store(0, Ordering::Relaxed);
             // Restore original max wanted level cleanly!
             let orig_max = ZOMBIE_ORIG_MAX_WANTED.swap(-1, Ordering::Relaxed);
             if orig_max > 0 && rvas.max_wanted_level != 0 {
@@ -21809,7 +22034,14 @@ fn step_zombie_apocalypse(base: u64, rvas: &RvaTable, active: bool, tick: u64) {
         ZOMBIE_CONVERTED_COUNT.store(set.len(), Ordering::Relaxed);
     }
     if let Some(npc) = to_convert {
-        convert_ped_to_zombie(base, rvas, npc, player);
+        // Throttle heavy `ApplyPedDamagePack` decal rebake strictly to <= 1 NPC every 120 ticks (~2s),
+        // while keeping instant lightweight unarmed zombie aggro/combat on every newly converted NPC!
+        let last_dp = ZOMBIE_LAST_DAMAGE_PACK_TICK.load(Ordering::Relaxed);
+        let allow_dp = last_dp == 0 || tick.saturating_sub(last_dp) >= 120;
+        if allow_dp {
+            ZOMBIE_LAST_DAMAGE_PACK_TICK.store(tick.max(1), Ordering::Relaxed);
+        }
+        convert_ped_to_zombie(base, rvas, npc, player, allow_dp);
     } else if let Some(npc) = to_refresh {
         let _ = issue_task_combat_ped(base, rvas, npc, player);
     }
@@ -28032,24 +28264,54 @@ fn step_lock_relationship(base: u64, rvas: &RvaTable) {
 }
 
 fn resolve_active_temp_char_key(base: u64, rvas: &RvaTable) -> u32 {
-    if rvas.fn_get_local_temp_entry != 0 && rvas.temp_entry_char_key_off != 0 {
+    let key_resolves = |k: u32| -> bool {
+        if k == 0 {
+            return false;
+        }
+        if rvas.fn_find_temp_entry_by_key == 0 {
+            return true;
+        }
+        let find_e: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_find_temp_entry_by_key) as usize) };
+        find_e(k) > 0x10000
+    };
+    if rvas.fn_get_local_temp_entry != 0 {
         let get_local: extern "system" fn() -> u64 =
             unsafe { std::mem::transmute((base + rvas.fn_get_local_temp_entry) as usize) };
         let entry = get_local();
-        if entry > 0x10000
-            && let Some(k) =
-                trainer::safe_read::<u32>(entry.wrapping_add(rvas.temp_entry_char_key_off) as usize)
-            && k != 0
-        {
-            return k;
+        if entry > 0x10000 {
+            // Primary: verified `[entry + temp_entry_char_key_off]` (`+0x04`).
+            if rvas.temp_entry_char_key_off != 0
+                && let Some(k) = trainer::safe_read::<u32>(
+                    entry.wrapping_add(rvas.temp_entry_char_key_off) as usize,
+                )
+                && key_resolves(k)
+            {
+                return k;
+            }
+            // Fallback: SwissTable bucket key stored 8 bytes immediately before returned `entry`.
+            if let Some(k) = trainer::safe_read::<u32>(entry.wrapping_sub(8) as usize)
+                && key_resolves(k)
+            {
+                return k;
+            }
         }
     }
     if let Some(ped) = read_local_ped(base, rvas) {
-        return match read_ped_metaped_type(base, rvas, ped) {
+        let fallback = match read_ped_metaped_type(base, rvas, ped) {
             0 => rvas.rel_temp_char_key_p0,
             1 => rvas.rel_temp_char_key_p1,
             _ => 0,
         };
+        if fallback != 0 {
+            return fallback;
+        }
+    }
+    if key_resolves(rvas.rel_temp_char_key_p0) {
+        return rvas.rel_temp_char_key_p0;
+    }
+    if key_resolves(rvas.rel_temp_char_key_p1) {
+        return rvas.rel_temp_char_key_p1;
     }
     0
 }
@@ -28061,6 +28323,14 @@ fn resolve_temp_char_keys(base: u64, rvas: &RvaTable, target: u8) -> Vec<u32> {
             let k = resolve_active_temp_char_key(base, rvas);
             if k != 0 {
                 keys.push(k);
+            } else {
+                // If local ped is swapped to a custom/animal skin, update both protagonists safely.
+                if rvas.rel_temp_char_key_p0 != 0 {
+                    keys.push(rvas.rel_temp_char_key_p0);
+                }
+                if rvas.rel_temp_char_key_p1 != 0 && !keys.contains(&rvas.rel_temp_char_key_p1) {
+                    keys.push(rvas.rel_temp_char_key_p1);
+                }
             }
         }
         1 => {
@@ -28086,8 +28356,8 @@ fn resolve_temp_char_keys(base: u64, rvas: &RvaTable, target: u8) -> Vec<u32> {
 }
 
 /// Dynamic tunable-proof Temperament preset score finder: probes candidate scores through the
-/// live `get_temp_tier_from_score -> temp_tier_to_hud` functions so preset buttons always hit the
-/// exact target HUD tier regardless of runtime threshold tunables.
+/// live `get_temp_tier_from_score -> temp_tier_to_hud` functions across the full engine range
+/// (`-2000..+1000`) so preset buttons always hit the exact target HUD tier regardless of runtime tunables.
 fn probe_temperament_score_for_hud_tier(base: u64, rvas: &RvaTable, target_hud: i32) -> f32 {
     let clamped_hud = target_hud.clamp(0, 4);
     if rvas.fn_get_temp_tier_from_score != 0 && rvas.fn_temp_tier_to_hud != 0 {
@@ -28096,8 +28366,9 @@ fn probe_temperament_score_for_hud_tier(base: u64, rvas: &RvaTable, target_hud: 
         let to_hud: extern "system" fn(i32) -> i32 =
             unsafe { std::mem::transmute((base + rvas.fn_temp_tier_to_hud) as usize) };
         const CANDIDATES: &[f32] = &[
-            -250.0, -220.0, -200.0, -180.0, -160.0, -140.0, -120.0, -100.0, -80.0, -60.0, -40.0,
-            -25.0, -15.0, -10.0, -5.0, -2.0, 0.0, 10.0, 25.0, 40.0,
+            -2000.0, -1500.0, -1000.0, -750.0, -500.0, -400.0, -300.0, -250.0, -220.0, -200.0,
+            -180.0, -160.0, -140.0, -120.0, -100.0, -80.0, -60.0, -40.0, -25.0, -15.0, -10.0,
+            -5.0, -2.0, -0.5, 0.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0,
         ];
         let mut exact_matches: Vec<f32> = Vec::new();
         let mut best_score = 25.0f32;
@@ -28135,27 +28406,50 @@ fn apply_temperament_profile(
     raw_score: f32,
     locked: bool,
 ) {
-    if rvas.fn_set_temperament_score == 0 {
+    if rvas.fn_set_temperament_score == 0 && rvas.fn_get_local_temp_entry == 0 {
         return;
     }
     let keys = resolve_temp_char_keys(base, rvas, target);
-    if keys.is_empty() {
-        return;
-    }
     let score = if let Some(hud) = preset_hud {
         probe_temperament_score_for_hud_tier(base, rvas, hud)
     } else {
-        raw_score.clamp(-250.0, 50.0)
+        raw_score.clamp(-1000.0, 500.0)
     };
-    let set_score: extern "system" fn(u32, f32) =
-        unsafe { std::mem::transmute((base + rvas.fn_set_temperament_score) as usize) };
     let lock_mode = if locked { 3i32 } else { 0i32 };
+    let mut wrote_any = false;
+
     for key in keys {
-        set_score(key, score);
+        if rvas.fn_set_temperament_score != 0 {
+            let set_score: extern "system" fn(u32, f32) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_temperament_score) as usize) };
+            set_score(key, score);
+            wrote_any = true;
+        }
         if rvas.fn_set_temperament_lock != 0 {
             let set_lock: extern "system" fn(u32, i32) =
                 unsafe { std::mem::transmute((base + rvas.fn_set_temperament_lock) as usize) };
             set_lock(key, lock_mode);
+        }
+        // Verify direct entry fields as fallback so score/lock always commit cleanly!
+        if rvas.fn_find_temp_entry_by_key != 0 {
+            let find_e: extern "system" fn(u32) -> u64 =
+                unsafe { std::mem::transmute((base + rvas.fn_find_temp_entry_by_key) as usize) };
+            let entry = find_e(key);
+            if entry > 0x10000 {
+                if rvas.temp_entry_score_off != 0 {
+                    let _ = trainer::safe_write::<f32>(
+                        entry.wrapping_add(rvas.temp_entry_score_off) as usize,
+                        score,
+                    );
+                    wrote_any = true;
+                }
+                if rvas.temp_entry_lock_off != 0 {
+                    let _ = trainer::safe_write::<i32>(
+                        entry.wrapping_add(rvas.temp_entry_lock_off) as usize,
+                        lock_mode,
+                    );
+                }
+            }
         }
         if key == rvas.rel_temp_char_key_p0 {
             TEMP_LOCK_P0_ACTIVE.store(locked, Ordering::Relaxed);
@@ -28165,7 +28459,33 @@ fn apply_temperament_profile(
             TEMP_LOCK_P1_SCORE_BITS.store(score.to_bits(), Ordering::Relaxed);
         }
     }
-    DIAG_W6_TEMP_OPS_OK.fetch_add(1, Ordering::Relaxed);
+
+    // Extra direct fallback onto active local entry when targeting Active or Both!
+    if (target == 0 || target >= 3)
+        && rvas.fn_get_local_temp_entry != 0
+        && rvas.temp_entry_score_off != 0
+    {
+        let get_local: extern "system" fn() -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_local_temp_entry) as usize) };
+        let entry = get_local();
+        if entry > 0x10000 {
+            let _ = trainer::safe_write::<f32>(
+                entry.wrapping_add(rvas.temp_entry_score_off) as usize,
+                score,
+            );
+            if rvas.temp_entry_lock_off != 0 {
+                let _ = trainer::safe_write::<i32>(
+                    entry.wrapping_add(rvas.temp_entry_lock_off) as usize,
+                    lock_mode,
+                );
+            }
+            wrote_any = true;
+        }
+    }
+
+    if wrote_any {
+        DIAG_W6_TEMP_OPS_OK.fetch_add(1, Ordering::Relaxed);
+    }
     poll_wave6_status_all(base, rvas);
 }
 
@@ -30690,14 +31010,14 @@ extern "system" fn rainbo_ped_driver_detour(
     orig(out_params, ptr_to_pass, transform_mtx);
 }
 
-/// Incrementally scans the live model table in bounded <= 128-bucket slices per call
-/// (eliminates the 77 ms single-frame main-thread hitch when Rainbomizer is first enabled!).
+/// Incrementally scans the live model table in bounded <= 32-bucket slices per call
+/// (eliminates main-thread hitches when Rainbomizer is first enabled!).
 fn scan_rainbo_model_candidates_once_locked(
     base: u64,
     rvas: &RvaTable,
     st: &mut RainboHookState,
 ) {
-    const BUCKETS_PER_PASS: u32 = 128;
+    const BUCKETS_PER_PASS: u32 = 32;
     if st.cands_scanned
         || rvas.model_info_buckets == 0
         || rvas.model_info_bucket_count == 0
@@ -30755,7 +31075,7 @@ fn scan_rainbo_model_candidates_once_locked(
         }
         for i in 0..u64::from(cnt) {
             visited += 1;
-            if visited > 16_384 {
+            if visited > 4_096 {
                 break;
             }
             let Some(hash64) = reader.read::<u64>((hashes_ptr + i * 8) as usize) else {
@@ -30810,7 +31130,7 @@ fn scan_rainbo_model_candidates_once_locked(
                 _ => {}
             }
         }
-        if visited > 16_384 {
+        if visited > 4_096 {
             break;
         }
     }
@@ -30820,10 +31140,10 @@ fn scan_rainbo_model_candidates_once_locked(
     }
 }
 
-/// Incrementally refreshes lock-free loaded-only model ID pools in bounded <= 64-model chunks
-/// per call (<0.5 ms per tick!).
+/// Incrementally refreshes lock-free loaded-only model ID pools in bounded <= 32-model chunks
+/// per call (<0.3 ms per tick!).
 fn refresh_rainbo_loaded_pools_locked(base: u64, rvas: &RvaTable, st: &mut RainboHookState) {
-    const CHUNK_LIMIT: usize = 64;
+    const CHUNK_LIMIT: usize = 32;
     if rvas.fn_is_model_loaded_by_id == 0 {
         return;
     }
@@ -31720,9 +32040,14 @@ fn spawn_coop_peer_ped(
     new_ped
 }
 
-/// Main-thread tick pump for Experimental IPv6 / UDP P2P Free-Roam Co-Op (`0.00 ms` when OFF).
+/// Main-thread tick pump for Experimental IPv6 / UDP P2P Free-Roam Co-Op (`0.00 ms` when OFF,
+/// `< 0.3 ms` when connected: throttled camera/world reads, cached liveness, stationary-pose skip!).
 fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
-    if let Some((cr, cf, cu, cp)) = trainer::read_camera_mat34(base, rvas) {
+    // Only sample camera for 3D nametags at ~20 Hz AND only when at least 1 peer is connected!
+    if tick % 3 == 0
+        && crate::coop::should_draw_nametags()
+        && let Some((cr, cf, cu, cp)) = trainer::read_camera_mat34(base, rvas)
+    {
         let vfov = read_live_camera_vfov_deg(base, rvas);
         crate::coop::update_camera_cache(cp, cr, cf, cu, vfov);
     }
@@ -31772,35 +32097,48 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     } else {
         (false, 0, pos, heading_deg)
     };
-    let weapon_hash = get_active_weapon_mgr_and_cur(base, rvas)
-        .and_then(|(_, cur)| {
-            (cur > 0x10000 && rvas.item_info_hash != 0)
-                .then(|| {
-                    trainer::safe_read::<u64>((cur + 0x28) as usize)
-                        .filter(|&ii| ii > 0x10000)
-                        .and_then(|ii| trainer::safe_read::<u32>((ii + rvas.item_info_hash) as usize))
-                })
-                .flatten()
-        })
-        .unwrap_or(0);
-    let (hour, minute) = if rvas.clock_datetime != 0 {
-        let cb = base + rvas.clock_datetime;
-        let h = trainer::safe_read::<i32>((cb + rvas.clock_hour) as usize)
-            .unwrap_or(12)
-            .clamp(0, 23) as u8;
-        let m = trainer::safe_read::<i32>((cb + rvas.clock_minute) as usize)
-            .unwrap_or(0)
-            .clamp(0, 59) as u8;
-        (h, m)
-    } else {
-        (12, 0)
-    };
-    let weather_id = if rvas.weather_struct != 0 {
-        trainer::safe_read::<i32>((base + rvas.weather_struct + rvas.weather_next_type) as usize)
-            .unwrap_or(-1)
-    } else {
-        -1
-    };
+    // Cache weapon/clock/weather at ~20 Hz (`tick % 3 == 0`) matching UDP TX rate!
+    static CACHED_COOP_WPN: AtomicU32 = AtomicU32::new(0);
+    static CACHED_COOP_HM: AtomicU32 = AtomicU32::new((12 << 8) | 0);
+    static CACHED_COOP_WEATHER: AtomicI32 = AtomicI32::new(-1);
+    if tick % 3 == 0 {
+        let wpn = get_active_weapon_mgr_and_cur(base, rvas)
+            .and_then(|(_, cur)| {
+                (cur > 0x10000 && rvas.item_info_hash != 0)
+                    .then(|| {
+                        trainer::safe_read::<u64>((cur + 0x28) as usize)
+                            .filter(|&ii| ii > 0x10000)
+                            .and_then(|ii| {
+                                trainer::safe_read::<u32>((ii + rvas.item_info_hash) as usize)
+                            })
+                    })
+                    .flatten()
+            })
+            .unwrap_or(0);
+        CACHED_COOP_WPN.store(wpn, Ordering::Relaxed);
+        if rvas.clock_datetime != 0 {
+            let cb = base + rvas.clock_datetime;
+            let h = trainer::safe_read::<i32>((cb + rvas.clock_hour) as usize)
+                .unwrap_or(12)
+                .clamp(0, 23) as u32;
+            let m = trainer::safe_read::<i32>((cb + rvas.clock_minute) as usize)
+                .unwrap_or(0)
+                .clamp(0, 59) as u32;
+            CACHED_COOP_HM.store((h << 8) | m, Ordering::Relaxed);
+        }
+        if rvas.weather_struct != 0 {
+            let wid = trainer::safe_read::<i32>(
+                (base + rvas.weather_struct + rvas.weather_next_type) as usize,
+            )
+            .unwrap_or(-1);
+            CACHED_COOP_WEATHER.store(wid, Ordering::Relaxed);
+        }
+    }
+    let weapon_hash = CACHED_COOP_WPN.load(Ordering::Relaxed);
+    let hm = CACHED_COOP_HM.load(Ordering::Relaxed);
+    let hour = ((hm >> 8) & 0xFF).min(23) as u8;
+    let minute = (hm & 0xFF).min(59) as u8;
+    let weather_id = CACHED_COOP_WEATHER.load(Ordering::Relaxed);
 
     let local_frame = crate::coop::LocalCoopFrame {
         ped_model,
@@ -31856,6 +32194,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
 
+    let check_pool_liveness = tick % 15 == 0;
     for peer in actions.peers {
         let target_pos = if peer.in_vehicle {
             peer.interp_veh_pos
@@ -31868,11 +32207,21 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             peer.interp_heading_deg
         };
         let mut p_ptr = peer.spawned_ped_ptr;
-        let is_live = p_ptr > 0x10000
-            && p_ptr != ped
-            && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p_ptr);
+        let is_live = if p_ptr > 0x10000 && p_ptr != ped {
+            if check_pool_liveness {
+                trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p_ptr)
+            } else {
+                trainer::read_entity_basis_and_pos(p_ptr, rvas).is_some()
+            }
+        } else {
+            false
+        };
         if !is_live {
-            if tick % 10 == 0 {
+            if p_ptr > 0x10000 {
+                crate::coop::set_peer_entity_ptrs(peer.peer_id, 0, 0);
+            }
+            // Backoff failed spawns to once per second (`tick % 60 == 0`) to prevent spawn storms!
+            if tick % 60 == 0 {
                 p_ptr = spawn_coop_peer_ped(
                     base,
                     rvas,
@@ -31887,19 +32236,37 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             }
         }
         if p_ptr > 0x10000 {
-            let rad = target_heading.to_radians();
-            let (s, c) = rad.sin_cos();
-            let right = [c, s, 0.0];
-            let fwd_v = [-s, c, 0.0];
-            let _ = teleport_entity_native(
-                base,
-                rvas,
-                p_ptr,
-                target_pos,
-                Some((right, fwd_v)),
-                false,
-            );
-            set_entity_velocity_native(base, rvas, p_ptr, [0.0, 0.0, 0.0]);
+            // Skip redundant teleport + velocity writes when remote peer proxy is stationary!
+            let needs_move = if let Some((_, cur_fwd, _, cur_pos)) =
+                trainer::read_entity_basis_and_pos(p_ptr, rvas)
+            {
+                let d_sq = (cur_pos[0] - target_pos[0]).powi(2)
+                    + (cur_pos[1] - target_pos[1]).powi(2)
+                    + (cur_pos[2] - target_pos[2]).powi(2);
+                let cur_h = (-cur_fwd[0]).atan2(cur_fwd[1]).to_degrees();
+                let mut dh = (cur_h - target_heading).abs() % 360.0;
+                if dh > 180.0 {
+                    dh = 360.0 - dh;
+                }
+                d_sq > 0.0009 || dh > 1.0
+            } else {
+                true
+            };
+            if needs_move {
+                let rad = target_heading.to_radians();
+                let (s, c) = rad.sin_cos();
+                let right = [c, s, 0.0];
+                let fwd_v = [-s, c, 0.0];
+                let _ = teleport_entity_native(
+                    base,
+                    rvas,
+                    p_ptr,
+                    target_pos,
+                    Some((right, fwd_v)),
+                    false,
+                );
+                set_entity_velocity_native(base, rvas, p_ptr, [0.0, 0.0, 0.0]);
+            }
         }
     }
 }
@@ -31942,14 +32309,10 @@ fn sync_ped_default_unarmed_weapon(base: u64, rvas: &RvaTable, ped: u64) {
     let _ = arm_ped_with_weapon(base, rvas, ped, unarmed_hash);
 }
 
-/// Pure pulse-type selector for `task_put_ped_into_melee`: alternates `2 -> 1 -> 0` on animals
-/// and `1 -> 2 -> 0` on humans so follow-up re-trigger pulses always fire a fresh strike!
-pub(crate) fn melee_pulse_type(is_animal: bool, pulse_idx: u32) -> u32 {
-    if is_animal {
-        [2u32, 1, 0][(pulse_idx as usize) % 3]
-    } else {
-        [1u32, 2, 0][(pulse_idx as usize) % 3]
-    }
+/// Pure standard melee pulse selector for `task_put_ped_into_melee`: strictly uses normal
+/// standard strike types (`0` / `1`), NEVER special grapple/takedown/sleeper type `2`!
+pub(crate) fn melee_pulse_type(_is_animal: bool, pulse_idx: u32) -> u32 {
+    pulse_idx & 1
 }
 
 /// Verified 8-arg direct `CTaskMelee` launcher (`b_use_threat_resp = 0` constructs `CTaskMelee`
@@ -31977,8 +32340,8 @@ fn invoke_put_ped_into_melee(
     f(ped_h, tgt_h, melee_type, 1u32, 0u8, 0u8, 1u8, 0u8) != 0
 }
 
-/// Feature #3a: Triggers direct melee / animal bite attack on the nearest alive forward target
-/// using `task_put_ped_into_melee` (zero `IsPlayerPed` detour!).
+/// Triggers a clean normal standard melee strike (`CTaskMelee` / `CTaskCombatPed`) on the nearest
+/// alive forward target with ZERO teleport-lunge, velocity throw, ragdoll override, or grapple/sleeper hacks!
 fn apply_transformed_melee_attack(base: u64, rvas: &RvaTable) {
     if rvas.fn_task_put_ped_into_melee == 0 && rvas.fn_task_combat_ped == 0 {
         return;
@@ -32008,7 +32371,7 @@ fn apply_transformed_melee_attack(base: u64, rvas: &RvaTable) {
         rvas,
         rvas.ped_pool,
         ppos,
-        15.0,
+        12.0,
         &excl,
         16,
     );
@@ -32036,7 +32399,6 @@ fn apply_transformed_melee_attack(base: u64, rvas: &RvaTable) {
     };
 
     let is_animal = IS_ANIMAL_PLAYER.load(Ordering::Relaxed);
-    // Ensure animals (and unarmed transformed NPCs) have their species unarmed/bite weapon equipped!
     let holding_firearm = !is_animal
         && get_active_weapon_mgr_and_cur(base, rvas)
             .is_some_and(|(_, cur)| cur > 0x10000 && read_weapon_clip_counts(cur, rvas).1 > 1);
@@ -32054,9 +32416,6 @@ fn apply_transformed_melee_attack(base: u64, rvas: &RvaTable) {
     let init_hp = ensure_read_ped_health(base, rvas, target)
         .map(|(cur, _)| cur)
         .unwrap_or(0.0);
-    ACTIVE_MELEE_INIT_HP_BITS.store(init_hp.to_bits(), Ordering::Relaxed);
-    ACTIVE_MELEE_STRIKE_COUNT.store(0, Ordering::Relaxed);
-    ACTIVE_MELEE_LAST_STRIKE_ELAPSED.store(0, Ordering::Relaxed);
     DIAG_LAST_MELEE_STRIKES.store(0, Ordering::Relaxed);
     DIAG_LAST_MELEE_INIT_HP_BITS.store(init_hp.to_bits(), Ordering::Relaxed);
     DIAG_LAST_MELEE_AFTER_HP_BITS.store(init_hp.to_bits(), Ordering::Relaxed);
@@ -32066,19 +32425,15 @@ fn apply_transformed_melee_attack(base: u64, rvas: &RvaTable) {
     }
 
     if rvas.fn_task_put_ped_into_melee != 0 {
-        // Clear any blocking idle/locomotion task ONCE on tick 0 before constructing CTaskMelee!
-        if rvas.fn_clear_ped_tasks != 0 {
-            let clr: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
-            clr(ped);
-        }
-        let _ = invoke_put_ped_into_melee(
+        if invoke_put_ped_into_melee(
             base,
             rvas,
             &ped_h,
             &tgt_h,
             melee_pulse_type(is_animal, 0),
-        );
+        ) {
+            DIAG_LAST_MELEE_STRIKES.store(1, Ordering::Relaxed);
+        }
         ACTIVE_MELEE_PULSE_IDX.store(1, Ordering::Relaxed);
     } else {
         let task_combat: extern "system" fn(
@@ -32090,11 +32445,12 @@ fn apply_transformed_melee_attack(base: u64, rvas: &RvaTable) {
             u32,
         ) = unsafe { std::mem::transmute((base + rvas.fn_task_combat_ped) as usize) };
         task_combat(&ped_h, &tgt_h, 0, 16, 0, 0);
+        DIAG_LAST_MELEE_STRIKES.store(1, Ordering::Relaxed);
         ACTIVE_MELEE_PULSE_IDX.store(0, Ordering::Relaxed);
     }
     DIAG_COMBAT_TASKS_ISSUED.fetch_add(1, Ordering::Relaxed);
     ACTIVE_MELEE_TARGET.store(target, Ordering::Relaxed);
-    ACTIVE_MELEE_BURST_TICKS.store(110, Ordering::Release);
+    ACTIVE_MELEE_BURST_TICKS.store(45, Ordering::Release);
 }
 
 fn step_transformed_melee_burst(base: u64, rvas: &RvaTable, menu_open: bool) {
@@ -32107,14 +32463,18 @@ fn step_transformed_melee_burst(base: u64, rvas: &RvaTable, menu_open: bool) {
             || is_ped_dead_safe(base, rvas, tgt);
         let local_ped_opt = read_local_ped(base, rvas);
         let local_invalid = local_ped_opt.is_none_or(|p| is_ped_dead_safe(base, rvas, p));
-        let user_cancel = rem < 80 && !menu_open && input_moving_on_foot();
+        let user_cancel = rem < 35 && !menu_open && input_moving_on_foot();
         if next == 0 || tgt_dead || local_invalid || user_cancel {
+            if tgt > 0x10000
+                && let Some((cur_hp, _)) = ensure_read_ped_health(base, rvas, tgt)
+            {
+                DIAG_LAST_MELEE_AFTER_HP_BITS.store(cur_hp.to_bits(), Ordering::Relaxed);
+            }
             ACTIVE_MELEE_BURST_TICKS.store(0, Ordering::Release);
             ACTIVE_MELEE_TARGET.store(0, Ordering::Relaxed);
             ACTIVE_MELEE_PULSE_IDX.store(0, Ordering::Relaxed);
-            ACTIVE_MELEE_STRIKE_COUNT.store(0, Ordering::Relaxed);
-            ACTIVE_MELEE_LAST_STRIKE_ELAPSED.store(0, Ordering::Relaxed);
-            if rvas.fn_clear_ped_tasks != 0
+            if user_cancel
+                && rvas.fn_clear_ped_tasks != 0
                 && let Some(ped) = local_ped_opt
             {
                 let clr: extern "system" fn(u64) =
@@ -32122,142 +32482,27 @@ fn step_transformed_melee_burst(base: u64, rvas: &RvaTable, menu_open: bool) {
                 clr(ped);
             }
         } else {
-            let elapsed = 110u32.saturating_sub(rem);
+            let elapsed = 45u32.saturating_sub(rem);
             let is_animal = IS_ANIMAL_PLAYER.load(Ordering::Relaxed);
-            if let Some(ped) = local_ped_opt {
-                // Live follow-up re-trigger pulses (ticks 15, 30, 45, 65) WITHOUT re-clearing tasks.
-                if matches!(elapsed, 15 | 30 | 45 | 65)
-                    && rvas.fn_task_put_ped_into_melee != 0
-                    && let (Some(ped_h), Some(tgt_h)) = (
-                        get_entity_script_handle(base, rvas, ped),
-                        get_entity_script_handle(base, rvas, tgt),
-                    )
-                {
-                    let idx = ACTIVE_MELEE_PULSE_IDX.fetch_add(1, Ordering::Relaxed);
-                    let _ = invoke_put_ped_into_melee(
-                        base,
-                        rvas,
-                        &ped_h,
-                        &tgt_h,
-                        melee_pulse_type(is_animal, idx),
-                    );
-                }
-
-                // Physical grounded lunge / bite & melee contact strike with real `CHealthComponent` damage!
-                if let (Some((_, _, _, ppos)), Some((_, _, _, tpos))) = (
-                    trainer::read_entity_basis_and_pos(ped, rvas),
-                    trainer::read_entity_basis_and_pos(tgt, rvas),
+            // Single clean follow-up standard melee strike at tick 22 — zero teleport lunge,
+            // zero forced ragdoll, zero velocity throw, and zero grapple/sleeper animation hacks!
+            if elapsed == 22
+                && rvas.fn_task_put_ped_into_melee != 0
+                && let Some(ped) = local_ped_opt
+                && let (Some(ped_h), Some(tgt_h)) = (
+                    get_entity_script_handle(base, rvas, ped),
+                    get_entity_script_handle(base, rvas, tgt),
+                )
+            {
+                let idx = ACTIVE_MELEE_PULSE_IDX.fetch_add(1, Ordering::Relaxed);
+                if invoke_put_ped_into_melee(
+                    base,
+                    rvas,
+                    &ped_h,
+                    &tgt_h,
+                    melee_pulse_type(is_animal, idx),
                 ) {
-                    let dx = tpos[0] - ppos[0];
-                    let dy = tpos[1] - ppos[1];
-                    let dist = dx.hypot(dy);
-                    let inv_d = 1.0 / dist.max(0.001);
-                    let (ux, uy) = (dx * inv_d, dy * inv_d);
-                    let face_basis = ([uy, -ux, 0.0], [ux, uy, 0.0]);
-
-                    if is_animal {
-                        // Quadruped smooth grounded pounce/charge step (`0.24 m/tick` + velocity) across 3-5m!
-                        if elapsed <= 32 && dist > 1.25 {
-                            let step = (dist - 1.15).clamp(0.05, 0.24);
-                            let _ = teleport_entity_native(
-                                base,
-                                rvas,
-                                ped,
-                                [ppos[0] + ux * step, ppos[1] + uy * step, ppos[2]],
-                                Some(face_basis),
-                                false,
-                            );
-                            let vz = if elapsed <= 3 { 0.8 } else { 0.0 };
-                            set_entity_velocity_native(base, rvas, ped, [ux * 6.0, uy * 6.0, vz]);
-                        }
-                        // Bite contact (`dist <= 1.55m`): `-60 HP` via `health_comp_set_health` (`create=1`),
-                        // target pain vocal, knockback impulse, and NM ragdoll!
-                        if dist <= 1.55 {
-                            let strikes = ACTIVE_MELEE_STRIKE_COUNT.load(Ordering::Relaxed);
-                            let last_el = ACTIVE_MELEE_LAST_STRIKE_ELAPSED.load(Ordering::Relaxed);
-                            if strikes == 0 || elapsed >= last_el.saturating_add(25) {
-                                set_entity_velocity_native(base, rvas, ped, [0.0, 0.0, 0.0]);
-                                if let Some((before_hp, after_hp)) =
-                                    apply_ped_health_damage(base, rvas, tgt, 60.0)
-                                {
-                                    if strikes == 0 {
-                                        DIAG_LAST_MELEE_INIT_HP_BITS
-                                            .store(before_hp.to_bits(), Ordering::Relaxed);
-                                    }
-                                    DIAG_LAST_MELEE_AFTER_HP_BITS
-                                        .store(after_hp.to_bits(), Ordering::Relaxed);
-                                }
-                                let _ = play_ped_pain_real(base, rvas, tgt, 4);
-                                set_entity_velocity_native(
-                                    base,
-                                    rvas,
-                                    tgt,
-                                    [ux * 4.5, uy * 4.5, 1.5],
-                                );
-                                trigger_ped_nm_ragdoll(base, rvas, tgt, 1800, 3000);
-                                let new_s = ACTIVE_MELEE_STRIKE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-                                DIAG_LAST_MELEE_STRIKES.store(new_s, Ordering::Relaxed);
-                                ACTIVE_MELEE_LAST_STRIKE_ELAPSED
-                                    .store(elapsed, Ordering::Relaxed);
-                            }
-                        }
-                    } else {
-                        // Human NPC grounded close-in step so armed/unarmed NPCs always reach strike range!
-                        if elapsed <= 32 && dist > 1.55 {
-                            let step = (dist - 1.40).clamp(0.05, 0.16);
-                            let _ = teleport_entity_native(
-                                base,
-                                rvas,
-                                ped,
-                                [ppos[0] + ux * step, ppos[1] + uy * step, ppos[2]],
-                                Some(face_basis),
-                                false,
-                            );
-                        }
-                        let strikes = ACTIVE_MELEE_STRIKE_COUNT.load(Ordering::Relaxed);
-                        let last_el = ACTIVE_MELEE_LAST_STRIKE_ELAPSED.load(Ordering::Relaxed);
-                        let should_strike = (strikes == 0 && dist <= 1.70)
-                            || (dist <= 1.85
-                                && matches!(elapsed, 14 | 36 | 60)
-                                && (strikes == 0 || elapsed >= last_el.saturating_add(12)));
-                        if should_strike {
-                            let init_hp =
-                                f32::from_bits(ACTIVE_MELEE_INIT_HP_BITS.load(Ordering::Relaxed));
-                            let cur_hp = ensure_read_ped_health(base, rvas, tgt)
-                                .map(|(c, _)| c)
-                                .unwrap_or(init_hp);
-                            let expected_drop = (strikes as f32 + 1.0) * 10.0;
-                            if init_hp <= 0.0 || cur_hp > (init_hp - expected_drop).max(0.0) {
-                                if let Some((before_hp, after_hp)) =
-                                    apply_ped_health_damage(base, rvas, tgt, 45.0)
-                                {
-                                    if strikes == 0 {
-                                        DIAG_LAST_MELEE_INIT_HP_BITS
-                                            .store(before_hp.to_bits(), Ordering::Relaxed);
-                                    }
-                                    DIAG_LAST_MELEE_AFTER_HP_BITS
-                                        .store(after_hp.to_bits(), Ordering::Relaxed);
-                                }
-                                let _ = play_ped_pain_real(base, rvas, tgt, 2);
-                                set_entity_velocity_native(
-                                    base,
-                                    rvas,
-                                    tgt,
-                                    [ux * 3.8, uy * 3.8, 1.3],
-                                );
-                                trigger_ped_nm_ragdoll(base, rvas, tgt, 1400, 2200);
-                                let new_s = ACTIVE_MELEE_STRIKE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-                                DIAG_LAST_MELEE_STRIKES.store(new_s, Ordering::Relaxed);
-                                ACTIVE_MELEE_LAST_STRIKE_ELAPSED.store(elapsed, Ordering::Relaxed);
-                            } else if cur_hp < init_hp {
-                                DIAG_LAST_MELEE_AFTER_HP_BITS
-                                    .store(cur_hp.to_bits(), Ordering::Relaxed);
-                                let new_s = ACTIVE_MELEE_STRIKE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-                                DIAG_LAST_MELEE_STRIKES.store(new_s, Ordering::Relaxed);
-                                ACTIVE_MELEE_LAST_STRIKE_ELAPSED.store(elapsed, Ordering::Relaxed);
-                            }
-                        }
-                    }
+                    DIAG_LAST_MELEE_STRIKES.fetch_add(1, Ordering::Relaxed);
                 }
             }
             ACTIVE_MELEE_BURST_TICKS.store(next, Ordering::Relaxed);
@@ -35177,14 +35422,14 @@ mod tests {
         assert_eq!(std::mem::offset_of!(UiAppLaunchArgs, handle_id), 20);
         assert_eq!(std::mem::offset_of!(UiAppLaunchArgs, entry_point), 24);
 
-        // Schema v26: Direct melee pulse type alternation (`2->1->0` animal, `1->2->0` human)!
+        // Clean standard melee pulse alternation (`0 <-> 1`, NEVER grapple/sleeper type `2`)!
         assert_eq!(
             [0, 1, 2, 3].map(|i| melee_pulse_type(true, i)),
-            [2, 1, 0, 2]
+            [0, 1, 0, 1]
         );
         assert_eq!(
             [0, 1, 2, 3].map(|i| melee_pulse_type(false, i)),
-            [1, 2, 0, 1]
+            [0, 1, 0, 1]
         );
 
         // Schema v26: Async bag GUID set-difference detector ignores pre-existing & zero GUIDs!
@@ -36310,5 +36555,56 @@ mod tests {
         if let Ok(mut wb) = WATER_FLOOD_BACKUP.lock() {
             *wb = None;
         }
+    }
+
+    #[test]
+    fn v312_bodyguard_vehicle_readback_and_wide_temperament_probe() {
+        // 1. Mock `CSeatWarpComp` (`+0x10 & 0x20` -> `+0x898` CVehicle*) for Bodyguards riding in cars!
+        static MOCK_SWC_PTR: AtomicU64 = AtomicU64::new(0);
+        extern "system" fn mock_get_swc(_ped: u64) -> u64 {
+            MOCK_SWC_PTR.load(Ordering::Relaxed)
+        }
+        let mut fake_swc = vec![0u8; 0x900];
+        let fake_veh: u64 = 0x0000_0001_5555_1234;
+        fake_swc[0x898..0x8a0].copy_from_slice(&fake_veh.to_le_bytes());
+        MOCK_SWC_PTR.store(fake_swc.as_mut_ptr() as u64, Ordering::Relaxed);
+        let mut r = RvaTable::default();
+        r.fn_get_ped_seat_warp_comp = mock_get_swc as *const () as usize as u64;
+        // Flag bit 0x20 OFF -> not seated!
+        assert_eq!(read_ped_vehicle_ptr(0, &r, 0x20000), None);
+        // Flag bit 0x20 ON -> returns exact CVehicle* pointer!
+        fake_swc[0x10] = 0x20;
+        assert_eq!(read_ped_vehicle_ptr(0, &r, 0x20000), Some(fake_veh));
+
+        // 2. Wide-range temperament score probe hits thresholds well beyond -250!
+        extern "system" fn mock_to_tier(score: f32) -> i32 {
+            if score <= -600.0 {
+                2
+            } else if score <= -200.0 {
+                4
+            } else if score < 0.0 {
+                5
+            } else {
+                7
+            }
+        }
+        extern "system" fn mock_to_hud(tier: i32) -> i32 {
+            match tier {
+                2 => 0,
+                4 => 2,
+                5 => 3,
+                _ => 4,
+            }
+        }
+        r.fn_get_temp_tier_from_score = mock_to_tier as *const () as usize as u64;
+        r.fn_temp_tier_to_hud = mock_to_hud as *const () as usize as u64;
+        let s0 = probe_temperament_score_for_hud_tier(0, &r, 0);
+        let s2 = probe_temperament_score_for_hud_tier(0, &r, 2);
+        let s3 = probe_temperament_score_for_hud_tier(0, &r, 3);
+        let s4 = probe_temperament_score_for_hud_tier(0, &r, 4);
+        assert!(s0 <= -600.0, "expected <= -600 for HUD 0, got {s0}");
+        assert!(s2 <= -200.0 && s2 > -600.0, "expected (-600..-200] for HUD 2, got {s2}");
+        assert!(s3 < 0.0 && s3 > -200.0, "expected (-200..0) for HUD 3, got {s3}");
+        assert!(s4 >= 0.0, "expected >= 0 for HUD 4, got {s4}");
     }
 }

@@ -2,6 +2,43 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v3.1.2 — Real Vehicle & Weapon Categories (Schema v31), Reorganized `Menyoo Customs` (160 Named Paints & Auto-Scanned LSC), Master Vanilla Reset, Universal Frame-Gen `F7` Fix, Full Input-Block Option, Bodyguards in Cars, Normal Animal Melee & Co-Op FPS Fix
+
+### Categories, Customs UX, Universal Frame-Gen Fix & Community Polish (Schema v31 — `996` Active RVAs, `15,901` Catalog Entries)
+- **Full Real Vehicle Classes (`23` Live `eVehicleClass` Buckets) & Weapon Categories (`6` Live `CWeaponInfoData` Buckets) (`src/trainer.rs`, `src/menu.rs`, Schema v31):**
+  - Added Schema v31 `model_info_veh_class` (`eVehicleClass` 5-bit read) and `CWeaponInfoData` (`Group` / `WeaponFlags` / `WeaponType`) classification — replacing the old single `"Cars"` dump and name-regex weapon guesses!
+  - Live-verified across all `327` vehicles (`Super`, `Sports`, `Sports Classics`, `Muscle`, `Coupes`, `Sedans`, `Compacts`, `SUVs`, `Off-Road`, `Motorcycles`, `Cycles`, `Vans`, `Commercial`, `Industrial`, `Utility`, `Service`, `Emergency`, `Military`, `Boats`, `Helicopters`, `Planes`, `Trains`, `Special Vehicles`, each displaying live `(N)` counts) and all `146` weapons (`Pistols & Sidearms`, `SMGs`, `Rifles & Snipers`, `Shotguns`, `Heavy & Throwables`, `Melee`).
+- **Reorganized `Menyoo Customs` — 160 Named Classic Paints, Auto-Scanned Body/LSC Mods & Named Performance Upgrades (`src/menu.rs`):**
+  - Named all **160 Classic Paint IDs (`0..=159`)** (e.g. `#0 Metallic Black`, `#27 Torino Red`, `#38 Sunrise Orange`, `#73 Ultra Blue`, `#120 Chrome`, `#135 Hot Pink`, `#158 Pure Gold`) with clear descriptions of Primary, Secondary, Pearlescent Sheen, and Wheel/Trim Accent slots.
+  - Entering **Body & Performance Mods (LSC)** now auto-scans all vehicle slots automatically on vehicle switch with human slot names and descriptions (`Spoilers`, `Front/Rear Bumpers`, `Side Skirts`, `Exhaust`, `Roll Cage`, `Hood`, `Roof`, `Engine`, `Brakes`, `Transmission`, `Suspension`, `Armor`, `Wheels`, `Livery`, etc.).
+  - Grouped **Menyoo Customs** cleanly into self-explanatory sections (**Quick Actions & Body Mods**, **Paint Jobs & Respray**, **Performance Upgrades** [`Turbo Tuning`, `Nitrous System`, `Hydraulics Kit`, `Subwoofer Audio`, `Xenon Headlights`], **Wheels, Tires & Smoke**, **Lights & Underglow Neon**, **License Plate & Windows**, **Saved Vehicles (Shareable JSON)** showing exact `menyooStuff\Vehicles\<name>.json` path, and **Advanced Dev IDs** at the bottom).
+- **Master 1-Click `Reset Everything to Default (Vanilla)` & Separate `Reset Menu Config` (`src/hook.rs`, `src/menu.rs`):**
+  - Added **`Reset Everything to Default (Vanilla)`** near the top of **`Settings`** and **`Misc Options`** (and searchable via `Ctrl+F`) — cleanly zeroes ALL active gameplay loops/toggles, restores Sea Level (`0.0 m` lossless restore), Gravity (`1.0x`), Time Scale (`1.0x`), Weather/Clock, Densities/LOD, Vision/PostFX, Body Morph/Scale, Animation, Vehicle multipliers/neon/opacity, and reverts transformed character models in 1 click!
+  - Added a separate **`Reset Menu Config (menyooConfig.ini) to Defaults`** action right below it in **`Settings`** so users never lose custom keybinds when resetting gameplay state.
+- **Universal Frame-Gen / `WM_KEYDOWN` `F7` Overlay Fix + Diagnostics (`src/lib.rs`, `proxy/src/lib.rs`):**
+  - Fixed dropped `F7` toggles under borderless/launcher focus quirks or `< 8 ms` taps via lock-free swapchain `HWND` `WM_KEYDOWN(open_vk)` capture (`160 ms` deduplicated against `GetAsyncKeyState`, zero double-toggles).
+  - Hardened Streamline / Frame-Gen DX12 interop (`try_unwrap_streamline_raw` on backbuffers, `ResizeBuffers1` queue refresh, outer-wrapper `IN_PRESENT` fallthrough guard) plus once-only diagnostic logging in `menyooStuff\menyoo_proxy.log`.
+  - Live-verified across **6/6 configurations**: **Default**, **DLSS-FG 2x**, **FSR3-FG 2x**, **Multi-Frame-Gen 2x**, **Fullscreen**, and **Ultrawide (`dxgi_chain.dll`)**!
+- **Optional `Block ALL Game Input While Menu Open` (`src/config.rs`, `src/lib.rs`, `proxy/src/lib.rs`, `src/menu.rs`):**
+  - Added persisted **`Settings → Block ALL Game Input While Menu Open`** (default OFF so normal driving-while-browsing stays intact; persisted in `menyooConfig.ini` & `StartupPreset`). When ON and menu is open, blocks ALL keyboard keys, mouse buttons/deltas, and ALL controller buttons/sticks/triggers across Win32, `RawInput`, `XInput`, Sony HID, and `SDL3`/`SDL2` (including newly hooked `SDL_GetGamepadAxis`, `SDL_GetMouseState`, and `SDL_GetRelativeMouseState`).
+- **Animal Attack = Normal Clean Melee Punches (`src/hook.rs`):**
+  - Stripped artificial teleport-lunge, velocity launches, forced ragdoll slaps, and sleeper/grapple animations from transformed animal attacks so attacking performs clean, standard melee punches with instant movement cancel.
+- **Bodyguards Automatically Ride in Cars With You (`src/hook.rs`):**
+  - Active bodyguards now automatically enter free passenger seats whenever you enter a vehicle (throttled cleanly with safe no-op on full/1-seat vehicles) and resume following when you exit.
+- **Criminal Profiles Fix (`src/hook.rs`, `src/menu.rs`):**
+  - Fixed protagonist key resolution and widened raw temperament range (`-1000..+500`) with instant live-apply on slider/preset change and live dual-protagonist HUD readback.
+- **`Disable Cinematic Slow-Mo Cams` (`src/config.rs`, `src/hook.rs`, `src/menu.rs`):**
+  - Persisted toggle in **`Player Options`** and **`Time Options`** keeping `time_scale == 1.0` whenever Menyoo Slow-Mo isn't active to prevent unwanted death/crash/shootout slow-motion cameras.
+- **Continuous-Loop Stutter Micro-Caps (`src/hook.rs`):**
+  - Tightened remaining single-tick peaks across `zombie_mode` (`ApplyPedDamagePack` throttled to max `1` NPC / `120` ticks -> **`0.29 ms` avg**, down from `1,834 ms` peak!), `black_hole`/`forcefield`/`mayhem_traffic` (`<= 2` ents/pass), `disable_npcs_traffic` (`1` destroy/pass), `auto_tp_wp` (`64` blips/pass), and `rainbomizer` (`32` buckets/pass).
+- **`[EXPERIMENTAL]` P2P Co-Op FPS Fix + 1-Click LAN Auto-Discovery & Copy Address (`src/coop.rs`, `src/lib.rs`, `src/hook.rs`, `src/menu.rs`):**
+  - Eliminated the 30 Hz 4K nametag re-upload FPS drop (`0.00 ms` solo host; `nametags_need_redraw()` gated to `<= 10 Hz` & `> 2 px` screen motion, UDP drain capped at `8` pkts/tick).
+  - Added paired IPv4 LAN + IPv6 sockets, 1-click **Copy LAN IPv4 / Global IPv6 Address** to clipboard + `menyooStuff\coop_invite.txt`, 1-click **Nearby LAN Hosts** Wi-Fi auto-discovery, 64-char join prompt cap, and clear **`[EXPERIMENTAL]`** labeling everywhere.
+- **Language Packs Updated to `553` Strings Each (`config/languages/{pt-BR,fr-FR,es-ES}.json`):**
+  - Added `+99` new `v3.1.2` translations (all 27 vehicle classes, 7 weapon categories, reorganized Customs headings, Vanilla Reset, Block All Input, Disable Slow-Mo Cams, and `[EXPERIMENTAL]` Co-Op labels) with 100% 3-way parity.
+
+---
+
 ## v3.1.1 — Massive Stutter & Frame-Time Overhaul, Direct In-VM Story Mission Replay Launcher (`144 / 145`), True World-Flooding Sea Level, Universal SDL3/DualSense Phone-Bleed Fix, Live License Plate Editor, Global Search (`Ctrl+F`), Instant Pocket Cash & Community Stability Fixes
 
 ### Performance, Stutter & Stability Overhaul (Schema v30 — `977` Active RVAs, `15,901` Catalog Entries)

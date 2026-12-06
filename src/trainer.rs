@@ -196,6 +196,117 @@ pub const WEAPON_CATEGORIES: &[&str] = &[
     "Melee",
 ];
 
+/// Classifies any discovered weapon cleanly into a Menyoo arsenal category using verified
+/// `CWeaponInfoData` engine metadata (`Group` hash -> `CWeaponInfoFlags` bitset -> `WeaponType`)
+/// with display-name fallback so zero firearms or melee weapons get misbucketed.
+pub fn classify_weapon_from_engine(
+    rvas: &RvaTable,
+    group_hash: u32,
+    wep_type: u32,
+    flags: Option<&[u32; 9]>,
+    name: &str,
+    is_firearm: bool,
+) -> &'static str {
+    // 1. Primary: verified `CWeaponInfoData::Group` JOAAT hash (`data_ptr + wep_data_group_off`).
+    if group_hash != 0 {
+        if (rvas.wep_group_pistol != 0 && group_hash == rvas.wep_group_pistol)
+            || (rvas.wep_group_revolver != 0 && group_hash == rvas.wep_group_revolver)
+            || (rvas.wep_group_stungun != 0 && group_hash == rvas.wep_group_stungun)
+        {
+            return "Pistols & Sidearms";
+        }
+        if rvas.wep_group_smg != 0 && group_hash == rvas.wep_group_smg {
+            return "SMGs";
+        }
+        if (rvas.wep_group_rifle != 0 && group_hash == rvas.wep_group_rifle)
+            || (rvas.wep_group_sniper != 0 && group_hash == rvas.wep_group_sniper)
+            || (rvas.wep_group_mg != 0 && group_hash == rvas.wep_group_mg)
+            || (rvas.wep_group_repeater != 0 && group_hash == rvas.wep_group_repeater)
+        {
+            return "Rifles & Snipers";
+        }
+        if rvas.wep_group_shotgun != 0 && group_hash == rvas.wep_group_shotgun {
+            return "Shotguns";
+        }
+        if (rvas.wep_group_heavy != 0 && group_hash == rvas.wep_group_heavy)
+            || (rvas.wep_group_launcher != 0 && group_hash == rvas.wep_group_launcher)
+            || (rvas.wep_group_thrown != 0 && group_hash == rvas.wep_group_thrown)
+            || (rvas.wep_group_bow != 0 && group_hash == rvas.wep_group_bow)
+        {
+            return "Heavy & Throwables";
+        }
+        if (rvas.wep_group_melee != 0 && group_hash == rvas.wep_group_melee)
+            || (rvas.wep_group_unarmed != 0 && group_hash == rvas.wep_group_unarmed)
+        {
+            return "Melee";
+        }
+    }
+    // 2. Secondary: verified 274-bit `CWeaponInfoFlags` bitset (`data_ptr + wep_data_flags_off`).
+    if let Some(f) = flags {
+        let bit = |n: usize| -> bool { (f[n >> 5] >> (n & 31)) & 1 != 0 };
+        if bit(184) {
+            return "Shotguns";
+        }
+        if bit(72) || bit(9) || bit(23) || bit(211) || bit(212) || bit(85) {
+            return "Heavy & Throwables";
+        }
+        if bit(220)
+            || bit(16)
+            || bit(17)
+            || bit(18)
+            || bit(19)
+            || bit(112)
+            || bit(79)
+            || bit(191)
+        {
+            return "Melee";
+        }
+        if bit(4) {
+            // Gun: 1-handed vs 2-handed
+            return if bit(10) {
+                // Keep SMG name match when two-handed flag is set on compact SMGs
+                let by_name = classify_weapon_category(name, true);
+                if by_name == "SMGs" || by_name == "Shotguns" || by_name == "Heavy & Throwables" {
+                    by_name
+                } else {
+                    "Rifles & Snipers"
+                }
+            } else {
+                let by_name = classify_weapon_category(name, true);
+                if by_name == "SMGs" {
+                    "SMGs"
+                } else {
+                    "Pistols & Sidearms"
+                }
+            };
+        }
+    }
+    // 3. Tertiary: `CWeaponInfoData::WeaponType` enum (`0=Unarmed, 1=Melee, 2=Shortarm, 3=Longarm, 4=Thrown`).
+    match wep_type {
+        0 | 1 if !is_firearm => return "Melee",
+        2 if is_firearm => {
+            let by_name = classify_weapon_category(name, true);
+            return if by_name == "SMGs" {
+                "SMGs"
+            } else {
+                "Pistols & Sidearms"
+            };
+        }
+        3 if is_firearm => {
+            let by_name = classify_weapon_category(name, true);
+            return if matches!(by_name, "Shotguns" | "SMGs" | "Heavy & Throwables") {
+                by_name
+            } else {
+                "Rifles & Snipers"
+            };
+        }
+        4 => return "Heavy & Throwables",
+        _ => {}
+    }
+    // 4. Name heuristic fallback
+    classify_weapon_category(name, is_firearm)
+}
+
 /// Classifies any discovered weapon cleanly into a Menyoo arsenal category.
 pub fn classify_weapon_category(name: &str, is_firearm: bool) -> &'static str {
     let lo = name.to_ascii_lowercase();
@@ -1963,6 +2074,26 @@ pub struct RvaTable {
     // Schema v30: True-Flood-World Sea Level globals (`g_WaterManager*` + outer ocean horizon height)
     pub water_manager_ptr: u64,
     pub water_level_vfx: u64,
+    // Schema v31 (v3.1.2): Exact `CVehicleModelInfo::m_vehicleClass` + `CWeaponInfoData` Categories
+    pub model_info_veh_class: u64,
+    pub wep_data_group_off: u64,
+    pub wep_data_type_off: u64,
+    pub wep_data_flags_off: u64,
+    pub wep_group_pistol: u32,
+    pub wep_group_revolver: u32,
+    pub wep_group_stungun: u32,
+    pub wep_group_smg: u32,
+    pub wep_group_rifle: u32,
+    pub wep_group_sniper: u32,
+    pub wep_group_mg: u32,
+    pub wep_group_repeater: u32,
+    pub wep_group_shotgun: u32,
+    pub wep_group_heavy: u32,
+    pub wep_group_launcher: u32,
+    pub wep_group_thrown: u32,
+    pub wep_group_bow: u32,
+    pub wep_group_melee: u32,
+    pub wep_group_unarmed: u32,
     /// Dynamic MetaVehicle mod category label -> hash pairs loaded from `veh_mod_categories`.
     pub veh_mod_categories: Vec<(String, u32)>,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
@@ -3285,6 +3416,26 @@ impl RvaTable {
             parse_json_hex(&text, "veh_randomize_plate_direct").unwrap_or(0);
         t.water_manager_ptr = parse_json_hex(&text, "water_manager_ptr").unwrap_or(0);
         t.water_level_vfx = parse_json_hex(&text, "water_level_vfx").unwrap_or(0);
+        // Schema v31: Exact `CVehicleModelInfo::m_vehicleClass` + `CWeaponInfoData` Categories
+        t.model_info_veh_class = parse_json_hex(&text, "model_info_veh_class").unwrap_or(0);
+        t.wep_data_group_off = parse_json_hex(&text, "wep_data_group_off").unwrap_or(0);
+        t.wep_data_type_off = parse_json_hex(&text, "wep_data_type_off").unwrap_or(0);
+        t.wep_data_flags_off = parse_json_hex(&text, "wep_data_flags_off").unwrap_or(0);
+        t.wep_group_pistol = parse_json_hex(&text, "wep_group_pistol").unwrap_or(0) as u32;
+        t.wep_group_revolver = parse_json_hex(&text, "wep_group_revolver").unwrap_or(0) as u32;
+        t.wep_group_stungun = parse_json_hex(&text, "wep_group_stungun").unwrap_or(0) as u32;
+        t.wep_group_smg = parse_json_hex(&text, "wep_group_smg").unwrap_or(0) as u32;
+        t.wep_group_rifle = parse_json_hex(&text, "wep_group_rifle").unwrap_or(0) as u32;
+        t.wep_group_sniper = parse_json_hex(&text, "wep_group_sniper").unwrap_or(0) as u32;
+        t.wep_group_mg = parse_json_hex(&text, "wep_group_mg").unwrap_or(0) as u32;
+        t.wep_group_repeater = parse_json_hex(&text, "wep_group_repeater").unwrap_or(0) as u32;
+        t.wep_group_shotgun = parse_json_hex(&text, "wep_group_shotgun").unwrap_or(0) as u32;
+        t.wep_group_heavy = parse_json_hex(&text, "wep_group_heavy").unwrap_or(0) as u32;
+        t.wep_group_launcher = parse_json_hex(&text, "wep_group_launcher").unwrap_or(0) as u32;
+        t.wep_group_thrown = parse_json_hex(&text, "wep_group_thrown").unwrap_or(0) as u32;
+        t.wep_group_bow = parse_json_hex(&text, "wep_group_bow").unwrap_or(0) as u32;
+        t.wep_group_melee = parse_json_hex(&text, "wep_group_melee").unwrap_or(0) as u32;
+        t.wep_group_unarmed = parse_json_hex(&text, "wep_group_unarmed").unwrap_or(0) as u32;
         t.veh_mod_categories = parse_veh_mod_categories(&text);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
@@ -4331,6 +4482,25 @@ impl RvaTable {
             self.fn_veh_randomize_plate_direct,
             self.water_manager_ptr,
             self.water_level_vfx,
+            self.model_info_veh_class,
+            self.wep_data_group_off,
+            self.wep_data_type_off,
+            self.wep_data_flags_off,
+            u64::from(self.wep_group_pistol),
+            u64::from(self.wep_group_revolver),
+            u64::from(self.wep_group_stungun),
+            u64::from(self.wep_group_smg),
+            u64::from(self.wep_group_rifle),
+            u64::from(self.wep_group_sniper),
+            u64::from(self.wep_group_mg),
+            u64::from(self.wep_group_repeater),
+            u64::from(self.wep_group_shotgun),
+            u64::from(self.wep_group_heavy),
+            u64::from(self.wep_group_launcher),
+            u64::from(self.wep_group_thrown),
+            u64::from(self.wep_group_bow),
+            u64::from(self.wep_group_melee),
+            u64::from(self.wep_group_unarmed),
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -5560,14 +5730,57 @@ pub fn hsv_to_rgb_f32(h: f32, s: f32, v: f32) -> [f32; 3] {
     ]
 }
 
-fn vehicle_type_category(vt: u8) -> &'static str {
-    match vt {
-        0 => "Cars",
+/// Maps verified `CVehicleModelInfo` `m_vehicleClass` (`0..=29`, 5-bit `eVehicleClass`) +
+/// `m_vehicleType` tie-breaker cleanly into Menyoo Vehicle Spawner category buckets.
+pub fn classify_vehicle_class(veh_class: Option<u8>, veh_type: u8) -> &'static str {
+    if let Some(raw_cls) = veh_class {
+        let cls = raw_cls & 0x1f;
+        return match cls {
+            0 => match veh_type {
+                1 => "Planes",
+                2 => "Off-Road",
+                5 | 6 => "Helicopters",
+                7 => "Motorcycles",
+                8 => "Cycles",
+                9..=11 => "Boats",
+                12..=14 => "Trains",
+                _ => "Compacts",
+            },
+            1 => "Sedans",
+            2 => "SUVs",
+            3 => "Coupes",
+            4 => "Muscle",
+            5 => "Sports Classics",
+            6 => "Sports",
+            7 => "Super",
+            8 => "Motorcycles",
+            9 | 22 => "Off-Road",
+            10 | 28 => "Industrial",
+            11 => "Utility",
+            12 => "Vans",
+            13 => "Cycles",
+            14 => "Boats",
+            15 => "Helicopters",
+            16 => "Planes",
+            17 => "Service",
+            18 => "Emergency",
+            19 => "Military",
+            20 => "Commercial",
+            21 => "Trains",
+            26 => "Weaponized",
+            27 => "Armored",
+            _ => "Special Vehicles",
+        };
+    }
+    match veh_type {
+        0 => "Sedans",
         1 => "Planes",
-        2 | 7 | 8 => "Bikes & Cycles",
-        5 | 6 => "Helicopters & Blimps",
-        9 | 10 | 11 => "Boats & Watercraft",
-        12 | 13 | 14 => "Trains",
+        2 => "Off-Road",
+        5 | 6 => "Helicopters",
+        7 => "Motorcycles",
+        8 => "Cycles",
+        9..=11 => "Boats",
+        12..=14 => "Trains",
         _ => "Special Vehicles",
     }
 }
@@ -5929,7 +6142,7 @@ pub fn scan_live_vehicle_catalog(base: u64, rvas: &RvaTable) -> Vec<CheatVehicle
     }
 
     let mut seen_hashes = std::collections::HashSet::<u64>::with_capacity(1024);
-    let mut raw_vehs: Vec<(u64, u64, u8)> = Vec::with_capacity(512);
+    let mut raw_vehs: Vec<(u64, u64, u8, Option<u8>)> = Vec::with_capacity(512);
     let buckets_base = base + rvas.model_info_buckets;
     let mut visited = 0usize;
 
@@ -5994,7 +6207,12 @@ pub fn scan_live_vehicle_catalog(base: u64, rvas: &RvaTable) -> Vec<CheatVehicle
             let veh_type = reader
                 .read::<u8>((mi + rvas.model_info_veh_type) as usize)
                 .unwrap_or(0);
-            raw_vehs.push((mi, hash64, veh_type));
+            let veh_class = if rvas.model_info_veh_class != 0 {
+                reader.read::<u8>((mi + rvas.model_info_veh_class) as usize)
+            } else {
+                None
+            };
+            raw_vehs.push((mi, hash64, veh_type, veh_class));
             if raw_vehs.len() >= 4096 {
                 break;
             }
@@ -6008,10 +6226,10 @@ pub fn scan_live_vehicle_catalog(base: u64, rvas: &RvaTable) -> Vec<CheatVehicle
     let mut text_map = std::collections::HashMap::<u32, String>::new();
     let mut cal_offs: Vec<(usize, usize, usize)> = Vec::new();
     if rvas.fn_get_text_by_hash != 0 && super::hook::is_installed() && !raw_vehs.is_empty() {
-        let sample_ptrs: Vec<u64> = raw_vehs.iter().take(16).map(|&(mi, _, _)| mi).collect();
+        let sample_ptrs: Vec<u64> = raw_vehs.iter().take(16).map(|&(mi, _, _, _)| mi).collect();
         cal_offs = calibrate_struct_text_offsets(&mut reader, &sample_ptrs, 0x380);
         let mut batch_hashes: Vec<u32> = Vec::with_capacity(raw_vehs.len() * 4);
-        for &(mi, hash64, _) in &raw_vehs {
+        for &(mi, hash64, _, _) in &raw_vehs {
             let lo32 = hash64 as u32;
             let hi32 = (hash64 >> 32) as u32;
             if is_plausible_text_hash(lo32) {
@@ -6033,8 +6251,8 @@ pub fn scan_live_vehicle_catalog(base: u64, rvas: &RvaTable) -> Vec<CheatVehicle
 
     let mut named_count = 0usize;
     let mut out = Vec::<CheatVehicleEntry>::with_capacity(raw_vehs.len());
-    for (mi, hash64, veh_type) in raw_vehs {
-        let category = vehicle_type_category(veh_type).to_owned();
+    for (mi, hash64, veh_type, veh_class) in raw_vehs {
+        let category = classify_vehicle_class(veh_class, veh_type).to_owned();
         let builtin_match = rvas
             .builtin_vehicles
             .iter()
@@ -7206,6 +7424,9 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
         free_award: bool,
         cat_direct_ok: bool,
         has_degradation: bool,
+        group_hash: u32,
+        wep_type: u32,
+        wep_flags: Option<[u32; 9]>,
     }
 
     let mut seen = std::collections::HashSet::<u32>::with_capacity(256);
@@ -7272,7 +7493,31 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
                 ammo_hash32 = ah;
                 is_firearm = true;
             }
-            let sub = reader.read::<u64>((wep_ptr + 0x10) as usize).unwrap_or(0);
+            let holder_off = if rvas.wep_holder_info_off != 0 {
+                rvas.wep_holder_info_off
+            } else {
+                0x10
+            };
+            let sub = reader.read::<u64>((wep_ptr + holder_off) as usize).unwrap_or(0);
+            let group_hash = if sub > 0x10000 && rvas.wep_data_group_off != 0 {
+                reader
+                    .read::<u32>((sub + rvas.wep_data_group_off) as usize)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let wep_type = if sub > 0x10000 && rvas.wep_data_type_off != 0 {
+                reader
+                    .read::<u32>((sub + rvas.wep_data_type_off) as usize)
+                    .unwrap_or(u32::MAX)
+            } else {
+                u32::MAX
+            };
+            let wep_flags = if sub > 0x10000 && rvas.wep_data_flags_off != 0 {
+                reader.read::<[u32; 9]>((sub + rvas.wep_data_flags_off) as usize)
+            } else {
+                None
+            };
             let has_degradation = reader.read::<u32>((wep_ptr + 0x18c) as usize).unwrap_or(0) != 0
                 || (sub > 0x10000
                     && reader.read::<u32>((sub + 0x18c) as usize).unwrap_or(0) != 0);
@@ -7308,6 +7553,9 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
                 free_award,
                 cat_direct_ok: direct_ok,
                 has_degradation,
+                group_hash,
+                wep_type,
+                wep_flags,
             });
             if raw_weps.len() >= 2048 {
                 break;
@@ -7434,7 +7682,15 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
         let model_name = db_name
             .filter(|d| !d.eq_ignore_ascii_case(&name))
             .unwrap_or_default();
-        let category = classify_weapon_category(&name, w.is_firearm).to_owned();
+        let category = classify_weapon_from_engine(
+            rvas,
+            w.group_hash,
+            w.wep_type,
+            w.wep_flags.as_ref(),
+            &name,
+            w.is_firearm,
+        )
+        .to_owned();
         out.push(WeaponCatalogEntry {
             name,
             model_name,
@@ -11555,5 +11811,48 @@ mod tests {
             Some(&["BRANCH_X_PARENT".to_string(), "BRANCH_X".to_string()][..])
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v312_vehicle_class_and_weapon_engine_categories_and_schema_v31() {
+        // 1. Exact `eVehicleClass` (`0..=29`) classification + `m_vehicleType` tie-breaker!
+        assert_eq!(classify_vehicle_class(Some(7), 0), "Super");
+        assert_eq!(classify_vehicle_class(Some(6 | 0x40), 0), "Sports"); // upper plateType bits masked!
+        assert_eq!(classify_vehicle_class(Some(4), 0), "Muscle");
+        assert_eq!(classify_vehicle_class(Some(2), 0), "SUVs");
+        assert_eq!(classify_vehicle_class(Some(18), 0), "Emergency");
+        assert_eq!(classify_vehicle_class(Some(19), 0), "Military");
+        assert_eq!(classify_vehicle_class(Some(8), 7), "Motorcycles");
+        assert_eq!(classify_vehicle_class(Some(14), 9), "Boats");
+        assert_eq!(classify_vehicle_class(Some(15), 5), "Helicopters");
+        assert_eq!(classify_vehicle_class(Some(16), 1), "Planes");
+        assert_eq!(classify_vehicle_class(Some(21), 12), "Trains");
+        assert_eq!(classify_vehicle_class(Some(26), 0), "Weaponized");
+        assert_eq!(classify_vehicle_class(Some(27), 0), "Armored");
+        assert_eq!(classify_vehicle_class(Some(0), 0), "Compacts");
+        assert_eq!(classify_vehicle_class(Some(0), 9), "Boats"); // tie-breaker when class=0 on boat!
+
+        // 2. Exact `CWeaponInfoData` 4-tier classification (Group -> Flags -> WeaponType -> Name)!
+        let mut r = RvaTable::default();
+        r.wep_group_pistol = 0x1111_0001;
+        r.wep_group_smg = 0x1111_0002;
+        r.wep_group_rifle = 0x1111_0003;
+        r.wep_group_shotgun = 0x1111_0004;
+        r.wep_group_heavy = 0x1111_0005;
+        r.wep_group_melee = 0x1111_0006;
+        assert_eq!(classify_weapon_from_engine(&r, r.wep_group_pistol, 2, None, "UnknownX", true), "Pistols & Sidearms");
+        assert_eq!(classify_weapon_from_engine(&r, r.wep_group_smg, 2, None, "UnknownX", true), "SMGs");
+        assert_eq!(classify_weapon_from_engine(&r, r.wep_group_shotgun, 3, None, "UnknownX", true), "Shotguns");
+        assert_eq!(classify_weapon_from_engine(&r, r.wep_group_heavy, 4, None, "UnknownX", true), "Heavy & Throwables");
+        assert_eq!(classify_weapon_from_engine(&r, r.wep_group_melee, 1, None, "UnknownX", false), "Melee");
+        // Flags fallback: bit 184 (Shotgun) and bit 4+!10 (1H Pistol)!
+        let mut f_shot = [0u32; 9];
+        f_shot[184 >> 5] |= 1u32 << (184 & 31);
+        assert_eq!(classify_weapon_from_engine(&r, 0, u32::MAX, Some(&f_shot), "Unknown", true), "Shotguns");
+        let mut f_1h = [0u32; 9];
+        f_1h[0] |= 1u32 << 4;
+        assert_eq!(classify_weapon_from_engine(&r, 0, u32::MAX, Some(&f_1h), "Unknown", true), "Pistols & Sidearms");
+        // WeaponType fallback: 4 -> Heavy & Throwables
+        assert_eq!(classify_weapon_from_engine(&r, 0, 4, None, "Unknown", false), "Heavy & Throwables");
     }
 }

@@ -51,11 +51,19 @@ use menu::{BRIDGE, MenyooState};
 use postfx::PostFxParams;
 use render::{CANVAS_H, CANVAS_W, MenyooRenderer};
 
+pub use config::{block_all_game_input_while_open, set_block_all_game_input_while_open};
+
 static PREVIEW_FORCED: AtomicBool = AtomicBool::new(false);
 static PROXY_MODE: AtomicBool = AtomicBool::new(false);
 static HOST_NOTES_PRESENT: AtomicBool = AtomicBool::new(false);
 static HOST_FEEDS_GAMEPAD: AtomicBool = AtomicBool::new(false);
 static PENDING_WHEEL: AtomicI32 = AtomicI32::new(0);
+/// Lock-free `WM_KEYDOWN(open_vk)` edge forwarded from `proxy_wndproc` on the swapchain `HWND`,
+/// ensuring `F7` toggles reliably even on `< 8 ms` taps or multi-window focus edge cases.
+static PENDING_WNDPROC_OPEN: AtomicBool = AtomicBool::new(false);
+static PENDING_WNDPROC_RELOAD: AtomicBool = AtomicBool::new(false);
+static LAST_POLL_OPEN_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_WNDPROC_OPEN_MS: AtomicU64 = AtomicU64::new(0);
 static START_INSTANT: OnceLock<Instant> = OnceLock::new();
 /// Lock-free mirror of `MenyooState::text_prompt.is_some()` for zero-contention OS input hooks.
 static TEXT_PROMPT_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -325,6 +333,29 @@ pub(crate) fn push_mouse_wheel(delta: i32) {
 /// Forwards host `WM_MOUSEWHEEL` deltas from the host window proc into Menyoo.
 pub fn notify_mouse_wheel(delta: i32) {
     push_mouse_wheel(delta);
+}
+
+/// Forwards a fresh (non-repeat) `WM_KEYDOWN` / `WM_SYSKEYDOWN` edge for Menyoo's configured open
+/// key (`open_vk`) directly from the swapchain's subclassed `HWND`. Deduplicated cleanly against
+/// the 125 Hz `GetAsyncKeyState` poller so a single press can never double-toggle.
+pub fn notify_wndproc_open_key(ctrl_held: bool) {
+    if !enabled() {
+        return;
+    }
+    if ctrl_held {
+        PENDING_WNDPROC_RELOAD.store(true, Ordering::Release);
+    } else {
+        PENDING_WNDPROC_OPEN.store(true, Ordering::Release);
+    }
+}
+
+/// Lock-free gate: returns `true` when Menyoo is currently open AND the user enabled
+/// `Block ALL Game Input While Menu Open` (`block_all_game_input_while_open = true`).
+#[inline]
+pub fn blocks_game_all_analog_and_mouse() -> bool {
+    enabled()
+        && BRIDGE.menu_open.load(Ordering::Acquire)
+        && config::block_all_game_input_while_open()
 }
 
 /// Enables Menyoo automatically when loaded as a drop-in DX12 proxy (`dxgi.dll`),
@@ -797,6 +828,16 @@ fn key_down(vk: i32) -> bool {
 }
 
 const MAX_TEXT_PROMPT_LEN: usize = 48;
+const MAX_COOP_JOIN_ADDR_LEN: usize = 64;
+
+#[inline]
+fn text_prompt_max_len(kind: menu::TextPromptKind) -> usize {
+    if kind == menu::TextPromptKind::CoopJoinAddr {
+        MAX_COOP_JOIN_ADDR_LEN
+    } else {
+        MAX_TEXT_PROMPT_LEN
+    }
+}
 
 /// Comprehensive virtual-key set scanned while a Menyoo `TextPrompt` modal is open.
 /// Covers all US + ISO + ABNT2 + JIS printable letters, digits, numpad operators, and symbols.
@@ -868,8 +909,13 @@ fn resolve_text_input_win32() -> Option<TextInputWin32Fns> {
 }
 
 type OpenClipboardFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+type EmptyClipboardFn = unsafe extern "system" fn() -> i32;
 type GetClipboardDataFn = unsafe extern "system" fn(u32) -> *mut std::ffi::c_void;
+type SetClipboardDataFn =
+    unsafe extern "system" fn(u32, *mut std::ffi::c_void) -> *mut std::ffi::c_void;
 type CloseClipboardFn = unsafe extern "system" fn() -> i32;
+type GlobalAllocFn = unsafe extern "system" fn(u32, usize) -> *mut std::ffi::c_void;
+type GlobalFreeFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> *mut std::ffi::c_void;
 type GlobalLockFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> *mut std::ffi::c_void;
 type GlobalUnlockFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
 type GlobalSizeFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> usize;
@@ -877,8 +923,12 @@ type GlobalSizeFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> usize;
 #[derive(Clone, Copy)]
 struct ClipboardWin32Fns {
     open_clipboard: OpenClipboardFn,
+    empty_clipboard: EmptyClipboardFn,
     get_clipboard_data: GetClipboardDataFn,
+    set_clipboard_data: SetClipboardDataFn,
     close_clipboard: CloseClipboardFn,
+    global_alloc: GlobalAllocFn,
+    global_free: GlobalFreeFn,
     global_lock: GlobalLockFn,
     global_unlock: GlobalUnlockFn,
     global_size: GlobalSizeFn,
@@ -902,8 +952,12 @@ fn resolve_clipboard_win32() -> Option<ClipboardWin32Fns> {
             return None;
         }
         let open = GetProcAddress(u32_mod, b"OpenClipboard\0".as_ptr())?;
+        let empty = GetProcAddress(u32_mod, b"EmptyClipboard\0".as_ptr())?;
         let get_data = GetProcAddress(u32_mod, b"GetClipboardData\0".as_ptr())?;
+        let set_data = GetProcAddress(u32_mod, b"SetClipboardData\0".as_ptr())?;
         let close = GetProcAddress(u32_mod, b"CloseClipboard\0".as_ptr())?;
+        let galloc = GetProcAddress(k32_mod, b"GlobalAlloc\0".as_ptr())?;
+        let gfree = GetProcAddress(k32_mod, b"GlobalFree\0".as_ptr())?;
         let glock = GetProcAddress(k32_mod, b"GlobalLock\0".as_ptr())?;
         let gunlock = GetProcAddress(k32_mod, b"GlobalUnlock\0".as_ptr())?;
         let gsize = GetProcAddress(k32_mod, b"GlobalSize\0".as_ptr())?;
@@ -912,14 +966,30 @@ fn resolve_clipboard_win32() -> Option<ClipboardWin32Fns> {
                 unsafe extern "system" fn() -> isize,
                 OpenClipboardFn,
             >(open),
+            empty_clipboard: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                EmptyClipboardFn,
+            >(empty),
             get_clipboard_data: std::mem::transmute::<
                 unsafe extern "system" fn() -> isize,
                 GetClipboardDataFn,
             >(get_data),
+            set_clipboard_data: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                SetClipboardDataFn,
+            >(set_data),
             close_clipboard: std::mem::transmute::<
                 unsafe extern "system" fn() -> isize,
                 CloseClipboardFn,
             >(close),
+            global_alloc: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                GlobalAllocFn,
+            >(galloc),
+            global_free: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                GlobalFreeFn,
+            >(gfree),
             global_lock: std::mem::transmute::<
                 unsafe extern "system" fn() -> isize,
                 GlobalLockFn,
@@ -1195,13 +1265,77 @@ fn read_clipboard_unicode_text() -> Option<String> {
     None
 }
 
-/// Inserts sanitized clipboard text directly into an active `TextPrompt`, respecting its 48-char
-/// buffer cap and firing a single UI feedback cue. Returns the number of characters appended.
+/// Safely writes UTF-16 (`CF_UNICODETEXT`) text to the Windows clipboard using RAII guards
+/// for `CloseClipboard` and guaranteed `GlobalFree` cleanup on any error path.
+pub fn write_clipboard_unicode_text(text: &str) -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const MAX_WRITE_UNITS: usize = 4096;
+
+    struct ClipboardGuard(CloseClipboardFn);
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                (self.0)();
+            }
+        }
+    }
+
+    let Some(fns) = resolve_clipboard_win32() else {
+        return false;
+    };
+    let mut wide: Vec<u16> = text.encode_utf16().take(MAX_WRITE_UNITS - 1).collect();
+    wide.push(0);
+    let byte_len = wide.len().saturating_mul(std::mem::size_of::<u16>());
+
+    let mut opened = unsafe { (fns.open_clipboard)(std::ptr::null_mut()) != 0 };
+    if !opened {
+        std::thread::sleep(Duration::from_millis(2));
+        opened = unsafe { (fns.open_clipboard)(std::ptr::null_mut()) != 0 };
+    }
+    if !opened {
+        return false;
+    }
+    let _clip_guard = ClipboardGuard(fns.close_clipboard);
+
+    if unsafe { (fns.empty_clipboard)() } == 0 {
+        return false;
+    }
+    let hmem = unsafe { (fns.global_alloc)(GMEM_MOVEABLE, byte_len) };
+    if hmem.is_null() {
+        return false;
+    }
+    let ptr = unsafe { (fns.global_lock)(hmem) } as *mut u16;
+    if ptr.is_null() {
+        unsafe {
+            let _ = (fns.global_free)(hmem);
+        }
+        return false;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = (fns.global_unlock)(hmem);
+    }
+    // Once `SetClipboardData` succeeds, the OS owns `hmem` (do NOT call `GlobalFree`).
+    let res = unsafe { (fns.set_clipboard_data)(CF_UNICODETEXT, hmem) };
+    if res.is_null() {
+        unsafe {
+            let _ = (fns.global_free)(hmem);
+        }
+        return false;
+    }
+    true
+}
+
+/// Inserts sanitized clipboard text directly into an active `TextPrompt`, respecting its per-prompt
+/// buffer cap (`64` chars for `CoopJoinAddr`, `48` chars for standard prompts) and firing a single
+/// UI feedback cue. Returns the number of characters appended.
 pub(crate) fn apply_pasted_text_to_state(state: &mut MenyooState, raw: &str) -> usize {
     let Some(p) = state.text_prompt.as_mut() else {
         return 0;
     };
-    let remaining = MAX_TEXT_PROMPT_LEN.saturating_sub(p.buffer.len());
+    let max_len = text_prompt_max_len(p.kind);
+    let remaining = max_len.saturating_sub(p.buffer.len());
     let clean = sanitize_clipboard_paste(raw, remaining);
     if clean.is_empty() {
         return 0;
@@ -2155,10 +2289,26 @@ fn poll_keyboard_now() {
     if !enabled() {
         return;
     }
+    let now_ms = monotonic_ms();
+    let wnd_reload = PENDING_WNDPROC_RELOAD.swap(false, Ordering::AcqRel);
+    let wnd_open = PENDING_WNDPROC_OPEN.swap(false, Ordering::AcqRel);
+
     let hwnd = unsafe { GetForegroundWindow() };
     let mut pid = 0u32;
     let fg_tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if pid != std::process::id() {
+        if wnd_reload || wnd_open {
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            if wnd_reload {
+                rt.state.hot_reload_all();
+                rt.renderer.clear_preview_cache();
+            }
+            if wnd_open && now_ms.saturating_sub(LAST_POLL_OPEN_MS.load(Ordering::Relaxed)) >= 160 {
+                LAST_WNDPROC_OPEN_MS.store(now_ms, Ordering::Relaxed);
+                rt.state.toggle_open(false);
+            }
+            sync_capture_flags(&rt.state);
+        }
         if BRIDGE.freecam_roll_input.load(Ordering::Relaxed) != 0 {
             BRIDGE.freecam_roll_input.store(0, Ordering::Relaxed);
         }
@@ -2174,11 +2324,26 @@ fn poll_keyboard_now() {
     // Hot-reload `menyooConfig.ini`, `rvas.json`, `Favourites.ini`, and `Sounds/*.wav` on Ctrl + OpenKey!
     static PREV_RELOAD: AtomicBool = AtomicBool::new(false);
     let reload_chord = ctrl && open_raw;
-    let trigger_reload = reload_chord && !PREV_RELOAD.swap(reload_chord, Ordering::Relaxed);
+    let trigger_reload =
+        (reload_chord && !PREV_RELOAD.swap(reload_chord, Ordering::Relaxed)) || wnd_reload;
 
     static PREV_OPEN_KEY: AtomicBool = AtomicBool::new(false);
     let open = open_raw && !ctrl;
     let was_open_key = PREV_OPEN_KEY.swap(open, Ordering::Relaxed);
+    let open_rising = open && !was_open_key;
+    let poll_suppressed_by_wnd = open_rising
+        && now_ms.saturating_sub(LAST_WNDPROC_OPEN_MS.load(Ordering::Relaxed)) < 160;
+    let effective_poll_open = if poll_suppressed_by_wnd { false } else { open };
+    if open_rising && !poll_suppressed_by_wnd {
+        LAST_POLL_OPEN_MS.store(now_ms, Ordering::Relaxed);
+    }
+    let wnd_open_fallback = wnd_open
+        && !open_raw
+        && !was_open_key
+        && now_ms.saturating_sub(LAST_POLL_OPEN_MS.load(Ordering::Relaxed)) >= 160;
+    if wnd_open_fallback {
+        LAST_WNDPROC_OPEN_MS.store(now_ms, Ordering::Relaxed);
+    }
 
     static PREV_F6: AtomicBool = AtomicBool::new(false);
     let f6_down = key_down(0x75); // VK_F6
@@ -2239,8 +2404,9 @@ fn poll_keyboard_now() {
         }
 
         if !trigger_reload
-            && !open
+            && !effective_poll_open
             && !was_open_key
+            && !wnd_open_fallback
             && !trigger_f6
             && !trigger_fc
             && quick_triggered.is_none()
@@ -2268,9 +2434,12 @@ fn poll_keyboard_now() {
         if let Some(qidx) = quick_triggered && !rt.state.is_open && rt.state.cfg.quick_hotkeys {
             rt.state.run_quick_hotkey(qidx);
         }
-        if open || was_open_key {
+        if wnd_open_fallback {
+            rt.state.toggle_open(false);
+            rt.timer.prev_open = false;
+        } else if effective_poll_open || was_open_key {
             let Runtime { state, timer, .. } = &mut *rt;
-            timer.step(open, false, false, false, false, false, false, false, state);
+            timer.step(effective_poll_open, false, false, false, false, false, false, false, state);
         }
         sync_capture_flags(&rt.state);
         return;
@@ -2501,7 +2670,12 @@ fn poll_keyboard_now() {
     }
 
     let Runtime { state, timer, .. } = &mut *rt;
-    timer.step(open, up, down, left, right, select, back, false, state);
+    if wnd_open_fallback {
+        state.toggle_open(false);
+        timer.prev_open = false;
+    } else {
+        timer.step(effective_poll_open, up, down, left, right, select, back, false, state);
+    }
 
     // Classic Menyoo Mouse Support (`Menu::bit_mouse`) while menu is open.
     if state.is_open && state.cfg.mouse_support {
@@ -2827,6 +3001,9 @@ fn blocks_game_vk_with_ctrl(vk: u32, ctrl_held: bool) -> bool {
     if !BRIDGE.menu_open.load(Ordering::Relaxed) {
         return false;
     }
+    if config::block_all_game_input_while_open() {
+        return is_keyboard_vk(vk) || matches!(vk, 0x01..=0x06);
+    }
     // Block `F` ONLY while `Ctrl` is held (`Ctrl+F` Global Menu Search) so plain `F` passes through!
     if vk == 0x46 && ctrl_held {
         return true;
@@ -2956,6 +3133,9 @@ fn blocks_game_sdl_scancode_with_ctrl(scancode: u32, ctrl_held: bool) -> bool {
     if !BRIDGE.menu_open.load(Ordering::Relaxed) {
         return false;
     }
+    if config::block_all_game_input_while_open() {
+        return (4..=231).contains(&scancode);
+    }
     // Block `SDL_SCANCODE_F` (`9`) strictly while `Ctrl` is held (`Ctrl+F` Global Menu Search).
     if scancode == 9 && ctrl_held {
         return true;
@@ -2990,9 +3170,11 @@ pub fn blocks_game_sdl_gamepad_button(btn: i32) -> bool {
         return !matches!(btn, 7 | 8);
     }
     let menu_open = BRIDGE.menu_open.load(Ordering::Relaxed);
+    let block_all = config::block_all_game_input_while_open();
     if menu_open {
-        // Suppress D-Pad (11..=14) + A/Cross (0) + B/Circle (1) while open; keep X/Y/LB/RB/Start/sticks!
-        if matches!(btn, 0 | 1 | 11..=14) {
+        // Full-isolation mode blocks ALL gamepad buttons while open; default mode suppresses ONLY
+        // D-Pad (11..=14) + A/Cross (0) + B/Circle (1) so X/Y/LB/RB/Start/sticks keep working!
+        if block_all || matches!(btn, 0 | 1 | 11..=14) {
             MENU_NAV_PREV_OPEN.store(true, Ordering::Release);
             MENU_NAV_CLOSE_SDL_HELD.fetch_or(1u32 << (btn as u32), Ordering::Relaxed);
             return true;
@@ -3008,8 +3190,12 @@ pub fn blocks_game_sdl_gamepad_button(btn: i32) -> bool {
     }
     // If menu just closed via keyboard/F7 while an SDL nav button was held, arm the release latch.
     if MENU_NAV_PREV_OPEN.swap(false, Ordering::AcqRel) {
-        let held_nav =
-            HOST_SDL_RAW_MASK.load(Ordering::Relaxed) & ((1 << 0) | (1 << 1) | (0xF << 11));
+        let latch_bits = if block_all {
+            0x7FFF
+        } else {
+            (1 << 0) | (1 << 1) | (0xF << 11)
+        };
+        let held_nav = HOST_SDL_RAW_MASK.load(Ordering::Relaxed) & latch_bits;
         if held_nav != 0 {
             MENU_NAV_CLOSE_SDL_HELD.fetch_or(held_nav, Ordering::Relaxed);
             MENU_NAV_CLOSE_MAX_MS.store(
@@ -3090,13 +3276,15 @@ pub fn xinput_suppressed_buttons_mask_for(user_index: u32, raw_buttons: u16) -> 
             maybe_clear_pad_capture_close_latch();
         }
     }
+    let block_all = config::block_all_game_input_while_open();
     if BRIDGE.menu_open.load(Ordering::Relaxed) {
+        let mask = if block_all { 0xFFFF } else { XINPUT_MENU_NAV_MASK };
         MENU_NAV_PREV_OPEN.store(true, Ordering::Release);
-        MENU_NAV_CLOSE_XINPUT_HELD[slot]
-            .store(raw_buttons & XINPUT_MENU_NAV_MASK, Ordering::Relaxed);
-        return XINPUT_MENU_NAV_MASK;
+        MENU_NAV_CLOSE_XINPUT_HELD[slot].store(raw_buttons & mask, Ordering::Relaxed);
+        return mask;
     }
-    let nav_held_now = raw_buttons & XINPUT_MENU_NAV_MASK;
+    let latch_mask = if block_all { 0xFFFF } else { XINPUT_MENU_NAV_MASK };
+    let nav_held_now = raw_buttons & latch_mask;
     if MENU_NAV_PREV_OPEN.swap(false, Ordering::AcqRel) {
         MENU_NAV_CLOSE_XINPUT_HELD[slot].fetch_or(nav_held_now, Ordering::Relaxed);
         MENU_NAV_CLOSE_MAX_MS.store(
@@ -3141,12 +3329,15 @@ pub fn blocks_game_dpad() -> bool {
 }
 
 /// Returns `true` when `WM_CHAR` / `WM_SYSCHAR` should be swallowed from the host game:
-/// ONLY while a Menyoo `text_prompt` or keybind rebind is active (plus its brief close latch).
+/// while a Menyoo `text_prompt` / keybind rebind is active (plus its brief close latch),
+/// OR while Menyoo is open with `Block ALL Game Input While Menu Open` enabled.
 pub fn blocks_game_char() -> bool {
     if !enabled() {
         return false;
     }
-    full_keyboard_capture_active() || capture_close_latch_blocks_char()
+    full_keyboard_capture_active()
+        || capture_close_latch_blocks_char()
+        || blocks_game_all_analog_and_mouse()
 }
 
 /// Live PC KB+M overrides set from Menyoo -> Player Options -> Controls & Camera.
@@ -3361,7 +3552,7 @@ pub fn record_present_overlay(
     let need_gpu_upload = gpu::surface_needs_upload(device);
     let should_render = need_gpu_upload
         || need_ext_clear
-        || ((rt.state.dirty || has_ext_draws)
+        || ((rt.state.dirty || plugins::has_plugin_draw_cmds() || coop::nametags_need_redraw())
             && now.duration_since(rt.last_render) >= Duration::from_millis(32));
     if should_render {
         rt.state.dirty = false;
@@ -4505,12 +4696,19 @@ mod tests {
             "[2001:db8::1]:27015"
         );
 
-        // Pasting a huge 100-char string never exceeds MAX_TEXT_PROMPT_LEN (48)!
+        // Pasting a huge 100-char string never exceeds `MAX_COOP_JOIN_ADDR_LEN` (64) on `CoopJoinAddr`!
         let huge = "A".repeat(100);
         let added2 = apply_pasted_text_to_state(&mut state, &huge);
-        assert_eq!(added2, MAX_TEXT_PROMPT_LEN - 19);
-        assert_eq!(state.text_prompt.as_ref().unwrap().buffer.len(), MAX_TEXT_PROMPT_LEN);
+        assert_eq!(added2, MAX_COOP_JOIN_ADDR_LEN - 19);
+        assert_eq!(state.text_prompt.as_ref().unwrap().buffer.len(), MAX_COOP_JOIN_ADDR_LEN);
         assert_eq!(apply_pasted_text_to_state(&mut state, "more"), 0);
+
+        // Standard prompts (e.g. `VehicleSearch`) keep the 48-char cap cleanly!
+        state.open_text_prompt(menu::TextPromptKind::VehicleSearch);
+        state.text_prompt.as_mut().unwrap().buffer.clear();
+        let added_std = apply_pasted_text_to_state(&mut state, &huge);
+        assert_eq!(added_std, MAX_TEXT_PROMPT_LEN);
+        assert_eq!(state.text_prompt.as_ref().unwrap().buffer.len(), MAX_TEXT_PROMPT_LEN);
 
         // 3. Synthetic `WM_CHAR` (`scancode == 0`) queue accepts printable ASCII only when prompt active.
         TEXT_PROMPT_ACTIVE.store(true, Ordering::Release);
@@ -4576,5 +4774,112 @@ mod tests {
         });
         clear_capture_close_latch();
         PREVIEW_FORCED.store(prev_en, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn block_all_game_input_while_open_blocks_all_kbd_mouse_and_pad_cleanly() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_en = PREVIEW_FORCED.swap(true, Ordering::SeqCst);
+        let prev_block_all = block_all_game_input_while_open();
+        clear_capture_close_latch();
+        clear_menu_close_nav_latch();
+
+        with_state_mut(|s| {
+            s.text_prompt = None;
+            s.pending_rebind = None;
+            s.open_menu();
+        });
+
+        // 1. Default OFF: driving/gameplay keys, mouse buttons, and X/Y/LB/RB/sticks stay untouched!
+        set_block_all_game_input_while_open(false);
+        assert!(!blocks_game_all_analog_and_mouse());
+        for vk in [0x01u32, 0x02, 0x57, 0x41, 0x53, 0x44, 0x20, 0x1B] {
+            assert!(!blocks_game_vk(vk), "VK {vk:#x} must pass through when block_all=false");
+        }
+        assert!(!blocks_game_char());
+        assert!(!blocks_game_sdl_scancode(26)); // W
+        assert!(!blocks_game_sdl_gamepad_button(2)); // X/Square
+        assert_eq!(xinput_suppressed_buttons_mask_for(0, 0xFFFF), XINPUT_MENU_NAV_MASK);
+
+        // 2. Enabled ON while open: ALL keyboard keys, mouse buttons, WM_CHAR, SDL scancodes,
+        //    ALL SDL gamepad buttons (0..=14), and ALL XInput buttons (0xFFFF) are blocked!
+        set_block_all_game_input_while_open(true);
+        assert!(blocks_game_all_analog_and_mouse());
+        for vk in [0x01u32, 0x02, 0x04, 0x05, 0x06, 0x57, 0x41, 0x53, 0x44, 0x20, 0x0D, 0x1B, 0xBA] {
+            assert!(blocks_game_vk(vk), "VK {vk:#x} must be blocked when block_all=true & open");
+        }
+        assert!(blocks_game_char());
+        for sc in [4u32, 7, 22, 26, 41, 44, 82] {
+            assert!(blocks_game_sdl_scancode(sc), "SDL scancode {sc} must be blocked");
+        }
+        for btn in 0..=14 {
+            assert!(blocks_game_sdl_gamepad_button(btn), "SDL pad btn {btn} must be blocked");
+        }
+        assert_eq!(xinput_suppressed_buttons_mask_for(0, 0xFFFF), 0xFFFF);
+
+        // 3. Closing menu restores all gameplay input cleanly even while setting stays ON!
+        with_state_mut(|s| s.close_menu());
+        clear_menu_close_nav_latch();
+        assert!(!blocks_game_all_analog_and_mouse());
+        for vk in [0x01u32, 0x02, 0x57, 0x41, 0x53, 0x44, 0x20] {
+            assert!(!blocks_game_vk(vk), "VK {vk:#x} must unblock immediately after menu close");
+        }
+        assert!(!blocks_game_char());
+        assert!(!blocks_game_sdl_scancode(26));
+        assert!(!blocks_game_sdl_gamepad_button(2));
+        assert_eq!(xinput_suppressed_buttons_mask_for(0, 0x4000), 0);
+
+        // Cleanup
+        set_block_all_game_input_while_open(prev_block_all);
+        clear_menu_close_nav_latch();
+        PREVIEW_FORCED.store(prev_en, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn wndproc_open_key_toggles_cleanly_without_double_toggle() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_en = PREVIEW_FORCED.swap(true, Ordering::SeqCst);
+        PENDING_WNDPROC_OPEN.store(false, Ordering::Release);
+        PENDING_WNDPROC_RELOAD.store(false, Ordering::Release);
+        LAST_POLL_OPEN_MS.store(0, Ordering::Relaxed);
+        LAST_WNDPROC_OPEN_MS.store(0, Ordering::Relaxed);
+
+        with_state_mut(|s| {
+            s.text_prompt = None;
+            s.pending_rebind = None;
+            s.close_menu();
+        });
+        assert!(!is_open());
+
+        // Simulate `WM_KEYDOWN(F7)` delivered to the subclassed swapchain HWND.
+        notify_wndproc_open_key(false);
+        poll_keyboard_now();
+        assert!(is_open(), "WndProc open key edge must open Menyoo cleanly");
+
+        // Verify a duplicate `WM_KEYDOWN` right after a poll toggle within 160ms is ignored!
+        LAST_POLL_OPEN_MS.store(monotonic_ms(), Ordering::Relaxed);
+        notify_wndproc_open_key(false);
+        poll_keyboard_now();
+        assert!(is_open(), "duplicate WndProc edge within 160ms of poll edge must not double-toggle");
+
+        // Cleanup
+        with_state_mut(|s| s.close_menu());
+        PENDING_WNDPROC_OPEN.store(false, Ordering::Release);
+        LAST_POLL_OPEN_MS.store(0, Ordering::Relaxed);
+        LAST_WNDPROC_OPEN_MS.store(0, Ordering::Relaxed);
+        PREVIEW_FORCED.store(prev_en, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn clipboard_unicode_write_and_read_roundtrip() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = read_clipboard_unicode_text();
+        let sample = "[2001:db8:cafe:1234::5678]:7788";
+        if write_clipboard_unicode_text(sample) {
+            assert_eq!(read_clipboard_unicode_text().as_deref(), Some(sample));
+            if let Some(old) = prev {
+                let _ = write_clipboard_unicode_text(&old);
+            }
+        }
     }
 }
