@@ -593,6 +593,17 @@ pub enum TextPromptKind {
     InventorySearch,
     SaveBookmarkName,
     CoopJoinAddr,
+    GlobalMenuSearch,
+}
+
+/// Cached hit produced on-demand by Global Menu Search (`MainMenu -> Search Menu Options... [Ctrl+F]`).
+#[derive(Clone, Debug)]
+pub struct GlobalSearchHit {
+    pub sub: SubmenuId,
+    pub sub_title: String,
+    pub label: String,
+    pub description: String,
+    pub item_idx: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -629,6 +640,8 @@ pub enum Action {
     ForcePlayerSkyfall,
     RandomizeWardrobe,
     AddStoryCash { amount: i64, bank: bool },
+    CycleCashAccount,
+    AddStoryCashSelected(i64),
     RefreshCashBalances,
     AdjustWardrobeSeed,
     ApplyWardrobeSeed,
@@ -685,6 +698,7 @@ pub enum Action {
     AdjustVehDirtLevel,
     AdjustVehModKit,
     MaxUpgradeVehicle,
+    RandomizeVehiclePlate,
     LoadSavedVehicle(usize),
     // Teleport
     TeleportForward,
@@ -1313,6 +1327,16 @@ pub enum Action {
     ToggleWearAppearanceMode,
     AdjustAppearanceVariant,
     RevertCharacterAppearance,
+    // v3.1.1 Mega-Wave: R3 Random Voice Hotkey
+    ToggleR3RandomVoice,
+    TriggerRandomVoiceNow,
+    // v3.1.1 Community Wave: Global Menu Search, Unflinchable, 1-Click Exact Take NPC Outfit
+    JumpToSearchResult(usize),
+    ClearGlobalSearch,
+    ToggleNoHitReactions,
+    TakeNearestNpcOutfit,
+    TakeNearestNpcAppearance,
+    ToggleWardrobeClearBeforeApply,
 }
 
 #[derive(Clone, Debug)]
@@ -2128,7 +2152,7 @@ pub struct MenyooState {
     pub npc_weapon_radius_idx: usize,
     // Wave 5: Non-Blocking Async Mission Launcher & RAM-Safe Chaos Randomizer
     pub mission_catalog: Vec<crate::names::MissionCatalogEntry>,
-    pub mission_id_hints: std::collections::HashMap<u32, String>,
+    pub mission_id_hints: std::collections::HashMap<u32, Vec<String>>,
     pub mission_chapters: Vec<String>,
     pub mission_chapter_idx: usize,
     pub mission_search: String,
@@ -2225,6 +2249,17 @@ pub struct MenyooState {
     pub movement_clipset_style: u8,
     pub wear_appearance_mode: bool,
     pub appearance_variant_idx: u32,
+    // v3.1.1: Live inspection sequence + auto-copy trigger for NPC -> Player clothing transfer
+    pub seen_inspect_parts_seq: u64,
+    pub pending_auto_copy_parts: bool,
+    // v3.1.1 Community Wave: Unflinchable, Exact NPC Outfit Swap & Global Menu Search
+    pub player_no_hit_reactions: bool,
+    pub wardrobe_clear_before_apply: bool,
+    pub global_menu_search_query: String,
+    pub global_search_active: bool,
+    pub global_search_hits: Vec<GlobalSearchHit>,
+    /// Selected Cash Account target in `Cash & Bank` (`0` = Pocket Cash, `1` = Wallet, `2` = Family Savings).
+    pub cash_account_idx: u8,
 }
 
 impl MenyooState {
@@ -2707,14 +2742,23 @@ impl MenyooState {
             movement_clipset_style: 0,
             wear_appearance_mode: false,
             appearance_variant_idx: 0,
+            seen_inspect_parts_seq: 0,
+            pending_auto_copy_parts: false,
+            player_no_hit_reactions: false,
+            wardrobe_clear_before_apply: true,
+            global_menu_search_query: String::new(),
+            global_search_active: false,
+            global_search_hits: Vec::new(),
+            cash_account_idx: 0,
         };
+        state.player_no_hit_reactions = state.cfg.no_hit_reactions;
+        state.disable_clone_key = state.cfg.disable_clone_key;
+        state.sync_hook_loops();
         hook::set_keep_weapons_on_swap(state.cfg.keep_weapons_on_model_change);
         hook::set_npc_animal_attack_hotkey(state.cfg.npc_animal_attack_hotkey);
         hook::set_animal_jump(state.cfg.animal_jump);
+        hook::set_r3_random_voice(state.cfg.r3_random_voice);
         hook::set_freecam_mouse_look(state.cfg.freecam_mouse_look, state.cfg.freecam_mouse_sens);
-        if state.cfg.reveal_full_map {
-            let _ = hook::enqueue(MainThreadCmd::SetRevealFullMap(true));
-        }
         hook::set_metaped_stack_mode(state.wardrobe_stack_mode);
         hook::set_initial_population(state.ped_density, state.veh_density);
         hook::set_gravity_gun_params(
@@ -2729,6 +2773,7 @@ impl MenyooState {
         state.refresh_wave6_catalogs();
         state.refresh_wave8_catalogs();
         hook::set_mission_id_hints(state.mission_id_hints.clone());
+        state.sync_mission_chapter_hints();
         state.sync_chaos_catalogs();
         if state.permanent_skin_enabled && state.permanent_skin_hash64 != 0 {
             let _ = hook::enqueue(MainThreadCmd::SetPermanentSkin {
@@ -2915,6 +2960,8 @@ impl MenyooState {
         self.permanent_skin_enabled = self.cfg.permanent_skin_enabled;
         self.permanent_skin_hash64 = self.cfg.permanent_skin_hash64;
         self.disable_clone_key = self.cfg.disable_clone_key;
+        self.player_no_hit_reactions = self.cfg.no_hit_reactions;
+        let _ = hook::enqueue(MainThreadCmd::SetNoHitReactions(self.player_no_hit_reactions));
         self.saved_part_presets = trainer::load_saved_part_presets(&self.stuff_dir);
         self.refresh_wave3_catalogs();
         self.refresh_wave5_catalogs();
@@ -3082,6 +3129,7 @@ impl MenyooState {
         if self.rel_locked { mask_ex |= hook::LOOP_EX_LOCK_RELATIONSHIP; }
         if self.temp_locked { mask_ex |= hook::LOOP_EX_LOCK_TEMPERAMENT; }
         if self.disable_veh_tracker { mask_ex |= hook::LOOP_EX_DISABLE_TRACKER; }
+        if self.player_no_hit_reactions { mask_ex |= hook::LOOP_EX_NO_HIT_REACTIONS; }
         hook::set_loop_mask_ex(mask_ex);
         hook::set_first_person_params(
             self.fp_eye_z,
@@ -3365,10 +3413,31 @@ impl MenyooState {
         self.rebuild_anim_filter();
     }
 
+    pub fn sync_mission_chapter_hints(&self) {
+        let mut chapter_hints =
+            std::collections::HashMap::with_capacity(self.mission_catalog.len() * 2);
+        for m in &self.mission_catalog {
+            let ch = hook::parse_chapter_number(&m.chapter);
+            if m.script_hash != 0 {
+                chapter_hints.insert(m.script_hash, ch);
+            }
+            if let Some(mids) = self.mission_id_hints.get(&m.script_hash) {
+                for mid in mids {
+                    let h = trainer::joaat32_lower(mid);
+                    if h != 0 {
+                        chapter_hints.insert(h, ch);
+                    }
+                }
+            }
+        }
+        hook::set_mission_chapter_hints(chapter_hints);
+    }
+
     pub fn refresh_wave5_catalogs(&mut self) {
         self.mission_catalog = crate::names::missions();
         self.mission_id_hints = trainer::load_mission_id_hints(&self.stuff_dir);
         hook::set_mission_id_hints(self.mission_id_hints.clone());
+        self.sync_mission_chapter_hints();
         let mut chapters = vec!["All".to_string()];
         for m in &self.mission_catalog {
             if !m.chapter.is_empty() && !chapters.iter().any(|c| c == &m.chapter) {
@@ -3923,8 +3992,8 @@ impl MenyooState {
                 format!("Vice Outfit #{}", self.saved_outfits.len() + 1),
             ),
             TextPromptKind::CustomPlate => (
-                "Custom License Plate Tag (Max 8 Chars)",
-                "Persisted with Saved Custom Vehicles (e.g. VICE6, MENYOO)",
+                "Custom License Plate Text (Max 8 Chars)",
+                "Applies LIVE to front & rear plates (A-Z, 0-9, space) and saves with Custom Vehicles",
                 self.veh_plate_text.clone(),
             ),
             TextPromptKind::ApplyOutfitById => (
@@ -4004,6 +4073,11 @@ impl MenyooState {
                 "Save Custom Teleport Bookmark",
                 "Saves current XYZ & heading into menyooStuff/teleports.json",
                 format!("Spot #{}", self.teleport_bookmarks.len() + 1),
+            ),
+            TextPromptKind::GlobalMenuSearch => (
+                "Search All Menu Options (Ctrl+F)",
+                "Type any option name across all submenus (e.g. god, cash, sea level, unflinchable, strip, mission)",
+                self.global_menu_search_query.clone(),
             ),
         };
         self.text_prompt = Some(TextPrompt {
@@ -4370,14 +4444,23 @@ impl MenyooState {
             TextPromptKind::CustomPlate => {
                 let clean: String = val
                     .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-')
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
                     .take(8)
                     .collect::<String>()
                     .to_ascii_uppercase();
                 if !clean.is_empty() {
                     self.veh_plate_text = clean.clone();
+                    let _ = hook::enqueue(MainThreadCmd::SetVehiclePlateText(
+                        hook::sanitize_license_plate_text(&clean),
+                    ));
                     sound::play(MenuSound::Select);
-                    self.push_toast("Apex Customs", "Saved Build Plate Label", &format!("Saved build label set to \"{clean}\" (stored in Saved Vehicles JSON)!"), Duration::from_secs(3), true);
+                    self.push_toast(
+                        "Apex Customs",
+                        "License Plate Applied (LIVE)",
+                        &format!("Applied live plate \"{clean}\" to front & rear plates!"),
+                        Duration::from_secs(3),
+                        true,
+                    );
                 }
             }
             TextPromptKind::ApplyOutfitById => {
@@ -4590,6 +4673,7 @@ impl MenyooState {
                             false,
                         );
                     } else {
+                        let part_cnt = parts.len();
                         let preset = trainer::SavedWardrobePartPreset {
                             name: val.to_owned(),
                             mp_type,
@@ -4601,7 +4685,7 @@ impl MenyooState {
                             self.push_toast(
                                 "Part Saver",
                                 "Preset Saved",
-                                &format!("Saved '{val}' to menyooStuff/saved_outfits.json!"),
+                                &format!("Saved '{val}' ({part_cnt} parts) to menyooStuff/saved_outfits.json!"),
                                 Duration::from_secs(3),
                                 true,
                             );
@@ -4681,7 +4765,188 @@ impl MenyooState {
                     Err(_) => sound::play(MenuSound::Error),
                 }
             }
+            TextPromptKind::GlobalMenuSearch => {
+                self.run_global_menu_search(val);
+            }
         }
+    }
+
+    /// Opens the Global Menu Search prompt from any open submenu (`MainMenu` entry or `Ctrl+F`).
+    pub fn trigger_global_menu_search(&mut self) {
+        if !self.is_open || self.text_prompt.is_some() || self.pending_rebind.is_some() {
+            return;
+        }
+        self.open_text_prompt(TextPromptKind::GlobalMenuSearch);
+    }
+
+    /// Runs an on-demand case-insensitive search across all Menyoo submenus (`0 ms` idle cost —
+    /// executes strictly when the user submits a Global Menu Search query!).
+    pub fn run_global_menu_search(&mut self, query_raw: &str) {
+        let q = query_raw.trim();
+        self.global_menu_search_query = q.to_owned();
+        self.global_search_hits.clear();
+        if q.is_empty() {
+            self.global_search_active = false;
+            self.dirty = true;
+            return;
+        }
+        let q_low = q.to_ascii_lowercase();
+        let proxy = crate::is_proxy_mode();
+        let has_trainer = !proxy || hook::is_installed();
+        const TRAINER_SUBS: &[SubmenuId] = &[
+            SubmenuId::Players,
+            SubmenuId::PlayerOptions,
+            SubmenuId::InventoryItems,
+            SubmenuId::SurvivalCores,
+            SubmenuId::CashEditor,
+            SubmenuId::WardrobeOutfits,
+            SubmenuId::SavedOutfits,
+            SubmenuId::WardrobePartTransfer,
+            SubmenuId::WardrobeItemsBrowser,
+            SubmenuId::TattooStudio,
+            SubmenuId::PlayerModelChanger,
+            SubmenuId::PlayAsAnimals,
+            SubmenuId::PlayerBodyPhysique,
+            SubmenuId::BodyProfiles,
+            SubmenuId::BodyMorphs,
+            SubmenuId::LiveStatsBrowser,
+            SubmenuId::PlayerAnimations,
+            SubmenuId::AnimationPlayer,
+            SubmenuId::PlayerProofs,
+            SubmenuId::PedSpawner,
+            SubmenuId::NpcWeaponAssign,
+            SubmenuId::PlayerControls,
+            SubmenuId::VehicleOptions,
+            SubmenuId::VehicleTechSystems,
+            SubmenuId::VehicleSpawner,
+            SubmenuId::VehicleCustoms,
+            SubmenuId::VehicleLscMods,
+            SubmenuId::VehicleTuningIds,
+            SubmenuId::VehicleExtras,
+            SubmenuId::VehicleDoors,
+            SubmenuId::SavedVehicles,
+            SubmenuId::TeleportOptions,
+            SubmenuId::WaypointManager,
+            SubmenuId::WaypointLandmarks,
+            SubmenuId::WaypointFavourites,
+            SubmenuId::TeleportMetro,
+            SubmenuId::TeleportCustomCoords,
+            SubmenuId::TeleportFavourites,
+            SubmenuId::TeleportBookmarks,
+            SubmenuId::WeaponOptions,
+            SubmenuId::WeaponFunMods,
+            SubmenuId::WeaponAttachments,
+            SubmenuId::GravityGun,
+            SubmenuId::VehicleLaunchGun,
+            SubmenuId::WeatherLighting,
+            SubmenuId::WeatherTint,
+            SubmenuId::TimeOptions,
+            SubmenuId::ObjectSpooner,
+            SubmenuId::SpoonerDatabase,
+            SubmenuId::SpoonerSettings,
+            SubmenuId::SpoonerScenes,
+            SubmenuId::SpoonerMaps,
+            SubmenuId::MiscOptions,
+            SubmenuId::Rainbomizer,
+            SubmenuId::WaterSeaLevel,
+            SubmenuId::ZombieApocalypse,
+            SubmenuId::MissionLauncher,
+            SubmenuId::ChaosRandomizer,
+            SubmenuId::StudioPresets,
+            SubmenuId::VisionHax,
+            SubmenuId::HudOptions,
+            SubmenuId::EngineTools,
+            SubmenuId::MemoryScanner,
+            SubmenuId::RvaInspector,
+            SubmenuId::Settings,
+            SubmenuId::SettingsThemes,
+            SubmenuId::SettingsColours,
+            SubmenuId::SettingsFonts,
+            SubmenuId::SettingsMenuPos,
+            SubmenuId::SettingsSound,
+            SubmenuId::SettingsFreeCamBinds,
+            SubmenuId::Plugins,
+            SubmenuId::Scripts,
+            SubmenuId::CoopOnline,
+        ];
+        const UNIVERSAL_SUBS: &[SubmenuId] = &[
+            SubmenuId::Players,
+            SubmenuId::VisionHax,
+            SubmenuId::HudOptions,
+            SubmenuId::MemoryScanner,
+            SubmenuId::EngineTools,
+            SubmenuId::Plugins,
+            SubmenuId::Settings,
+            SubmenuId::SettingsThemes,
+            SubmenuId::SettingsColours,
+            SubmenuId::SettingsFonts,
+            SubmenuId::SettingsMenuPos,
+            SubmenuId::SettingsSound,
+            SubmenuId::SettingsFreeCamBinds,
+        ];
+        let subs = if has_trainer { TRAINER_SUBS } else { UNIVERSAL_SUBS };
+        let saved_sub = self.current_sub;
+        let saved_search_flag = self.global_search_active;
+        self.global_search_active = false;
+
+        let mut scored: Vec<(u8, GlobalSearchHit)> = Vec::new();
+        for &sub in subs {
+            self.current_sub = sub;
+            let sub_title = self.current_title();
+            let sub_low = sub_title.to_ascii_lowercase();
+            let items = self.build_items();
+            for (idx, it) in items.into_iter().enumerate() {
+                if it.is_break {
+                    continue;
+                }
+                let lbl_low = it.label.to_ascii_lowercase();
+                let desc_low = it.description.to_ascii_lowercase();
+                let rank = if lbl_low == q_low {
+                    0u8
+                } else if lbl_low.starts_with(&q_low) {
+                    1
+                } else if lbl_low.contains(&q_low) {
+                    2
+                } else if desc_low.contains(&q_low) {
+                    3
+                } else if sub_low.contains(&q_low) {
+                    4
+                } else {
+                    continue;
+                };
+                scored.push((
+                    rank,
+                    GlobalSearchHit {
+                        sub,
+                        sub_title: sub_title.clone(),
+                        label: it.label,
+                        description: it.description,
+                        item_idx: idx,
+                    },
+                ));
+            }
+        }
+        self.current_sub = saved_sub;
+        self.global_search_active = saved_search_flag;
+
+        scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.label.cmp(&b.1.label)));
+        scored.truncate(120);
+        self.global_search_hits = scored.into_iter().map(|(_, h)| h).collect();
+        let n = self.global_search_hits.len();
+        self.stack.clear();
+        self.current_sub = SubmenuId::MainMenu;
+        self.global_search_active = true;
+        self.current_op = if n > 0 { 3 } else { 0 };
+        self.clamp_selection(true);
+        self.dirty = true;
+        sound::play(if n > 0 { MenuSound::Select } else { MenuSound::Error });
+        self.push_toast(
+            "Global Menu Search",
+            &format!("{n} Match{}", if n == 1 { "" } else { "es" }),
+            &format!("Showing results for \"{q}\" — press Enter to jump right to any option!"),
+            Duration::from_secs(3),
+            false,
+        );
     }
 
     /// Quick hotkeys usable even while Menyoo is closed (`Alt+H/B/V/T`).
@@ -4736,8 +5001,8 @@ impl MenyooState {
         }
     }
 
-    /// Snapshots current RAM/performance settings & safe cheats into a `StartupPreset`
-    /// (strictly excluding Chaos Randomizer, Zombie Mode, and FreeCam for clean boot safety).
+    /// Snapshots current RAM/performance settings & ALL safe cheats into a `StartupPreset`
+    /// (strictly excluding Chaos Randomizer, Zombie Mode, FreeCam, and Invisibility for clean boot safety).
     pub fn capture_startup_preset(&self) -> StartupPreset {
         StartupPreset {
             lod_scale: self.lod_scale,
@@ -4752,6 +5017,7 @@ impl MenyooState {
                 -1
             },
             time_paused: self.time_paused,
+            time_sync_system: self.time_sync_system,
             time_hour: if self.time_paused {
                 self.time_hour
             } else {
@@ -4765,21 +5031,96 @@ impl MenyooState {
             player_never_wanted: self.player_never_wanted,
             player_inf_stamina: self.player_inf_stamina,
             player_no_ragdoll: self.player_no_ragdoll,
-            disable_clone_key: self.disable_clone_key,
-            disable_veh_tracker: self.disable_veh_tracker,
-            wep_inf_ammo: self.wep_inf_ammo,
-            wep_no_reload: self.wep_no_reload,
-            veh_invincible: self.veh_invincible,
+            player_no_hit_reactions: self.player_no_hit_reactions,
             player_super_run: self.player_super_run,
             player_super_jump: self.player_super_jump,
+            player_super_swim: self.player_super_swim,
+            player_seatbelt: self.player_seatbelt,
+            player_never_drown: self.player_never_drown,
+            player_inf_cores_special: self.player_inf_cores_special,
+            player_auto_clean: self.player_auto_clean,
+            player_ignored: self.player_ignored,
+            player_no_witnesses: self.player_no_witnesses,
+            player_bulletproof_in_veh: self.player_bulletproof_in_veh,
+            player_cctv_stealth: self.player_cctv_shield,
             player_scale: self.player_scale,
             body_height_cm: self.body_height_cm,
+            disable_clone_key: self.disable_clone_key,
+            disable_veh_tracker: self.disable_veh_tracker,
+            veh_invincible: self.veh_invincible,
+            veh_auto_repair: self.veh_auto_repair,
+            veh_inf_fuel: self.veh_inf_fuel,
+            veh_auto_flip: self.veh_auto_flip,
+            veh_bulletproof_tires: self.veh_bulletproof_tires,
+            veh_drift_mode: self.veh_drift_mode,
+            veh_rainbow: self.veh_rainbow,
+            veh_neon_enabled: self.veh_neon_enabled,
+            veh_rainbow_neon: self.veh_rainbow_neon,
+            veh_power_mult: self.veh_power_mult,
+            veh_grip_mult: self.veh_grip_mult,
+            veh_fuel_rate: self.veh_fuel_rate,
+            wep_inf_ammo: self.wep_inf_ammo,
+            wep_no_reload: self.wep_no_reload,
+            wep_one_hit: self.wep_one_hit,
+            wep_explosive: self.wep_explosive,
+            wep_fire: self.wep_fire,
+            wep_no_degradation: self.wep_no_degradation,
+            wep_engine_rapid_fire: self.wep_engine_rapid_fire,
+            wep_engine_rapid_fire_mult: self.wep_engine_rapid_fire_mult,
             rel_locked: self.rel_locked,
             temp_locked: self.temp_locked,
             temp_target_idx: self.temp_target_idx,
             temp_raw_score: self.temp_raw_score,
             reveal_full_map: self.cfg.reveal_full_map,
         }
+    }
+
+    /// Re-pushes all persisted `menyooConfig.ini` toggles into `hook.rs` AFTER the hook is live
+    /// and the local player ped has spawned (fixes settings dropped before `hook::is_installed()`!).
+    pub fn apply_boot_persisted_config(&mut self) {
+        self.player_no_hit_reactions = self.cfg.no_hit_reactions;
+        self.disable_clone_key = self.cfg.disable_clone_key;
+        self.disable_all_npcs = self.cfg.disable_all_npcs;
+        self.disable_all_traffic = self.cfg.disable_all_traffic;
+        self.ped_density = if self.disable_all_npcs {
+            0.0
+        } else {
+            self.cfg.ped_density.clamp(0.0, 3.0)
+        };
+        self.veh_density = if self.disable_all_traffic {
+            0.0
+        } else {
+            self.cfg.veh_density.clamp(0.0, 3.0)
+        };
+        hook::set_keep_weapons_on_swap(self.cfg.keep_weapons_on_model_change);
+        hook::set_npc_animal_attack_hotkey(self.cfg.npc_animal_attack_hotkey);
+        hook::set_animal_jump(self.cfg.animal_jump);
+        hook::set_r3_random_voice(self.cfg.r3_random_voice);
+        hook::set_freecam_mouse_look(self.cfg.freecam_mouse_look, self.cfg.freecam_mouse_sens);
+        if self.disable_all_npcs || (self.ped_density - 1.0).abs() > 0.01 {
+            let _ = hook::enqueue(MainThreadCmd::SetPedDensity(self.ped_density));
+        }
+        if self.disable_all_traffic || (self.veh_density - 1.0).abs() > 0.01 {
+            let _ = hook::enqueue(MainThreadCmd::SetVehDensity(self.veh_density));
+        }
+        if self.player_no_hit_reactions {
+            let _ = hook::enqueue(MainThreadCmd::SetNoHitReactions(true));
+        }
+        if self.disable_clone_key {
+            let _ = hook::enqueue(MainThreadCmd::SetDisableCloneKey(true));
+        }
+        if self.cfg.reveal_full_map {
+            let _ = hook::enqueue(MainThreadCmd::SetRevealFullMap(true));
+        }
+        if self.permanent_skin_enabled && self.permanent_skin_hash64 != 0 {
+            let _ = hook::enqueue(MainThreadCmd::SetPermanentSkin {
+                enabled: true,
+                hash64: self.permanent_skin_hash64,
+                cutscene_hook: true,
+            });
+        }
+        self.sync_hook_loops();
+        self.sync_bridge();
     }
 
     /// Safely applies a `StartupPreset` (RAM/performance + safe cheats only; never Chaos/Zombie/FreeCam).
@@ -4814,6 +5155,7 @@ impl MenyooState {
                 lock: true,
             });
         }
+        self.time_sync_system = p.time_sync_system;
         if p.time_paused && p.time_hour >= 0 {
             self.time_hour = p.time_hour.clamp(0, 23);
             self.time_minute = p.time_minute.clamp(0, 59);
@@ -4843,17 +5185,80 @@ impl MenyooState {
         }
         self.player_inf_stamina = p.player_inf_stamina;
         self.player_no_ragdoll = p.player_no_ragdoll;
+        self.player_no_hit_reactions = p.player_no_hit_reactions;
+        if self.player_no_hit_reactions {
+            let _ = hook::enqueue(MainThreadCmd::SetNoHitReactions(true));
+        }
+        self.player_super_run = p.player_super_run;
+        self.player_super_jump = p.player_super_jump;
+        self.player_super_swim = p.player_super_swim;
+        self.player_seatbelt = p.player_seatbelt;
+        self.player_never_drown = p.player_never_drown;
+        self.player_inf_cores_special = p.player_inf_cores_special;
+        self.player_auto_clean = p.player_auto_clean;
+        self.player_ignored = p.player_ignored;
+        self.player_no_witnesses = p.player_no_witnesses;
+        self.player_bulletproof_in_veh = p.player_bulletproof_in_veh;
+        self.player_cctv_shield = p.player_cctv_stealth;
+        if self.player_cctv_shield {
+            let _ = hook::enqueue(MainThreadCmd::SetCctvStealthShield(true));
+        }
+
         self.disable_clone_key = p.disable_clone_key;
         let _ = hook::enqueue(MainThreadCmd::SetDisableCloneKey(self.disable_clone_key));
         self.disable_veh_tracker = p.disable_veh_tracker;
         let _ = hook::enqueue(MainThreadCmd::SetDisableVehicleTracker(
             self.disable_veh_tracker,
         ));
+        self.veh_invincible = p.veh_invincible;
+        if self.veh_invincible {
+            let _ = hook::enqueue(MainThreadCmd::SetVehicleGodMode(true));
+        }
+        self.veh_auto_repair = p.veh_auto_repair;
+        self.veh_inf_fuel = p.veh_inf_fuel;
+        self.veh_auto_flip = p.veh_auto_flip;
+        self.veh_bulletproof_tires = p.veh_bulletproof_tires;
+        if self.veh_bulletproof_tires {
+            let _ = hook::enqueue(MainThreadCmd::SetVehicleBulletproofTires(true));
+        }
+        self.veh_drift_mode = p.veh_drift_mode;
+        if self.veh_drift_mode {
+            let _ = hook::enqueue(MainThreadCmd::SetVehicleDriftMode(true));
+        }
+        self.veh_rainbow = p.veh_rainbow;
+        self.veh_neon_enabled = p.veh_neon_enabled;
+        if self.veh_neon_enabled {
+            self.veh_neon_channels = [true; 4];
+            let _ = hook::enqueue(MainThreadCmd::SetVehicleNeonChannels([true; 4]));
+        }
+        self.veh_rainbow_neon = p.veh_rainbow_neon;
+        self.veh_power_mult = p.veh_power_mult.clamp(0.5, 10.0);
+        self.veh_grip_mult = p.veh_grip_mult.clamp(0.25, 2.50);
+        if (self.veh_grip_mult - 1.0).abs() > 0.02 {
+            let _ = hook::enqueue(MainThreadCmd::SetVehicleGripMult(self.veh_grip_mult));
+        }
+        self.veh_fuel_rate = p.veh_fuel_rate.clamp(0.0, 5.0);
+        if (self.veh_fuel_rate - 1.0).abs() > 0.02 {
+            let _ = hook::enqueue(MainThreadCmd::SetVehicleFuelRate(self.veh_fuel_rate));
+        }
+
         self.wep_inf_ammo = p.wep_inf_ammo;
         self.wep_no_reload = p.wep_no_reload;
-        self.veh_invincible = p.veh_invincible;
-        self.player_super_run = p.player_super_run;
-        self.player_super_jump = p.player_super_jump;
+        self.wep_one_hit = p.wep_one_hit;
+        self.wep_explosive = p.wep_explosive;
+        self.wep_fire = p.wep_fire;
+        self.wep_no_degradation = p.wep_no_degradation;
+        if self.wep_no_degradation {
+            let _ = hook::enqueue(MainThreadCmd::SetWeaponNeverDegrade(true));
+        }
+        self.wep_engine_rapid_fire = p.wep_engine_rapid_fire;
+        self.wep_engine_rapid_fire_mult = p.wep_engine_rapid_fire_mult.clamp(1.5, 10.0);
+        if self.wep_engine_rapid_fire {
+            let _ = hook::enqueue(MainThreadCmd::SetRapidFire {
+                enabled: true,
+                mult: self.wep_engine_rapid_fire_mult,
+            });
+        }
 
         self.player_scale = p.player_scale.clamp(0.45, 2.00);
         if (self.player_scale - 1.0).abs() > 0.02 {
@@ -5039,6 +5444,35 @@ impl MenyooState {
                 self.rebuild_outfit_filter();
             }
         }
+        let iseq = hook::inspected_metaped_parts_seq();
+        if iseq != self.seen_inspect_parts_seq {
+            self.seen_inspect_parts_seq = iseq;
+            self.dirty = true;
+            if self.pending_auto_copy_parts {
+                self.pending_auto_copy_parts = false;
+                let (mp_type, parts) = hook::inspected_metaped_parts();
+                let n = parts.len();
+                self.part_clipboard_mp_type = mp_type;
+                self.part_clipboard = parts;
+                if n > 0 {
+                    self.push_toast(
+                        "Wardrobe Part Saver",
+                        &format!("Copied {n} Parts"),
+                        "Copied all live parts to clipboard — press Apply Clipboard -> Player!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                } else {
+                    self.push_toast(
+                        "Wardrobe Part Saver",
+                        "No Removable Parts",
+                        "Target ped had no removable MetaPed clothing items in range.",
+                        Duration::from_secs(3),
+                        false,
+                    );
+                }
+            }
+        }
         for (title, sub, body) in crate::plugins::drain_notifications() {
             self.push_toast(&title, &sub, &body, Duration::from_secs(4), true);
         }
@@ -5051,8 +5485,10 @@ impl MenyooState {
             self.dirty = true;
         }
 
-        // Poll read-only live world telemetry at 4 Hz (250 ms) strictly when menu or HUD widgets need world data.
+        // Poll read-only live world telemetry at 4 Hz (250 ms) strictly when menu/HUD need world data
+        // OR once during boot until `startup_preset_applied` finishes (then returns to 0.00 ms idle!).
         let need_world = self.is_open
+            || !self.startup_preset_applied
             || self.cfg.display_telemetry
             || self.cfg.display_speedo
             || self.cfg.display_compass
@@ -5103,11 +5539,16 @@ impl MenyooState {
                     self.time_minute = m;
                 }
                 self.time_paused = w.clock_paused;
+                let prev_ped_ptr = self.world.ped_ptr;
+                let prev_veh_ptr = self.world.current_veh_ptr;
+                let prev_wp_xyz = self.world.waypoint_xyz;
+                let prev_clock_hms = self.world.clock_hms;
                 self.world = w;
                 crate::plugins::update_world_snapshot(w.ped_ptr, w.current_veh_ptr, w.player_xyz);
                 let hook_ready = hook::is_installed() && hook::tick_count() >= 15;
                 if w.ped_ptr != 0 && hook_ready && !self.startup_preset_applied {
                     self.startup_preset_applied = true;
+                    self.apply_boot_persisted_config();
                     if self.cfg.startup_preset_auto_apply
                         && let Some(preset) = StartupPreset::load(&self.stuff_dir)
                     {
@@ -5122,9 +5563,6 @@ impl MenyooState {
                     self.live_vehicles_named = hook_ready;
                     self.rescan_live_vehicles(true);
                 }
-                if w.ped_ptr != 0 && allow_initial_scan && !self.live_props_scanned {
-                    self.rescan_live_props(true);
-                }
                 if w.ped_ptr != 0 && allow_initial_scan && !self.live_peds_scanned {
                     self.rescan_live_peds(true);
                 }
@@ -5137,9 +5575,6 @@ impl MenyooState {
                 {
                     self.live_weapons_named = hook_ready;
                     self.rescan_live_weapons(true, false);
-                }
-                if w.ped_ptr != 0 && hook_ready && !self.live_attachments_scanned {
-                    self.rescan_live_attachments(true);
                 }
                 let swap_seq = hook::player_skin_swap_seq();
                 if swap_seq != self.seen_skin_swap_seq && w.ped_ptr != 0 && hook_ready {
@@ -5162,7 +5597,34 @@ impl MenyooState {
                         true,
                     );
                 }
-                self.dirty = true;
+                let has_live_hud = self.cfg.display_telemetry
+                    || self.cfg.display_speedo
+                    || self.cfg.display_compass
+                    || self.cfg.display_xyzh
+                    || self.cfg.display_clock
+                    || self.cfg.display_analogue_clock;
+                let sub_shows_world = matches!(
+                    self.current_sub,
+                    SubmenuId::Players
+                        | SubmenuId::TeleportOptions
+                        | SubmenuId::WaypointManager
+                        | SubmenuId::TeleportCustomCoords
+                        | SubmenuId::TimeOptions
+                        | SubmenuId::VehicleOptions
+                        | SubmenuId::VehicleCustoms
+                        | SubmenuId::RvaInspector
+                        | SubmenuId::ObjectSpooner
+                        | SubmenuId::CoopOnline
+                );
+                if has_live_hud
+                    || sub_shows_world
+                    || w.ped_ptr != prev_ped_ptr
+                    || w.current_veh_ptr != prev_veh_ptr
+                    || w.waypoint_xyz != prev_wp_xyz
+                    || w.clock_hms != prev_clock_hms
+                {
+                    self.dirty = true;
+                }
             }
         }
 
@@ -5364,6 +5826,14 @@ impl MenyooState {
             return;
         }
         self.using_controller = via_controller;
+        if self.current_sub == SubmenuId::MainMenu && self.global_search_active {
+            self.global_search_active = false;
+            self.current_op = 0;
+            self.clamp_selection(true);
+            sound::play(MenuSound::Back);
+            self.dirty = true;
+            return;
+        }
         if let Some((prev_sub, prev_op)) = self.stack.pop() {
             self.current_sub = prev_sub;
             self.current_op = prev_op;
@@ -5443,6 +5913,8 @@ impl MenyooState {
         } else if next == SubmenuId::VehicleOptions {
             let _ = hook::enqueue(MainThreadCmd::RefreshWave6Status);
             let _ = hook::enqueue(MainThreadCmd::RefreshVehicleTrackerStatus);
+        } else if next == SubmenuId::VehicleCustoms {
+            let _ = hook::enqueue(MainThreadCmd::RefreshVehiclePlateText);
         } else if next == SubmenuId::WardrobeOutfits || next == SubmenuId::WardrobeItemsBrowser {
             let _ = hook::enqueue(MainThreadCmd::RefreshActivePedMetaType);
         } else if next == SubmenuId::SavedOutfits {
@@ -5455,6 +5927,14 @@ impl MenyooState {
             self.saved_vehicles = trainer::list_saved_vehicles(&self.stuff_dir);
         } else if next == SubmenuId::VehicleLscMods {
             let _ = hook::enqueue(MainThreadCmd::ScanVehicleLscMods);
+        } else if matches!(next, SubmenuId::ObjectSpooner | SubmenuId::SpoonerDatabase | SubmenuId::RvaInspector) {
+            if !self.live_props_scanned && self.world.ped_ptr != 0 {
+                self.rescan_live_props(true);
+            }
+        } else if matches!(next, SubmenuId::WeaponOptions | SubmenuId::WeaponAttachments) {
+            if !self.live_attachments_scanned && self.world.ped_ptr != 0 && hook::is_installed() {
+                self.rescan_live_attachments(true);
+            }
         } else if next == SubmenuId::SpoonerMaps {
             self.spooner_maps = trainer::list_spooner_maps(&self.stuff_dir);
         } else if next == SubmenuId::Scripts {
@@ -5612,7 +6092,50 @@ impl MenyooState {
             // Exact 1:1 original `MainMenu.cpp` order when game trainer hooks are active;
             // clean zero-dead-button Universal DX12 menu on any other DX12 game!
             SubmenuId::MainMenu => {
-                if has_trainer {
+                if self.global_search_active {
+                    let hits_len = self.global_search_hits.len();
+                    items.push(MenuItem::option(
+                        &format!("Search Menu: \"{}\" ({hits_len})", self.global_menu_search_query),
+                        Action::OpenTextPrompt(TextPromptKind::GlobalMenuSearch),
+                        "Type a new query to search every option across all Menyoo submenus (Ctrl+F)!",
+                        true,
+                    ));
+                    items.push(MenuItem::option(
+                        "Clear Search (Back to Main Menu)",
+                        Action::ClearGlobalSearch,
+                        "Clears Global Menu Search and returns to the normal Main Menu.",
+                        true,
+                    ));
+                    items.push(MenuItem::sep(&format!("---Search Results ({hits_len})---")));
+                    if self.global_search_hits.is_empty() {
+                        items.push(MenuItem::tag(
+                            "No Matching Options",
+                            "0 Found".into(),
+                            "Try a shorter keyword like god, cash, ocean, strip, mission, or plate.",
+                            true,
+                        ));
+                    } else {
+                        for (idx, hit) in self.global_search_hits.iter().enumerate() {
+                            let row = truncate_menu_label(
+                                &format!("[{}] {}", hit.sub_title, hit.label),
+                                38,
+                            );
+                            let desc = format!("[{}] {}", hit.sub_title, hit.description);
+                            items.push(MenuItem::option(
+                                &row,
+                                Action::JumpToSearchResult(idx),
+                                &desc,
+                                true,
+                            ));
+                        }
+                    }
+                } else if has_trainer {
+                    items.push(MenuItem::option(
+                        "Search Menu Options... [Ctrl+F]",
+                        Action::OpenTextPrompt(TextPromptKind::GlobalMenuSearch),
+                        "Instant search across every option in Menyoo — press Enter to jump straight to any feature!",
+                        true,
+                    ));
                     items.push(MenuItem::submenu("Players", SubmenuId::Players, "Active session & hardware status", true));
                     items.push(MenuItem::submenu("Player Options", SubmenuId::PlayerOptions, "God Mode, Invisibility, Seatbelt, Ignored, Wanted, No-Clip & Super Run", true));
                     items.push(MenuItem::submenu("Vehicle Options", SubmenuId::VehicleOptions, "All-Vehicles Spawner, Rainbow/RGB Customs, Seatbelt, Horn Boost & Fly", true));
@@ -5646,6 +6169,12 @@ impl MenyooState {
                     items.push(MenuItem::submenu(&p_lbl, SubmenuId::Plugins, "Load, reload & run native Rust DLL plugins from menyooStuff/plugins/*.dll", true));
                     items.push(MenuItem::submenu("Settings", SubmenuId::Settings, "Themes, colours, fonts, sounds & INI config", true));
                 } else {
+                    items.push(MenuItem::option(
+                        "Search Menu Options... [Ctrl+F]",
+                        Action::OpenTextPrompt(TextPromptKind::GlobalMenuSearch),
+                        "Instant search across all available Menyoo DX12 options!",
+                        true,
+                    ));
                     items.push(MenuItem::submenu("Vision Hax (GPU Shaders)", SubmenuId::VisionHax, "16 live DirectX 12 HLSL screen filters + Exposure, Contrast & Saturation", true));
                     items.push(MenuItem::submenu("HUD & Crosshair Options", SubmenuId::HudOptions, "Live FPS, VRAM/RAM Telemetry Bar, Clocks, Letterbox & Crosshairs", true));
                     items.push(MenuItem::submenu("Live Memory Scanner", SubmenuId::MemoryScanner, "Scan & edit Float32/Int32 values live in any DX12 game's RAM", true));
@@ -5695,24 +6224,14 @@ impl MenyooState {
             }
 
             SubmenuId::PlayerOptions => {
+                items.push(MenuItem::sep("---Appearance, Wardrobe & Body---"));
                 items.push(MenuItem::submenu("Skin / Model Changer", SubmenuId::PlayerModelChanger, "Play as ANY live ped skin/model + Permanent Gameplay & Cutscene Skin Override!", true));
                 items.push(MenuItem::submenu("Play As Animals", SubmenuId::PlayAsAnimals, "Play as 261 live dogs, gators, sharks, birds & wildlife + Fur Variation & Flight Boost!", true));
+                items.push(MenuItem::submenu("Wardrobe & Saved Outfits", SubmenuId::WardrobeOutfits, "Quick Strip, Saved Outfits, Clothing Part Saver, Hair/Accessories & Story Mode Outfits!", true));
                 items.push(MenuItem::submenu("Body, Nutrition & Profiles", SubmenuId::BodyProfiles, "Phone Body & Nutrition (Fat, Muscle, Calories, Strength/Cardio/Focus, Height), Relationship & Criminal Profiles + Live Stats Browser!", true));
                 items.push(MenuItem::submenu("Body, Fat & Muscle", SubmenuId::PlayerBodyPhysique, "Live Body Fat, Muscle / Brawniness, Body Scale/Height & Physique Presets!", true));
-                items.push(MenuItem::submenu("Wardrobe & Saved Outfits", SubmenuId::WardrobeOutfits, "Apply outfits by Numeric ID / Hash, browse all live MetaPed outfits & save presets!", true));
-                items.push(MenuItem::submenu(
-                    &format!("Inventory & Consumables ({})", self.inventory_catalog.len()),
-                    SubmenuId::InventoryItems,
-                    "Spawn consumables, medical buffs, stimulants, food, drinks, tools & heist gear directly into inventory!",
-                    true,
-                ));
-                items.push(MenuItem::submenu("Survival & Cores", SubmenuId::SurvivalCores, "Survival Cores, Metabolism, Special Ability, Heat Shield, Witnesses & Flags!", true));
-                items.push(MenuItem::submenu("Cash / Wallet & Bank", SubmenuId::CashEditor, "Read live Story Mode Wallet & Bank balances & add cash (CURRENCY_CASH)", true));
-                items.push(MenuItem::submenu("Animations, Stances & Carry", SubmenuId::PlayerAnimations, "World Scenarios, Hands Up, Guard, Crouch, Prone, Restrain & Body Carry!", true));
-                items.push(MenuItem::submenu("First-Person & Camera", SubmenuId::PlayerControls, "True First-Person Mode (On-Foot & Vehicle POV), Photo/Drone FreeCam & Live FOV!", true));
-                items.push(MenuItem::submenu("Damage Proofs", SubmenuId::PlayerProofs, "Toggle individual Bullet, Fire, Collision, Melee, Explosion & Projectile proofs", true));
-                items.push(MenuItem::submenu("Peds, Pets & Bodyguards", SubmenuId::PedSpawner, "Armed Defenders/Attackers, Pet Companion, Animal Riding & Train Warp!", true));
-                items.push(MenuItem::sep("---Main-Thread Cheats---"));
+
+                items.push(MenuItem::sep("---Health, Wanted & Survival---"));
                 items.push(MenuItem::option("Replenish Player", Action::ReplenishPlayer, "Calls built-in Cheat #2 (Health + Armor + Stamina + Vehicle Repair)", true));
                 items.push(MenuItem::option("Max All Player Stats", Action::MaxAllPlayerStats, "Maxes Health, Armor, Survival Cores, Stamina, Special Bar & Combat Flags!", true));
                 items.push(MenuItem::toggle("Invincibility (God Mode)", self.player_invincible, Action::TogglePlayerInvincible, "True native DPF_NotDamagedByAnything + health & armor replenish", true));
@@ -5720,11 +6239,53 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Never Wanted", self.player_never_wanted, Action::ToggleNeverWanted, "Clears & locks Metro PD wanted level at 0 stars", true));
                 items.push(MenuItem::slider("Wanted Level (6-Star Scale)", format!("{} / 6", self.player_wanted_level), Action::AdjustWantedLevel, "True 6-Star Metro Wanted Scale (0 - 6, uncapped max_wanted_level)!", true));
                 items.push(MenuItem::option("Wipe All Crime Heat & ID", Action::WipeAllCrimeHeat, "Clears wanted stars, vehicle plate heat, hot-area timer & bounty!", true));
+                items.push(MenuItem::submenu("Survival & Cores", SubmenuId::SurvivalCores, "Survival Cores, Metabolism, Special Ability, Heat Shield, Witnesses & Flags!", true));
+                items.push(MenuItem::submenu("Damage Proofs", SubmenuId::PlayerProofs, "Toggle individual Bullet, Fire, Collision, Melee, Explosion & Projectile proofs", true));
+                items.push(MenuItem::submenu("Cash / Wallet & Bank", SubmenuId::CashEditor, "Read live Story Mode Wallet & Bank balances & add cash (CURRENCY_CASH)", true));
+                items.push(MenuItem::submenu(
+                    &format!("Inventory & Consumables ({})", self.inventory_catalog.len()),
+                    SubmenuId::InventoryItems,
+                    "Spawn consumables, medical buffs, stimulants, food, drinks, tools & heist gear directly into inventory!",
+                    true,
+                ));
+
+                items.push(MenuItem::sep("---Movement, Camera & Voice---"));
+                items.push(MenuItem::submenu("First-Person & Camera", SubmenuId::PlayerControls, "True First-Person Mode (On-Foot & Vehicle POV), Photo/Drone FreeCam & Live FOV!", true));
                 items.push(MenuItem::toggle("First-Person Mode", self.first_person_mode, Action::ToggleFirstPerson, "True First-Person POV on foot & inside vehicles (tune height/FOV in First-Person & Camera!)", true));
                 items.push(MenuItem::toggle("Photo / Drone Cam (Detached)", self.detached_cam_mode, Action::ToggleDetachedCam, "Detaches ONLY the camera to fly freely while your character stays posed!", true));
                 items.push(MenuItem::toggle("FreeCam (No-Clip Flight)", self.freecam_enabled, Action::ToggleFreeCam, "3D camera-aligned flight (customize binds in FreeCam Keybinds!)", true));
                 items.push(MenuItem::slider("No-Clip Flight Speed", format!("{:.2}x", self.noclip_speed), Action::AdjustNoclipSpeed, "Adjust FreeCam/No-Clip flight speed (0.25x - 5.00x)", true));
                 items.push(MenuItem::submenu("FreeCam Keybinds", SubmenuId::SettingsFreeCamBinds, "Customize Forward/Back/Left/Right/Up/Down/Turbo/Toggle keys & AZERTY presets", true));
+                items.push(MenuItem::toggle("Super Run (Shift+W / LS+A)", self.player_super_run, Action::ToggleSuperRun, "Hold W+Shift or Left Stick + A on foot for superhuman Metro sprint boost", true));
+                items.push(MenuItem::toggle("Super Jump", self.player_super_jump, Action::ToggleSuperJump, "Sets native PLAYER_RESET_FLAG_SUPER_JUMP_ON every frame", true));
+                items.push(MenuItem::toggle("Super Swim + Inf Breath", self.player_super_swim, Action::ToggleSuperSwim, "Hold Shift + W in water for turbo torpedo swim & zero drowning!", true));
+                items.push(MenuItem::toggle("No Ragdoll", self.player_no_ragdoll, Action::ToggleNoRagdoll, "Disables ped ragdoll flag bit on CPed component", true));
+                items.push(MenuItem::toggle(
+                    "No Hit Reactions (Unflinchable)",
+                    self.player_no_hit_reactions,
+                    Action::ToggleNoHitReactions,
+                    "Persisted unflinchable mode: disables melee/bullet/explosion flinch, stagger, takedowns & prop drops (ePedScriptConfigFlags)!",
+                    true,
+                ));
+                items.push(MenuItem::toggle("Seatbelt", self.player_seatbelt, Action::ToggleSeatbelt, "LIVE CPedScriptConfigFlags + in-vehicle anti-eject / anti-ragdoll!", true));
+                items.push(MenuItem::toggle("Invisibility", self.player_invisible, Action::TogglePlayerInvisible, "LIVE native SetEntityAlpha(0) / ResetEntityAlpha on local player ped!", true));
+                items.push(MenuItem::toggle("Tap R3 for Random Voice (NPC/Animal)", self.cfg.r3_random_voice, Action::ToggleR3RandomVoice, "Tap Right Stick (R3) with menu closed to play a random animal bark/roar or NPC ambient voice line!", true));
+                items.push(MenuItem::option("Speak / Bark / Roar Random Now", Action::TriggerRandomVoiceNow, "Immediately plays a non-repeating random animal vocalization or human voice line!", true));
+
+                items.push(MenuItem::sep("---Animations, Peds & Scenarios---"));
+                items.push(MenuItem::submenu("Animations, Stances & Carry", SubmenuId::PlayerAnimations, "World Scenarios, Hands Up, Guard, Crouch, Prone, Restrain & Body Carry!", true));
+                items.push(MenuItem::submenu("Peds, Pets & Bodyguards", SubmenuId::PedSpawner, "Armed Defenders/Attackers, Pet Companion, Animal Riding & Train Warp!", true));
+                items.push(MenuItem::option("Use Nearest World Scenario", Action::UseNearestScenario, "Native TASK_USE_NEAREST_SCENARIO_TO_POS (sit on bench, lean, ATM, prop)!", true));
+                items.push(MenuItem::option("Force Ragdoll / Trip", Action::ForcePlayerRagdoll, "Unfreezes & triggers a brief ragdoll tumble on local player ped!", true));
+                items.push(MenuItem::option("Clear Player Tasks (Unstick)", Action::ClearPlayerTasks, "Immediately clears all active AI/animation tasks on local player ped!", true));
+                items.push(MenuItem::option("Fix / Re-Enable World Prompts", Action::FixWorldPrompts, "Restores broken Greet/Taunt/Safe/Cashier prompts, clears stuck tasks & resets hidden Ignore/Freeze flags!", true));
+                items.push(MenuItem::option("Clone Player (Defender Twin)", Action::ClonePlayerPed(1), "Spawns an armed invincible twin of your player ped who fights for you!", true));
+                items.push(MenuItem::option("Clone Player (Evil Attacker)", Action::ClonePlayerPed(2), "Spawns an armed hostile clone of your player ped who attacks you!", true));
+                items.push(MenuItem::toggle("Auto-Clean", self.player_auto_clean, Action::ToggleAutoClean, "Continuously cleans dirt and damage decals", true));
+                items.push(MenuItem::toggle("Drunk Mode (Stagger Sway)", self.player_drunk_mode, Action::ToggleDrunkMode, "Classic Menyoo staggered walking weave while on foot!", true));
+                items.push(MenuItem::toggle("Ignored By Everyone", self.player_ignored, Action::ToggleIgnored, "LIVE SetPoliceIgnorePlayer + SetEveryoneIgnorePlayer + ped AI flags!", true));
+                items.push(MenuItem::option("Randomize Wardrobe", Action::RandomizeWardrobe, "LIVE native SetPedRandomVariation on local player ped!", true));
+
                 items.push(MenuItem::sep("---Superpowers & Scale (LIVE)---"));
                 items.push(MenuItem::option("Orbital Strike At Crosshair", Action::OrbitalStrikeAtCrosshair, "Drops a 5-stage sky-to-ground orbital beam directly on your crosshair target!", true));
                 items.push(MenuItem::option("Hulk Ground Slam Now", Action::HulkGroundSlamNow, "Blasts a 44m radial shockwave + perimeter impact ring launching cars & NPCs skyward!", true));
@@ -5739,26 +6300,9 @@ impl MenyooState {
                 items.push(MenuItem::option("Ignite Self (Flame Burst)", Action::IgniteSelfOrNearby(false), "Spawns a flame burst on local player (God Mode recommended!)", true));
                 items.push(MenuItem::option("Ignite Nearby Enemies", Action::IgniteSelfOrNearby(true), "Ignites up to 8 nearby hostile NPCs within 32m!", true));
                 items.push(MenuItem::option("Sky-Launch + Parachute (+180m)", Action::SkyLaunchParachute, "Warps +180m into the sky with controlled forward glide impulse!", true));
+                items.push(MenuItem::option("Skyfall Launch (+26 m/s)", Action::ForcePlayerSkyfall, "Unfreezes & launches player skyward for instant skydiving!", true));
                 items.push(MenuItem::toggle("Parachute Glide Mode", self.player_parachute_glide, Action::ToggleParachuteGlide, "Smooth controlled aerodynamic glide whenever airborne above 20m!", true));
                 items.push(MenuItem::toggle("Scuba / Deep Dive Mode", self.player_scuba_dive, Action::ToggleScubaDive, "Unlimited underwater breath + W underwater jet propulsion!", true));
-                items.push(MenuItem::sep("---Abilities, Wardrobe & Physics---"));
-                items.push(MenuItem::toggle("Super Run (Shift+W / LS+A)", self.player_super_run, Action::ToggleSuperRun, "Hold W+Shift or Left Stick + A on foot for superhuman Metro sprint boost", true));
-                items.push(MenuItem::toggle("Super Jump", self.player_super_jump, Action::ToggleSuperJump, "Sets native PLAYER_RESET_FLAG_SUPER_JUMP_ON every frame", true));
-                items.push(MenuItem::toggle("No Ragdoll", self.player_no_ragdoll, Action::ToggleNoRagdoll, "Disables ped ragdoll flag bit on CPed component", true));
-                items.push(MenuItem::toggle("Invisibility", self.player_invisible, Action::TogglePlayerInvisible, "LIVE native SetEntityAlpha(0) / ResetEntityAlpha on local player ped!", true));
-                items.push(MenuItem::toggle("Seatbelt", self.player_seatbelt, Action::ToggleSeatbelt, "LIVE CPedScriptConfigFlags + in-vehicle anti-eject / anti-ragdoll!", true));
-                items.push(MenuItem::toggle("Ignored By Everyone", self.player_ignored, Action::ToggleIgnored, "LIVE SetPoliceIgnorePlayer + SetEveryoneIgnorePlayer + ped AI flags!", true));
-                items.push(MenuItem::toggle("Auto-Clean", self.player_auto_clean, Action::ToggleAutoClean, "Continuously cleans dirt and damage decals", true));
-                items.push(MenuItem::option("Randomize Wardrobe", Action::RandomizeWardrobe, "LIVE native SetPedRandomVariation on local player ped!", true));
-                items.push(MenuItem::option("Skyfall Launch (+26 m/s)", Action::ForcePlayerSkyfall, "Unfreezes & launches player skyward for instant skydiving!", true));
-                items.push(MenuItem::option("Clone Player (Defender Twin)", Action::ClonePlayerPed(1), "Spawns an armed invincible twin of your player ped who fights for you!", true));
-                items.push(MenuItem::option("Clone Player (Evil Attacker)", Action::ClonePlayerPed(2), "Spawns an armed hostile clone of your player ped who attacks you!", true));
-                items.push(MenuItem::option("Force Ragdoll / Trip", Action::ForcePlayerRagdoll, "Unfreezes & triggers a brief ragdoll tumble on local player ped!", true));
-                items.push(MenuItem::option("Use Nearest World Scenario", Action::UseNearestScenario, "Native TASK_USE_NEAREST_SCENARIO_TO_POS (sit on bench, lean, ATM, prop)!", true));
-                items.push(MenuItem::toggle("Drunk Mode (Stagger Sway)", self.player_drunk_mode, Action::ToggleDrunkMode, "Classic Menyoo staggered walking weave while on foot!", true));
-                items.push(MenuItem::toggle("Super Swim + Inf Breath", self.player_super_swim, Action::ToggleSuperSwim, "Hold Shift + W in water for turbo torpedo swim & zero drowning!", true));
-                items.push(MenuItem::option("Clear Player Tasks (Unstick)", Action::ClearPlayerTasks, "Immediately clears all active AI/animation tasks on local player ped!", true));
-                items.push(MenuItem::option("Fix / Re-Enable World Prompts", Action::FixWorldPrompts, "Restores broken Greet/Taunt/Safe/Cashier prompts, clears stuck tasks & resets hidden Ignore/Freeze flags!", true));
             }
 
             SubmenuId::InventoryItems => {
@@ -5943,15 +6487,24 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::option("Refresh Live Balances", Action::RefreshCashBalances, "Queries CInventory::GetCurrencyBalance on main simulation thread", true));
+                let acct_names = ["Pocket Cash", "Wallet", "Family Savings"];
+                let acct_lbl = acct_names[(self.cash_account_idx as usize) % acct_names.len()];
                 items.push(MenuItem::sep("---Add Story Mode Cash (LIVE)---"));
-                items.push(MenuItem::option("Add $1,000 Cash", Action::AddStoryCash { amount: 1_000, bank: false }, "Adds +$1,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
-                items.push(MenuItem::option("Add $10,000 Cash", Action::AddStoryCash { amount: 10_000, bank: false }, "Adds +$10,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
-                items.push(MenuItem::option("Add $100,000 Cash", Action::AddStoryCash { amount: 100_000, bank: false }, "Adds +$100,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
-                items.push(MenuItem::option("Add $1,000,000 Cash", Action::AddStoryCash { amount: 1_000_000, bank: false }, "Adds +$1,000,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
-                items.push(MenuItem::option("Add $10,000,000 Cash", Action::AddStoryCash { amount: 10_000_000, bank: false }, "Adds +$10,000,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
-                items.push(MenuItem::sep("---Direct Bank Deposits (LIVE)---"));
-                items.push(MenuItem::option("Deposit $100,000 to Bank", Action::AddStoryCash { amount: 100_000, bank: true }, "Deposits +$100,000 directly into live Story Mode Bank account slot!", true));
-                items.push(MenuItem::option("Deposit $1,000,000 to Bank", Action::AddStoryCash { amount: 1_000_000, bank: true }, "Deposits +$1,000,000 directly into live Story Mode Bank account slot!", true));
+                items.push(MenuItem::slider(
+                    "Cash Account",
+                    acct_lbl.into(),
+                    Action::CycleCashAccount,
+                    "Choose target Story Mode account: Pocket Cash (instant HUD + Ch1), Wallet, or Family Savings (Bank)!",
+                    true,
+                ));
+                items.push(MenuItem::option(&format!("Add $1,000 ({acct_lbl})"), Action::AddStoryCashSelected(1_000), "Adds exact +$1,000 into the selected Story Mode account!", true));
+                items.push(MenuItem::option(&format!("Add $10,000 ({acct_lbl})"), Action::AddStoryCashSelected(10_000), "Adds exact +$10,000 into the selected Story Mode account!", true));
+                items.push(MenuItem::option(&format!("Add $100,000 ({acct_lbl})"), Action::AddStoryCashSelected(100_000), "Adds exact +$100,000 into the selected Story Mode account!", true));
+                items.push(MenuItem::option(&format!("Add $1,000,000 ({acct_lbl})"), Action::AddStoryCashSelected(1_000_000), "Adds exact +$1,000,000 into the selected Story Mode account!", true));
+                items.push(MenuItem::option(&format!("Add $10,000,000 ({acct_lbl})"), Action::AddStoryCashSelected(10_000_000), "Adds exact +$10,000,000 into the selected Story Mode account!", true));
+                items.push(MenuItem::sep("---Direct Family Savings Shortcuts---"));
+                items.push(MenuItem::option("Deposit $100,000 to Family Savings", Action::AddStoryCash { amount: 100_000, bank: true }, "Deposits +$100,000 directly into live Story Mode Family Savings / Bank!", true));
+                items.push(MenuItem::option("Deposit $1,000,000 to Family Savings", Action::AddStoryCash { amount: 1_000_000, bank: true }, "Deposits +$1,000,000 directly into live Story Mode Family Savings / Bank!", true));
             }
 
             SubmenuId::WardrobeOutfits => {
@@ -5964,11 +6517,57 @@ impl MenyooState {
                     hash_hex: String::new(),
                     category_slug: "metro_npc".into(),
                 };
-                items.push(MenuItem::sep("---Cross-Ped Parts, Hair & Shirts (LIVE)---"));
+                items.push(MenuItem::sep("---Quick Strip & Base Presets (LIVE)---"));
+                items.push(MenuItem::option(
+                    "Strip All Clothes (Player)",
+                    Action::StripPlayerClothes,
+                    "Removes wearable outer clothes (shirts, pants, shoes, hats, accessories) while keeping your character's body intact!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Underwear Only Preset (Player)",
+                    Action::ApplyPlayerUnderwearPreset,
+                    "Applies the shared minimal underwear-only MetaPed preset for both protagonists!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Restore Default Outfit (Player)",
+                    Action::RestoreDefaultOutfit,
+                    "Restores default outfit preset (#000) cleanly!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Strip Clothes (Nearby World NPCs)",
+                    Action::StripNearbyNpcsClothes,
+                    "Strips removable wearable clothing off all nearby world NPCs within 80m via MetaPed batch strip!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Continuous Strip World NPCs",
+                    self.strip_world_npcs,
+                    Action::ToggleStripWorldNpcs,
+                    "Continuously strips wearable clothing off nearby world NPCs cleanly with zero frame hitch!",
+                    true,
+                ));
+
+                items.push(MenuItem::sep("---Saved Outfits, Part Saver & Hair (LIVE)---"));
+                items.push(MenuItem::submenu(
+                    &format!("Saved Outfits & Body ({})", self.saved_outfits.len()),
+                    SubmenuId::SavedOutfits,
+                    "Save, load & delete complete outfits (MetaPed stack, outfit handle, height, fat/muscle & granular morphs)!",
+                    true,
+                ));
+                items.push(MenuItem::option("Save Current Outfit + Body... (.json)", Action::OpenTextPrompt(TextPromptKind::SaveOutfit), "Inspects & saves your base outfit, live stacked MetaPed items, height, fat/muscle & body morphs to menyooStuff/Outfits/<name>.json", true));
                 items.push(MenuItem::submenu(
                     "Clothing Part Saver & Transfer",
                     SubmenuId::WardrobePartTransfer,
                     "Inspect, copy, save & transfer individual clothing parts across Player, Custom Skins & NPCs!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Take Nearest NPC's Outfit (1-Click Exact)",
+                    Action::TakeNearestNpcOutfit,
+                    "Captures every live MetaPed clothing item & variation from the nearest NPC, clears old outerwear & equips 1:1 onto you!",
                     true,
                 ));
                 items.push(MenuItem::submenu(
@@ -5983,6 +6582,32 @@ impl MenyooState {
                     "Apply any of 1,458 catalog tattoos across 13 zones or 1-click atomic Remove ALL Tattoos on Player or Nearby NPCs!",
                     true,
                 ));
+                items.push(MenuItem::submenu(
+                    "Wear Character Appearance (Keep Protag Rig)",
+                    SubmenuId::PlayerModelChanger,
+                    "Shortcut to Skin / Model Changer -> Wear Appearance Mode (wear any NPC's look on your full protagonist rig!)",
+                    true,
+                ));
+                if !self.saved_outfits.is_empty() {
+                    items.push(MenuItem::sep(&format!("---Quick Load Saved Outfits ({})---", self.saved_outfits.len())));
+                    for (idx, name) in self.saved_outfits.iter().enumerate() {
+                        items.push(MenuItem::option(
+                            name,
+                            Action::LoadSavedOutfit(idx),
+                            "Loads & applies saved full outfit (base + stacked items + body morphs) from menyooStuff/Outfits/",
+                            true,
+                        ).with_preview_spec(PreviewSpec {
+                            kind: PreviewKind::Ped,
+                            title: name.clone(),
+                            subtitle: "Saved Wardrobe Outfit".into(),
+                            badge: "OUTFIT".into(),
+                            exact_slug: slugify(name),
+                            hash_hex: String::new(),
+                            category_slug: "metro_npc".into(),
+                        }));
+                    }
+                }
+
                 items.push(MenuItem::sep("---Backpacks & Functional Carry Bags (LIVE)---"));
                 for (bag_idx, bag_lbl) in [
                     "Equip Functional Backpack",
@@ -6011,38 +6636,14 @@ impl MenyooState {
                     "Unequips and removes the functional bag from both inventory & MetaPed duffel slot!",
                     true,
                 ));
-                items.push(MenuItem::sep("---Quick Strip & Base Presets (LIVE)---"));
-                items.push(MenuItem::option(
-                    "Strip All Clothes (Player)",
-                    Action::StripPlayerClothes,
-                    "Strips all wearable layers & restores full unmasked base body (upper, lower & chest detail)!",
-                    true,
-                ));
-                items.push(MenuItem::option(
-                    "Underwear Only Preset (Player)",
-                    Action::ApplyPlayerUnderwearPreset,
-                    "Applies the shared minimal underwear-only MetaPed preset for both protagonists!",
-                    true,
-                ));
-                items.push(MenuItem::option(
-                    "Restore Default Outfit (Player)",
-                    Action::RestoreDefaultOutfit,
-                    "Restores default outfit preset (#000) cleanly!",
-                    true,
-                ));
-                items.push(MenuItem::option(
-                    "Strip Clothes (Nearby World NPCs)",
-                    Action::StripNearbyNpcsClothes,
-                    "Strips removable wearable clothing off all nearby world NPCs within 80m via MetaPed batch strip!",
-                    true,
-                ));
-                items.push(MenuItem::toggle(
-                    "Continuous Strip World NPCs",
-                    self.strip_world_npcs,
-                    Action::ToggleStripWorldNpcs,
-                    "Continuously strips wearable clothing off nearby world NPCs cleanly with zero frame hitch!",
-                    true,
-                ));
+
+                items.push(MenuItem::sep("---Variation Randomizer & Texture Variants (W9F+)---"));
+                items.push(MenuItem::option("Cycle Equipped Outfit Textures (Fix Dark Look)", Action::CycleEquippedOutfitTextures, "Steps every equipped MetaPed clothing item to its next real engine texture/color variation!", true));
+                items.push(MenuItem::option("Randomize Equipped Outfit Textures (Bright/Alt)", Action::RandomizeEquippedOutfitTextures, "Randomizes live non-default texture/color variations across all currently worn clothing pieces!", true));
+                items.push(MenuItem::option("Randomize Outfit (Full Reroll)", Action::RandomizeWardrobe, "Streams & applies a random valid Story Mode MetaPed outfit live on your character!", true).with_preview_spec(ped_spec.clone()));
+                items.push(MenuItem::slider("Wardrobe Preset Index", format!("Preset #{}", self.wardrobe_seed), Action::AdjustWardrobeSeed, "Steps deterministically across live Story Mode MetaPed outfit presets!", true).with_preview_spec(ped_spec.clone()));
+                items.push(MenuItem::option("Re-Apply Outfit Variation", Action::ApplyWardrobeSeed, "Applies the selected deterministic Story Mode MetaPed outfit preset live!", true).with_preview_spec(ped_spec));
+
                 items.push(MenuItem::sep(&format!("---Story Mode Outfits ({} Live)---", self.live_outfits.len())));
                 let active_h = hook::active_outfit_handle();
                 let active_id_lbl = if let Some(pos) =
@@ -6153,41 +6754,6 @@ impl MenyooState {
                             "Clear Outfit Search above to show all outfits.",
                             true,
                         ));
-                    }
-                }
-                items.push(MenuItem::sep("---Variation Randomizer & Texture Variants (W9F+)---"));
-                items.push(MenuItem::option("Cycle Equipped Outfit Textures (Fix Dark Look)", Action::CycleEquippedOutfitTextures, "Steps every equipped MetaPed clothing item to its next real engine texture/color variation!", true));
-                items.push(MenuItem::option("Randomize Equipped Outfit Textures (Bright/Alt)", Action::RandomizeEquippedOutfitTextures, "Randomizes live non-default texture/color variations across all currently worn clothing pieces!", true));
-                items.push(MenuItem::option("Randomize Outfit (Full Reroll)", Action::RandomizeWardrobe, "Streams & applies a random valid Story Mode MetaPed outfit live on your character!", true).with_preview_spec(ped_spec.clone()));
-                items.push(MenuItem::slider("Wardrobe Preset Index", format!("Preset #{}", self.wardrobe_seed), Action::AdjustWardrobeSeed, "Steps deterministically across live Story Mode MetaPed outfit presets!", true).with_preview_spec(ped_spec.clone()));
-                items.push(MenuItem::option("Re-Apply Outfit Variation", Action::ApplyWardrobeSeed, "Applies the selected deterministic Story Mode MetaPed outfit preset live!", true).with_preview_spec(ped_spec));
-                items.push(MenuItem::sep("---Quick Actions & Saved Outfits---"));
-                items.push(MenuItem::submenu(
-                    &format!("Saved Outfits & Body ({})", self.saved_outfits.len()),
-                    SubmenuId::SavedOutfits,
-                    "Save, load & delete complete outfits (MetaPed stack, outfit handle, height, fat/muscle & granular morphs)!",
-                    true,
-                ));
-                items.push(MenuItem::option("Save Current Outfit + Body... (.json)", Action::OpenTextPrompt(TextPromptKind::SaveOutfit), "Saves base outfit, live stacked MetaPed items, height, fat/muscle & body morphs to menyooStuff/Outfits/<name>.json", true));
-                items.push(MenuItem::sep(&format!("---Saved Outfits ({})---", self.saved_outfits.len())));
-                if self.saved_outfits.is_empty() {
-                    items.push(MenuItem::tag("No Saved Outfits Yet", "Empty".into(), "Choose 'Save Current Outfit + Body...' above to build your wardrobe!", true));
-                } else {
-                    for (idx, name) in self.saved_outfits.iter().enumerate() {
-                        items.push(MenuItem::option(
-                            name,
-                            Action::LoadSavedOutfit(idx),
-                            "Loads & applies saved full outfit (base + stacked items + body morphs) from menyooStuff/Outfits/",
-                            true,
-                        ).with_preview_spec(PreviewSpec {
-                            kind: PreviewKind::Ped,
-                            title: name.clone(),
-                            subtitle: "Saved Wardrobe Outfit".into(),
-                            badge: "OUTFIT".into(),
-                            exact_slug: slugify(name),
-                            hash_hex: String::new(),
-                            category_slug: "metro_npc".into(),
-                        }));
                     }
                 }
             }
@@ -6350,16 +6916,29 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::toggle(
-                    "Auto-Bind Attack Key (NPC/Animal)",
+                    "Auto-Bind Animal Attack (LMB / R / RT / B)",
                     self.cfg.npc_animal_attack_hotkey,
                     Action::ToggleNpcAnimalAttackHotkey,
-                    "When transformed into an NPC or Animal, press F / Xbox B (or LMB / RT as Animal) to melee/bite nearest target!",
+                    "Animal Mode only: press LMB, R, RT, or B/Circle as an animal to bite/lunge! Never hijacks F/Triangle/Square on human skins!",
                     true,
                 ));
                 items.push(MenuItem::option(
                     "Speak / Bark / Roar Now",
                     Action::PedVocalizeNow,
                     "Plays the selected NPC ambient voice line or Animal vocalization/pain roar safely on main thread!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Tap R3 for Random Voice (NPC/Animal)",
+                    self.cfg.r3_random_voice,
+                    Action::ToggleR3RandomVoice,
+                    "Tap Right Stick (R3) with menu closed to play a random animal bark/roar or NPC ambient voice line!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Play Random Voice Now",
+                    Action::TriggerRandomVoiceNow,
+                    "Immediately plays a non-repeating random NPC voice line or animal vocalization!",
                     true,
                 ));
                 items.push(MenuItem::slider(
@@ -6453,14 +7032,14 @@ impl MenyooState {
                     "Body Fat (Skinny..Heavy)",
                     format!("{:+.2}", self.body_fat),
                     Action::AdjustBodyFat,
-                    "LIVE body fat / weight morph (-1.50 Ultra Skinny | 0.00 Normal | +1.00 Max Fat | +2.00 Super Fat)",
+                    "LIVE natural body fat / weight morph (-1.00 Lean | 0.00 Normal | +1.00 Heavy)",
                     true,
                 ));
                 items.push(MenuItem::slider(
                     "Body Muscle (Lean..Jacked)",
                     format!("{:+.2}", self.body_muscle),
                     Action::AdjustBodyMuscle,
-                    "LIVE muscle / brawniness morph (-0.50 Untoned | 0.00 Normal | +1.00 Ripped | +2.00 Hulk Muscle)",
+                    "LIVE natural muscle / athleticism morph (-0.50 Untoned | 0.00 Normal | +1.00 Ripped)",
                     true,
                 ));
                 items.push(MenuItem::slider(
@@ -6478,12 +7057,12 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::sep("---Quick Physique Presets---"));
-                items.push(MenuItem::option("Preset: Skinny / Lean", Action::ApplyPhysiqueQuickPreset(0), "Fat -1.00 | Muscle 0.00 | Scale 1.00x", true));
-                items.push(MenuItem::option("Preset: Athletic / Fit", Action::ApplyPhysiqueQuickPreset(1), "Fat -0.25 | Muscle +0.75 | Scale 1.00x", true));
-                items.push(MenuItem::option("Preset: Shredded / Ripped", Action::ApplyPhysiqueQuickPreset(2), "Fat -0.75 | Muscle +1.25 | Scale 1.00x", true));
-                items.push(MenuItem::option("Preset: Bodybuilder / Jacked", Action::ApplyPhysiqueQuickPreset(3), "Fat +0.20 | Muscle +1.60 | Scale 1.05x", true));
-                items.push(MenuItem::option("Preset: Heavy / Max Fat", Action::ApplyPhysiqueQuickPreset(4), "Fat +1.40 | Muscle 0.00 | Scale 1.00x", true));
-                items.push(MenuItem::option("Preset: Absolute Unit (Hulk)", Action::ApplyPhysiqueQuickPreset(5), "Fat +0.85 | Muscle +1.75 | Scale 1.25x", true));
+                items.push(MenuItem::option("Preset: Slim / Lean", Action::ApplyPhysiqueQuickPreset(0), "Fat -0.55 | Muscle +0.10 | Scale 1.00x (natural lean build)", true));
+                items.push(MenuItem::option("Preset: Athletic / Fit", Action::ApplyPhysiqueQuickPreset(1), "Fat -0.20 | Muscle +0.45 | Scale 1.00x", true));
+                items.push(MenuItem::option("Preset: Shredded / Ripped", Action::ApplyPhysiqueQuickPreset(2), "Fat -0.35 | Muscle +0.75 | Scale 1.00x", true));
+                items.push(MenuItem::option("Preset: Bodybuilder / Strong", Action::ApplyPhysiqueQuickPreset(3), "Fat +0.05 | Muscle +0.90 | Scale 1.00x", true));
+                items.push(MenuItem::option("Preset: Heavy / Stocky", Action::ApplyPhysiqueQuickPreset(4), "Fat +0.65 | Muscle +0.15 | Scale 1.00x (natural heavy build)", true));
+                items.push(MenuItem::option("Preset: Powerlifter / Broad", Action::ApplyPhysiqueQuickPreset(5), "Fat +0.45 | Muscle +0.85 | Scale 1.02x", true));
                 items.push(MenuItem::option("Reset Body to Default", Action::ResetBodyPhysique, "Resets Fat (0.00), Muscle (0.00) & Scale (1.00x) back to default!", true));
                 items.push(MenuItem::sep("---Engine Body Build Presets (0-15)---"));
                 items.push(MenuItem::slider(
@@ -7102,16 +7681,29 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::toggle(
-                    "Auto-Bind Attack Key (F / LMB / RT / B)",
+                    "Auto-Bind Animal Attack (LMB / R / RT / B)",
                     self.cfg.npc_animal_attack_hotkey,
                     Action::ToggleNpcAnimalAttackHotkey,
-                    "Press F, LMB, RT, or B while playing as an animal to lunge & bite the nearest target!",
+                    "Animal Mode only: press LMB, R, RT, or B/Circle while playing as an animal to lunge & bite nearest target! Never hijacks F/Triangle/Square!",
                     true,
                 ));
                 items.push(MenuItem::option(
                     "Bark / Growl / Roar Now",
                     Action::PedVocalizeNow,
                     "Triggers authentic animal vocalization / pain sound on your current animal ped!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Tap R3 for Random Voice (NPC/Animal)",
+                    self.cfg.r3_random_voice,
+                    Action::ToggleR3RandomVoice,
+                    "Tap Right Stick (R3) with menu closed to play a random animal bark, growl, roar, hiss, or squawk!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Play Random Voice Now",
+                    Action::TriggerRandomVoiceNow,
+                    "Immediately plays a non-repeating random animal vocalization!",
                     true,
                 ));
                 items.push(MenuItem::slider(
@@ -7231,6 +7823,26 @@ impl MenyooState {
                 } else {
                     "Copy Single Part"
                 };
+                items.push(MenuItem::sep("---1-Click Take Nearest NPC Outfit (LIVE)---"));
+                items.push(MenuItem::option(
+                    "Take Nearest NPC's Outfit (Exact 1:1 Swap)",
+                    Action::TakeNearestNpcOutfit,
+                    "Inspects nearest NPC's live clothes + exact texture swatches, clears your old outerwear & equips 1:1 immediately!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Take Nearest NPC's Full Look (Keep Protag Rig)",
+                    Action::TakeNearestNpcAppearance,
+                    "Wears the nearest live NPC's full MetaPed appearance directly on your protagonist while keeping all protagonist moves!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Clear Old Clothes on Full Apply",
+                    self.wardrobe_clear_before_apply,
+                    Action::ToggleWardrobeClearBeforeApply,
+                    "ON: strips old outer clothes before applying a multi-part clipboard onto Player so copied NPC outfits match 1:1!",
+                    true,
+                ));
                 items.push(MenuItem::sep("---Inspect & Copy Clothes (LIVE)---"));
                 items.push(MenuItem::option(
                     "Inspect Current Ped Clothes",
@@ -7250,10 +7862,15 @@ impl MenyooState {
                     "Copies all currently inspected clothing parts into the Cross-Ped Transfer clipboard!",
                     true,
                 ));
+                let clip_or_insp_cnt = if !self.part_clipboard.is_empty() {
+                    self.part_clipboard.len()
+                } else {
+                    inspected.len()
+                };
                 items.push(MenuItem::option(
-                    "Save Clipboard Preset... (.json)",
+                    &format!("Save Clipboard Preset ({clip_or_insp_cnt})... (.json)"),
                     Action::OpenTextPrompt(TextPromptKind::SavePartPreset),
-                    "Saves copied/inspected clothing parts to menyooStuff/saved_outfits.json!",
+                    "Saves all copied/inspected clothing parts to menyooStuff/saved_outfits.json!",
                     true,
                 ));
                 items.push(MenuItem::sep("---Apply Cross-Ped Transfer---"));
@@ -8141,7 +8758,14 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Tuning & Mod IDs (Numeric)", SubmenuId::VehicleTuningIds, "Full numeric ID tuning: Livery, Bitfield 1/2 Extras (0-31), Paint IDs, Smoke, Neon, Grip & Driving Style!", true));
                 items.push(MenuItem::submenu("Extras (1-13) & Per-Channel Neon", SubmenuId::VehicleExtras, "Toggle Vehicle Extras #1-#13, Subwoofer (bit 25) & L/R/F/B Neon Tubes!", true));
                 items.push(MenuItem::submenu("Saved Vehicles", SubmenuId::SavedVehicles, "Save & load custom vehicle builds to menyooStuff/Vehicles/", true));
-                items.push(MenuItem::option(&format!("Saved Build Plate Label: [{}]", self.veh_plate_text), Action::OpenTextPrompt(TextPromptKind::CustomPlate), "8-char label stored in Saved Vehicles JSON (cosmetic build tag; not live plate mesh text)!", true));
+                let (live_plate, _, _) = hook::last_vehicle_plate_diag();
+                let plate_disp = if !live_plate.is_empty() {
+                    live_plate
+                } else {
+                    self.veh_plate_text.clone()
+                };
+                items.push(MenuItem::option(&format!("License Plate Text (LIVE): [{plate_disp}]"), Action::OpenTextPrompt(TextPromptKind::CustomPlate), "Type up to 8 chars (A-Z, 0-9, space) to update front & rear plates LIVE and save with custom builds!", true));
+                items.push(MenuItem::option("Randomize License Plate (LIVE)", Action::RandomizeVehiclePlate, "Generates a fresh randomized license plate on your current/last vehicle immediately!", true));
                 items.push(MenuItem::toggle("Vehicle Invincibility", self.veh_invincible, Action::ToggleVehInvincible, "Native damage-proof God Mode for current/last vehicle", true));
                 items.push(MenuItem::toggle("Rainbow Paint Mode", self.veh_rainbow, Action::ToggleVehRainbow, "Smooth 30 Hz HSV rainbow primary paint cycle!", true));
                 items.push(MenuItem::sep("---Mods, Handling & Wash (LIVE)---"));
@@ -8562,12 +9186,14 @@ impl MenyooState {
                         "No pin active — Open Pause Map (Esc/Start) -> Place Pin, OR open Waypoint Manager below (Shift+F6)!".into()
                     }
                 };
+                items.push(MenuItem::sep("---Waypoints & Quick Warp---"));
                 items.push(MenuItem::option("Teleport To Waypoint [F6]", Action::TeleportWaypoint, &wp_dist_str, true));
                 items.push(MenuItem::toggle("Auto-Teleport To Waypoint", self.auto_tp_waypoint, Action::ToggleAutoTpWaypoint, "Automatically warps you (and your car!) onto solid ground the instant you place a new map pin!", true));
                 items.push(MenuItem::submenu("Waypoint Manager [Shift+F6]", SubmenuId::WaypointManager, "Full Waypoint Menu: Drop pins by X/Y, Landmark, Favourite, Ahead, Auto-Pilot & F6 Hotkey!", true));
                 items.push(MenuItem::option("Teleport To Nearest Map POI / Club Blip", Action::TeleportNearestPoiBlip, "Scans live g_BlipPool for the nearest map venue/POI blip & warps safely onto solid ground!", true));
                 items.push(MenuItem::option("Forward (+5m)", Action::TeleportForward, "Warp 5 metres ahead along your live 3D heading (+ vehicle!)", true));
                 items.push(MenuItem::option("Into Nearest Vehicle", Action::TeleportNearestVehicle, "Finds closest live CVehicle* and warps you straight into the driver's seat!", true));
+                items.push(MenuItem::sep("---Map Reveal & HUD---"));
                 items.push(MenuItem::toggle("Reveal Entire Map (No Fog of War)", self.cfg.reveal_full_map, Action::ToggleRevealFullMap, "Unlocks & reveals the ENTIRE Pause Map & Minimap immediately (removes Fog of War, saved in menyooConfig.ini)!", true));
                 items.push(MenuItem::option("Reset Map Fog of War", Action::ResetMapFogOfWar, "Wipes discovered map tiles and restores default Fog of War cleanly.", true));
                 items.push(MenuItem::toggle("Display Coords (XYZH)", self.cfg.display_xyzh, Action::ToggleDisplayXyzh, "Show live X / Y / Z / Heading HUD in top-right", true));
@@ -9140,7 +9766,15 @@ impl MenyooState {
             SubmenuId::MissionLauncher => {
                 let st = hook::wave5_status();
                 let w6 = hook::wave6_status();
-                let status_tag = if st.pending_mission_hash != 0 {
+                let status_tag = if (st.replay_flags & 1) != 0 {
+                    if st.active_mission_hash != 0 {
+                        format!("Replay LIVE (0x{:08X})", st.active_mission_hash)
+                    } else {
+                        "Replay Sandbox LIVE".into()
+                    }
+                } else if st.replay_stage > 0 {
+                    format!("Launching Replay (Stage {}/7)...", st.replay_stage)
+                } else if st.pending_mission_hash != 0 {
                     format!(
                         "Streaming 0x{:08X} (slot {})",
                         st.pending_mission_hash, st.pending_mission_stream_idx
@@ -9218,24 +9852,58 @@ impl MenyooState {
                     "Last launched script thread handle and cumulative session launch/abort counters",
                     true,
                 ));
-                if st.ui_replay_ret == 3 {
+                if st.replay_stage > 0
+                    || st.replay_flags != 0
+                    || st.mrs_found
+                    || st.guid_resolved
+                    || st.replay_sm_state != -99
+                    || st.replay_err_code != 0
+                    || st.confirm_yes_sent > 0
+                    || st.medals_unlocked > 0
+                    || st.uiapp_launch_ret >= 0
+                {
+                    let replay_tag = if st.mrs_found
+                        || st.guid_resolved
+                        || st.replay_sm_state != -99
+                        || st.replay_err_code != 0
+                    {
+                        format!(
+                            "Stg {}/7 | Mrs={} | Guid={} | Sm={} | Flg=0x{:X} | Err={} | Unl={}",
+                            st.replay_stage,
+                            u8::from(st.mrs_found),
+                            u8::from(st.guid_resolved),
+                            st.replay_sm_state,
+                            st.replay_flags,
+                            st.replay_err_code,
+                            st.medals_unlocked
+                        )
+                    } else {
+                        format!(
+                            "Stg {}/7 | Flg=0x{:X} | App={} | Yes={} | Unl={}",
+                            st.replay_stage,
+                            st.replay_flags,
+                            st.uiapp_launch_ret,
+                            st.confirm_yes_sent,
+                            st.medals_unlocked
+                        )
+                    };
                     items.push(MenuItem::tag(
-                        "Story Recap / Standalone Scripts",
-                        "Standalone = Direct | Story = Recap".into(),
-                        "Standalone 0-arg activity/minigame scripts launch directly; Story entries open the in-game Story Recap card (replay is disabled in this build).",
+                        "Replay Sandbox Telemetry",
+                        replay_tag,
+                        "Live Direct In-VM Story Replay status: stage, MissionReplayService found, GUID resolved, async SM state (0/1/-2 OK), replay flags (bit 0 = live), error code, and medal unlocks.",
                         true,
                     ));
                 }
                 items.push(MenuItem::option(
                     &format!("Launch Next Shuffled Mission (Bag: {bag_rem}/{pool_len})"),
                     Action::LaunchNextShuffledMission,
-                    "Draws a non-repeating Fisher-Yates mission from the active chapter/filter and streams it asynchronously!",
+                    "Draws a non-repeating Fisher-Yates mission from the active chapter/filter and launches it in Story Replay Sandbox!",
                     true,
                 ));
                 items.push(MenuItem::option(
-                    "Abort / Terminate Active Launched Mission",
+                    "Abort / Exit Active Mission Replay",
                     Action::AbortActiveMission,
-                    "Cancels any pending script stream and cleanly terminates the last launched mission thread!",
+                    "Cancels any pending launch, closes Pause/Progress UI if open, and cleanly exits active Replay Sandbox or script thread!",
                     true,
                 ));
                 items.push(MenuItem::option(
@@ -10864,7 +11532,16 @@ impl MenyooState {
         match action {
             Action::None => {}
             Action::OpenSub(sub) => self.enter_sub(sub),
-            Action::OpenTextPrompt(kind) => self.open_text_prompt(kind),
+            Action::OpenTextPrompt(kind) => {
+                if kind == TextPromptKind::SaveOutfit {
+                    // Refresh live worn MetaPed parts right before opening Save Outfit prompt
+                    // so the saved JSON always includes the player's current stacked clothing!
+                    let _ = hook::enqueue(MainThreadCmd::InspectEquippedMetaPedParts {
+                        nearest_npc: false,
+                    });
+                }
+                self.open_text_prompt(kind);
+            }
 
             // --- Player & LIVE Controls ---
             Action::ReplenishPlayer => {
@@ -11062,8 +11739,34 @@ impl MenyooState {
                 if hook::enqueue(MainThreadCmd::AddStoryCash { amount, bank }) {
                     self.push_toast(
                         "Cash & Bank",
-                        "CURRENCY_CASH",
+                        if bank { "Family Savings" } else { "Pocket Cash" },
                         &format!("Added +${amount} directly to Story Mode inventory!"),
+                        Duration::from_secs(4),
+                        true,
+                    );
+                } else {
+                    self.push_toast("Cash & Bank", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
+                }
+            }
+            Action::CycleCashAccount => {
+                self.cash_account_idx = if dir < 0 {
+                    (self.cash_account_idx + 2) % 3
+                } else {
+                    (self.cash_account_idx + 1) % 3
+                };
+            }
+            Action::AddStoryCashSelected(amount) => {
+                let acct = self.cash_account_idx % 3;
+                let acct_lbl = match acct {
+                    0 => "Pocket Cash",
+                    1 => "Wallet",
+                    _ => "Family Savings",
+                };
+                if hook::enqueue(MainThreadCmd::AddStoryCashAccount { amount, account: acct }) {
+                    self.push_toast(
+                        "Cash & Bank",
+                        acct_lbl,
+                        &format!("Added exact +${amount} to {acct_lbl}!"),
                         Duration::from_secs(4),
                         true,
                     );
@@ -11105,7 +11808,7 @@ impl MenyooState {
                         let _ = hook::enqueue(MainThreadCmd::SetMetaPedStackMode(true));
                         for &(item_hash, var_hash) in &o.items {
                             if item_hash != 0 {
-                                let _ = hook::enqueue(MainThreadCmd::EquipMetaPedItem {
+                                let _ = hook::enqueue(MainThreadCmd::EquipMetaPedItemStacked {
                                     item_hash,
                                     var_hash,
                                     nearest_npc: false,
@@ -11522,6 +12225,17 @@ impl MenyooState {
                 let _ = hook::enqueue(MainThreadCmd::MaxUpgradeVehicle);
                 self.push_toast("Apex Customs", "MAX UPGRADE", "Full Turbo/Nitrous/Subwoofer/Xenon/Neon/Bulletproof/Gloss/0x Fuel!", Duration::from_secs(4), true);
             }
+            Action::RandomizeVehiclePlate => {
+                let _ = hook::enqueue(MainThreadCmd::RandomizeVehiclePlate);
+                sound::play(MenuSound::Select);
+                self.push_toast(
+                    "Apex Customs",
+                    "License Plate Randomized",
+                    "Generated a new randomized license plate across front & rear plates!",
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
             Action::LoadSavedVehicle(idx) => {
                 if let Some(name) = self.saved_vehicles.get(idx).cloned()
                     && let Some(v) = trainer::load_custom_vehicle(&self.stuff_dir, &name)
@@ -11590,6 +12304,11 @@ impl MenyooState {
                     }
                     let _ = hook::enqueue(MainThreadCmd::SetVehicleGloss(v.gloss));
                     let _ = hook::enqueue(MainThreadCmd::SetVehicleLivery(v.livery));
+                    if !v.plate_text.trim().is_empty() {
+                        let _ = hook::enqueue(MainThreadCmd::SetVehiclePlateText(
+                            hook::sanitize_license_plate_text(&v.plate_text),
+                        ));
+                    }
                     let _ = hook::enqueue(MainThreadCmd::SetVehicleFuelRate(v.fuel_rate));
                     let _ = hook::enqueue(MainThreadCmd::SetVehicleGripMult(self.veh_grip_mult));
                     let _ = hook::enqueue(MainThreadCmd::SetDisableCloneKey(self.disable_clone_key));
@@ -12783,12 +13502,16 @@ impl MenyooState {
             }
             Action::SaveStartupPreset => {
                 let preset = self.capture_startup_preset();
+                if !self.cfg.startup_preset_auto_apply {
+                    self.cfg.startup_preset_auto_apply = true;
+                    let _ = self.cfg.save(&self.stuff_dir);
+                }
                 match preset.save(&self.stuff_dir) {
                     Ok(_) => self.push_toast(
                         "Startup Preset",
-                        "Preset Saved",
+                        "Preset Saved (Auto-Apply ON)",
                         &format!(
-                            "Saved LOD {:.2}x, Ped {:.2}x, Traffic {:.2}x & safe cheats to startup_preset.ini!",
+                            "Saved LOD {:.2}x, Ped {:.2}x, Traffic {:.2}x & all active safe cheats to startup_preset.ini!",
                             preset.lod_scale, preset.ped_density, preset.veh_density
                         ),
                         Duration::from_secs(4),
@@ -14468,11 +15191,23 @@ impl MenyooState {
             }
             Action::InspectPedParts(nearest_npc) => {
                 self.wardrobe_inspect_nearest_npc = nearest_npc;
+                if nearest_npc {
+                    // Clear any stale single-part clipboard and auto-copy the newly inspected
+                    // NPC outfit straight into `part_clipboard` once the main thread replies!
+                    self.part_clipboard.clear();
+                    self.pending_auto_copy_parts = true;
+                } else {
+                    self.pending_auto_copy_parts = false;
+                }
                 if hook::enqueue(MainThreadCmd::InspectEquippedMetaPedParts { nearest_npc }) {
                     self.push_toast(
                         "Wardrobe Part Saver",
-                        if nearest_npc { "Inspecting Nearest NPC" } else { "Inspecting Player" },
-                        "Reading live equipped MetaPed clothing & hair parts...",
+                        if nearest_npc { "Copying Nearest NPC" } else { "Inspecting Player" },
+                        if nearest_npc {
+                            "Reading & auto-copying live MetaPed clothing parts from nearest NPC..."
+                        } else {
+                            "Reading live equipped MetaPed clothing & hair parts..."
+                        },
                         Duration::from_secs(2),
                         false,
                     );
@@ -14556,6 +15291,9 @@ impl MenyooState {
                     );
                 } else {
                     let n = self.part_clipboard.len();
+                    if !nearest_npc && self.wardrobe_clear_before_apply && n >= 2 {
+                        let _ = hook::enqueue(MainThreadCmd::StripPlayerClothes);
+                    }
                     hook::enqueue_metaped_item_batch(&self.part_clipboard, nearest_npc);
                     self.push_toast(
                         "Wardrobe Transfer",
@@ -15213,7 +15951,7 @@ impl MenyooState {
                             "Mission & Script Launcher",
                             &m.chapter,
                             &format!(
-                                "Starting '{}' (0x{:08X}) — standalone scripts run live; story entries open Story Recap.",
+                                "Launching '{}' (0x{:08X}) in Story Replay Sandbox...",
                                 m.name, m.script_hash
                             ),
                             Duration::from_secs(4),
@@ -15256,7 +15994,7 @@ impl MenyooState {
                         self.push_toast(
                             "Mission Shuffle",
                             &format!("{} ({rem}/{pool_len} left)", m.chapter),
-                            &format!("Async streaming '{}' (0x{:08X})...", m.name, m.script_hash),
+                            &format!("Launching '{}' (0x{:08X}) in Replay Sandbox...", m.name, m.script_hash),
                             Duration::from_secs(4),
                             true,
                         );
@@ -15285,8 +16023,8 @@ impl MenyooState {
                 if hook::enqueue(MainThreadCmd::AbortLaunchedMission) {
                     self.push_toast(
                         "Mission Launcher",
-                        "Aborted",
-                        "Cancelled pending stream & terminated active launched mission thread!",
+                        "Mission Exit",
+                        "Sent clean Mission Exit & cancelled any pending Replay launch!",
                         Duration::from_secs(3),
                         false,
                     );
@@ -15297,16 +16035,26 @@ impl MenyooState {
                 let st = hook::wave5_status();
                 self.push_toast(
                     "Mission Launcher",
-                    if st.mission_active { "Mission Active" } else { "Mission Idle" },
+                    if (st.replay_flags & 1) != 0 {
+                        "Replay LIVE"
+                    } else if st.mission_active {
+                        "Mission Active"
+                    } else {
+                        "Mission Idle"
+                    },
                     &format!(
-                        "Active: 0x{:08X} | Thread #{} | Launched: {} | UI={}",
+                        "Active: 0x{:08X} | Replay=0x{:X} | Stg={}/7 | Ok={} | Mrs={} | Guid={} | Sm={} | Err={}",
                         st.active_mission_hash,
-                        st.last_launched_thread_id,
+                        st.replay_flags,
+                        st.replay_stage,
                         st.missions_launched_ok,
-                        st.ui_replay_ret
+                        u8::from(st.mrs_found),
+                        u8::from(st.guid_resolved),
+                        st.replay_sm_state,
+                        st.replay_err_code
                     ),
                     Duration::from_secs(3),
-                    st.mission_active,
+                    st.mission_active || (st.replay_flags & 1) != 0,
                 );
             }
             Action::DumpScriptStoreDiag => {
@@ -16094,7 +16842,7 @@ impl MenyooState {
             }
             Action::AdjustBodyFat => {
                 self.body_fat = ((self.body_fat + step_dir as f32 * 0.10) * 20.0).round() / 20.0;
-                self.body_fat = self.body_fat.clamp(-1.50, 2.00);
+                self.body_fat = self.body_fat.clamp(-1.00, 1.00);
                 let _ = hook::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
                     fat: self.body_fat,
                     muscle: self.body_muscle,
@@ -16102,7 +16850,7 @@ impl MenyooState {
             }
             Action::AdjustBodyMuscle => {
                 self.body_muscle = ((self.body_muscle + step_dir as f32 * 0.10) * 20.0).round() / 20.0;
-                self.body_muscle = self.body_muscle.clamp(-0.50, 2.00);
+                self.body_muscle = self.body_muscle.clamp(-0.50, 1.00);
                 let _ = hook::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
                     fat: self.body_fat,
                     muscle: self.body_muscle,
@@ -16131,12 +16879,12 @@ impl MenyooState {
             }
             Action::ApplyPhysiqueQuickPreset(kind) => {
                 let (lbl, fat, mus, sc) = match kind {
-                    0 => ("Skinny / Lean", -1.00f32, 0.00f32, 1.00f32),
-                    1 => ("Athletic / Fit", -0.25, 0.75, 1.00),
-                    2 => ("Shredded / Ripped", -0.75, 1.25, 1.00),
-                    3 => ("Bodybuilder / Jacked", 0.20, 1.60, 1.05),
-                    4 => ("Heavy / Max Fat", 1.40, 0.00, 1.00),
-                    _ => ("Absolute Unit (Hulk)", 0.85, 1.75, 1.25),
+                    0 => ("Slim / Lean", -0.55f32, 0.10f32, 1.00f32),
+                    1 => ("Athletic / Fit", -0.20, 0.45, 1.00),
+                    2 => ("Shredded / Ripped", -0.35, 0.75, 1.00),
+                    3 => ("Bodybuilder / Strong", 0.05, 0.90, 1.00),
+                    4 => ("Heavy / Stocky", 0.65, 0.15, 1.00),
+                    _ => ("Powerlifter / Broad", 0.45, 0.85, 1.02),
                 };
                 self.body_fat = fat;
                 self.body_muscle = mus;
@@ -17277,6 +18025,112 @@ impl MenyooState {
             }
             Action::TriggerAnimalJump => {
                 let _ = hook::enqueue(MainThreadCmd::TriggerAnimalJump);
+            }
+            Action::ToggleR3RandomVoice => {
+                self.cfg.r3_random_voice = !self.cfg.r3_random_voice;
+                hook::set_r3_random_voice(self.cfg.r3_random_voice);
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "Voice Hotkey",
+                    if self.cfg.r3_random_voice { "R3 Random Voice ON" } else { "R3 Random Voice OFF" },
+                    if self.cfg.r3_random_voice {
+                        "Tap Right Stick (R3) with menu closed to trigger a random NPC or Animal voice!"
+                    } else {
+                        "R3 Random Voice hotkey disabled (0ms idle overhead)."
+                    },
+                    Duration::from_secs(3),
+                    self.cfg.r3_random_voice,
+                );
+            }
+            Action::TriggerRandomVoiceNow => {
+                let _ = hook::enqueue(MainThreadCmd::TriggerRandomVoice);
+            }
+            Action::JumpToSearchResult(idx) => {
+                if let Some(hit) = self.global_search_hits.get(idx).cloned() {
+                    self.global_search_active = false;
+                    self.stack.clear();
+                    self.stack.push((SubmenuId::MainMenu, 0));
+                    self.current_sub = hit.sub;
+                    let items = self.build_items();
+                    let exact = items
+                        .iter()
+                        .position(|it| !it.is_break && it.label == hit.label)
+                        .unwrap_or(hit.item_idx.min(items.len().saturating_sub(1)));
+                    self.current_op = exact;
+                    self.clamp_selection(true);
+                    self.sync_ghost_vehicle_preview();
+                    sound::play(MenuSound::Select);
+                }
+            }
+            Action::ClearGlobalSearch => {
+                self.global_search_active = false;
+                self.global_menu_search_query.clear();
+                self.global_search_hits.clear();
+                self.current_op = 0;
+                self.clamp_selection(true);
+                sound::play(MenuSound::Back);
+            }
+            Action::ToggleNoHitReactions => {
+                self.player_no_hit_reactions = !self.player_no_hit_reactions;
+                self.cfg.no_hit_reactions = self.player_no_hit_reactions;
+                self.sync_hook_loops();
+                let _ = hook::enqueue(MainThreadCmd::SetNoHitReactions(self.player_no_hit_reactions));
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "Player Options",
+                    if self.player_no_hit_reactions { "Unflinchable ON" } else { "Unflinchable OFF" },
+                    if self.player_no_hit_reactions {
+                        "No Hit Reactions ON — immune to melee/bullet/explosion flinch, stagger & takedowns!"
+                    } else {
+                        "Restored normal ped hit reactions."
+                    },
+                    Duration::from_secs(3),
+                    self.player_no_hit_reactions,
+                );
+            }
+            Action::TakeNearestNpcOutfit => {
+                self.part_clipboard.clear();
+                self.pending_auto_copy_parts = true;
+                if hook::enqueue(MainThreadCmd::TakeNearestNpcOutfit {
+                    strip_first: self.wardrobe_clear_before_apply,
+                }) {
+                    self.push_toast(
+                        "Wardrobe Transfer",
+                        "Taking Nearest NPC Outfit",
+                        "Capturing live NPC clothes + swatches and equipping 1:1 onto your character!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::TakeNearestNpcAppearance => {
+                if hook::enqueue(MainThreadCmd::TakeNearestNpcAppearance) {
+                    self.push_toast(
+                        "Character Appearance",
+                        "Taking Nearest NPC Look",
+                        "Applying nearest live NPC's MetaPed appearance directly onto your protagonist rig!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::ToggleWardrobeClearBeforeApply => {
+                self.wardrobe_clear_before_apply = !self.wardrobe_clear_before_apply;
+                self.push_toast(
+                    "Wardrobe Transfer",
+                    if self.wardrobe_clear_before_apply {
+                        "Exact Swap ON"
+                    } else {
+                        "Additive Merge ON"
+                    },
+                    if self.wardrobe_clear_before_apply {
+                        "Old outer clothes are cleared before applying a full copied outfit!"
+                    } else {
+                        "Copied outfits merge additively over your existing clothing."
+                    },
+                    Duration::from_secs(3),
+                    self.wardrobe_clear_before_apply,
+                );
             }
             Action::ToggleFreeCamMouseLook => {
                 self.cfg.freecam_mouse_look = !self.cfg.freecam_mouse_look;
@@ -18808,6 +19662,186 @@ mod tests {
         s.execute(Action::RevertCharacterAppearance, 1);
         s.execute(Action::ToggleWearAppearanceMode, 1);
         assert!(!s.wear_appearance_mode);
+
+        // v3.1.1 Mega-Wave: R3 Random Voice toggle, NPC Auto-Copy clears stale clipboard,
+        // Anim Category rebuild, and WardrobeOutfits clean layout (Quick Strip & Saved Outfits at TOP!)
+        assert!(s.cfg.r3_random_voice);
+        assert!(hook::r3_random_voice_enabled());
+        s.enter_sub(SubmenuId::PlayAsAnimals);
+        assert!(s.build_items().iter().any(|it| it.label.contains("Tap R3 for Random Voice")));
+        s.enter_sub(SubmenuId::PlayerModelChanger);
+        assert!(s.build_items().iter().any(|it| it.label.contains("Tap R3 for Random Voice")));
+        s.enter_sub(SubmenuId::PlayerOptions);
+        assert!(s.build_items().iter().any(|it| it.label.contains("Tap R3 for Random Voice")));
+        s.execute(Action::ToggleR3RandomVoice, 1);
+        assert!(!s.cfg.r3_random_voice);
+        assert!(!hook::r3_random_voice_enabled());
+        s.execute(Action::ToggleR3RandomVoice, 1);
+        assert!(s.cfg.r3_random_voice);
+        assert!(hook::r3_random_voice_enabled());
+
+        // Stale single-part clipboard must be cleared & auto-copy armed on Copy Nearest NPC
+        s.part_clipboard.push(trainer::SavedMetaPedPart {
+            item_hash: 0x1111_2222,
+            var_hash: 0,
+            category_hash: 0x3333_4444,
+        });
+        s.execute(Action::InspectPedParts(true), 1);
+        assert!(s.part_clipboard.is_empty());
+        assert!(s.pending_auto_copy_parts);
+
+        // Wardrobe layout: Quick Strip & Saved Outfits sit ABOVE Story Mode Outfits
+        s.enter_sub(SubmenuId::WardrobeOutfits);
+        let w_items = s.build_items();
+        let strip_pos = w_items.iter().position(|it| it.label == "Strip All Clothes (Player)").unwrap();
+        let saved_pos = w_items.iter().position(|it| it.label.starts_with("Saved Outfits & Body")).unwrap();
+        let story_sep_pos = w_items.iter().position(|it| it.label.contains("Story Mode Outfits")).unwrap();
+        assert!(strip_pos < story_sep_pos);
+        assert!(saved_pos < story_sep_pos);
+        assert!(!w_items[strip_pos].description.contains("unmasked base body"));
+
+        // Animation Player category filter rebuilds cleanly
+        if s.anim_categories.len() > 1 {
+            s.anim_category_idx = 0;
+            s.rebuild_anim_filter();
+            let all_cnt = s.filtered_anim_indices.len();
+            s.execute(Action::CycleAnimCategory, 1);
+            assert_eq!(s.anim_category_idx, 1);
+            assert!(s.filtered_anim_indices.len() <= all_cnt);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v311_community_wave_global_search_unflinchable_take_outfit_and_gym_presets_test() {
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_v311_comm_wave_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let mut s = MenyooState::new_in_dir(dir.clone());
+        s.is_open = true;
+
+        // 1. Main Menu top row exposes Global Menu Search & searching jumps directly to exact submenu + option!
+        let main_items = s.build_items();
+        assert!(main_items[0].label.contains("Search Menu Options"));
+        s.run_global_menu_search("Unflinchable");
+        assert!(s.global_search_active);
+        assert!(!s.global_search_hits.is_empty());
+        assert_eq!(s.global_search_hits[0].sub, SubmenuId::PlayerOptions);
+        assert!(s.global_search_hits[0].label.contains("No Hit Reactions"));
+        s.execute(Action::JumpToSearchResult(0), 1);
+        assert!(!s.global_search_active);
+        assert_eq!(s.current_sub, SubmenuId::PlayerOptions);
+        let jumped_items = s.build_items();
+        assert!(jumped_items[s.current_op].label.contains("No Hit Reactions"));
+
+        // Pressing Back while global search results are showing clears search cleanly without closing Menyoo!
+        s.run_global_menu_search("Sea Level");
+        assert!(s.global_search_active);
+        assert!(s.global_search_hits.iter().any(|h| h.sub == SubmenuId::WaterSeaLevel));
+        s.nav_back(false);
+        assert!(!s.global_search_active);
+        assert!(s.is_open);
+
+        // 2. Persisted `No Hit Reactions (Unflinchable)` toggles loop bit & config cleanly!
+        assert!(!s.player_no_hit_reactions);
+        s.execute(Action::ToggleNoHitReactions, 1);
+        assert!(s.player_no_hit_reactions);
+        assert!(s.cfg.no_hit_reactions);
+        assert!((hook::active_loop_mask_ex() & hook::LOOP_EX_NO_HIT_REACTIONS) != 0);
+        s.execute(Action::ToggleNoHitReactions, 1);
+        assert!(!s.player_no_hit_reactions);
+        assert!(!s.cfg.no_hit_reactions);
+        assert_eq!(hook::active_loop_mask_ex() & hook::LOOP_EX_NO_HIT_REACTIONS, 0);
+
+        // 3. Natural Gym / Physique Quick Presets never hit cartoon stick-figure or 1.25x Hulk scales!
+        for k in 0u8..=5 {
+            s.execute(Action::ApplyPhysiqueQuickPreset(k), 1);
+            assert!((-0.65..=0.75).contains(&s.body_fat), "preset {k} fat={}", s.body_fat);
+            assert!((0.0..=0.95).contains(&s.body_muscle), "preset {k} mus={}", s.body_muscle);
+            assert!((0.98..=1.05).contains(&s.body_physique_scale), "preset {k} scale={}", s.body_physique_scale);
+        }
+
+        // 4. 1-Click Take Nearest NPC Outfit & Exact Swap toggle exist in Wardrobe & Part Transfer!
+        s.enter_sub(SubmenuId::WardrobePartTransfer);
+        let pt_items = s.build_items();
+        assert!(pt_items.iter().any(|it| it.label.contains("Take Nearest NPC's Outfit")));
+        assert!(pt_items.iter().any(|it| it.label.contains("Take Nearest NPC's Full Look")));
+        assert!(s.wardrobe_clear_before_apply);
+        s.execute(Action::ToggleWardrobeClearBeforeApply, 1);
+        assert!(!s.wardrobe_clear_before_apply);
+        s.execute(Action::ToggleWardrobeClearBeforeApply, 1);
+        assert!(s.wardrobe_clear_before_apply);
+
+        // 5. Global Menu Search finds Live License Plate Editor inside Menyoo Customs!
+        s.run_global_menu_search("License Plate");
+        assert!(s.global_search_active);
+        assert!(s.global_search_hits.iter().any(|h| h.sub == SubmenuId::VehicleCustoms && h.label.contains("License Plate Text")));
+        assert!(s.global_search_hits.iter().any(|h| h.sub == SubmenuId::VehicleCustoms && h.label.contains("Randomize License Plate")));
+
+        // 6. Cash Account Selector cycles Pocket Cash -> Wallet -> Family Savings cleanly!
+        assert_eq!(s.cash_account_idx, 0);
+        s.execute(Action::CycleCashAccount, 1);
+        assert_eq!(s.cash_account_idx, 1);
+        s.execute(Action::CycleCashAccount, 1);
+        assert_eq!(s.cash_account_idx, 2);
+        s.execute(Action::CycleCashAccount, 1);
+        assert_eq!(s.cash_account_idx, 0);
+
+        // 7. Full Startup Preset save -> restart reload -> apply restores ALL persisted safe cheats & loop masks!
+        s.player_invincible = true;
+        s.player_never_wanted = true;
+        s.player_no_hit_reactions = true;
+        s.player_super_swim = true;
+        s.player_seatbelt = true;
+        s.veh_invincible = true;
+        s.veh_auto_repair = true;
+        s.veh_rainbow = true;
+        s.wep_inf_ammo = true;
+        s.wep_no_reload = true;
+        s.wep_one_hit = true;
+        s.wep_no_degradation = true;
+        s.wep_engine_rapid_fire = true;
+        s.wep_engine_rapid_fire_mult = 5.5;
+        s.execute(Action::SaveStartupPreset, 1);
+        assert!(s.cfg.startup_preset_auto_apply);
+
+        let mut fresh = MenyooState::new_in_dir(dir.clone());
+        let loaded_preset = StartupPreset::load(&dir).expect("startup_preset.ini saved");
+        fresh.apply_startup_preset(&loaded_preset, true);
+        assert!(fresh.player_invincible);
+        assert!(fresh.player_never_wanted);
+        assert!(fresh.player_no_hit_reactions);
+        assert!(fresh.player_super_swim);
+        assert!(fresh.player_seatbelt);
+        assert!(fresh.veh_invincible);
+        assert!(fresh.veh_auto_repair);
+        assert!(fresh.veh_rainbow);
+        assert!(fresh.wep_inf_ammo);
+        assert!(fresh.wep_no_reload);
+        assert!(fresh.wep_one_hit);
+        assert!(fresh.wep_no_degradation);
+        assert!(fresh.wep_engine_rapid_fire);
+        assert!((fresh.wep_engine_rapid_fire_mult - 5.5).abs() < 1e-3);
+        let lm = hook::active_loop_mask();
+        let lmx = hook::active_loop_mask_ex();
+        assert_ne!(lm & hook::LOOP_PLAYER_GOD, 0);
+        assert_ne!(lm & hook::LOOP_NEVER_WANTED, 0);
+        assert_ne!(lm & hook::LOOP_SUPER_SWIM, 0);
+        assert_ne!(lm & hook::LOOP_SEATBELT, 0);
+        assert_ne!(lm & hook::LOOP_VEH_GOD, 0);
+        assert_ne!(lm & hook::LOOP_VEH_AUTO_REPAIR, 0);
+        assert_ne!(lm & hook::LOOP_VEH_RAINBOW, 0);
+        assert_ne!(lm & hook::LOOP_INF_AMMO, 0);
+        assert_ne!(lm & hook::LOOP_NO_RELOAD, 0);
+        assert_ne!(lm & hook::LOOP_ONE_HIT_KILL, 0);
+        assert_ne!(lm & hook::LOOP_NO_WEP_DEGRADATION, 0);
+        assert_ne!(lmx & hook::LOOP_EX_NO_HIT_REACTIONS, 0);
+        hook::set_loop_mask(0);
+        hook::set_loop_mask_ex(0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

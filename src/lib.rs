@@ -61,6 +61,12 @@ static START_INSTANT: OnceLock<Instant> = OnceLock::new();
 static TEXT_PROMPT_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Lock-free mirror of `MenyooState::pending_rebind.is_some()` for zero-contention OS input hooks.
 static AWAITING_REBIND_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Lock-free CapsLock toggle mirror (`0 = unknown, 1 = off, 2 = on`), refreshed by `proxy_wndproc`
+/// on the UI thread and toggled locally on `VK_CAPITAL` edges in standalone/preview mode.
+static CAPS_LOCK_MIRROR: AtomicU8 = AtomicU8::new(0);
+/// Synthetic/Unicode-keyboard (`scancode == 0`) characters forwarded from `WM_CHAR` while a
+/// `TextPrompt` is active, drained on the input poller thread (never locks `RUNTIME` in `WndProc`).
+static PENDING_SYNTH_CHARS: Mutex<Vec<char>> = Mutex::new(Vec::new());
 /// Lock-free mirrors of config HUD/hotkey flags so closed-menu `Present()` & 125 Hz input polling
 /// execute ZERO `RUNTIME` mutex locks and ZERO OS memory queries when idle.
 static DISPLAY_FPS_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -81,10 +87,43 @@ static XINPUT_LAST_PROBE_MS: [AtomicU64; 4] = [
     AtomicU64::new(0),
 ];
 const XINPUT_DISCONNECTED_REPROBE_MS: u64 = 1000;
+const JOY_IDLE_RESCAN_MS: u64 = 250;
+const RAW_HID_STALE_MS: u64 = 500;
+const HOST_XINPUT_STALE_MS: u64 = 400;
 /// Active WinMM joystick/HID slot (`-1` = none) and auto-detected controller family (`0=Xbox`, `1=PlayStation`, `2=Generic`).
 static JOY_ACTIVE_SLOT: AtomicI32 = AtomicI32::new(-1);
 static JOY_ACTIVE_KIND: AtomicU8 = AtomicU8::new(0);
 static JOY_LAST_PROBE_MS: AtomicU64 = AtomicU64::new(0);
+/// Lock-free snapshot of the latest Sony DualSense / DualShock 4 RawInput HID report snooped by `dxgi.dll`.
+static RAW_HID_PAD_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static RAW_HID_PAD_MASK: AtomicU32 = AtomicU32::new(0);
+static RAW_HID_PAD_TRIGS: AtomicU16 = AtomicU16::new(0);
+static RAW_HID_PAD_LX_BITS: AtomicU32 = AtomicU32::new(0);
+static RAW_HID_PAD_LY_BITS: AtomicU32 = AtomicU32::new(0);
+static RAW_HID_PAD_KIND: AtomicU8 = AtomicU8::new(PAD_KIND_PLAYSTATION);
+/// Lock-free snapshot of the latest host-side `XInputGetState` read snooped by `dxgi.dll`
+/// (catches local `xinput1_3.dll` / `xinput9_1_0.dll` wrappers or ordinal `#100` `XInputGetStateEx`).
+static HOST_XINPUT_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static HOST_XINPUT_BUTTONS: AtomicU16 = AtomicU16::new(0);
+static HOST_XINPUT_TRIGS: AtomicU16 = AtomicU16::new(0);
+static HOST_XINPUT_LX: AtomicI32 = AtomicI32::new(0);
+static HOST_XINPUT_LY: AtomicI32 = AtomicI32::new(0);
+/// Lock-free snapshot of the latest host-side `SDL_GetGamepadButton` / `SDL_PollEvent`
+/// gamepad state snooped by `dxgi.dll` (gives 100% native PS5 DualSense / DS4 / Xbox support
+/// on SDL3/SDL2 hosts with zero extra drivers!).
+static HOST_SDL_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static HOST_SDL_BUTTONS: AtomicU32 = AtomicU32::new(0);
+static HOST_SDL_RAW_MASK: AtomicU32 = AtomicU32::new(0);
+/// Sticky last-active controller backend (`0=None, 1=XInput, 2=WinMM, 3=RawHID, 4=HostXInput, 5=HostSDL`)
+/// so idle Xbox/virtual pads never steal focus or glyphs from an active PlayStation DualSense!
+const PAD_SRC_NONE: u8 = 0;
+const PAD_SRC_XINPUT: u8 = 1;
+const PAD_SRC_WINMM: u8 = 2;
+const PAD_SRC_RAW_HID: u8 = 3;
+const PAD_SRC_HOST_XINPUT: u8 = 4;
+const PAD_SRC_HOST_SDL: u8 = 5;
+const HOST_SDL_STALE_MS: u64 = 500;
+static LAST_ACTIVE_PAD_SRC: AtomicU8 = AtomicU8::new(PAD_SRC_NONE);
 /// Previous open-menu canvas cursor coordinates used to gate hover updates on actual motion (`>= 2 px`).
 static PREV_MOUSE_CX: AtomicI32 = AtomicI32::new(i32::MIN);
 static PREV_MOUSE_CY: AtomicI32 = AtomicI32::new(i32::MIN);
@@ -114,8 +153,24 @@ static PAD_CAPTURE_XINPUT_HELD: [AtomicU16; 4] = [
     AtomicU16::new(0),
 ];
 
-/// XInput `wButtons` mask for normal open-menu mode: D-Pad only (`UP | DOWN | LEFT | RIGHT`).
+/// XInput `wButtons` mask for D-Pad only (`UP | DOWN | LEFT | RIGHT`).
 pub const XINPUT_MENU_DPAD_MASK: u16 = 0x000F;
+/// XInput `wButtons` mask suppressed while Menyoo is open: D-Pad (`0x000F`) + `A` (`0x1000`) +
+/// `B` (`0x2000`), leaving sticks, triggers, `X`, `Y`, `LB`, `RB`, `Start`, `Back`, `L3`, `R3`
+/// completely usable for walking/driving in-game!
+pub const XINPUT_MENU_NAV_MASK: u16 = 0x300F;
+/// Close-release latch armed whenever Menyoo closes (`menu_open: true -> false`), keeping any
+/// still-held `A` / `B` / `D-Pad` menu button suppressed until physically released (max 500 ms)
+/// so closing the menu via `B` / `Circle` never triggers an in-game punch or phone action!
+static MENU_NAV_PREV_OPEN: AtomicBool = AtomicBool::new(false);
+static MENU_NAV_CLOSE_MAX_MS: AtomicU64 = AtomicU64::new(0);
+static MENU_NAV_CLOSE_XINPUT_HELD: [AtomicU16; 4] = [
+    AtomicU16::new(0),
+    AtomicU16::new(0),
+    AtomicU16::new(0),
+    AtomicU16::new(0),
+];
+static MENU_NAV_CLOSE_SDL_HELD: AtomicU32 = AtomicU32::new(0);
 /// XInput `wButtons` mask while `text_prompt` or `awaiting_rebind` (or its exit latch) is active:
 /// D-Pad (`0x000F`) + Start/Back (`0x0030`) + LB/RB (`0x0300`) + A/B/X/Y (`0xF000`).
 pub const XINPUT_CAPTURE_BUTTONS_MASK: u16 = 0xF33F;
@@ -741,6 +796,422 @@ fn key_down(vk: i32) -> bool {
     unsafe { GetAsyncKeyState(vk) < 0 }
 }
 
+const MAX_TEXT_PROMPT_LEN: usize = 48;
+
+/// Comprehensive virtual-key set scanned while a Menyoo `TextPrompt` modal is open.
+/// Covers all US + ISO + ABNT2 + JIS printable letters, digits, numpad operators, and symbols.
+const TEXT_PROMPT_PRINTABLE_VKS: &[usize] = &[
+    // Space
+    0x20,
+    // Top-row digits `0`..=`9` (and Shift symbols `) ! @ # $ % ^ & * (`)
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+    // Letters `A`..=`Z`
+    0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D,
+    0x4E, 0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A,
+    // Numpad `0`..=`9` and operators `* + - . /`
+    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6D, 0x6E, 0x6F,
+    // OEM punctuation & international symbol keys (`;:` `=+` `,<` `-_` `.>` `/?` `` `~ `` ABNT2 `/?` `.`)
+    0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xC1, 0xC2,
+    // OEM brackets, slash, quotes, OEM8, ISO OEM102 (`[{` `\|` `]}` `'"` OEM8 `<>`/`\|`)
+    0xDB, 0xDC, 0xDD, 0xDE, 0xDF, 0xE2,
+];
+
+type GetKeyboardLayoutFn = unsafe extern "system" fn(u32) -> isize;
+type MapVirtualKeyExWFn = unsafe extern "system" fn(u32, u32, isize) -> u32;
+type ToUnicodeExFn =
+    unsafe extern "system" fn(u32, u32, *const u8, *mut u16, i32, u32, isize) -> i32;
+type GetKeyStateFn = unsafe extern "system" fn(i32) -> i16;
+
+#[derive(Clone, Copy)]
+struct TextInputWin32Fns {
+    get_keyboard_layout: GetKeyboardLayoutFn,
+    map_virtual_key_ex_w: MapVirtualKeyExWFn,
+    to_unicode_ex: ToUnicodeExFn,
+    get_key_state: Option<GetKeyStateFn>,
+}
+
+fn resolve_text_input_win32() -> Option<TextInputWin32Fns> {
+    static FNS: OnceLock<Option<TextInputWin32Fns>> = OnceLock::new();
+    *FNS.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetModuleHandleA, GetProcAddress, LoadLibraryA,
+        };
+        let mut h = GetModuleHandleA(b"user32.dll\0".as_ptr());
+        if h.is_null() {
+            h = LoadLibraryA(b"user32.dll\0".as_ptr());
+        }
+        if h.is_null() {
+            return None;
+        }
+        let gkl = GetProcAddress(h, b"GetKeyboardLayout\0".as_ptr())?;
+        let mvk = GetProcAddress(h, b"MapVirtualKeyExW\0".as_ptr())?;
+        let tue = GetProcAddress(h, b"ToUnicodeEx\0".as_ptr())?;
+        let gks = GetProcAddress(h, b"GetKeyState\0".as_ptr()).map(|p| {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, GetKeyStateFn>(p)
+        });
+        Some(TextInputWin32Fns {
+            get_keyboard_layout: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                GetKeyboardLayoutFn,
+            >(gkl),
+            map_virtual_key_ex_w: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                MapVirtualKeyExWFn,
+            >(mvk),
+            to_unicode_ex: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                ToUnicodeExFn,
+            >(tue),
+            get_key_state: gks,
+        })
+    })
+}
+
+type OpenClipboardFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+type GetClipboardDataFn = unsafe extern "system" fn(u32) -> *mut std::ffi::c_void;
+type CloseClipboardFn = unsafe extern "system" fn() -> i32;
+type GlobalLockFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> *mut std::ffi::c_void;
+type GlobalUnlockFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+type GlobalSizeFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> usize;
+
+#[derive(Clone, Copy)]
+struct ClipboardWin32Fns {
+    open_clipboard: OpenClipboardFn,
+    get_clipboard_data: GetClipboardDataFn,
+    close_clipboard: CloseClipboardFn,
+    global_lock: GlobalLockFn,
+    global_unlock: GlobalUnlockFn,
+    global_size: GlobalSizeFn,
+}
+
+fn resolve_clipboard_win32() -> Option<ClipboardWin32Fns> {
+    static FNS: OnceLock<Option<ClipboardWin32Fns>> = OnceLock::new();
+    *FNS.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetModuleHandleA, GetProcAddress, LoadLibraryA,
+        };
+        let mut u32_mod = GetModuleHandleA(b"user32.dll\0".as_ptr());
+        if u32_mod.is_null() {
+            u32_mod = LoadLibraryA(b"user32.dll\0".as_ptr());
+        }
+        let mut k32_mod = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+        if k32_mod.is_null() {
+            k32_mod = LoadLibraryA(b"kernel32.dll\0".as_ptr());
+        }
+        if u32_mod.is_null() || k32_mod.is_null() {
+            return None;
+        }
+        let open = GetProcAddress(u32_mod, b"OpenClipboard\0".as_ptr())?;
+        let get_data = GetProcAddress(u32_mod, b"GetClipboardData\0".as_ptr())?;
+        let close = GetProcAddress(u32_mod, b"CloseClipboard\0".as_ptr())?;
+        let glock = GetProcAddress(k32_mod, b"GlobalLock\0".as_ptr())?;
+        let gunlock = GetProcAddress(k32_mod, b"GlobalUnlock\0".as_ptr())?;
+        let gsize = GetProcAddress(k32_mod, b"GlobalSize\0".as_ptr())?;
+        Some(ClipboardWin32Fns {
+            open_clipboard: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                OpenClipboardFn,
+            >(open),
+            get_clipboard_data: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                GetClipboardDataFn,
+            >(get_data),
+            close_clipboard: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                CloseClipboardFn,
+            >(close),
+            global_lock: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                GlobalLockFn,
+            >(glock),
+            global_unlock: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                GlobalUnlockFn,
+            >(gunlock),
+            global_size: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                GlobalSizeFn,
+            >(gsize),
+        })
+    })
+}
+
+/// Updates Menyoo's lock-free CapsLock state mirror from the foreground window's UI thread.
+#[inline]
+pub fn note_caps_lock_state(on: bool) {
+    CAPS_LOCK_MIRROR.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+#[inline]
+fn caps_lock_is_on() -> bool {
+    match CAPS_LOCK_MIRROR.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let on = resolve_text_input_win32()
+                .and_then(|f| f.get_key_state)
+                .is_some_and(|gks| unsafe { (gks(0x14) & 1) != 0 });
+            CAPS_LOCK_MIRROR.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Returns `true` for all printable ASCII characters (`0x20` space through `0x7E` `~`).
+#[inline]
+pub(crate) fn is_prompt_printable_char(c: char) -> bool {
+    (0x20..=0x7E).contains(&(c as u32))
+}
+
+/// Queues a synthetic/Unicode-keyboard (`WM_CHAR` with `scancode == 0`) printable ASCII character
+/// into Menyoo's active `TextPrompt` without locking `RUNTIME` on the window-proc thread.
+pub fn push_synthetic_text_char(ch: char) {
+    if !enabled() || !TEXT_PROMPT_ACTIVE.load(Ordering::Acquire) || !is_prompt_printable_char(ch) {
+        return;
+    }
+    if let Ok(mut q) = PENDING_SYNTH_CHARS.try_lock()
+        && q.len() < 64
+    {
+        q.push(ch);
+    }
+}
+
+fn drain_synthetic_text_chars(out: &mut Vec<char>) {
+    out.clear();
+    if let Ok(mut q) = PENDING_SYNTH_CHARS.lock()
+        && !q.is_empty()
+    {
+        std::mem::swap(out, &mut *q);
+    }
+}
+
+/// Layout-independent Numpad digit and operator translation so Numpad typing works regardless of NumLock.
+#[inline]
+fn vk_to_numpad_ascii(vk: usize) -> Option<char> {
+    match vk {
+        0x60..=0x69 => Some((b'0' + (vk - 0x60) as u8) as char),
+        0x6A => Some('*'),
+        0x6B => Some('+'),
+        0x6D => Some('-'),
+        0x6E | 0xC2 => Some('.'),
+        0x6F => Some('/'),
+        _ => None,
+    }
+}
+
+/// Complete US-QWERTY fallback mapping covering all 95 printable ASCII characters (`0x20..=0x7E`),
+/// including shifted top-row symbols (`!@#$%^&*()`) and all OEM punctuation (`;:` `[{` `]}` `=+`
+/// `,<` `-_` `.>` `/?` `` `~ `` `\|` `'"`).
+pub(crate) fn vk_to_ascii_us_fallback(vk: usize, shift: bool, caps_lock: bool) -> Option<char> {
+    if let Some(c) = vk_to_numpad_ascii(vk) {
+        return Some(c);
+    }
+    match vk {
+        0x20 => Some(' '),
+        0x41..=0x5A => {
+            let upper = shift ^ caps_lock;
+            let b = vk as u8;
+            Some(if upper { b as char } else { (b + 32) as char })
+        }
+        0x30 => Some(if shift { ')' } else { '0' }),
+        0x31 => Some(if shift { '!' } else { '1' }),
+        0x32 => Some(if shift { '@' } else { '2' }),
+        0x33 => Some(if shift { '#' } else { '3' }),
+        0x34 => Some(if shift { '$' } else { '4' }),
+        0x35 => Some(if shift { '%' } else { '5' }),
+        0x36 => Some(if shift { '^' } else { '6' }),
+        0x37 => Some(if shift { '&' } else { '7' }),
+        0x38 => Some(if shift { '*' } else { '8' }),
+        0x39 => Some(if shift { '(' } else { '9' }),
+        0xBA => Some(if shift { ':' } else { ';' }),
+        0xBB => Some(if shift { '+' } else { '=' }),
+        0xBC => Some(if shift { '<' } else { ',' }),
+        0xBD => Some(if shift { '_' } else { '-' }),
+        0xBE => Some(if shift { '>' } else { '.' }),
+        0xBF | 0xC1 => Some(if shift { '?' } else { '/' }),
+        0xC0 => Some(if shift { '~' } else { '`' }),
+        0xDB => Some(if shift { '{' } else { '[' }),
+        0xDC => Some(if shift { '|' } else { '\\' }),
+        0xDD => Some(if shift { '}' } else { ']' }),
+        0xDE => Some(if shift { '"' } else { '\'' }),
+        0xE2 => Some(if shift { '>' } else { '<' }),
+        _ => None,
+    }
+}
+
+/// Translates a Win32 virtual key into a printable ASCII character using the foreground window's
+/// active keyboard layout (`ToUnicodeEx` with `wFlags = 0x04` so dead-key state is never mutated),
+/// supporting Shift, CapsLock, and international AltGr symbols (`[` `]` `@` `\` `|` `~` `{` `}`),
+/// with an automatic fallback to [`vk_to_ascii_us_fallback`] on non-Latin layouts or dead keys.
+fn translate_vk_with_hkl(
+    vk: usize,
+    shift: bool,
+    alt_gr: bool,
+    caps_lock: bool,
+    hkl: isize,
+) -> Option<char> {
+    if let Some(c) = vk_to_numpad_ascii(vk) {
+        return Some(c);
+    }
+    if hkl != 0
+        && let Some(fns) = resolve_text_input_win32()
+    {
+        let mut ks = [0u8; 256];
+        if shift {
+            ks[0x10] = 0x80; // VK_SHIFT
+            ks[0xA0] = 0x80; // VK_LSHIFT
+        }
+        if alt_gr {
+            ks[0x11] = 0x80; // VK_CONTROL
+            ks[0xA2] = 0x80; // VK_LCONTROL
+            ks[0x12] = 0x80; // VK_MENU
+            ks[0xA5] = 0x80; // VK_RMENU
+        }
+        if caps_lock {
+            ks[0x14] = 0x01; // VK_CAPITAL toggle bit
+        }
+        // SAFETY: resolved genuine `user32!MapVirtualKeyExW` and `user32!ToUnicodeEx`;
+        // `wFlags = 0x04` (`TOUNICODE_NO_STATE_CHANGE`) keeps kernel keyboard state untouched.
+        let sc = unsafe { (fns.map_virtual_key_ex_w)(vk as u32, 0, hkl) };
+        let mut wbuf = [0u16; 8];
+        let ret = unsafe {
+            (fns.to_unicode_ex)(
+                vk as u32,
+                sc,
+                ks.as_ptr(),
+                wbuf.as_mut_ptr(),
+                wbuf.len() as i32,
+                0x04,
+                hkl,
+            )
+        };
+        if ret > 0 {
+            let count = (ret as usize).min(wbuf.len());
+            for decoded in char::decode_utf16(wbuf[..count].iter().copied()) {
+                if let Ok(c) = decoded
+                    && is_prompt_printable_char(c)
+                {
+                    return Some(c);
+                }
+            }
+        } else if ret == -1 {
+            // Dead key (e.g. `~`, `^`, `` ` ``, `'`, `"` on US-Intl / EU / ABNT2): emit its
+            // base printable ASCII symbol directly if present.
+            if let Some(c) = char::from_u32(u32::from(wbuf[0]))
+                && is_prompt_printable_char(c)
+            {
+                return Some(c);
+            }
+        }
+    }
+    if alt_gr {
+        None
+    } else {
+        vk_to_ascii_us_fallback(vk, shift, caps_lock)
+    }
+}
+
+/// Sanitizes clipboard text for a single-line Menyoo `TextPrompt`:
+/// strips `\r`, `\n`, `\t`, control characters, and non-ASCII bytes; trims accidental leading or
+/// trailing whitespace (e.g. copying `[2001:db8::1]:27015` from chat); preserves all printable
+/// ASCII symbols (`0x20..=0x7E`); and clamps cleanly to `max_append` characters.
+pub(crate) fn sanitize_clipboard_paste(raw: &str, max_append: usize) -> String {
+    if max_append == 0 {
+        return String::new();
+    }
+    let filtered: String = raw
+        .chars()
+        .filter(|&c| is_prompt_printable_char(c))
+        .collect();
+    let trimmed = filtered.trim();
+    trimmed.chars().take(max_append).collect()
+}
+
+/// Safely reads UTF-16 (`CF_UNICODETEXT`, with `CF_TEXT` fallback) text from the Windows clipboard
+/// using RAII guards for `GlobalUnlock` / `CloseClipboard` and a hard 2 KiB cap so pasting a
+/// huge clipboard buffer never allocates or stalls the input poller.
+fn read_clipboard_unicode_text() -> Option<String> {
+    const CF_TEXT: u32 = 1;
+    const CF_UNICODETEXT: u32 = 13;
+    const MAX_CLIP_BYTES: usize = 2048;
+
+    struct ClipboardGuard(CloseClipboardFn);
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                (self.0)();
+            }
+        }
+    }
+    struct GlobalLockGuard(GlobalUnlockFn, *mut std::ffi::c_void);
+    impl Drop for GlobalLockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                (self.0)(self.1);
+            }
+        }
+    }
+
+    let fns = resolve_clipboard_win32()?;
+    let mut opened = unsafe { (fns.open_clipboard)(std::ptr::null_mut()) != 0 };
+    if !opened {
+        std::thread::sleep(Duration::from_millis(2));
+        opened = unsafe { (fns.open_clipboard)(std::ptr::null_mut()) != 0 };
+    }
+    if !opened {
+        return None;
+    }
+    let _clip_guard = ClipboardGuard(fns.close_clipboard);
+
+    let h_uni = unsafe { (fns.get_clipboard_data)(CF_UNICODETEXT) };
+    if !h_uni.is_null() {
+        let byte_sz = unsafe { (fns.global_size)(h_uni) };
+        let max_units = (byte_sz.min(MAX_CLIP_BYTES)) / 2;
+        if max_units > 0 {
+            let ptr = unsafe { (fns.global_lock)(h_uni) } as *const u16;
+            if !ptr.is_null() {
+                let _lock_guard = GlobalLockGuard(fns.global_unlock, h_uni);
+                let slice = unsafe { std::slice::from_raw_parts(ptr, max_units) };
+                let end = slice.iter().position(|&u| u == 0).unwrap_or(slice.len());
+                return Some(String::from_utf16_lossy(&slice[..end]));
+            }
+        }
+    }
+
+    let h_ansi = unsafe { (fns.get_clipboard_data)(CF_TEXT) };
+    if !h_ansi.is_null() {
+        let byte_sz = unsafe { (fns.global_size)(h_ansi) };
+        let max_bytes = byte_sz.min(MAX_CLIP_BYTES);
+        if max_bytes > 0 {
+            let ptr = unsafe { (fns.global_lock)(h_ansi) } as *const u8;
+            if !ptr.is_null() {
+                let _lock_guard = GlobalLockGuard(fns.global_unlock, h_ansi);
+                let slice = unsafe { std::slice::from_raw_parts(ptr, max_bytes) };
+                let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                return Some(String::from_utf8_lossy(&slice[..end]).into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Inserts sanitized clipboard text directly into an active `TextPrompt`, respecting its 48-char
+/// buffer cap and firing a single UI feedback cue. Returns the number of characters appended.
+pub(crate) fn apply_pasted_text_to_state(state: &mut MenyooState, raw: &str) -> usize {
+    let Some(p) = state.text_prompt.as_mut() else {
+        return 0;
+    };
+    let remaining = MAX_TEXT_PROMPT_LEN.saturating_sub(p.buffer.len());
+    let clean = sanitize_clipboard_paste(raw, remaining);
+    if clean.is_empty() {
+        return 0;
+    }
+    p.buffer.push_str(&clean);
+    state.dirty = true;
+    sound::play(sound::MenuSound::NavUpDown);
+    clean.len()
+}
+
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 struct XInputGamepad {
@@ -804,6 +1275,7 @@ fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
 }
 
 const JOY_RETURNALL: u32 = 0x0000_00FF;
+const JOY_RETURN_BASIC: u32 = 0x0000_00C3; // X | Y | POV | BUTTONS fallback for picky HID drivers
 const JOY_POVCENTERED: u32 = 0xFFFF;
 const SONY_VID: u16 = 0x054C;
 const MICROSOFT_VID: u16 = 0x045E;
@@ -918,18 +1390,45 @@ fn resolve_winmm_joy() -> Option<WinmmJoyFns> {
     })
 }
 
-/// Classifies a WinMM/HID joystick (`JOYCAPSW.wMid`, `wPid`) into Xbox, PlayStation (PS5 DualSense /
-/// DualSense Edge / PS4 DualShock 4 over USB or Bluetooth), or Generic DirectInput.
+/// Classifies a WinMM/HID joystick (`JOYCAPSW.wMid`, `wPid`, and optional UTF-16 `szPname`)
+/// into Xbox, PlayStation (PS5 DualSense / DualSense Edge / PS4 DualShock 4 over USB or Bluetooth),
+/// or Generic DirectInput.
 #[inline]
-fn classify_joy_pad(mid: u16, pid: u16) -> u8 {
+fn classify_joy_pad_with_name(mid: u16, pid: u16, pname_utf16: &[u16]) -> u8 {
     if mid == SONY_VID {
         let _known_sony = matches!(pid, 0x0CE6 | 0x0DF2 | 0x05C4 | 0x09CC | 0x0BA0);
-        PAD_KIND_PLAYSTATION
-    } else if mid == MICROSOFT_VID {
+        return PAD_KIND_PLAYSTATION;
+    }
+    if !pname_utf16.is_empty() {
+        let end = pname_utf16
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(pname_utf16.len());
+        if end > 0 {
+            let name = String::from_utf16_lossy(&pname_utf16[..end]).to_ascii_lowercase();
+            if name.contains("dualsense")
+                || name.contains("dualshock")
+                || name.contains("wireless controller")
+                || name.contains("playstation")
+                || name.contains("ps5")
+                || name.contains("ps4")
+            {
+                return PAD_KIND_PLAYSTATION;
+            }
+        }
+    }
+    if mid == MICROSOFT_VID {
         PAD_KIND_XBOX
     } else {
         PAD_KIND_GENERIC
     }
+}
+
+/// Classifies a WinMM/HID joystick (`JOYCAPSW.wMid`, `wPid`) into Xbox, PlayStation, or Generic.
+#[cfg(test)]
+#[inline]
+fn classify_joy_pad(mid: u16, pid: u16) -> u8 {
+    classify_joy_pad_with_name(mid, pid, &[])
 }
 
 #[inline]
@@ -1014,99 +1513,60 @@ fn translate_joy_to_bridge(info: &JoyInfoEx, pad_kind: u8) -> (u32, u8, u8, f32,
     (mask, lt, rt, lx, ly)
 }
 
-#[inline]
-fn publish_joy_connected_state(info: &JoyInfoEx, pad_kind: u8) {
-    let (mask, lt, rt, lx, ly) = translate_joy_to_bridge(info, pad_kind);
-    BRIDGE.pad_kind.store(pad_kind, Ordering::Relaxed);
-    BRIDGE.pad_lt_u8.store(u32::from(lt), Ordering::Relaxed);
-    BRIDGE.pad_rt_u8.store(u32::from(rt), Ordering::Relaxed);
-    BRIDGE.pad_lx_bits.store(lx.to_bits(), Ordering::Relaxed);
-    BRIDGE.pad_ly_bits.store(ly.to_bits(), Ordering::Relaxed);
-    if !HOST_FEEDS_GAMEPAD.load(Ordering::Relaxed) {
-        let _ = feed_gamepad_buttons_inner(mask, true);
-    }
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PadSample {
+    mask: u32,
+    lt: u8,
+    rt: u8,
+    lx: f32,
+    ly: f32,
+    kind: u8,
+    active: bool,
+    src: u8,
 }
 
-/// Polls native PS5 DualSense, PS4 DualShock 4, and generic DirectInput/HID pads via `winmm.dll`.
-/// Uses 1 Hz backoff when no WinMM pad is connected (`0.00 ms` idle for KB+M users) and full
-/// 125 Hz polling on the single active slot once connected.
-fn poll_winmm_gamepad(now_ms: u64, skip_xbox_slots: bool) -> bool {
-    let Some(joy) = resolve_winmm_joy() else {
-        return false;
-    };
+#[inline]
+fn joy_has_activity(info: &JoyInfoEx) -> bool {
+    let pov_active = info.dw_pov != JOY_POVCENTERED && info.dw_pov < 36000;
+    let lx_delta = (info.dw_xpos.min(65535) as i32 - 32767).abs();
+    let ly_delta = (info.dw_ypos.min(65535) as i32 - 32767).abs();
+    info.dw_buttons != 0 || pov_active || lx_delta > 8000 || ly_delta > 8000
+}
+
+#[inline]
+fn read_joy_pos_ex(get_pos_ex: JoyGetPosExFn, slot: u32) -> Option<JoyInfoEx> {
     let mut info = JoyInfoEx::default();
-
-    // Fast path: poll the already-connected WinMM/DualSense slot directly at 125 Hz (1 call).
-    let active_slot = JOY_ACTIVE_SLOT.load(Ordering::Relaxed);
-    if active_slot >= 0 {
-        // SAFETY: valid `winmm!joyGetPosEx` entrypoint and size-initialized `JoyInfoEx`.
-        if unsafe { (joy.get_pos_ex)(active_slot as u32, &mut info) } == 0 {
-            let kind = JOY_ACTIVE_KIND.load(Ordering::Relaxed);
-            if !skip_xbox_slots || kind != PAD_KIND_XBOX {
-                publish_joy_connected_state(&info, kind);
-                return true;
-            }
-        }
-        JOY_ACTIVE_SLOT.store(-1, Ordering::Relaxed);
-        JOY_LAST_PROBE_MS.store(now_ms, Ordering::Relaxed);
+    // SAFETY: valid `winmm!joyGetPosEx` entrypoint and size-initialized `JoyInfoEx`.
+    if unsafe { get_pos_ex(slot, &mut info) } == 0 {
+        return Some(info);
     }
-
-    // Disconnected backoff: probe WinMM slots at 1 Hz (1000 ms) so KB+M users incur ~0.00 ms!
-    let last_probe = JOY_LAST_PROBE_MS.load(Ordering::Relaxed);
-    if !should_probe_xinput_slot(false, last_probe, now_ms) {
-        return false;
+    // Retry with core X/Y/POV/Buttons flags for Bluetooth/HID drivers that reject extended axes.
+    info = JoyInfoEx::default();
+    info.dw_flags = JOY_RETURN_BASIC;
+    if unsafe { get_pos_ex(slot, &mut info) } == 0 {
+        return Some(info);
     }
-    JOY_LAST_PROBE_MS.store(now_ms, Ordering::Relaxed);
-
-    let mut fallback_generic: Option<(i32, u8, JoyInfoEx)> = None;
-    for slot in 0u32..16u32 {
-        info = JoyInfoEx::default();
-        // SAFETY: valid `winmm!joyGetPosEx` entrypoint and size-initialized `JoyInfoEx`.
-        if unsafe { (joy.get_pos_ex)(slot, &mut info) } != 0 {
-            continue;
-        }
-        let mut caps = JoyCapsW::default();
-        let kind = if unsafe {
-            (joy.get_dev_caps_w)(slot as usize, &mut caps, std::mem::size_of::<JoyCapsW>() as u32)
-        } == 0
-        {
-            classify_joy_pad(caps.w_mid, caps.w_pid)
-        } else {
-            PAD_KIND_GENERIC
-        };
-        if skip_xbox_slots && kind == PAD_KIND_XBOX {
-            continue;
-        }
-        // Prefer PlayStation DualSense / DS4 immediately over any virtual/generic HID device!
-        if kind == PAD_KIND_PLAYSTATION {
-            JOY_ACTIVE_SLOT.store(slot as i32, Ordering::Relaxed);
-            JOY_ACTIVE_KIND.store(kind, Ordering::Relaxed);
-            publish_joy_connected_state(&info, kind);
-            return true;
-        }
-        if fallback_generic.is_none() {
-            fallback_generic = Some((slot as i32, kind, info));
-        }
-    }
-
-    if let Some((slot, kind, snap)) = fallback_generic {
-        JOY_ACTIVE_SLOT.store(slot, Ordering::Relaxed);
-        JOY_ACTIVE_KIND.store(kind, Ordering::Relaxed);
-        publish_joy_connected_state(&snap, kind);
-        return true;
-    }
-    false
+    None
 }
 
 #[inline]
-fn should_probe_xinput_slot(connected: bool, last_probe_ms: u64, now_ms: u64) -> bool {
-    connected
-        || last_probe_ms == 0
-        || now_ms.saturating_sub(last_probe_ms) >= XINPUT_DISCONNECTED_REPROBE_MS
+fn pad_sample_from_joy(info: &JoyInfoEx, pad_kind: u8) -> PadSample {
+    let (mask, lt, rt, lx, ly) = translate_joy_to_bridge(info, pad_kind);
+    let active = joy_has_activity(info) || mask != 0 || lt > 12 || rt > 12;
+    PadSample {
+        mask,
+        lt,
+        rt,
+        lx,
+        ly,
+        kind: pad_kind,
+        active,
+        src: PAD_SRC_WINMM,
+    }
 }
 
 #[inline]
-fn publish_xinput_connected_state(state: &XInputState) {
+fn pad_sample_from_xinput(state: &XInputState, src: u8) -> PadSample {
     let norm_axis = |v: i16| -> f32 {
         const DZ: f32 = 7849.0;
         let fv = f32::from(v);
@@ -1116,32 +1576,388 @@ fn publish_xinput_connected_state(state: &XInputState) {
             ((fv.abs() - DZ) / (32767.0 - DZ)).clamp(0.0, 1.0).copysign(fv)
         }
     };
-    BRIDGE.pad_kind.store(PAD_KIND_XBOX, Ordering::Relaxed);
-    BRIDGE.pad_lt_u8.store(u32::from(state.gamepad.b_left_trigger), Ordering::Relaxed);
-    BRIDGE.pad_rt_u8.store(u32::from(state.gamepad.b_right_trigger), Ordering::Relaxed);
-    BRIDGE.pad_lx_bits.store(norm_axis(state.gamepad.s_thumb_lx).to_bits(), Ordering::Relaxed);
-    BRIDGE.pad_ly_bits.store(norm_axis(state.gamepad.s_thumb_ly).to_bits(), Ordering::Relaxed);
-    // When running via standalone proxy DLL (or when host reports no connected pad),
-    // translate XInput buttons directly so `RB + D-Pad Left` works on any DX12 app!
-    if !HOST_FEEDS_GAMEPAD.load(Ordering::Relaxed) {
-        let xb = state.gamepad.w_buttons;
-        let mut mask = 0u32;
-        if (xb & 0x0010) != 0 { mask |= 0x0001; } // Start (Menu)
-        if (xb & 0x0020) != 0 { mask |= 0x0002; } // Back (View)
-        if (xb & 0x1000) != 0 { mask |= 0x0004; } // A
-        if (xb & 0x2000) != 0 { mask |= 0x0008; } // B
-        if (xb & 0x4000) != 0 { mask |= 0x0010; } // X
-        if (xb & 0x8000) != 0 { mask |= 0x0020; } // Y
-        if (xb & 0x0001) != 0 { mask |= 0x0040; } // D-Pad Up
-        if (xb & 0x0002) != 0 { mask |= 0x0080; } // D-Pad Down
-        if (xb & 0x0004) != 0 { mask |= 0x0100; } // D-Pad Left
-        if (xb & 0x0008) != 0 { mask |= 0x0200; } // D-Pad Right
-        if (xb & 0x0100) != 0 { mask |= 0x0400; } // LB
-        if (xb & 0x0200) != 0 { mask |= 0x0800; } // RB
-        if (xb & 0x0040) != 0 { mask |= 0x1000; } // L3
-        if (xb & 0x0080) != 0 { mask |= 0x2000; } // R3
-        let _ = feed_gamepad_buttons_inner(mask, true);
+    let xb = state.gamepad.w_buttons;
+    let mut mask = 0u32;
+    if (xb & 0x0010) != 0 { mask |= 0x0001; } // Start (Menu)
+    if (xb & 0x0020) != 0 { mask |= 0x0002; } // Back (View)
+    if (xb & 0x1000) != 0 { mask |= 0x0004; } // A
+    if (xb & 0x2000) != 0 { mask |= 0x0008; } // B
+    if (xb & 0x4000) != 0 { mask |= 0x0010; } // X
+    if (xb & 0x8000) != 0 { mask |= 0x0020; } // Y
+    if (xb & 0x0001) != 0 { mask |= 0x0040; } // D-Pad Up
+    if (xb & 0x0002) != 0 { mask |= 0x0080; } // D-Pad Down
+    if (xb & 0x0004) != 0 { mask |= 0x0100; } // D-Pad Left
+    if (xb & 0x0008) != 0 { mask |= 0x0200; } // D-Pad Right
+    if (xb & 0x0100) != 0 { mask |= 0x0400; } // LB
+    if (xb & 0x0200) != 0 { mask |= 0x0800; } // RB
+    if (xb & 0x0040) != 0 { mask |= 0x1000; } // L3
+    if (xb & 0x0080) != 0 { mask |= 0x2000; } // R3
+    PadSample {
+        mask,
+        lt: state.gamepad.b_left_trigger,
+        rt: state.gamepad.b_right_trigger,
+        lx: norm_axis(state.gamepad.s_thumb_lx),
+        ly: norm_axis(state.gamepad.s_thumb_ly),
+        kind: PAD_KIND_XBOX,
+        active: xinput_has_activity(state),
+        src,
     }
+}
+
+#[inline]
+fn publish_pad_sample(s: &PadSample) {
+    BRIDGE.pad_kind.store(s.kind, Ordering::Relaxed);
+    BRIDGE.pad_lt_u8.store(u32::from(s.lt), Ordering::Relaxed);
+    BRIDGE.pad_rt_u8.store(u32::from(s.rt), Ordering::Relaxed);
+    BRIDGE.pad_lx_bits.store(s.lx.to_bits(), Ordering::Relaxed);
+    BRIDGE.pad_ly_bits.store(s.ly.to_bits(), Ordering::Relaxed);
+    if !HOST_FEEDS_GAMEPAD.load(Ordering::Relaxed) {
+        let _ = feed_gamepad_buttons_inner(s.mask, true);
+    }
+}
+
+/// Lock-free ingestion of live Sony DualSense / DualShock 4 RawInput HID reports snooped by
+/// `dxgi.dll!hook_get_raw_input_data` (USB + Bluetooth short/extended reports).
+/// Never locks `RUNTIME` on the host input thread; arbitrated cleanly by Menyoo's 125 Hz poller.
+pub fn note_raw_hid_gamepad(mask: u32, lt: u8, rt: u8, lx: f32, ly: f32, pad_kind: u8) {
+    if !enabled() {
+        return;
+    }
+    RAW_HID_PAD_MASK.store(mask, Ordering::Relaxed);
+    RAW_HID_PAD_TRIGS.store(u16::from(lt) | (u16::from(rt) << 8), Ordering::Relaxed);
+    RAW_HID_PAD_LX_BITS.store(lx.to_bits(), Ordering::Relaxed);
+    RAW_HID_PAD_LY_BITS.store(ly.to_bits(), Ordering::Relaxed);
+    RAW_HID_PAD_KIND.store(pad_kind, Ordering::Relaxed);
+    RAW_HID_PAD_LAST_MS.store(monotonic_ms(), Ordering::Release);
+}
+
+/// Lock-free ingestion of live unmasked `XInputGetState` reads snooped by `dxgi.dll`'s host IAT
+/// hook, ensuring local `xinput1_3.dll`/`xinput9_1_0.dll` DualSense wrappers & `XInputGetStateEx`
+/// ordinal `#100` hosts work even if `System32\xinput1_4.dll` reports no device.
+pub fn note_host_xinput_gamepad(w_buttons: u16, lt: u8, rt: u8, lx: i16, ly: i16) {
+    if !enabled() {
+        return;
+    }
+    HOST_XINPUT_BUTTONS.store(w_buttons, Ordering::Relaxed);
+    HOST_XINPUT_TRIGS.store(u16::from(lt) | (u16::from(rt) << 8), Ordering::Relaxed);
+    HOST_XINPUT_LX.store(i32::from(lx), Ordering::Relaxed);
+    HOST_XINPUT_LY.store(i32::from(ly), Ordering::Relaxed);
+    HOST_XINPUT_LAST_MS.store(monotonic_ms(), Ordering::Release);
+}
+
+#[inline]
+fn sdl_btn_to_bridge_bit(btn: i32) -> u32 {
+    match btn {
+        0 => 0x0004,  // SDL_GAMEPAD_BUTTON_SOUTH (A / Cross)
+        1 => 0x0008,  // SDL_GAMEPAD_BUTTON_EAST (B / Circle)
+        2 => 0x0010,  // SDL_GAMEPAD_BUTTON_WEST (X / Square)
+        3 => 0x0020,  // SDL_GAMEPAD_BUTTON_NORTH (Y / Triangle)
+        4 => 0x0002,  // BACK / Create
+        6 => 0x0001,  // START / Options
+        7 => 0x1000,  // L3
+        8 => 0x2000,  // R3
+        9 => 0x0400,  // LB / L1
+        10 => 0x0800, // RB / R1
+        11 => 0x0040, // DPAD_UP
+        12 => 0x0080, // DPAD_DOWN
+        13 => 0x0100, // DPAD_LEFT
+        14 => 0x0200, // DPAD_RIGHT
+        _ => 0,
+    }
+}
+
+/// Lock-free ingestion of live unmasked `SDL_GetGamepadButton` / `SDL_PollEvent` button states
+/// snooped by `dxgi.dll` on SDL3/SDL2 hosts (so PS5 DualSense / DS4 / Xbox controllers handled
+/// via `SDL3.dll` open & navigate Menyoo seamlessly!).
+pub fn note_host_sdl_gamepad_button(btn: i32, pressed: bool) {
+    if !enabled() || !(0..=14).contains(&btn) {
+        return;
+    }
+    let raw_bit = 1u32 << (btn as u32);
+    let bridge_bit = sdl_btn_to_bridge_bit(btn);
+    if pressed {
+        HOST_SDL_RAW_MASK.fetch_or(raw_bit, Ordering::Relaxed);
+        if bridge_bit != 0 {
+            HOST_SDL_BUTTONS.fetch_or(bridge_bit, Ordering::Relaxed);
+        }
+    } else {
+        HOST_SDL_RAW_MASK.fetch_and(!raw_bit, Ordering::Relaxed);
+        if bridge_bit != 0 {
+            HOST_SDL_BUTTONS.fetch_and(!bridge_bit, Ordering::Relaxed);
+        }
+        // Clear any close-release latch bit immediately when the user physically releases the button.
+        MENU_NAV_CLOSE_SDL_HELD.fetch_and(!raw_bit, Ordering::Relaxed);
+    }
+    HOST_SDL_LAST_MS.store(monotonic_ms(), Ordering::Release);
+}
+
+fn read_fresh_host_sdl_sample(now_ms: u64) -> Option<PadSample> {
+    let last = HOST_SDL_LAST_MS.load(Ordering::Acquire);
+    if last == 0 || now_ms.saturating_sub(last) > HOST_SDL_STALE_MS {
+        return None;
+    }
+    let mask = HOST_SDL_BUTTONS.load(Ordering::Relaxed);
+    let kind = if JOY_ACTIVE_KIND.load(Ordering::Relaxed) == PAD_KIND_PLAYSTATION
+        || BRIDGE.pad_kind.load(Ordering::Relaxed) == PAD_KIND_PLAYSTATION
+    {
+        PAD_KIND_PLAYSTATION
+    } else {
+        PAD_KIND_XBOX
+    };
+    Some(PadSample {
+        mask,
+        lt: 0,
+        rt: 0,
+        lx: 0.0,
+        ly: 0.0,
+        kind,
+        active: mask != 0,
+        src: PAD_SRC_HOST_SDL,
+    })
+}
+
+fn read_fresh_raw_hid_sample(now_ms: u64) -> Option<PadSample> {
+    let last = RAW_HID_PAD_LAST_MS.load(Ordering::Acquire);
+    if last == 0 || now_ms.saturating_sub(last) > RAW_HID_STALE_MS {
+        return None;
+    }
+    let mask = RAW_HID_PAD_MASK.load(Ordering::Relaxed);
+    let trigs = RAW_HID_PAD_TRIGS.load(Ordering::Relaxed);
+    let lt = (trigs & 0xFF) as u8;
+    let rt = (trigs >> 8) as u8;
+    let lx = f32::from_bits(RAW_HID_PAD_LX_BITS.load(Ordering::Relaxed));
+    let ly = f32::from_bits(RAW_HID_PAD_LY_BITS.load(Ordering::Relaxed));
+    let kind = RAW_HID_PAD_KIND.load(Ordering::Relaxed);
+    let active = mask != 0 || lt > 12 || rt > 12 || lx.abs() > 0.01 || ly.abs() > 0.01;
+    Some(PadSample {
+        mask,
+        lt,
+        rt,
+        lx,
+        ly,
+        kind,
+        active,
+        src: PAD_SRC_RAW_HID,
+    })
+}
+
+fn read_fresh_host_xinput_sample(now_ms: u64) -> Option<PadSample> {
+    let last = HOST_XINPUT_LAST_MS.load(Ordering::Acquire);
+    if last == 0 || now_ms.saturating_sub(last) > HOST_XINPUT_STALE_MS {
+        return None;
+    }
+    let trigs = HOST_XINPUT_TRIGS.load(Ordering::Relaxed);
+    let state = XInputState {
+        dw_packet_number: 0,
+        gamepad: XInputGamepad {
+            w_buttons: HOST_XINPUT_BUTTONS.load(Ordering::Relaxed),
+            b_left_trigger: (trigs & 0xFF) as u8,
+            b_right_trigger: (trigs >> 8) as u8,
+            s_thumb_lx: HOST_XINPUT_LX.load(Ordering::Relaxed).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            s_thumb_ly: HOST_XINPUT_LY.load(Ordering::Relaxed).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            s_thumb_rx: 0,
+            s_thumb_ry: 0,
+        },
+    };
+    Some(pad_sample_from_xinput(&state, PAD_SRC_HOST_XINPUT))
+}
+
+/// Deterministic multi-controller arbitrator:
+/// 1. Any controller with live input activity immediately wins (never blocked by an idle Xbox /
+///    ViGEm / Steam virtual XInput pad or stale idle WinMM slot!).
+/// 2. When all connected pads are idle, keeps the sticky `last_active_src` so button release edges
+///    and PlayStation/Xbox glyphs stay rock-steady with zero flicker.
+fn choose_winning_pad_sample(
+    direct_xinput: Option<PadSample>,
+    host_xinput: Option<PadSample>,
+    winmm: Option<PadSample>,
+    raw_hid: Option<PadSample>,
+    host_sdl: Option<PadSample>,
+    last_active_src: u8,
+) -> Option<PadSample> {
+    // 1. Active input always wins: RawHID PS > WinMM PS > Host SDL > Direct XInput > Host XInput > WinMM Generic.
+    if let Some(s) = raw_hid.filter(|s| s.active) {
+        return Some(s);
+    }
+    if let Some(s) = winmm.filter(|s| s.active && s.kind == PAD_KIND_PLAYSTATION) {
+        return Some(s);
+    }
+    if let Some(s) = host_sdl.filter(|s| s.active) {
+        return Some(s);
+    }
+    if let Some(s) = direct_xinput.filter(|s| s.active) {
+        return Some(s);
+    }
+    if let Some(s) = host_xinput.filter(|s| s.active) {
+        return Some(s);
+    }
+    if let Some(s) = winmm.filter(|s| s.active) {
+        return Some(s);
+    }
+
+    // 2. All connected controllers are idle: keep whichever backend was last active.
+    let candidates = [raw_hid, winmm, host_sdl, direct_xinput, host_xinput];
+    if last_active_src != PAD_SRC_NONE
+        && let Some(sticky) = candidates
+            .into_iter()
+            .flatten()
+            .find(|s| s.src == last_active_src)
+    {
+        return Some(sticky);
+    }
+
+    // 3. Initial idle priority: RawHID PS > WinMM PS > Host SDL > Direct XInput > Host XInput > WinMM Generic.
+    if let Some(s) = raw_hid {
+        return Some(s);
+    }
+    if let Some(s) = winmm.filter(|s| s.kind == PAD_KIND_PLAYSTATION) {
+        return Some(s);
+    }
+    if let Some(s) = host_sdl {
+        return Some(s);
+    }
+    if let Some(s) = direct_xinput {
+        return Some(s);
+    }
+    if let Some(s) = host_xinput {
+        return Some(s);
+    }
+    winmm
+}
+
+/// Polls native PS5 DualSense, PS4 DualShock 4, and generic DirectInput/HID pads via `winmm.dll`.
+/// - 1 Hz backoff when no WinMM pad is connected (`0.00 ms` idle for KB+M users).
+/// - Full 125 Hz polling (`1` call) on the active slot once connected.
+/// - 4 Hz background check across slots `0..15` ONLY while the current WinMM slot is idle, so
+///   switching DualSense between USB and Bluetooth (or having an idle keyboard/virtual joystick on
+///   slot 0) immediately switches onto the active DualSense slot on the very first button press!
+fn poll_winmm_sample(now_ms: u64, skip_xbox_slots: bool) -> Option<PadSample> {
+    let joy = resolve_winmm_joy()?;
+
+    let probe_slot_kind = |slot: u32| -> u8 {
+        let mut caps = JoyCapsW::default();
+        if unsafe {
+            (joy.get_dev_caps_w)(slot as usize, &mut caps, std::mem::size_of::<JoyCapsW>() as u32)
+        } == 0
+        {
+            classify_joy_pad_with_name(caps.w_mid, caps.w_pid, &caps.sz_pname)
+        } else {
+            PAD_KIND_GENERIC
+        }
+    };
+
+    // Fast path: poll the already-connected WinMM/DualSense slot directly at 125 Hz (1 call).
+    let active_slot = JOY_ACTIVE_SLOT.load(Ordering::Relaxed);
+    if active_slot >= 0 {
+        let active_u32 = active_slot as u32;
+        if let Some(info) = read_joy_pos_ex(joy.get_pos_ex, active_u32) {
+            let kind = JOY_ACTIVE_KIND.load(Ordering::Relaxed);
+            let allowed = !skip_xbox_slots || kind != PAD_KIND_XBOX;
+            if allowed {
+                let sample = pad_sample_from_joy(&info, kind);
+                if sample.active {
+                    return Some(sample);
+                }
+                // Current WinMM slot is idle: check other slots at 4 Hz (250 ms) to escape stale
+                // BT/USB slot-0 zombies or idle generic HID devices (e.g. analog keyboards / vJoy)!
+                let last_probe = JOY_LAST_PROBE_MS.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last_probe) >= JOY_IDLE_RESCAN_MS {
+                    JOY_LAST_PROBE_MS.store(now_ms, Ordering::Relaxed);
+                    let mut upgrade_ps: Option<(i32, PadSample)> = None;
+                    for slot in 0u32..16u32 {
+                        if slot == active_u32 {
+                            continue;
+                        }
+                        let Some(other_info) = read_joy_pos_ex(joy.get_pos_ex, slot) else {
+                            continue;
+                        };
+                        let other_kind = probe_slot_kind(slot);
+                        if skip_xbox_slots && other_kind == PAD_KIND_XBOX {
+                            continue;
+                        }
+                        let other_sample = pad_sample_from_joy(&other_info, other_kind);
+                        if other_sample.active {
+                            JOY_ACTIVE_SLOT.store(slot as i32, Ordering::Relaxed);
+                            JOY_ACTIVE_KIND.store(other_kind, Ordering::Relaxed);
+                            return Some(other_sample);
+                        }
+                        if kind != PAD_KIND_PLAYSTATION
+                            && other_kind == PAD_KIND_PLAYSTATION
+                            && upgrade_ps.is_none()
+                        {
+                            upgrade_ps = Some((slot as i32, other_sample));
+                        }
+                    }
+                    if let Some((ps_slot, ps_sample)) = upgrade_ps {
+                        JOY_ACTIVE_SLOT.store(ps_slot, Ordering::Relaxed);
+                        JOY_ACTIVE_KIND.store(PAD_KIND_PLAYSTATION, Ordering::Relaxed);
+                        return Some(ps_sample);
+                    }
+                }
+                return Some(sample);
+            }
+        }
+        JOY_ACTIVE_SLOT.store(-1, Ordering::Relaxed);
+        JOY_LAST_PROBE_MS.store(now_ms, Ordering::Relaxed);
+    }
+
+    // Disconnected backoff: probe WinMM slots at 1 Hz (1000 ms) so KB+M users incur ~0.00 ms!
+    let last_probe = JOY_LAST_PROBE_MS.load(Ordering::Relaxed);
+    if !should_probe_xinput_slot(false, last_probe, now_ms) {
+        return None;
+    }
+    JOY_LAST_PROBE_MS.store(now_ms, Ordering::Relaxed);
+
+    let mut active_generic: Option<(i32, u8, PadSample)> = None;
+    let mut idle_ps: Option<(i32, PadSample)> = None;
+    let mut idle_generic: Option<(i32, u8, PadSample)> = None;
+    for slot in 0u32..16u32 {
+        let Some(info) = read_joy_pos_ex(joy.get_pos_ex, slot) else {
+            continue;
+        };
+        let kind = probe_slot_kind(slot);
+        if skip_xbox_slots && kind == PAD_KIND_XBOX {
+            continue;
+        }
+        let sample = pad_sample_from_joy(&info, kind);
+        // Priority 1: Active PlayStation DualSense / DS4 wins immediately!
+        if sample.active && kind == PAD_KIND_PLAYSTATION {
+            JOY_ACTIVE_SLOT.store(slot as i32, Ordering::Relaxed);
+            JOY_ACTIVE_KIND.store(kind, Ordering::Relaxed);
+            return Some(sample);
+        }
+        if sample.active && active_generic.is_none() {
+            active_generic = Some((slot as i32, kind, sample));
+        } else if kind == PAD_KIND_PLAYSTATION && idle_ps.is_none() {
+            idle_ps = Some((slot as i32, sample));
+        } else if idle_generic.is_none() {
+            idle_generic = Some((slot as i32, kind, sample));
+        }
+    }
+
+    if let Some((slot, kind, sample)) = active_generic {
+        JOY_ACTIVE_SLOT.store(slot, Ordering::Relaxed);
+        JOY_ACTIVE_KIND.store(kind, Ordering::Relaxed);
+        return Some(sample);
+    }
+    if let Some((slot, sample)) = idle_ps {
+        JOY_ACTIVE_SLOT.store(slot, Ordering::Relaxed);
+        JOY_ACTIVE_KIND.store(PAD_KIND_PLAYSTATION, Ordering::Relaxed);
+        return Some(sample);
+    }
+    if let Some((slot, kind, sample)) = idle_generic {
+        JOY_ACTIVE_SLOT.store(slot, Ordering::Relaxed);
+        JOY_ACTIVE_KIND.store(kind, Ordering::Relaxed);
+        return Some(sample);
+    }
+    None
+}
+
+#[inline]
+fn should_probe_xinput_slot(connected: bool, last_probe_ms: u64, now_ms: u64) -> bool {
+    connected
+        || last_probe_ms == 0
+        || now_ms.saturating_sub(last_probe_ms) >= XINPUT_DISCONNECTED_REPROBE_MS
 }
 
 #[inline]
@@ -1168,52 +1984,95 @@ fn poll_xinput_analog(focused: bool) {
         return;
     }
     let now_ms = monotonic_ms();
+    let mut direct_xinput: Option<PadSample> = None;
+
     if let Some(get_state) = resolve_xinput_get_state() {
         let mut state = XInputState::default();
 
-        // Pass 1: Poll already-connected XInput slot(s) at full 125 Hz (zero added latency,
-        // and never probes disconnected ports 1..3 while an active controller is present).
+        // Pass 1: Poll already-connected XInput slot(s) at full 125 Hz; pick first active slot
+        // (or keep first connected idle slot so an idle virtual Xbox pad never blocks DualSense!).
         for idx in 0..4usize {
             if XINPUT_CONNECTED[idx].load(Ordering::Relaxed) {
                 // SAFETY: valid XInputGetState entrypoint & initialized `XInputState` buffer.
                 if unsafe { get_state(idx as u32, &mut state) } == 0 {
-                    // If an Xbox pad is idle while a PlayStation DualSense/DS4 pad is also plugged in,
-                    // let the active PlayStation pad stay in control without fighting XInput!
-                    if !xinput_has_activity(&state)
-                        && JOY_ACTIVE_SLOT.load(Ordering::Relaxed) >= 0
-                        && JOY_ACTIVE_KIND.load(Ordering::Relaxed) == PAD_KIND_PLAYSTATION
-                        && poll_winmm_gamepad(now_ms, true)
-                    {
-                        return;
+                    let s = pad_sample_from_xinput(&state, PAD_SRC_XINPUT);
+                    if s.active {
+                        direct_xinput = Some(s);
+                        break;
                     }
-                    publish_xinput_connected_state(&state);
-                    return;
+                    if direct_xinput.is_none() {
+                        direct_xinput = Some(s);
+                    }
+                } else {
+                    XINPUT_CONNECTED[idx].store(false, Ordering::Relaxed);
+                    XINPUT_LAST_PROBE_MS[idx].store(now_ms, Ordering::Relaxed);
                 }
-                XINPUT_CONNECTED[idx].store(false, Ordering::Relaxed);
-                XINPUT_LAST_PROBE_MS[idx].store(now_ms, Ordering::Relaxed);
             }
         }
 
-        // Pass 2: Back off disconnected XInput ports to 1 Hz (1000 ms) so KB+M users incur 4 calls/sec
-        // instead of 500 `XInputGetState` calls/sec!
-        for idx in 0..4usize {
-            let last = XINPUT_LAST_PROBE_MS[idx].load(Ordering::Relaxed);
-            if !should_probe_xinput_slot(false, last, now_ms) {
-                continue;
-            }
-            XINPUT_LAST_PROBE_MS[idx].store(now_ms, Ordering::Relaxed);
-            // SAFETY: valid XInputGetState entrypoint & initialized `XInputState` buffer.
-            if unsafe { get_state(idx as u32, &mut state) } == 0 {
-                XINPUT_CONNECTED[idx].store(true, Ordering::Relaxed);
-                publish_xinput_connected_state(&state);
-                return;
+        // Pass 2: Probe disconnected XInput ports at 1 Hz (1000 ms) only if no XInput slot is active.
+        if !direct_xinput.is_some_and(|s| s.active) {
+            for idx in 0..4usize {
+                if XINPUT_CONNECTED[idx].load(Ordering::Relaxed) {
+                    continue;
+                }
+                let last = XINPUT_LAST_PROBE_MS[idx].load(Ordering::Relaxed);
+                if !should_probe_xinput_slot(false, last, now_ms) {
+                    continue;
+                }
+                XINPUT_LAST_PROBE_MS[idx].store(now_ms, Ordering::Relaxed);
+                // SAFETY: valid XInputGetState entrypoint & initialized `XInputState` buffer.
+                if unsafe { get_state(idx as u32, &mut state) } == 0 {
+                    XINPUT_CONNECTED[idx].store(true, Ordering::Relaxed);
+                    let s = pad_sample_from_xinput(&state, PAD_SRC_XINPUT);
+                    if s.active {
+                        direct_xinput = Some(s);
+                        break;
+                    }
+                    if direct_xinput.is_none() {
+                        direct_xinput = Some(s);
+                    }
+                }
             }
         }
     }
 
-    // Pass 3: Native PS5 DualSense / PS4 DualShock 4 / Generic DirectInput fallback (`winmm.dll`)
-    // over both USB and Bluetooth without DS4Windows (1 Hz disconnected backoff = 0.00 ms idle!).
-    if poll_winmm_gamepad(now_ms, false) {
+    // Fresh RawInput Sony HID (DualSense/DS4 USB + Bluetooth), Host-Snooped SDL3/SDL2, &
+    // Host-Snooped XInput snapshots populated lock-free by `dxgi.dll` IAT hooks (0 syscalls here!).
+    let raw_hid = read_fresh_raw_hid_sample(now_ms);
+    let host_sdl = read_fresh_host_sdl_sample(now_ms);
+    let host_xinput = if direct_xinput.is_some_and(|s| s.active) {
+        None
+    } else {
+        read_fresh_host_xinput_sample(now_ms)
+    };
+
+    // Pass 3: Native PS5 DualSense / PS4 DualShock 4 / Generic DirectInput (`winmm.dll`) over
+    // USB and Bluetooth. ALWAYS allowed to probe/read whenever XInput, RawHID & SDL are idle so an
+    // idle virtual Xbox / ViGEm / Steam XInput port can NEVER deadlock DualSense!
+    let skip_winmm = direct_xinput.is_some_and(|s| s.active)
+        || raw_hid.is_some_and(|s| s.active)
+        || host_sdl.is_some_and(|s| s.active);
+    let any_xinput_connected = direct_xinput.is_some() || host_xinput.is_some();
+    let winmm = if skip_winmm {
+        None
+    } else {
+        poll_winmm_sample(now_ms, any_xinput_connected)
+    };
+
+    let last_src = LAST_ACTIVE_PAD_SRC.load(Ordering::Relaxed);
+    if let Some(winner) = choose_winning_pad_sample(
+        direct_xinput,
+        host_xinput,
+        winmm,
+        raw_hid,
+        host_sdl,
+        last_src,
+    ) {
+        if winner.active {
+            LAST_ACTIVE_PAD_SRC.store(winner.src, Ordering::Relaxed);
+        }
+        publish_pad_sample(&winner);
         return;
     }
 
@@ -1298,7 +2157,7 @@ fn poll_keyboard_now() {
     }
     let hwnd = unsafe { GetForegroundWindow() };
     let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let fg_tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if pid != std::process::id() {
         if BRIDGE.freecam_roll_input.load(Ordering::Relaxed) != 0 {
             BRIDGE.freecam_roll_input.store(0, Ordering::Relaxed);
@@ -1481,73 +2340,136 @@ fn poll_keyboard_now() {
         return;
     }
 
-    // 1. If an in-menu keyboard text prompt is open, capture typing cleanly!
+    // 1. If an in-menu keyboard text prompt is open, capture ALL printable ASCII symbols,
+    //    international layouts (`ToUnicodeEx`), synthetic touch/virtual chars, and `Ctrl+V` paste!
     static PREV_TEXT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
+    static PREV_CTRL_F: AtomicBool = AtomicBool::new(false);
+    static BACKSPACE_REPEAT: Mutex<(Option<Instant>, Option<Instant>)> = Mutex::new((None, None));
     if rt.state.text_prompt.is_some() {
         sync_capture_flags(&rt.state);
+        PREV_CTRL_F.store(key_down(0x11) && key_down(0x46), Ordering::Relaxed);
         static PREV_KEYS: Mutex<[bool; 256]> = Mutex::new([false; 256]);
         let mut prev = PREV_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut synth_chars = Vec::new();
+        drain_synthetic_text_chars(&mut synth_chars);
+
         if !PREV_TEXT_PROMPT_OPEN.swap(true, Ordering::Relaxed) {
             // Seed currently held keys (e.g. Enter that opened the prompt) so they don't
             // instantaneously confirm or inject phantom characters on the opening poll!
             for (vk, slot) in prev.iter_mut().enumerate() {
                 *slot = key_down(vk as i32);
             }
+            if let Ok(mut rep) = BACKSPACE_REPEAT.lock() {
+                *rep = (None, None);
+            }
             return;
         }
+
+        // Apply any synthetic/Unicode-keyboard (`scancode == 0`) characters forwarded from `WM_CHAR`.
+        for c in synth_chars {
+            rt.state.handle_text_input(Some(c), false, false, false);
+        }
+
         let edge = |vk: usize, p: &mut [bool; 256]| -> bool {
             let down = key_down(vk as i32);
             let fired = down && !p[vk];
             p[vk] = down;
             fired
         };
+
+        // Track CapsLock toggles locally too so preview/non-WndProc hosts stay accurate.
+        if edge(0x14, &mut prev) {
+            let cur = caps_lock_is_on();
+            note_caps_lock_state(!cur);
+        }
+
         let shift = key_down(0x10);
+        let ctrl_any = key_down(0x11);
+        let alt_any = key_down(0x12);
+        let alt_right = key_down(0xA5);
+        let alt_gr = alt_right || (ctrl_any && alt_any);
+        let ctrl_shortcut = ctrl_any && !alt_any;
+        let pure_alt = alt_any && !ctrl_any && !alt_right;
+
         if edge(0x1B, &mut prev) {
             arm_capture_close_latch(0x1B);
             rt.state.handle_text_input(None, false, false, true);
             PREV_TEXT_PROMPT_OPEN.store(false, Ordering::Relaxed);
+            if let Ok(mut rep) = BACKSPACE_REPEAT.lock() {
+                *rep = (None, None);
+            }
             rt.timer.prev_select = key_down(0x0D) || key_down(0x65);
             rt.timer.prev_back = key_down(0x08) || key_down(0x60);
         } else if edge(0x0D, &mut prev) {
             arm_capture_close_latch(0x0D);
             rt.state.handle_text_input(None, false, true, false);
             PREV_TEXT_PROMPT_OPEN.store(false, Ordering::Relaxed);
+            if let Ok(mut rep) = BACKSPACE_REPEAT.lock() {
+                *rep = (None, None);
+            }
             rt.timer.prev_select = key_down(0x0D) || key_down(0x65);
             rt.timer.prev_back = key_down(0x08) || key_down(0x60);
-        } else if edge(0x08, &mut prev) {
-            rt.state.handle_text_input(None, true, false, false);
         } else {
-            // A-Z
-            for vk in 0x41usize..=0x5A {
-                if edge(vk, &mut prev) {
-                    let c = if shift { vk as u8 as char } else { (vk as u8 + 32) as char };
-                    rt.state.handle_text_input(Some(c), false, false, false);
+            // Backspace with `Ctrl+Backspace` clear-all and smooth hold-repeat (420 ms -> 45 ms).
+            let bs_down = key_down(0x08);
+            let bs_edge = bs_down && !prev[0x08];
+            prev[0x08] = bs_down;
+            if bs_edge {
+                if ctrl_shortcut {
+                    if let Some(p) = rt.state.text_prompt.as_mut()
+                        && !p.buffer.is_empty()
+                    {
+                        p.buffer.clear();
+                        rt.state.dirty = true;
+                        sound::play(sound::MenuSound::NavLeftRight);
+                    }
+                } else {
+                    rt.state.handle_text_input(None, true, false, false);
                 }
-            }
-            // 0-9 top row & numpad
-            for vk in 0x30usize..=0x39 {
-                if edge(vk, &mut prev) {
-                    rt.state.handle_text_input(Some(vk as u8 as char), false, false, false);
+                if let Ok(mut rep) = BACKSPACE_REPEAT.lock() {
+                    let now = Instant::now();
+                    *rep = (Some(now), Some(now));
                 }
-            }
-            for vk in 0x60usize..=0x69 {
-                if edge(vk, &mut prev) {
-                    let c = (b'0' + (vk - 0x60) as u8) as char;
-                    rt.state.handle_text_input(Some(c), false, false, false);
+            } else if bs_down && !ctrl_shortcut {
+                if let Ok(mut rep) = BACKSPACE_REPEAT.lock() {
+                    let now = Instant::now();
+                    if let (Some(started), Some(last)) = *rep
+                        && now.duration_since(started) >= Duration::from_millis(420)
+                        && now.duration_since(last) >= Duration::from_millis(45)
+                    {
+                        rep.1 = Some(now);
+                        rt.state.handle_text_input(None, true, false, false);
+                    }
                 }
+            } else if let Ok(mut rep) = BACKSPACE_REPEAT.lock()
+                && rep.0.is_some()
+            {
+                *rep = (None, None);
             }
-            // Space, -, ., ,, _
-            for (vk, normal, shifted) in [
-                (0x20usize, ' ', ' '),
-                (0xBDusize, '-', '_'),
-                (0xBEusize, '.', '.'),
-                (0xBCusize, ',', ','),
-                (0x6Dusize, '-', '-'),
-                (0x6Eusize, '.', '.'),
-            ] {
-                if edge(vk, &mut prev) {
-                    rt.state
-                        .handle_text_input(Some(if shift { shifted } else { normal }), false, false, false);
+
+            // `Ctrl+V` clipboard paste (sanitized single-line ASCII, respects 48-char cap).
+            let paste_edge = ctrl_shortcut && edge(0x56, &mut prev);
+            if paste_edge && let Some(clip) = read_clipboard_unicode_text() {
+                let _ = apply_pasted_text_to_state(&mut rt.state, &clip);
+            }
+
+            // Query foreground window keyboard layout once per poll for exact multi-layout translation.
+            let hkl = resolve_text_input_win32()
+                .map(|f| unsafe { (f.get_keyboard_layout)(fg_tid) })
+                .unwrap_or(0);
+            let caps_lock = caps_lock_is_on();
+
+            // Always update edge state for EVERY printable VK (even while Ctrl/Alt is held so
+            // releasing Ctrl before `V` never leaks a trailing `'v'`!).
+            for &vk in TEXT_PROMPT_PRINTABLE_VKS {
+                if ctrl_shortcut && vk == 0x56 {
+                    continue; // Already edge-sampled for `Ctrl+V` above.
+                }
+                let fired = edge(vk, &mut prev);
+                if fired && !ctrl_shortcut && !pure_alt {
+                    if let Some(c) = translate_vk_with_hkl(vk, shift, alt_gr, caps_lock, hkl) {
+                        rt.state.handle_text_input(Some(c), false, false, false);
+                    }
                 }
             }
         }
@@ -1555,14 +2477,27 @@ fn poll_keyboard_now() {
         return;
     }
     PREV_TEXT_PROMPT_OPEN.store(false, Ordering::Relaxed);
+    if let Ok(mut q) = PENDING_SYNTH_CHARS.try_lock()
+        && !q.is_empty()
+    {
+        q.clear();
+    }
     sync_capture_flags(&rt.state);
 
-    // 2. Quick Hotkey when menu is open (`Shift+F6` jumps directly to Waypoint Manager).
+    // 2. Quick Hotkeys when menu is open (`Shift+F6` -> Waypoint Manager, `Ctrl+F` -> Global Menu Search).
     if trigger_f6 {
         let shift_held = key_down(0x10);
         if shift_held || !rt.state.is_open {
             rt.state.trigger_waypoint_hotkey(shift_held);
         }
+    }
+    let ctrl_f_down = rt.state.is_open && key_down(0x11) && !key_down(0x12) && key_down(0x46);
+    if ctrl_f_down && !PREV_CTRL_F.swap(true, Ordering::Relaxed) {
+        rt.state.trigger_global_menu_search();
+        sync_capture_flags(&rt.state);
+        return;
+    } else if !ctrl_f_down {
+        PREV_CTRL_F.store(false, Ordering::Relaxed);
     }
 
     let Runtime { state, timer, .. } = &mut *rt;
@@ -1787,8 +2722,9 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
     let select = effective & A != 0;
     let back = effective & B != 0;
 
+    let was_open_before = BRIDGE.menu_open.load(Ordering::Relaxed);
     let was_open_chord = PAD_PREV_OPEN.swap(open, Ordering::Relaxed);
-    if open || was_open_chord || BRIDGE.menu_open.load(Ordering::Relaxed) {
+    if open || was_open_chord || was_open_before {
         let mut pt = PAD_TIMER.lock().unwrap_or_else(|e| e.into_inner());
         let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
         if rt.state.text_prompt.is_some() || rt.state.pending_rebind.is_some() {
@@ -1805,6 +2741,9 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
             return true;
         }
         pt.step(open, up, down, left, right, select, back, true, &mut rt.state);
+        if was_open_before && !rt.state.is_open {
+            arm_menu_close_nav_latch(buttons);
+        }
         // Keep `prev_*` latched for any button still held from capture exit so it cannot fire
         // a phantom edge even if held past the safety timeout.
         if nav_suppress != 0 {
@@ -1870,17 +2809,8 @@ pub fn wants_memory_telemetry() -> bool {
             || DISPLAY_TELEMETRY_ACTIVE.load(Ordering::Relaxed))
 }
 
-/// Returns whether Win32 virtual key `vk` should be blocked from reaching the host game.
-///
-/// - While a Menyoo `text_prompt` (e.g. Search / Custom Coords) or keybind rebind is active
-///   (plus a brief release latch after closing with `Enter`/`Esc`), blocks the entire keyboard
-///   (`0x08..=0xFE`) so typing never moves the player or opens in-game menus.
-/// - During normal menu navigation: blocks ONLY the configured open toggle key (`open_vk`,
-///   default `F7`) and — while the menu is open — the 4 keyboard Arrow Keys (`VK_LEFT 0x25`,
-///   `VK_UP 0x26`, `VK_RIGHT 0x27`, `VK_DOWN 0x28`).
-/// - Leaves `WASD`, `Enter`, `Backspace`, `Space`, `Esc`, Numpad, mouse buttons, and all other
-///   keys completely untouched for the game during normal menu navigation.
-pub fn blocks_game_vk(vk: u32) -> bool {
+#[inline]
+fn blocks_game_vk_with_ctrl(vk: u32, ctrl_held: bool) -> bool {
     if !enabled() {
         return false;
     }
@@ -1897,7 +2827,29 @@ pub fn blocks_game_vk(vk: u32) -> bool {
     if !BRIDGE.menu_open.load(Ordering::Relaxed) {
         return false;
     }
+    // Block `F` ONLY while `Ctrl` is held (`Ctrl+F` Global Menu Search) so plain `F` passes through!
+    if vk == 0x46 && ctrl_held {
+        return true;
+    }
     matches!(vk, 0x25..=0x28)
+}
+
+/// Returns whether Win32 virtual key `vk` should be blocked from reaching the host game.
+///
+/// - While a Menyoo `text_prompt` (e.g. Search / Custom Coords) or keybind rebind is active
+///   (plus a brief release latch after closing with `Enter`/`Esc`), blocks the entire keyboard
+///   (`0x08..=0xFE`) so typing never moves the player or opens in-game menus.
+/// - During normal menu navigation: blocks ONLY the configured open toggle key (`open_vk`,
+///   default `F7`), the 4 keyboard Arrow Keys (`VK_LEFT 0x25`, `VK_UP 0x26`, `VK_RIGHT 0x27`,
+///   `VK_DOWN 0x28`), and `F` (`0x46`) strictly while `Ctrl` is held (`Ctrl+F` Global Menu Search).
+/// - Leaves `WASD`, plain `F`, `Enter`, `Backspace`, `Space`, `Esc`, Numpad, mouse buttons, and
+///   all other keys completely untouched for the game during normal menu navigation.
+pub fn blocks_game_vk(vk: u32) -> bool {
+    let ctrl_f_guard = vk == 0x46
+        && BRIDGE.menu_open.load(Ordering::Relaxed)
+        && key_down(0x11)
+        && !key_down(0x12);
+    blocks_game_vk_with_ctrl(vk, ctrl_f_guard)
 }
 
 /// Returns whether a Win32 virtual key belongs to Menyoo and should be blocked from the game.
@@ -1933,17 +2885,166 @@ pub fn blocks_game_pad_capture() -> bool {
     }
 }
 
+fn arm_menu_close_nav_latch(bridge_buttons: u32) {
+    let mut xmask = 0u16;
+    let mut sdl_mask = 0u32;
+    if (bridge_buttons & 0x0040) != 0 { xmask |= 0x0001; sdl_mask |= 1 << 11; } // UP
+    if (bridge_buttons & 0x0080) != 0 { xmask |= 0x0002; sdl_mask |= 1 << 12; } // DOWN
+    if (bridge_buttons & 0x0100) != 0 { xmask |= 0x0004; sdl_mask |= 1 << 13; } // LEFT
+    if (bridge_buttons & 0x0200) != 0 { xmask |= 0x0008; sdl_mask |= 1 << 14; } // RIGHT
+    if (bridge_buttons & 0x0004) != 0 { xmask |= 0x1000; sdl_mask |= 1 << 0; }  // A / Cross
+    if (bridge_buttons & 0x0008) != 0 { xmask |= 0x2000; sdl_mask |= 1 << 1; }  // B / Circle
+    if xmask != 0 || sdl_mask != 0 {
+        for slot in &MENU_NAV_CLOSE_XINPUT_HELD {
+            slot.fetch_or(xmask, Ordering::Relaxed);
+        }
+        MENU_NAV_CLOSE_SDL_HELD.fetch_or(sdl_mask, Ordering::Relaxed);
+        MENU_NAV_CLOSE_MAX_MS.store(
+            monotonic_ms().saturating_add(CAPTURE_CLOSE_MAX_HOLD_MS),
+            Ordering::Release,
+        );
+    }
+    MENU_NAV_PREV_OPEN.store(false, Ordering::Release);
+}
+
+#[inline]
+fn clear_menu_close_nav_latch() {
+    MENU_NAV_CLOSE_MAX_MS.store(0, Ordering::Release);
+    MENU_NAV_PREV_OPEN.store(false, Ordering::Release);
+    MENU_NAV_CLOSE_SDL_HELD.store(0, Ordering::Relaxed);
+    for slot in &MENU_NAV_CLOSE_XINPUT_HELD {
+        slot.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Maps a Win32 virtual-key code (`open_vk`) to its USB HID / SDL3 `SDL_Scancode`.
+#[inline]
+pub fn vk_to_sdl_scancode(vk: u32) -> u32 {
+    match vk {
+        0x70..=0x7B => 58 + (vk - 0x70), // F1..=F12 -> 58..=69 (F7 = 64, F8 = 65)
+        0x2D => 73,                      // Insert
+        0x24 => 74,                      // Home
+        0x21 => 75,                      // PageUp
+        0x2E => 76,                      // Delete
+        0x23 => 77,                      // End
+        0x22 => 78,                      // PageDown
+        0x6A => 85,                      // Numpad *
+        0x6D => 86,                      // Numpad -
+        0x6B => 87,                      // Numpad +
+        _ => 0,
+    }
+}
+
+/// Returns the USB HID / SDL scancode corresponding to the configured open toggle key (`open_vk`).
+#[inline]
+pub fn open_key_sdl_scancode() -> u32 {
+    vk_to_sdl_scancode(BRIDGE.open_vk.load(Ordering::Relaxed))
+}
+
+#[inline]
+fn blocks_game_sdl_scancode_with_ctrl(scancode: u32, ctrl_held: bool) -> bool {
+    if !enabled() {
+        return false;
+    }
+    if full_keyboard_capture_active() || capture_close_latch_blocks_char() {
+        return (4..=231).contains(&scancode);
+    }
+    let open_sc = open_key_sdl_scancode();
+    if open_sc != 0 && scancode == open_sc {
+        return true;
+    }
+    if !BRIDGE.menu_open.load(Ordering::Relaxed) {
+        return false;
+    }
+    // Block `SDL_SCANCODE_F` (`9`) strictly while `Ctrl` is held (`Ctrl+F` Global Menu Search).
+    if scancode == 9 && ctrl_held {
+        return true;
+    }
+    matches!(scancode, 40 | 42 | 79..=82 | 88 | 90 | 92..=94 | 96 | 98)
+}
+
+/// Returns whether an SDL3/SDL2 `SDL_Scancode` should be suppressed from reaching the host game.
+///
+/// - During `text_prompt` / `awaiting_rebind`: suppresses all standard keyboard scancodes (`4..=231`).
+/// - Always suppresses the configured open toggle key (default `F7` = scancode `64`).
+/// - While Menyoo is open: suppresses Arrow keys (`79..=82`), `Return` (`40`), `Backspace` (`42`),
+///   Numpad nav keys (`KP_ENTER 88`, `KP_2 90`, `KP_4 92`, `KP_5 93`, `KP_6 94`, `KP_8 96`,
+///   `KP_0 98`), and `F` (`9`) strictly while `Ctrl` is held (`Ctrl+F` Global Menu Search),
+///   leaving `WASD` (`26, 4, 22, 7`), plain `F`, `Space` (`44`), `Esc` (`41`), etc. untouched!
+pub fn blocks_game_sdl_scancode(scancode: u32) -> bool {
+    let ctrl_f_guard = scancode == 9
+        && BRIDGE.menu_open.load(Ordering::Relaxed)
+        && key_down(0x11)
+        && !key_down(0x12);
+    blocks_game_sdl_scancode_with_ctrl(scancode, ctrl_f_guard)
+}
+
+/// Returns whether an SDL3/SDL2 `SDL_GamepadButton` (`0=South/A`, `1=East/B`, `11..=14=D-Pad`)
+/// should be suppressed from reaching the host game.
+pub fn blocks_game_sdl_gamepad_button(btn: i32) -> bool {
+    if !enabled() || !(0..=14).contains(&btn) {
+        return false;
+    }
+    if blocks_game_pad_capture() {
+        // Suppress all buttons except L3(7) / R3(8) during modal text_prompt / rebind capture.
+        return !matches!(btn, 7 | 8);
+    }
+    let menu_open = BRIDGE.menu_open.load(Ordering::Relaxed);
+    if menu_open {
+        // Suppress D-Pad (11..=14) + A/Cross (0) + B/Circle (1) while open; keep X/Y/LB/RB/Start/sticks!
+        if matches!(btn, 0 | 1 | 11..=14) {
+            MENU_NAV_PREV_OPEN.store(true, Ordering::Release);
+            MENU_NAV_CLOSE_SDL_HELD.fetch_or(1u32 << (btn as u32), Ordering::Relaxed);
+            return true;
+        }
+        return false;
+    }
+    // Instant toggle-chord guard on DPAD_LEFT(13) whenever RB/R1(10) is held!
+    if btn == 13
+        && (PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed)
+            || (HOST_SDL_RAW_MASK.load(Ordering::Relaxed) & (1u32 << 10)) != 0)
+    {
+        return true;
+    }
+    // If menu just closed via keyboard/F7 while an SDL nav button was held, arm the release latch.
+    if MENU_NAV_PREV_OPEN.swap(false, Ordering::AcqRel) {
+        let held_nav =
+            HOST_SDL_RAW_MASK.load(Ordering::Relaxed) & ((1 << 0) | (1 << 1) | (0xF << 11));
+        if held_nav != 0 {
+            MENU_NAV_CLOSE_SDL_HELD.fetch_or(held_nav, Ordering::Relaxed);
+            MENU_NAV_CLOSE_MAX_MS.store(
+                monotonic_ms().saturating_add(CAPTURE_CLOSE_MAX_HOLD_MS),
+                Ordering::Release,
+            );
+        }
+    }
+    // Post-close release latch: keep B/A/D-Pad suppressed until physically released (capped 500 ms).
+    let max_ms = MENU_NAV_CLOSE_MAX_MS.load(Ordering::Acquire);
+    if max_ms != 0 {
+        if monotonic_ms() >= max_ms {
+            clear_menu_close_nav_latch();
+        } else {
+            let bit = 1u32 << (btn as u32);
+            if (MENU_NAV_CLOSE_SDL_HELD.load(Ordering::Relaxed) & bit) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns the exact `XINPUT_GAMEPAD_*` `wButtons` bitmask that should be cleared from the
 /// host game's `XInputGetState` result for controller `user_index` (`0..4`).
 ///
 /// - While a Menyoo `text_prompt` or keybind rebind is active (or during its 50 ms post-exit
 ///   grace window): returns [`XINPUT_CAPTURE_BUTTONS_MASK`] (`0xF33F`: D-Pad + Start/Back +
 ///   LB/RB + A/B/X/Y), leaving thumbstick clicks (`L3`/`R3`), sticks, and triggers untouched.
-/// - After the grace window while captured buttons remain held (capped at 500 ms): keeps masking
-///   only those still-held buttons until released (plus D-Pad if the menu is open).
-/// - During normal open-menu navigation or an active `RB + D-Pad Left` toggle chord: returns
-///   ONLY [`XINPUT_MENU_DPAD_MASK`] (`0x000F`: D-Pad Up/Down/Left/Right).
-/// - When closed with no active capture or toggle chord: returns `0`.
+/// - While Menyoo is open: returns [`XINPUT_MENU_NAV_MASK`] (`0x300F`: D-Pad + `A` + `B`),
+///   leaving sticks, triggers, `X`, `Y`, `LB`, `RB`, `Start`, `Back`, `L3`, `R3` untouched!
+/// - After closing the menu (e.g. pressing `B`/`Circle`): latches any still-held `A`/`B`/`D-Pad`
+///   bits until physically released (max 500 ms) so closing never leaks an in-game punch/phone tap.
+/// - While closed during an active `RB + D-Pad Left` toggle chord: returns [`XINPUT_MENU_DPAD_MASK`].
+/// - When closed with no active capture, close latch, or toggle chord: returns `0`.
 pub fn xinput_suppressed_buttons_mask_for(user_index: u32, raw_buttons: u16) -> u16 {
     if !enabled() {
         return 0;
@@ -1977,9 +3078,9 @@ pub fn xinput_suppressed_buttons_mask_for(user_index: u32, raw_buttons: u16) -> 
             let still_held = prev_held & held_now;
             PAD_CAPTURE_XINPUT_HELD[slot].store(still_held, Ordering::Relaxed);
             if still_held != 0 {
-                let normal = if BRIDGE.menu_open.load(Ordering::Relaxed)
-                    || PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed)
-                {
+                let normal = if BRIDGE.menu_open.load(Ordering::Relaxed) {
+                    XINPUT_MENU_NAV_MASK
+                } else if PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed) {
                     XINPUT_MENU_DPAD_MASK
                 } else {
                     0
@@ -1989,10 +3090,36 @@ pub fn xinput_suppressed_buttons_mask_for(user_index: u32, raw_buttons: u16) -> 
             maybe_clear_pad_capture_close_latch();
         }
     }
-    if BRIDGE.menu_open.load(Ordering::Relaxed) || PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed) {
-        XINPUT_MENU_DPAD_MASK
+    if BRIDGE.menu_open.load(Ordering::Relaxed) {
+        MENU_NAV_PREV_OPEN.store(true, Ordering::Release);
+        MENU_NAV_CLOSE_XINPUT_HELD[slot]
+            .store(raw_buttons & XINPUT_MENU_NAV_MASK, Ordering::Relaxed);
+        return XINPUT_MENU_NAV_MASK;
+    }
+    let nav_held_now = raw_buttons & XINPUT_MENU_NAV_MASK;
+    if MENU_NAV_PREV_OPEN.swap(false, Ordering::AcqRel) {
+        MENU_NAV_CLOSE_XINPUT_HELD[slot].fetch_or(nav_held_now, Ordering::Relaxed);
+        MENU_NAV_CLOSE_MAX_MS.store(
+            monotonic_ms().saturating_add(CAPTURE_CLOSE_MAX_HOLD_MS),
+            Ordering::Release,
+        );
+    }
+    let close_max = MENU_NAV_CLOSE_MAX_MS.load(Ordering::Acquire);
+    let mut latched = 0u16;
+    if close_max != 0 {
+        if monotonic_ms() >= close_max {
+            clear_menu_close_nav_latch();
+        } else {
+            let prev = MENU_NAV_CLOSE_XINPUT_HELD[slot].load(Ordering::Relaxed);
+            let still = prev & nav_held_now;
+            MENU_NAV_CLOSE_XINPUT_HELD[slot].store(still, Ordering::Relaxed);
+            latched = still;
+        }
+    }
+    if PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed) {
+        latched | XINPUT_MENU_DPAD_MASK
     } else {
-        0
+        latched
     }
 }
 
@@ -2782,8 +3909,8 @@ mod tests {
         });
         assert!(!blocks_game_pad_capture());
         assert!(blocks_game_dpad());
-        // Normal open-menu mode masks ONLY D-Pad (0x000F), leaving A/B/X/Y/LB/RB/Start/Back untouched!
-        assert_eq!(xinput_suppressed_buttons_mask(0xFFFF), XINPUT_MENU_DPAD_MASK);
+        // Normal open-menu mode masks D-Pad + A + B (0x300F), leaving X/Y/LB/RB/Start/Back untouched!
+        assert_eq!(xinput_suppressed_buttons_mask(0xFFFF), XINPUT_MENU_NAV_MASK);
 
         // Normal controller navigation advances selection cleanly.
         assert!(feed_gamepad_buttons_inner(0, true));
@@ -2826,21 +3953,21 @@ mod tests {
         assert!(feed_gamepad_buttons_inner(RB_LEFT, true));
         assert!(with_state_mut(|s| s.is_open));
 
-        // Keep ONLY A (0x1000) held at the end of grace (slot 0) while slot 1 is idle.
-        assert_eq!(xinput_suppressed_buttons_mask_for(0, 0x1000), XINPUT_CAPTURE_BUTTONS_MASK);
+        // Keep ONLY X (0x4000) held at the end of grace (slot 0) while slot 1 is idle.
+        assert_eq!(xinput_suppressed_buttons_mask_for(0, 0x4000), XINPUT_CAPTURE_BUTTONS_MASK);
         assert_eq!(xinput_suppressed_buttons_mask_for(1, 0x0000), XINPUT_CAPTURE_BUTTONS_MASK);
         assert!(feed_gamepad_buttons_inner(PAD_A, true));
 
         // Wait just past the 50 ms grace window (still well inside 500 ms max hold cap).
         std::thread::sleep(Duration::from_millis(65));
 
-        // Slot 1 idle must NOT clear Slot 0's held A button!
-        assert_eq!(xinput_suppressed_buttons_mask_for(1, 0x4000), XINPUT_MENU_DPAD_MASK);
-        // Slot 0 holding A (0x1000) + freshly pressed X (0x4000) + D-Pad Up (0x0001):
-        // A stays latched + D-Pad masked (open menu), while fresh X is NOT masked!
+        // Slot 1 idle must NOT clear Slot 0's held X button!
+        assert_eq!(xinput_suppressed_buttons_mask_for(1, 0x8000), XINPUT_MENU_NAV_MASK);
+        // Slot 0 holding X (0x4000) + freshly pressed Y (0x8000) + D-Pad Up (0x0001):
+        // X stays latched + D-Pad/A/B masked (open menu), while fresh Y is NOT masked!
         assert_eq!(
-            xinput_suppressed_buttons_mask_for(0, 0x1000 | 0x4000 | 0x0001),
-            0x1000 | XINPUT_MENU_DPAD_MASK
+            xinput_suppressed_buttons_mask_for(0, 0x4000 | 0x8000 | 0x0001),
+            0x4000 | XINPUT_MENU_NAV_MASK
         );
         // Host pad still holding A stays stripped and does NOT trigger nav_select!
         let sub_before = with_state_mut(|s| s.current_sub);
@@ -2848,11 +3975,11 @@ mod tests {
         assert_eq!(BRIDGE.pad_buttons.load(Ordering::Relaxed) & PAD_A, 0);
         assert_eq!(with_state_mut(|s| s.current_sub), sub_before);
 
-        // Releasing A clears the release latch immediately -> back to D-Pad-only open mode!
-        assert_eq!(xinput_suppressed_buttons_mask_for(0, 0x0000), XINPUT_MENU_DPAD_MASK);
+        // Releasing X/A clears the release latch immediately -> back to normal D-Pad+A+B open mode!
+        assert_eq!(xinput_suppressed_buttons_mask_for(0, 0x0000), XINPUT_MENU_NAV_MASK);
         assert!(feed_gamepad_buttons_inner(0, true));
         assert!(!blocks_game_pad_capture());
-        assert_eq!(xinput_suppressed_buttons_mask(0xFFFF), XINPUT_MENU_DPAD_MASK);
+        assert_eq!(xinput_suppressed_buttons_mask(0xFFFF), XINPUT_MENU_NAV_MASK);
 
         // Controller navigation resumes normally after release.
         assert!(feed_gamepad_buttons_inner(PAD_DOWN, true));
@@ -2876,13 +4003,14 @@ mod tests {
         assert!(feed_gamepad_buttons_inner(0, true));
         assert_eq!(xinput_suppressed_buttons_mask(0x0000), XINPUT_CAPTURE_BUTTONS_MASK);
         std::thread::sleep(Duration::from_millis(65));
-        assert_eq!(xinput_suppressed_buttons_mask(0x0000), XINPUT_MENU_DPAD_MASK);
+        assert_eq!(xinput_suppressed_buttons_mask(0x0000), XINPUT_MENU_NAV_MASK);
         assert!(feed_gamepad_buttons_inner(0, true));
         assert!(!blocks_game_pad_capture());
 
         // Cleanup: close menu and confirm closed mode passes everything through.
         clear_capture_close_latch();
         with_state_mut(|s| s.close_menu());
+        clear_menu_close_nav_latch();
         assert_eq!(xinput_suppressed_buttons_mask(0xFFFF), 0);
         assert!(!blocks_game_dpad());
     }
@@ -3063,5 +4191,390 @@ mod tests {
         r1.dw_pov = 27000;
         let (r1_left_mask, ..) = translate_joy_to_bridge(&r1, PAD_KIND_PLAYSTATION);
         assert_eq!(compute_freecam_roll_input(false, false, r1_left_mask), 0);
+    }
+
+    #[test]
+    fn dualsense_multi_pad_arbitration_beats_idle_xinput_and_detects_bt_name() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 1. Bluetooth / adapter DualSense reporting non-Sony wMid still classifies as PlayStation via szPname!
+        let bt_name: Vec<u16> = "DualSense Wireless Controller\0".encode_utf16().collect();
+        assert_eq!(classify_joy_pad_with_name(0xFFFF, 0x0000, &bt_name), PAD_KIND_PLAYSTATION);
+        let ds4_name: Vec<u16> = "Wireless Controller\0".encode_utf16().collect();
+        assert_eq!(classify_joy_pad_with_name(0x0000, 0x0000, &ds4_name), PAD_KIND_PLAYSTATION);
+        assert_eq!(classify_joy_pad_with_name(0x045E, 0x0B12, &[]), PAD_KIND_XBOX);
+
+        // 2. joy_has_activity detects R1 / D-Pad POV / Cross / Stick while ignoring centered idle.
+        let idle_joy = JoyInfoEx::default();
+        assert!(!joy_has_activity(&idle_joy));
+        let mut r1_left = JoyInfoEx::default();
+        r1_left.dw_buttons = 1 << 5; // R1
+        r1_left.dw_pov = 27000; // D-Pad Left
+        assert!(joy_has_activity(&r1_left));
+
+        // 3. Idle XInput virtual/Xbox slot NEVER blocks an active PS5 DualSense (WinMM OR RawHID)!
+        let idle_xbox = PadSample {
+            mask: 0,
+            lt: 0,
+            rt: 0,
+            lx: 0.0,
+            ly: 0.0,
+            kind: PAD_KIND_XBOX,
+            active: false,
+            src: PAD_SRC_XINPUT,
+        };
+        let active_ps_winmm = pad_sample_from_joy(&r1_left, PAD_KIND_PLAYSTATION);
+        assert!(active_ps_winmm.active);
+        assert_eq!(active_ps_winmm.mask, 0x0800 | 0x0100);
+        let w1 = choose_winning_pad_sample(Some(idle_xbox), None, Some(active_ps_winmm), None, None, PAD_SRC_XINPUT);
+        assert_eq!(w1, Some(active_ps_winmm));
+
+        // 4. After releasing buttons, sticky PlayStation backend stays in control (no glyph flicker!).
+        let idle_ps_winmm = pad_sample_from_joy(&idle_joy, PAD_KIND_PLAYSTATION);
+        let w2 = choose_winning_pad_sample(Some(idle_xbox), None, Some(idle_ps_winmm), None, None, PAD_SRC_WINMM);
+        assert_eq!(w2, Some(idle_ps_winmm));
+
+        // 5. Active RawInput HID PlayStation beats idle WinMM and idle XInput immediately!
+        let active_ps_hid = PadSample {
+            mask: 0x0004, // Cross
+            lt: 0,
+            rt: 0,
+            lx: 0.0,
+            ly: 0.0,
+            kind: PAD_KIND_PLAYSTATION,
+            active: true,
+            src: PAD_SRC_RAW_HID,
+        };
+        let w3 = choose_winning_pad_sample(Some(idle_xbox), None, Some(idle_ps_winmm), Some(active_ps_hid), None, PAD_SRC_XINPUT);
+        assert_eq!(w3, Some(active_ps_hid));
+
+        // 6. Active Xbox input still wins immediately over idle PlayStation.
+        let active_xbox = PadSample {
+            mask: 0x0800 | 0x0100,
+            active: true,
+            ..idle_xbox
+        };
+        let w4 = choose_winning_pad_sample(Some(active_xbox), None, Some(idle_ps_winmm), None, None, PAD_SRC_WINMM);
+        assert_eq!(w4, Some(active_xbox));
+
+        // 7. Active Host SDL3 DualSense beats idle Xbox XInput immediately!
+        note_host_sdl_gamepad_button(10, true); // R1
+        note_host_sdl_gamepad_button(13, true); // D-Pad Left
+        let sdl_s = read_fresh_host_sdl_sample(monotonic_ms()).expect("fresh host sdl sample");
+        assert_eq!(sdl_s.mask, 0x0800 | 0x0100);
+        assert!(sdl_s.active);
+        let w5 = choose_winning_pad_sample(Some(idle_xbox), None, None, None, Some(sdl_s), PAD_SRC_XINPUT);
+        assert_eq!(w5, Some(sdl_s));
+        note_host_sdl_gamepad_button(10, false);
+        note_host_sdl_gamepad_button(13, false);
+
+        // 8. Lock-free RawHID & Host-XInput snapshot helpers publish fresh readable samples.
+        note_raw_hid_gamepad(0x0800 | 0x0100, 0, 200, 0.5, -0.25, PAD_KIND_PLAYSTATION);
+        let rh = read_fresh_raw_hid_sample(monotonic_ms()).expect("fresh raw hid sample");
+        assert_eq!(rh.mask, 0x0800 | 0x0100);
+        assert_eq!(rh.rt, 200);
+        assert_eq!(rh.kind, PAD_KIND_PLAYSTATION);
+        assert!(rh.active);
+
+        note_host_xinput_gamepad(0x0200 | 0x0004, 10, 255, 16000, 0);
+        let hx = read_fresh_host_xinput_sample(monotonic_ms()).expect("fresh host xinput sample");
+        assert_eq!(hx.mask, 0x0800 | 0x0100);
+        assert_eq!(hx.rt, 255);
+        assert!(hx.active);
+
+        // Reset test snapshots so other tests stay isolated.
+        RAW_HID_PAD_LAST_MS.store(0, Ordering::Relaxed);
+        HOST_XINPUT_LAST_MS.store(0, Ordering::Relaxed);
+        HOST_SDL_LAST_MS.store(0, Ordering::Relaxed);
+        HOST_SDL_BUTTONS.store(0, Ordering::Relaxed);
+        HOST_SDL_RAW_MASK.store(0, Ordering::Relaxed);
+        LAST_ACTIVE_PAD_SRC.store(PAD_SRC_NONE, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn xinput_blocks_dpad_and_ab_while_open_with_clean_close_release_latch() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_en = PREVIEW_FORCED.swap(true, Ordering::SeqCst);
+        clear_menu_close_nav_latch();
+        clear_pad_capture_close_latch();
+
+        // Open menu cleanly on MainMenu so pressing B closes it!
+        with_state_mut(|s| {
+            s.text_prompt = None;
+            s.pending_rebind = None;
+            s.open_menu();
+            s.current_sub = menu::SubmenuId::MainMenu;
+            s.current_op = 0;
+        });
+        let _ = feed_gamepad_buttons(0, true);
+        assert!(is_open());
+
+        // While open: D-Pad (0x000F) + A (0x1000) + B (0x2000) are suppressed; X/Y/LB/RB/Start stay untouched!
+        let all_btns = 0x000F | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x0100 | 0x0200 | 0x0010;
+        let mask_open = xinput_suppressed_buttons_mask_for(0, all_btns);
+        assert_eq!(mask_open, XINPUT_MENU_NAV_MASK);
+        assert_eq!(all_btns & !mask_open, 0x4000 | 0x8000 | 0x0100 | 0x0200 | 0x0010);
+
+        // Press B (0x0008 in bridge -> 0x2000 in XInput) on Main Menu to close Menyoo:
+        // While B is STILL physically held right after close, XInput MUST keep suppressing B (0x2000)!
+        let _ = feed_gamepad_buttons(0x0008, true);
+        assert!(!is_open(), "B on Main Menu should close Menyoo");
+        assert_eq!(xinput_suppressed_buttons_mask_for(0, 0x2000), 0x2000, "held B must stay latched after close");
+        assert_eq!(xinput_suppressed_buttons_mask_for(0, 0x4000), 0, "unrelated X stays unblocked");
+
+        // Once user releases B (raw=0), the latch clears and a fresh B press passes straight through!
+        assert_eq!(xinput_suppressed_buttons_mask_for(0, 0), 0);
+        assert_eq!(xinput_suppressed_buttons_mask_for(0, 0x2000), 0, "fresh B after release must pass through");
+
+        // SDL scancodes: UP(82), RETURN(40), BACKSPACE(42), F7(64) blocked while open; WASD(26,4,22,7) untouched!
+        let _ = feed_gamepad_buttons(0x800 | 0x100, true);
+        let _ = feed_gamepad_buttons(0, true);
+        assert!(is_open());
+        for sc in [40u32, 42, 79, 80, 81, 82, 90, 92, 93, 94, 96, 98, open_key_sdl_scancode()] {
+            if sc != 0 {
+                assert!(blocks_game_sdl_scancode(sc), "expected SDL scancode {sc} blocked while open");
+            }
+        }
+        for sc in [26u32, 4, 22, 7, 44, 41] {
+            assert!(!blocks_game_sdl_scancode(sc), "expected gameplay SDL scancode {sc} untouched");
+        }
+
+        // Cleanup
+        let _ = feed_gamepad_buttons(0x800 | 0x100, true);
+        let _ = feed_gamepad_buttons(0, true);
+        clear_menu_close_nav_latch();
+        PREVIEW_FORCED.store(prev_en, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn text_prompt_all_printable_ascii_symbols_and_ipv6_typing() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_en = PREVIEW_FORCED.swap(true, Ordering::SeqCst);
+
+        // 1. Verify EVERY single requested printable ASCII symbol maps cleanly via US fallback
+        //    AND via live Win32 `ToUnicodeEx` (US HKL = 0x0409_0409) without mutating keyboard state!
+        let cases: &[(usize, bool, char)] = &[
+            (0xBA, true, ':'),
+            (0xBA, false, ';'),
+            (0xDB, false, '['),
+            (0xDB, true, '{'),
+            (0xDD, false, ']'),
+            (0xDD, true, '}'),
+            (0xBE, false, '.'),
+            (0xBE, true, '>'),
+            (0xBD, false, '-'),
+            (0xBD, true, '_'),
+            (0xBF, false, '/'),
+            (0xBF, true, '?'),
+            (0x32, true, '@'),
+            (0xBB, true, '+'),
+            (0xBB, false, '='),
+            (0x35, true, '%'),
+            (0x31, true, '!'),
+            (0x33, true, '#'),
+            (0x34, true, '$'),
+            (0x36, true, '^'),
+            (0x37, true, '&'),
+            (0x38, true, '*'),
+            (0x39, true, '('),
+            (0x30, true, ')'),
+            (0xC0, true, '~'),
+            (0xC0, false, '`'),
+            (0xBC, false, ','),
+            (0xBC, true, '<'),
+            (0xDE, false, '\''),
+            (0xDE, true, '"'),
+            (0xDC, false, '\\'),
+            (0xDC, true, '|'),
+            (0x20, false, ' '),
+            // Numpad operators + digits (layout-independent)
+            (0x60, false, '0'),
+            (0x69, false, '9'),
+            (0x6A, false, '*'),
+            (0x6B, false, '+'),
+            (0x6D, false, '-'),
+            (0x6E, false, '.'),
+            (0x6F, false, '/'),
+            // ABNT2 `/` / `?` / `.`
+            (0xC1, false, '/'),
+            (0xC1, true, '?'),
+            (0xC2, false, '.'),
+        ];
+        const US_HKL: isize = 0x0409_0409;
+        for &(vk, shift, expected) in cases {
+            assert!(
+                TEXT_PROMPT_PRINTABLE_VKS.contains(&vk),
+                "VK {vk:#x} for '{expected}' must be in TEXT_PROMPT_PRINTABLE_VKS"
+            );
+            assert_eq!(
+                vk_to_ascii_us_fallback(vk, shift, false),
+                Some(expected),
+                "US fallback mismatch for vk={vk:#x} shift={shift}"
+            );
+            assert_eq!(
+                translate_vk_with_hkl(vk, shift, false, false, US_HKL),
+                Some(expected),
+                "translate_vk_with_hkl(US) mismatch for vk={vk:#x} shift={shift}"
+            );
+        }
+
+        // CapsLock toggles A-Z case without shifting symbols!
+        assert_eq!(vk_to_ascii_us_fallback(0x41, false, false), Some('a'));
+        assert_eq!(vk_to_ascii_us_fallback(0x41, true, false), Some('A'));
+        assert_eq!(vk_to_ascii_us_fallback(0x41, false, true), Some('A'));
+        assert_eq!(vk_to_ascii_us_fallback(0x41, true, true), Some('a'));
+        assert_eq!(vk_to_ascii_us_fallback(0xBA, false, true), Some(';'));
+        assert_eq!(vk_to_ascii_us_fallback(0xBA, true, true), Some(':'));
+
+        // 2. End-to-end keystroke simulation typing `[2001:db8::1]:27015` into `CoopJoinAddr`!
+        let mut state = MenyooState::new();
+        state.open_text_prompt(menu::TextPromptKind::CoopJoinAddr);
+        state.text_prompt.as_mut().unwrap().buffer.clear();
+        let ipv6_keys: &[(usize, bool)] = &[
+            (0xDB, false), // [
+            (0x32, false), // 2
+            (0x30, false), // 0
+            (0x30, false), // 0
+            (0x31, false), // 1
+            (0xBA, true),  // :
+            (0x44, false), // d
+            (0x42, false), // b
+            (0x38, false), // 8
+            (0xBA, true),  // :
+            (0xBA, true),  // :
+            (0x31, false), // 1
+            (0xDD, false), // ]
+            (0xBA, true),  // :
+            (0x32, false), // 2
+            (0x37, false), // 7
+            (0x30, false), // 0
+            (0x31, false), // 1
+            (0x35, false), // 5
+        ];
+        for &(vk, shift) in ipv6_keys {
+            let ch = translate_vk_with_hkl(vk, shift, false, false, US_HKL)
+                .expect("expected printable char");
+            state.handle_text_input(Some(ch), false, false, false);
+        }
+        assert_eq!(
+            state.text_prompt.as_ref().unwrap().buffer,
+            "[2001:db8::1]:27015"
+        );
+
+        // Clean up active text prompt flag on shared BRIDGE.
+        state.handle_text_input(None, false, false, true);
+        PREVIEW_FORCED.store(prev_en, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn text_prompt_clipboard_paste_sanitizes_ipv6_and_respects_max_len() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_en = PREVIEW_FORCED.swap(true, Ordering::SeqCst);
+
+        // 1. Sanitizes CR/LF/tabs/control chars/non-ASCII and trims outer whitespace while
+        //    preserving every printable ASCII symbol!
+        assert_eq!(
+            sanitize_clipboard_paste("  [2001:db8::1]:27015\r\n", 48),
+            "[2001:db8::1]:27015"
+        );
+        assert_eq!(
+            sanitize_clipboard_paste("\t[::1]:7788\x07\x00\n", 48),
+            "[::1]:7788"
+        );
+        assert_eq!(
+            sanitize_clipboard_paste("a:b[c]d.e-f_g/h@i+j=k%l!m#n$o^p&q*r(s)t~u?v,w;x'y\"z\\|", 64),
+            "a:b[c]d.e-f_g/h@i+j=k%l!m#n$o^p&q*r(s)t~u?v,w;x'y\"z\\|"
+        );
+        // Preserves internal space while trimming outer spaces/newlines.
+        assert_eq!(
+            sanitize_clipboard_paste("  Neon Gold_2026! \r\n", 48),
+            "Neon Gold_2026!"
+        );
+        // Truncates cleanly to `max_append`.
+        assert_eq!(sanitize_clipboard_paste("0123456789ABCDEF", 8), "01234567");
+        assert_eq!(sanitize_clipboard_paste("\r\n\t\x00", 48), "");
+
+        // 2. `apply_pasted_text_to_state` pastes IPv6 into `CoopJoinAddr` & respects 48-char cap!
+        let mut state = MenyooState::new();
+        state.open_text_prompt(menu::TextPromptKind::CoopJoinAddr);
+        state.text_prompt.as_mut().unwrap().buffer.clear();
+        let added = apply_pasted_text_to_state(&mut state, "  [2001:db8::1]:27015\r\n");
+        assert_eq!(added, 19);
+        assert_eq!(
+            state.text_prompt.as_ref().unwrap().buffer,
+            "[2001:db8::1]:27015"
+        );
+
+        // Pasting a huge 100-char string never exceeds MAX_TEXT_PROMPT_LEN (48)!
+        let huge = "A".repeat(100);
+        let added2 = apply_pasted_text_to_state(&mut state, &huge);
+        assert_eq!(added2, MAX_TEXT_PROMPT_LEN - 19);
+        assert_eq!(state.text_prompt.as_ref().unwrap().buffer.len(), MAX_TEXT_PROMPT_LEN);
+        assert_eq!(apply_pasted_text_to_state(&mut state, "more"), 0);
+
+        // 3. Synthetic `WM_CHAR` (`scancode == 0`) queue accepts printable ASCII only when prompt active.
+        TEXT_PROMPT_ACTIVE.store(true, Ordering::Release);
+        push_synthetic_text_char(':');
+        push_synthetic_text_char('[');
+        push_synthetic_text_char(']');
+        push_synthetic_text_char('\r'); // control char ignored
+        push_synthetic_text_char('\x1B'); // control char ignored
+        let mut drained = Vec::new();
+        drain_synthetic_text_chars(&mut drained);
+        assert_eq!(drained, vec![':', '[', ']']);
+
+        // Ignored when prompt is inactive!
+        TEXT_PROMPT_ACTIVE.store(false, Ordering::Release);
+        push_synthetic_text_char(':');
+        drain_synthetic_text_chars(&mut drained);
+        assert!(drained.is_empty());
+
+        // Cleanup
+        state.handle_text_input(None, false, false, true);
+        PREVIEW_FORCED.store(prev_en, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn ctrl_f_global_menu_search_blocks_f_only_with_ctrl_when_open() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_en = PREVIEW_FORCED.swap(true, Ordering::SeqCst);
+        clear_capture_close_latch();
+        BRIDGE.awaiting_rebind.store(false, Ordering::Relaxed);
+
+        // 1. Menu CLOSED: neither plain `F` nor `Ctrl+F` is blocked!
+        with_state_mut(|s| {
+            s.text_prompt = None;
+            s.pending_rebind = None;
+            s.close_menu();
+        });
+        assert!(!blocks_game_vk_with_ctrl(0x46, false));
+        assert!(!blocks_game_vk_with_ctrl(0x46, true));
+        assert!(!blocks_game_sdl_scancode_with_ctrl(9, false));
+        assert!(!blocks_game_sdl_scancode_with_ctrl(9, true));
+
+        // 2. Menu OPEN: plain `F` passes through to the game, while `Ctrl+F` blocks `F` (VK & SDL)!
+        with_state_mut(|s| s.open_menu());
+        assert!(!blocks_game_vk_with_ctrl(0x46, false), "plain F must pass through while open");
+        assert!(blocks_game_vk_with_ctrl(0x46, true), "Ctrl+F must block F from reaching game");
+        assert!(!blocks_game_sdl_scancode_with_ctrl(9, false), "plain SDL F must pass through");
+        assert!(blocks_game_sdl_scancode_with_ctrl(9, true), "Ctrl+F must block SDL F");
+
+        // 3. Triggering Global Menu Search opens `TextPromptKind::GlobalMenuSearch` & captures input.
+        with_state_mut(|s| s.trigger_global_menu_search());
+        assert!(with_state_mut(|s| {
+            s.text_prompt
+                .as_ref()
+                .is_some_and(|p| p.kind == menu::TextPromptKind::GlobalMenuSearch)
+        }));
+        assert!(blocks_game_vk(0x46));
+        assert!(blocks_game_char());
+
+        // Cleanup
+        with_state_mut(|s| {
+            s.handle_text_input(None, false, false, true);
+            s.close_menu();
+        });
+        clear_capture_close_latch();
+        PREVIEW_FORCED.store(prev_en, Ordering::SeqCst);
     }
 }

@@ -542,10 +542,14 @@ pub struct MenyooConfig {
     /// Snapshot and restore held weapons & ammo automatically across player model swaps (`[gameplay]`).
     pub keep_weapons_on_model_change: bool,
 
-    /// Persists full-map reveal (`set_minimap_fow_enabled(0, 0)`), NPC/Animal attack hotkey & animal jump.
+    /// Persists full-map reveal (`set_minimap_fow_enabled(0, 0)`), NPC/Animal attack hotkey,
+    /// animal jump & Tap R3 for Random Voice (NPC/Animal).
     pub reveal_full_map: bool,
     pub npc_animal_attack_hotkey: bool,
     pub animal_jump: bool,
+    pub r3_random_voice: bool,
+    /// Unflinchable / No Hit Reactions toggle under `[gameplay]`.
+    pub no_hit_reactions: bool,
     /// FreeCam Mouse-Look toggle & sensitivity (`0.2..=3.0`, default `1.0`) under `[camera]`.
     pub freecam_mouse_look: bool,
     pub freecam_mouse_sens: f32,
@@ -798,6 +802,8 @@ impl Default for MenyooConfig {
             reveal_full_map: false,
             npc_animal_attack_hotkey: true,
             animal_jump: true,
+            r3_random_voice: true,
+            no_hit_reactions: false,
             freecam_mouse_look: true,
             freecam_mouse_sens: 1.0,
             coop_player_name: "Player".to_owned(),
@@ -1200,6 +1206,14 @@ impl MenyooConfig {
                 ("gameplay", "animal_jump") | ("settings", "animal_jump") => {
                     cfg.animal_jump = b();
                 }
+                ("gameplay", "r3_random_voice") | ("settings", "r3_random_voice") => {
+                    cfg.r3_random_voice = b();
+                }
+                ("gameplay", "no_hit_reactions")
+                | ("player", "no_hit_reactions")
+                | ("settings", "no_hit_reactions") => {
+                    cfg.no_hit_reactions = b();
+                }
                 ("camera", "freecam_mouse_look")
                 | ("freecam", "mouse_look")
                 | ("settings", "freecam_mouse_look") => {
@@ -1361,7 +1375,9 @@ impl MenyooConfig {
              [gameplay]\n\
              keep_weapons_on_model_change = {}\n\
              npc_animal_attack_hotkey = {}\n\
-             animal_jump = {}\n\n\
+             animal_jump = {}\n\
+             r3_random_voice = {}\n\
+             no_hit_reactions = {}\n\n\
              [camera]\n\
              freecam_mouse_look = {}\n\
              freecam_mouse_sens = {:.1}\n\n\
@@ -1473,6 +1489,8 @@ impl MenyooConfig {
             b(self.keep_weapons_on_model_change),
             b(self.npc_animal_attack_hotkey),
             b(self.animal_jump),
+            b(self.r3_random_voice),
+            b(self.no_hit_reactions),
             b(self.freecam_mouse_look),
             self.freecam_mouse_sens.clamp(0.2, 3.0),
             if self.coop_player_name.trim().is_empty() { "Player" } else { self.coop_player_name.trim() },
@@ -1504,25 +1522,56 @@ pub struct StartupPreset {
     pub weather_locked: bool,
     pub weather_id: i32,
     pub time_paused: bool,
+    pub time_sync_system: bool,
     pub time_hour: i32,
     pub time_minute: i32,
     pub cam_fov_deg: f32,
     pub vision_preset: usize,
     pub ssao_strength: f32,
-    // Safe Cheats
+    // Safe Cheats — Player
     pub player_invincible: bool,
     pub player_never_wanted: bool,
     pub player_inf_stamina: bool,
     pub player_no_ragdoll: bool,
-    pub disable_clone_key: bool,
-    pub disable_veh_tracker: bool,
-    pub wep_inf_ammo: bool,
-    pub wep_no_reload: bool,
-    pub veh_invincible: bool,
+    pub player_no_hit_reactions: bool,
     pub player_super_run: bool,
     pub player_super_jump: bool,
+    pub player_super_swim: bool,
+    pub player_seatbelt: bool,
+    pub player_never_drown: bool,
+    pub player_inf_cores_special: bool,
+    pub player_auto_clean: bool,
+    pub player_ignored: bool,
+    pub player_no_witnesses: bool,
+    pub player_bulletproof_in_veh: bool,
+    pub player_cctv_stealth: bool,
     pub player_scale: f32,
     pub body_height_cm: u32,
+    // Safe Cheats — Vehicle
+    pub disable_clone_key: bool,
+    pub disable_veh_tracker: bool,
+    pub veh_invincible: bool,
+    pub veh_auto_repair: bool,
+    pub veh_inf_fuel: bool,
+    pub veh_auto_flip: bool,
+    pub veh_bulletproof_tires: bool,
+    pub veh_drift_mode: bool,
+    pub veh_rainbow: bool,
+    pub veh_neon_enabled: bool,
+    pub veh_rainbow_neon: bool,
+    pub veh_power_mult: f32,
+    pub veh_grip_mult: f32,
+    pub veh_fuel_rate: f32,
+    // Safe Cheats — Weapons
+    pub wep_inf_ammo: bool,
+    pub wep_no_reload: bool,
+    pub wep_one_hit: bool,
+    pub wep_explosive: bool,
+    pub wep_fire: bool,
+    pub wep_no_degradation: bool,
+    pub wep_engine_rapid_fire: bool,
+    pub wep_engine_rapid_fire_mult: f32,
+    // Safe Cheats — World / Story
     pub rel_locked: bool,
     pub temp_locked: bool,
     pub temp_target_idx: u8,
@@ -1541,6 +1590,7 @@ impl Default for StartupPreset {
             weather_locked: false,
             weather_id: -1,
             time_paused: false,
+            time_sync_system: false,
             time_hour: -1,
             time_minute: 0,
             cam_fov_deg: 0.0,
@@ -1550,15 +1600,42 @@ impl Default for StartupPreset {
             player_never_wanted: false,
             player_inf_stamina: false,
             player_no_ragdoll: false,
-            disable_clone_key: false,
-            disable_veh_tracker: false,
-            wep_inf_ammo: false,
-            wep_no_reload: false,
-            veh_invincible: false,
+            player_no_hit_reactions: false,
             player_super_run: false,
             player_super_jump: false,
+            player_super_swim: false,
+            player_seatbelt: false,
+            player_never_drown: false,
+            player_inf_cores_special: false,
+            player_auto_clean: false,
+            player_ignored: false,
+            player_no_witnesses: false,
+            player_bulletproof_in_veh: false,
+            player_cctv_stealth: false,
             player_scale: 1.0,
             body_height_cm: 180,
+            disable_clone_key: false,
+            disable_veh_tracker: false,
+            veh_invincible: false,
+            veh_auto_repair: false,
+            veh_inf_fuel: false,
+            veh_auto_flip: false,
+            veh_bulletproof_tires: false,
+            veh_drift_mode: false,
+            veh_rainbow: false,
+            veh_neon_enabled: false,
+            veh_rainbow_neon: false,
+            veh_power_mult: 1.0,
+            veh_grip_mult: 1.0,
+            veh_fuel_rate: 1.0,
+            wep_inf_ammo: false,
+            wep_no_reload: false,
+            wep_one_hit: false,
+            wep_explosive: false,
+            wep_fire: false,
+            wep_no_degradation: false,
+            wep_engine_rapid_fire: false,
+            wep_engine_rapid_fire_mult: 4.0,
             rel_locked: false,
             temp_locked: false,
             temp_target_idx: 0,
@@ -1647,6 +1724,7 @@ impl StartupPreset {
                     }
                 }
                 ("performance", "time_paused") => p.time_paused = b(),
+                ("performance", "time_sync_system") => p.time_sync_system = b(),
                 ("performance", "time_hour") => {
                     if let Ok(val) = v.parse::<i32>() {
                         p.time_hour = val.clamp(-1, 23);
@@ -1676,11 +1754,54 @@ impl StartupPreset {
                 ("cheats", "player_never_wanted") => p.player_never_wanted = b(),
                 ("cheats", "player_inf_stamina") => p.player_inf_stamina = b(),
                 ("cheats", "player_no_ragdoll") => p.player_no_ragdoll = b(),
+                ("cheats", "player_no_hit_reactions") => p.player_no_hit_reactions = b(),
+                ("cheats", "player_super_swim") => p.player_super_swim = b(),
+                ("cheats", "player_seatbelt") => p.player_seatbelt = b(),
+                ("cheats", "player_never_drown") => p.player_never_drown = b(),
+                ("cheats", "player_inf_cores_special") => p.player_inf_cores_special = b(),
+                ("cheats", "player_auto_clean") => p.player_auto_clean = b(),
+                ("cheats", "player_ignored") => p.player_ignored = b(),
+                ("cheats", "player_no_witnesses") => p.player_no_witnesses = b(),
+                ("cheats", "player_bulletproof_in_veh") => p.player_bulletproof_in_veh = b(),
+                ("cheats", "player_cctv_stealth") => p.player_cctv_stealth = b(),
                 ("cheats", "disable_clone_key") => p.disable_clone_key = b(),
                 ("cheats", "disable_veh_tracker") => p.disable_veh_tracker = b(),
                 ("cheats", "wep_inf_ammo") => p.wep_inf_ammo = b(),
                 ("cheats", "wep_no_reload") => p.wep_no_reload = b(),
+                ("cheats", "wep_one_hit") => p.wep_one_hit = b(),
+                ("cheats", "wep_explosive") => p.wep_explosive = b(),
+                ("cheats", "wep_fire") => p.wep_fire = b(),
+                ("cheats", "wep_no_degradation") => p.wep_no_degradation = b(),
+                ("cheats", "wep_engine_rapid_fire") => p.wep_engine_rapid_fire = b(),
+                ("cheats", "wep_engine_rapid_fire_mult") => {
+                    if let Some(val) = f(1.0, 10.0) {
+                        p.wep_engine_rapid_fire_mult = val;
+                    }
+                }
                 ("cheats", "veh_invincible") => p.veh_invincible = b(),
+                ("cheats", "veh_auto_repair") => p.veh_auto_repair = b(),
+                ("cheats", "veh_inf_fuel") => p.veh_inf_fuel = b(),
+                ("cheats", "veh_auto_flip") => p.veh_auto_flip = b(),
+                ("cheats", "veh_bulletproof_tires") => p.veh_bulletproof_tires = b(),
+                ("cheats", "veh_drift_mode") => p.veh_drift_mode = b(),
+                ("cheats", "veh_rainbow") => p.veh_rainbow = b(),
+                ("cheats", "veh_neon_enabled") => p.veh_neon_enabled = b(),
+                ("cheats", "veh_rainbow_neon") => p.veh_rainbow_neon = b(),
+                ("cheats", "veh_power_mult") => {
+                    if let Some(val) = f(0.5, 10.0) {
+                        p.veh_power_mult = val;
+                    }
+                }
+                ("cheats", "veh_grip_mult") => {
+                    if let Some(val) = f(0.25, 2.50) {
+                        p.veh_grip_mult = val;
+                    }
+                }
+                ("cheats", "veh_fuel_rate") => {
+                    if let Some(val) = f(0.0, 5.0) {
+                        p.veh_fuel_rate = val;
+                    }
+                }
                 ("cheats", "player_super_run") => p.player_super_run = b(),
                 ("cheats", "player_super_jump") => p.player_super_jump = b(),
                 ("cheats", "player_scale") => {
@@ -1728,6 +1849,7 @@ impl StartupPreset {
              weather_locked = {}\n\
              weather_id = {}\n\
              time_paused = {}\n\
+             time_sync_system = {}\n\
              time_hour = {}\n\
              time_minute = {}\n\
              cam_fov_deg = {:.1}\n\
@@ -1738,11 +1860,38 @@ impl StartupPreset {
              player_never_wanted = {}\n\
              player_inf_stamina = {}\n\
              player_no_ragdoll = {}\n\
+             player_no_hit_reactions = {}\n\
+             player_super_swim = {}\n\
+             player_seatbelt = {}\n\
+             player_never_drown = {}\n\
+             player_inf_cores_special = {}\n\
+             player_auto_clean = {}\n\
+             player_ignored = {}\n\
+             player_no_witnesses = {}\n\
+             player_bulletproof_in_veh = {}\n\
+             player_cctv_stealth = {}\n\
              disable_clone_key = {}\n\
              disable_veh_tracker = {}\n\
              wep_inf_ammo = {}\n\
              wep_no_reload = {}\n\
+             wep_one_hit = {}\n\
+             wep_explosive = {}\n\
+             wep_fire = {}\n\
+             wep_no_degradation = {}\n\
+             wep_engine_rapid_fire = {}\n\
+             wep_engine_rapid_fire_mult = {:.2}\n\
              veh_invincible = {}\n\
+             veh_auto_repair = {}\n\
+             veh_inf_fuel = {}\n\
+             veh_auto_flip = {}\n\
+             veh_bulletproof_tires = {}\n\
+             veh_drift_mode = {}\n\
+             veh_rainbow = {}\n\
+             veh_neon_enabled = {}\n\
+             veh_rainbow_neon = {}\n\
+             veh_power_mult = {:.2}\n\
+             veh_grip_mult = {:.2}\n\
+             veh_fuel_rate = {:.2}\n\
              player_super_run = {}\n\
              player_super_jump = {}\n\
              player_scale = {:.2}\n\
@@ -1760,6 +1909,7 @@ impl StartupPreset {
             b(self.weather_locked),
             self.weather_id.clamp(-1, 95),
             b(self.time_paused),
+            b(self.time_sync_system),
             self.time_hour.clamp(-1, 23),
             self.time_minute.clamp(0, 59),
             self.cam_fov_deg.clamp(0.0, 115.0),
@@ -1769,11 +1919,38 @@ impl StartupPreset {
             b(self.player_never_wanted),
             b(self.player_inf_stamina),
             b(self.player_no_ragdoll),
+            b(self.player_no_hit_reactions),
+            b(self.player_super_swim),
+            b(self.player_seatbelt),
+            b(self.player_never_drown),
+            b(self.player_inf_cores_special),
+            b(self.player_auto_clean),
+            b(self.player_ignored),
+            b(self.player_no_witnesses),
+            b(self.player_bulletproof_in_veh),
+            b(self.player_cctv_stealth),
             b(self.disable_clone_key),
             b(self.disable_veh_tracker),
             b(self.wep_inf_ammo),
             b(self.wep_no_reload),
+            b(self.wep_one_hit),
+            b(self.wep_explosive),
+            b(self.wep_fire),
+            b(self.wep_no_degradation),
+            b(self.wep_engine_rapid_fire),
+            self.wep_engine_rapid_fire_mult.clamp(1.0, 10.0),
             b(self.veh_invincible),
+            b(self.veh_auto_repair),
+            b(self.veh_inf_fuel),
+            b(self.veh_auto_flip),
+            b(self.veh_bulletproof_tires),
+            b(self.veh_drift_mode),
+            b(self.veh_rainbow),
+            b(self.veh_neon_enabled),
+            b(self.veh_rainbow_neon),
+            self.veh_power_mult.clamp(0.5, 10.0),
+            self.veh_grip_mult.clamp(0.25, 2.50),
+            self.veh_fuel_rate.clamp(0.0, 5.0),
             b(self.player_super_run),
             b(self.player_super_jump),
             self.player_scale.clamp(0.45, 2.00),
@@ -1962,6 +2139,16 @@ mod tests {
             temp_target_idx: 1,
             temp_raw_score: 42.5,
             reveal_full_map: true,
+            player_no_hit_reactions: true,
+            player_super_swim: true,
+            player_seatbelt: true,
+            veh_auto_repair: true,
+            veh_rainbow: true,
+            wep_one_hit: true,
+            wep_no_degradation: true,
+            wep_engine_rapid_fire: true,
+            wep_engine_rapid_fire_mult: 6.0,
+            ..StartupPreset::default()
         };
         assert!(!StartupPreset::exists(&dir));
         preset.save(&dir).expect("save preset");
@@ -2001,20 +2188,28 @@ mod tests {
     fn v310_animal_jump_and_freecam_mouse_look_round_trip_and_clamp() {
         let mut cfg = MenyooConfig::default();
         assert!(cfg.animal_jump);
+        assert!(cfg.r3_random_voice);
+        assert!(!cfg.no_hit_reactions);
         assert!(cfg.freecam_mouse_look);
         assert!((cfg.freecam_mouse_sens - 1.0).abs() < 1e-6);
 
         cfg.animal_jump = false;
+        cfg.r3_random_voice = false;
+        cfg.no_hit_reactions = true;
         cfg.freecam_mouse_look = false;
         cfg.freecam_mouse_sens = 2.3;
         let ini = cfg.format_ini();
         assert!(ini.contains("[gameplay]"));
         assert!(ini.contains("animal_jump = false"));
+        assert!(ini.contains("r3_random_voice = false"));
+        assert!(ini.contains("no_hit_reactions = true"));
         assert!(ini.contains("[camera]"));
         assert!(ini.contains("freecam_mouse_look = false"));
         assert!(ini.contains("freecam_mouse_sens = 2.3"));
         let parsed = MenyooConfig::parse_ini(&ini);
         assert!(!parsed.animal_jump);
+        assert!(!parsed.r3_random_voice);
+        assert!(parsed.no_hit_reactions);
         assert!(!parsed.freecam_mouse_look);
         assert!((parsed.freecam_mouse_sens - 2.3).abs() < 1e-5);
 
