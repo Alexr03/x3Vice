@@ -261,7 +261,9 @@ pub struct CoopStatus {
     pub lan_ipv4_display: String,
     pub ipv6_display: String,
     pub remote_addr: String,
+    pub remote_port: u16,
     pub peer_count: usize,
+    pub rtt_ms: Option<u32>,
     pub tx_packets: u64,
     pub rx_packets: u64,
     pub loopback_active: bool,
@@ -337,6 +339,8 @@ struct CoopRuntime {
     peers: Vec<RemotePeer>,
     seq: u16,
     last_tx: Option<Instant>,
+    last_tx_probe: Option<Instant>,
+    last_rtt_ms: Option<u32>,
     last_beacon_tx: Option<Instant>,
     last_step: Option<Instant>,
     last_world_sync_hour_min: (u8, u8),
@@ -362,6 +366,8 @@ impl CoopRuntime {
             peers: Vec::new(),
             seq: 0,
             last_tx: None,
+            last_tx_probe: None,
+            last_rtt_ms: None,
             last_beacon_tx: None,
             last_step: None,
             last_world_sync_hour_min: (255, 255),
@@ -483,7 +489,11 @@ pub fn status() -> CoopStatus {
         lan_ipv4_display: rt.lan_ipv4_display.clone(),
         ipv6_display: rt.ipv6_display.clone(),
         remote_addr: rt.remote_display.clone(),
+        remote_port: rt
+            .host_addr
+            .map_or(rt.bind_port, |a| a.port()),
         peer_count: rt.peers.len(),
+        rtt_ms: rt.last_rtt_ms,
         tx_packets: COOP_TX_PACKETS.load(Ordering::Relaxed),
         rx_packets: COOP_RX_PACKETS.load(Ordering::Relaxed),
         loopback_active: COOP_LOOPBACK_ON.load(Ordering::Relaxed),
@@ -947,6 +957,8 @@ pub fn host_lobby(port: u16, player_name: &str) -> Result<String, String> {
         rt.peers.clear();
         rt.seq = 0;
         rt.last_tx = None;
+        rt.last_tx_probe = None;
+        rt.last_rtt_ms = None;
         rt.last_beacon_tx = Some(Instant::now());
         rt.last_step = Some(Instant::now());
     }
@@ -1011,6 +1023,8 @@ pub fn join_lobby(peer_addr: &str, player_name: &str) -> Result<String, String> 
         rt.peers.clear();
         rt.seq = 1;
         rt.last_tx = Some(Instant::now());
+        rt.last_tx_probe = Some(Instant::now());
+        rt.last_rtt_ms = None;
         rt.last_beacon_tx = None;
         rt.last_step = Some(Instant::now());
     }
@@ -1071,9 +1085,14 @@ pub fn leave_lobby() -> Vec<u64> {
     rt.lan_ipv4_display.clear();
     rt.ipv6_display.clear();
     rt.remote_display.clear();
+    rt.last_tx = None;
+    rt.last_tx_probe = None;
+    rt.last_rtt_ms = None;
     rt.last_beacon_tx = None;
     rt.last_world_sync_hour_min = (255, 255);
     rt.last_world_sync_weather = -999;
+    drop(sock_v6);
+    drop(sock_v4);
     to_despawn
 }
 
@@ -1403,6 +1422,15 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     };
 
     let sync_world = COOP_SYNC_WORLD.load(Ordering::Relaxed);
+    if !recv_pkts.is_empty()
+        && let Some(sent_at) = rt.last_tx_probe.take()
+    {
+        let sample_ms = now.duration_since(sent_at).as_millis().min(9999) as u32;
+        rt.last_rtt_ms = Some(match rt.last_rtt_ms {
+            Some(prev) => (prev * 3 + sample_ms) / 4,
+            None => sample_ms,
+        });
+    }
     for (src, pkt) in recv_pkts {
         if pkt.kind == PKT_BYE {
             if let Some(idx) = rt.peers.iter().position(|p| p.peer_id == pkt.peer_id) {
@@ -1533,13 +1561,21 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             if let Some(host) = rt.host_addr
                 && send_pkt(&rt, &pkt, host)
             {
+                if rt.last_tx_probe.is_none() {
+                    rt.last_tx_probe = Some(now);
+                }
                 COOP_TX_PACKETS.fetch_add(1, Ordering::Relaxed);
             }
         } else if rt.mode == COOP_MODE_HOST {
+            let mut sent_any = false;
             for peer in &rt.peers {
                 if send_pkt(&rt, &pkt, peer.addr) {
+                    sent_any = true;
                     COOP_TX_PACKETS.fetch_add(1, Ordering::Relaxed);
                 }
+            }
+            if sent_any && rt.last_tx_probe.is_none() {
+                rt.last_tx_probe = Some(now);
             }
         }
     }
@@ -1622,6 +1658,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         });
     }
     if rt.peers.is_empty() {
+        rt.last_rtt_ms = None;
         COOP_NAMETAGS_DIRTY.store(false, Ordering::Release);
         COOP_NAMETAG_LAST_HASH.store(0, Ordering::Relaxed);
     } else if prev_count != rt.peers.len()
@@ -1781,5 +1818,164 @@ mod tests {
 
         let _ = leave_lobby();
         stop_lan_discovery();
+    }
+
+    #[test]
+    fn v313_coop_full_p2p_stress_fuzz_rtt_and_socket_teardown_test() {
+        let _ = leave_lobby();
+        stop_lan_discovery();
+
+        // 1. Dual-stack Host on port 17792 accepts BOTH real IPv4 (`127.0.0.1`) AND IPv6 (`[::1]`) clients!
+        let port = 17792u16;
+        let _ = host_lobby(port, "StressHost").expect("bind stress host");
+        let local = LocalCoopFrame {
+            pos: [50.0, 60.0, 10.0],
+            heading_deg: 90.0,
+            hour: 18,
+            minute: 30,
+            weather_id: 2,
+            ..LocalCoopFrame::default()
+        };
+
+        let c4 = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .expect("bind v4 client");
+        let _ = c4.set_nonblocking(true);
+        let dst4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        let hello4 = CoopPacket {
+            kind: PKT_HELLO,
+            peer_id: 0x1000_0004,
+            name: "PeerV4".to_owned(),
+            pos: [55.0, 62.0, 10.0],
+            seq: 1,
+            ..CoopPacket::default()
+        };
+        let _ = c4.send_to(&hello4.encode(), dst4);
+
+        let c6_opt = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::LOCALHOST,
+            0,
+            0,
+            0,
+        )))
+        .ok();
+        let dst6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0));
+        if let Some(ref c6) = c6_opt {
+            let _ = c6.set_nonblocking(true);
+            let hello6 = CoopPacket {
+                kind: PKT_HELLO,
+                peer_id: 0x1000_0006,
+                name: "PeerV6".to_owned(),
+                pos: [65.0, 72.0, 10.0],
+                seq: 1,
+                ..CoopPacket::default()
+            };
+            let _ = c6.send_to(&hello6.encode(), dst6);
+        }
+
+        // 2. Rapid 100-packet stream + out-of-order + duplicate + truncated + NaN fuzz -> 0 panics!
+        for seq in 0..100u16 {
+            let p = CoopPacket {
+                kind: PKT_STATE,
+                peer_id: 0x1000_0004,
+                name: "PeerV4".to_owned(),
+                pos: [55.0 + f32::from(seq) * 0.1, 62.0, 10.0],
+                vel: [1.0, 0.0, 0.0],
+                seq: if seq % 5 == 0 { seq.saturating_sub(2) } else { seq },
+                ..CoopPacket::default()
+            };
+            let _ = c4.send_to(&p.encode(), dst4);
+            if seq % 10 == 0 {
+                // Send truncated, wrong-magic, and NaN-poisoned fuzz packets -> MUST be rejected cleanly!
+                let _ = c4.send_to(&[0xDE, 0xAD, 0xBE, 0xEF], dst4);
+                let mut nan_buf = p.encode();
+                nan_buf[32..36].copy_from_slice(&f32::NAN.to_le_bytes());
+                let _ = c4.send_to(&nan_buf, dst4);
+            }
+            if seq % 8 == 0 {
+                let _ = tick_network_and_peers(&local);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        let mut act = CoopTickActions::default();
+        for _ in 0..16 {
+            act = tick_network_and_peers(&local);
+        }
+        assert!(
+            act.peers.iter().any(|p| p.peer_id == 0x1000_0004),
+            "IPv4 client must be synced on host"
+        );
+        if c6_opt.is_some() {
+            assert!(
+                act.peers.iter().any(|p| p.peer_id == 0x1000_0006),
+                "IPv6 client must be synced on dual-stack host"
+            );
+        }
+        // Attach fake entity pointers and verify clean `PKT_BYE` emits despawn + drops peer count!
+        set_peer_entity_ptrs(0x1000_0004, 0x0000_0002_0001_0000, 0x0000_0002_0002_0000);
+        let bye4 = CoopPacket {
+            kind: PKT_BYE,
+            peer_id: 0x1000_0004,
+            name: "PeerV4".to_owned(),
+            ..CoopPacket::default()
+        };
+        let _ = c4.send_to(&bye4.encode(), dst4);
+        std::thread::sleep(Duration::from_millis(15));
+        let bye_act = tick_network_and_peers(&local);
+        assert!(bye_act.despawn_entities.contains(&0x0000_0002_0001_0000));
+        assert!(bye_act.despawn_entities.contains(&0x0000_0002_0002_0000));
+        assert!(!bye_act.peers.iter().any(|p| p.peer_id == 0x1000_0004));
+        let _ = leave_lobby();
+
+        // 3. Client RTT measurement & CONNECTING (0 peers) -> CONNECTED (1 peer + rtt_ms) transition!
+        let echo_host = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .expect("bind mock host");
+        let _ = echo_host.set_nonblocking(true);
+        let echo_port = echo_host.local_addr().expect("host addr").port();
+        let _ = join_lobby(&format!("127.0.0.1:{echo_port}"), "ClientOne").expect("join mock host");
+        let st_before = status();
+        assert_eq!(st_before.mode, COOP_MODE_CLIENT);
+        assert_eq!(st_before.peer_count, 0);
+        assert_eq!(st_before.remote_port, echo_port);
+        assert_eq!(st_before.rtt_ms, None);
+
+        std::thread::sleep(Duration::from_millis(10));
+        let mut rbuf = [0u8; 256];
+        let (_, client_src) = echo_host.recv_from(&mut rbuf).expect("host received client hello");
+        let reply = CoopPacket {
+            kind: PKT_STATE,
+            flags: FLAG_IS_HOST | FLAG_SYNC_WORLD,
+            peer_id: 0x5555_1234,
+            name: "MockHost".to_owned(),
+            pos: [10.0, 20.0, 5.0],
+            hour: 21,
+            minute: 45,
+            weather_id: 4,
+            seq: 1,
+            ..CoopPacket::default()
+        };
+        let _ = echo_host.send_to(&reply.encode(), client_src);
+        std::thread::sleep(Duration::from_millis(10));
+        let c_act = tick_network_and_peers(&local);
+        assert_eq!(c_act.peers.len(), 1);
+        assert_eq!(c_act.sync_clock, Some((21, 45)));
+        assert_eq!(c_act.sync_weather, Some(4));
+        let st_after = status();
+        assert_eq!(st_after.peer_count, 1);
+        assert!(st_after.rtt_ms.is_some(), "RTT ping must populate once host replies!");
+        drop(echo_host);
+
+        // 4. Rapid Host -> Stop -> Join -> Leave socket teardown leak check (5 cycles, 0 AddrInUse!).
+        for _ in 0..5 {
+            let _ = host_lobby(port, "CycleHost").expect("re-host on same port without AddrInUse");
+            assert!(is_active());
+            let _ = leave_lobby();
+            assert!(!is_active());
+            let _ = join_lobby(&format!("127.0.0.1:{port}"), "CycleClient").expect("cycle join");
+            let _ = leave_lobby();
+            assert!(!is_active());
+        }
+        shutdown();
+        assert!(!is_active());
+        assert_eq!(status().peer_count, 0);
     }
 }

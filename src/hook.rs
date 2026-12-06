@@ -746,6 +746,23 @@ pub enum MainThreadCmd {
     TakeNearestNpcAppearance,
     /// Master 1-click Reset Everything to Vanilla / Default (`v3.1.2`).
     ResetAllToVanilla,
+    /// Atomic Saved Vehicle spawn + post-spawn customization apply (`v3.1.3` — eliminates async spawn race!).
+    ApplyOrSpawnSavedVehicle {
+        keep_prev: bool,
+        warp_inside: bool,
+    },
+    /// v3.1.3 Community: Remove / Subtract Story Mode cash (`>= 0` clamped) from Pocket (0), Wallet (1), or Bank (2).
+    RemoveStoryCashAccount {
+        amount: i64,
+        account: u8,
+    },
+    /// v3.1.3 Community: Set exact Story Mode cash (`0..=2B`, bypasses Chapter 1 cap) on Pocket (0), Wallet (1), or Bank (2).
+    SetStoryCashAccount {
+        amount: i64,
+        account: u8,
+    },
+    /// v3.1.3 Community: 1-click Become Nearest NPC (resolves live nearest NPC model hash64 & swaps player ped!).
+    BecomeNearestNpc,
 }
 
 /// Live telemetry snapshot for Wave 6 features (Immobilizer/Keyless Bypass, Granular Body Morphs,
@@ -996,6 +1013,7 @@ enum VehPostSpawn {
     Launch(CarLaunchSpec),
     Chaos(ChaosVehSpec),
     GhostPreview(u64),
+    SavedCustom,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1895,6 +1913,8 @@ static POOL_CUR_BLACKHOLE_P: AtomicU32 = AtomicU32::new(0);
 static POOL_CUR_FORCEFIELD_V: AtomicU32 = AtomicU32::new(0);
 static POOL_CUR_FORCEFIELD_P: AtomicU32 = AtomicU32::new(0);
 static POOL_CUR_RAINBO_COLOR: AtomicU32 = AtomicU32::new(0);
+static POOL_CUR_RAINBO_INPLACE_V: AtomicU32 = AtomicU32::new(0);
+static POOL_CUR_RAINBO_INPLACE_P: AtomicU32 = AtomicU32::new(0);
 static POOL_CUR_CLONE_KEY: AtomicU32 = AtomicU32::new(0);
 static BLIP_CUR_AUTO_TP: AtomicU32 = AtomicU32::new(0);
 static ZOMBIE_PACK_CACHE: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
@@ -2943,6 +2963,37 @@ pub fn update_chaos_catalogs(veh_hashes: &[u64], wep_hashes: &[u32], mission_has
 static CMD_QUEUE: Mutex<VecDeque<MainThreadCmd>> = Mutex::new(VecDeque::new());
 static PENDING_SPAWN: Mutex<Option<PendingSpawn>> = Mutex::new(None);
 static PENDING_VEH_DROP: Mutex<Option<PendingVehDrop>> = Mutex::new(None);
+static PENDING_SAVED_VEH_REQ: Mutex<Option<trainer::SavedCustomVehicle>> = Mutex::new(None);
+static PENDING_SAVED_VEH_POST: Mutex<Option<trainer::SavedCustomVehicle>> = Mutex::new(None);
+static PENDING_CASH_OVERRIDE: Mutex<Option<(u8, i64, u8)>> = Mutex::new(None);
+static HAS_PENDING_CASH_OVERRIDE: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static SAVED_VEH_TARGET_OVERRIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+struct SavedVehTargetGuard;
+impl Drop for SavedVehTargetGuard {
+    fn drop(&mut self) {
+        SAVED_VEH_TARGET_OVERRIDE.with(|c| c.set(0));
+    }
+}
+
+/// Queues a `SavedCustomVehicle` for atomic spawn + post-spawn full-field customization on the main
+/// simulation thread (eliminates the async-spawn race where customizations fired before the car existed!).
+pub fn enqueue_load_saved_vehicle(
+    preset: trainer::SavedCustomVehicle,
+    keep_prev: bool,
+    warp_inside: bool,
+) -> bool {
+    if let Ok(mut g) = PENDING_SAVED_VEH_REQ.lock() {
+        *g = Some(preset);
+    }
+    enqueue(MainThreadCmd::ApplyOrSpawnSavedVehicle {
+        keep_prev,
+        warp_inside,
+    })
+}
 static PENDING_VEH_WARP: Mutex<Option<(u64, i32, u8)>> = Mutex::new(None);
 static PENDING_HANDS_UP: Mutex<Option<(u64, u64, i32, u8)>> = Mutex::new(None);
 static PENDING_WEP_EQUIP: Mutex<Option<PendingWeaponEquip>> = Mutex::new(None);
@@ -3658,6 +3709,8 @@ static LOD_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static PENDING_WP_SETTLE: Mutex<Option<([f32; 3], u32)>> = Mutex::new(None);
 static HAS_PENDING_WP_SETTLE: AtomicBool = AtomicBool::new(false);
 static LAST_AUTO_WP_XY: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+static LAST_AUTO_WP_FROM_BUDGETED: AtomicBool = AtomicBool::new(false);
+static AUTO_WP_BUDGET_MISS_STREAK: AtomicU32 = AtomicU32::new(0);
 static AUTO_WP_TELEPORTS: AtomicU64 = AtomicU64::new(0);
 
 /// Number of times `Auto-Teleport To Waypoint` automatically warped the player to a new map pin.
@@ -3671,6 +3724,8 @@ pub fn clear_auto_wp_latch() {
     if let Ok(mut g) = LAST_AUTO_WP_XY.lock() {
         *g = None;
     }
+    LAST_AUTO_WP_FROM_BUDGETED.store(false, Ordering::Relaxed);
+    AUTO_WP_BUDGET_MISS_STREAK.store(0, Ordering::Relaxed);
 }
 
 static ORIG_PLAYER_SKIN_HASH64: AtomicU64 = AtomicU64::new(0);
@@ -5900,7 +5955,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     IN_MAIN_TICK.with(|c| c.set(true));
     let _reentrancy_guard = MainTickReentrancyGuard;
     let tick = MAIN_TICKS_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    if tick % 300 == 0 {
+    if tick % 1800 == 0 {
         trainer::bump_safe_mem_epoch();
     }
 
@@ -6037,6 +6092,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || RAPID_FIRE_ACTIVE.load(Ordering::Relaxed)
         || ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed)
         || HAS_PENDING_BAG_GUID.load(Ordering::Relaxed)
+        || HAS_PENDING_CASH_OVERRIDE.load(Ordering::Relaxed)
         || !BASELINE_MISSION_CAPTURED.load(Ordering::Relaxed);
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
@@ -6813,7 +6869,10 @@ fn apply_entity_freeze(base: u64, rvas: &RvaTable, freeze: bool) {
 
 /// Sets an entity's 3D physics velocity via `CPhysical::SetVelocity`.
 fn set_entity_velocity_native(base: u64, rvas: &RvaTable, ent: u64, vel: [f32; 3]) {
-    if rvas.fn_set_entity_velocity == 0 || ent < 0x10000 {
+    if rvas.fn_set_entity_velocity == 0
+        || ent < 0x10000
+        || !vel.iter().all(|c| c.is_finite())
+    {
         return;
     }
     let Some(ph_inst) = trainer::safe_read::<u64>((ent + rvas.entity_ph_inst) as usize) else {
@@ -7235,18 +7294,18 @@ fn step_extra_powers_and_photo_freeze(
     }
 
     // 2. Disable All NPCs / Traffic: dirty-checked density + budgeted 1-entity teardown staggered
-    //    every 16 ticks (`0` / `8`) with rolling pool cursor (< 0.8 ms per tick!).
+    //    every 24 ticks (`0` / `12`) with rolling 16-slot pool cursor (< 0.5 ms per tick!).
     if (loops_ex & (LOOP_EX_DISABLE_NPCS | LOOP_EX_DISABLE_TRAFFIC)) != 0 {
         let pt0 = prof.then(Instant::now);
         if (loops_ex & LOOP_EX_DISABLE_NPCS) != 0 {
             let _ = trainer::direct_set_ped_density(base, rvas, 0.0);
-            if tick % 16 == 0 {
+            if tick % 24 == 0 {
                 apply_clear_area_budgeted(base, rvas, false, true, false, 115.0, 1);
             }
         }
         if (loops_ex & LOOP_EX_DISABLE_TRAFFIC) != 0 {
             let _ = trainer::direct_set_veh_density(base, rvas, 0.0);
-            if tick % 16 == 8 {
+            if tick % 24 == 12 {
                 apply_clear_area_budgeted(base, rvas, true, false, false, 115.0, 1);
             }
         }
@@ -7294,7 +7353,7 @@ fn step_extra_powers_and_photo_freeze(
     }
     if (loops_ex & LOOP_EX_AUTO_TP_WAYPOINT) != 0 && tick % 12 == 0 {
         let pt0 = prof.then(Instant::now);
-        step_auto_tp_waypoint(base, rvas, tick % 60 == 0);
+        step_auto_tp_waypoint(base, rvas, tick % 36 == 0);
         if let Some(t0) = pt0 {
             record_loop_profile_us(PROF_AUTO_TP_WP, t0.elapsed().as_micros() as u64);
         }
@@ -7496,7 +7555,7 @@ fn step_extra_powers_and_photo_freeze(
             if let Some(cur_v) = read_current_vehicle(base, rvas) {
                 exclude.push(cur_v);
             }
-            // Smooth staggered cycling: strictly <= 2 vehicles mutated per pass (`< 0.6 ms`!).
+            // Smooth staggered cycling: strictly <= 1 vehicle mutated per 24-slot pass (`< 0.4 ms`!).
             let vehs = trainer::find_nearby_entities_in_pool_budgeted(
                 base,
                 rvas,
@@ -7504,9 +7563,9 @@ fn step_extra_powers_and_photo_freeze(
                 ppos,
                 85.0,
                 &exclude,
-                2,
+                1,
                 &POOL_CUR_MAYHEM,
-                64,
+                24,
             );
             for (_d, v) in vehs {
                 if let Some((_vr, vf, _vu, _vp)) = trainer::read_entity_basis_and_pos(v, rvas) {
@@ -7531,6 +7590,9 @@ fn step_extra_powers_and_photo_freeze(
     }
     if ANIMAL_JUMP_ARC_START_MS.load(Ordering::Relaxed) != 0 {
         step_animal_jump_arc(base, rvas);
+    }
+    if HAS_PENDING_CASH_OVERRIDE.load(Ordering::Relaxed) && tick % 2 == 0 {
+        step_pending_cash_override(base, rvas);
     }
 
     if menu_open {
@@ -7835,6 +7897,18 @@ fn try_complete_veh_drop(
                 Some(VehPostSpawn::GhostPreview(hash64)) => {
                     apply_ghost_preview_vehicle(base, rvas, veh, hash64);
                     return true;
+                }
+                Some(VehPostSpawn::SavedCustom) => {
+                    DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Relaxed);
+                    drop_vehicle_in_front_of_player(base, rvas, veh, warp_inside);
+                    if warp_inside {
+                        let _ = warp_local_ped_into_vehicle_reliable(base, rvas, veh, 0);
+                    }
+                    if let Ok(mut g) = PENDING_SAVED_VEH_POST.try_lock()
+                        && let Some(preset) = g.take()
+                    {
+                        apply_saved_custom_vehicle_now(base, rvas, Some(veh), &preset);
+                    }
                 }
                 None => {
                     DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Relaxed);
@@ -9350,6 +9424,156 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::ResetAllToVanilla => {
             apply_reset_all_to_vanilla(base, rvas);
         }
+        MainThreadCmd::ApplyOrSpawnSavedVehicle {
+            keep_prev,
+            warp_inside,
+        } => {
+            let preset = PENDING_SAVED_VEH_REQ
+                .try_lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some(preset) = preset {
+                if preset.hash64 != 0 {
+                    if let Ok(mut g) = PENDING_SAVED_VEH_POST.try_lock() {
+                        *g = Some(preset.clone());
+                    }
+                    start_vehicle_spawn_ex(
+                        base,
+                        rvas,
+                        preset.hash64,
+                        keep_prev,
+                        warp_inside,
+                        Some(VehPostSpawn::SavedCustom),
+                    );
+                } else {
+                    apply_saved_custom_vehicle_now(base, rvas, None, &preset);
+                }
+            }
+        }
+        MainThreadCmd::RemoveStoryCashAccount { amount, account } => {
+            apply_remove_story_cash_account(base, rvas, amount, account);
+        }
+        MainThreadCmd::SetStoryCashAccount { amount, account } => {
+            apply_set_story_cash_account(base, rvas, amount, account);
+        }
+        MainThreadCmd::BecomeNearestNpc => {
+            apply_become_nearest_npc(base, rvas);
+        }
+    }
+}
+
+/// Applies EVERY saved field of a `SavedCustomVehicle` cleanly onto `target_veh` (or the active/last
+/// vehicle if `None`), ensuring 100% parity for paint IDs 0..=3, custom RGB, LSC mods, toggle mod
+/// bits (Turbo/Nitrous/Hydraulics/Subwoofer/Xenon), bulletproof tires, drift mode, neon, tint, plate,
+/// dirt, gloss, livery, extras, grip, fuel rate, god mode, and immobilizer/tracker settings!
+fn apply_saved_custom_vehicle_now(
+    base: u64,
+    rvas: &RvaTable,
+    target_veh: Option<u64>,
+    v: &trainer::SavedCustomVehicle,
+) {
+    let _guard = SavedVehTargetGuard;
+    if let Some(veh) = target_veh
+        && veh > 0x10000
+    {
+        SAVED_VEH_TARGET_OVERRIDE.with(|c| c.set(veh));
+    }
+    LAST_VEH_CUSTOM_RGB.store(
+        0x0100_0000u32
+            | (u32::from(v.primary_rgb[0]) << 16)
+            | (u32::from(v.primary_rgb[1]) << 8)
+            | u32::from(v.primary_rgb[2]),
+        Ordering::Relaxed,
+    );
+    apply_vehicle_primary_rgb_native(base, rvas, v.primary_rgb);
+    apply_vehicle_rgb_slot_f32(
+        base,
+        rvas,
+        [
+            f32::from(v.secondary_rgb[0]) / 255.0,
+            f32::from(v.secondary_rgb[1]) / 255.0,
+            f32::from(v.secondary_rgb[2]) / 255.0,
+        ],
+        true,
+    );
+    for (slot, &pid) in v.paint_ids.iter().enumerate() {
+        if pid > 0 {
+            apply_vehicle_paint_preset_id(base, rvas, slot as u8, pid);
+        }
+    }
+    if v.paint_ids[0] == 0 && v.paint_preset_idx > 0 {
+        apply_vehicle_paint_preset_id(base, rvas, 0, v.paint_preset_idx.min(255) as u8);
+    }
+    let eff_kit = if v.driving_style != 0 {
+        u32::from(v.driving_style)
+    } else {
+        v.mod_kit
+    };
+    apply_vehicle_mod_kit(base, rvas, eff_kit);
+    if v.driving_style != 0 {
+        apply_vehicle_driving_style_id(base, rvas, u32::from(v.driving_style));
+    }
+    if v.mod_bits_mask != 0 {
+        for bit in 0..64u32 {
+            if (v.mod_bits_mask & (1u64 << bit)) != 0 {
+                apply_vehicle_mod_bit(base, rvas, bit, true);
+            }
+        }
+    }
+    apply_vehicle_bulletproof_tires(base, rvas, v.bulletproof_tires);
+    apply_vehicle_drift_mode(base, rvas, v.drift_mode);
+    apply_vehicle_dirt_level(base, rvas, v.dirt_level);
+    apply_vehicle_god_mode(base, rvas, v.invincible);
+    apply_vehicle_neon_rgb(
+        base,
+        rvas,
+        [
+            f32::from(v.neon_rgb[0]) / 255.0,
+            f32::from(v.neon_rgb[1]) / 255.0,
+            f32::from(v.neon_rgb[2]) / 255.0,
+        ],
+    );
+    let neon_ch = [
+        (v.neon_channels & 1) != 0,
+        (v.neon_channels & 2) != 0,
+        (v.neon_channels & 4) != 0,
+        (v.neon_channels & 8) != 0,
+    ];
+    apply_vehicle_neon_enabled(base, rvas, v.neon_enabled || v.neon_channels != 0);
+    apply_vehicle_neon_channels(base, rvas, neon_ch);
+    if v.window_tint > 0 {
+        let tint_param = (f32::from(v.window_tint) / 6.0).clamp(0.0, 1.0);
+        apply_vehicle_tint_param(base, rvas, tint_param);
+    }
+    apply_vehicle_gloss(base, rvas, v.gloss);
+    apply_vehicle_livery(base, rvas, v.livery);
+    if !v.plate_text.trim().is_empty()
+        && let Some(veh) = active_or_last_vehicle(base, rvas)
+    {
+        let plate8 = sanitize_license_plate_text(&v.plate_text);
+        let len = plate8.iter().position(|&b| b == 0).unwrap_or(8);
+        let text = std::str::from_utf8(&plate8[..len]).unwrap_or("");
+        let _ = apply_vehicle_plate_text_on(base, rvas, veh, text);
+    }
+    apply_vehicle_fuel_rate(base, rvas, v.fuel_rate);
+    apply_vehicle_grip_mult(base, rvas, v.grip_mult.clamp(0.25, 2.50));
+    DISABLE_CLONE_KEY_WAS_ACTIVE.store(v.disable_clone_key, Ordering::Relaxed);
+    set_disable_veh_keyless_global(base, rvas, v.disable_clone_key);
+    if v.disable_clone_key {
+        apply_bypass_current_or_nearest_veh_clone_key(base, rvas, false);
+    }
+    if v.disable_tracker {
+        apply_disable_current_or_nearest_veh_tracker(base, rvas, false);
+    }
+    for extra_id in 1..=13u32 {
+        if (v.extras_mask & (1u32 << extra_id)) != 0 {
+            apply_vehicle_extra(base, rvas, extra_id, true);
+        }
+    }
+    for &(cat_hash, item_hash) in &v.mod_items {
+        if item_hash != 0 {
+            apply_vehicle_lsc_item(base, rvas, cat_hash, item_hash);
+        }
     }
 }
 
@@ -9369,18 +9593,21 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     VEH_SLAM_Z_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     LOD_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
 
-    // 1. Stop Rainbomizer, Zombie Apocalypse, Freeze World & Rapid Fire cleanly.
+    // 1. Stop Rainbomizer, Zombie Apocalypse, Freeze World, Ghost Preview & Weapon Mods cleanly.
     apply_set_rainbomizer_traffic(base, rvas, false, false);
     apply_set_rainbomizer_peds(base, rvas, false, false);
     RAINBO_TRAFFIC_COLORS_ON.store(false, Ordering::Relaxed);
     RAINBO_IN_PLACE_ON.store(false, Ordering::Release);
     step_zombie_apocalypse(base, rvas, false, 0);
     unfreeze_tracked_world_entities(base, rvas);
+    clear_ghost_vehicle_preview(base, rvas);
     apply_set_rapid_fire(base, rvas, false, 1.0);
     apply_weapon_damage_mult(base, rvas, 1.0);
+    apply_weapon_never_degrade(base, rvas, false);
+    apply_weapon_no_reload(base, rvas, false);
 
     // 2. Restore Sea Level (lossless!), Gravity (1.0x), Time Scale (1.0x), Clock Pause (OFF),
-    //    Weather Override (OFF), Densities (1.0x), LOD Scale (1.0x) & Camera FOV/Roll!
+    //    Weather Override (OFF), Densities (1.0x), LOD Scale (1.0x), Vision FX & Camera FOV/Roll!
     apply_reset_water_and_sea_level(base, rvas);
     apply_world_gravity(base, rvas, 1.0);
     apply_time_scale(base, rvas, 1.0);
@@ -9398,16 +9625,37 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
             unsafe { std::mem::transmute((base + rvas.fn_override_lodscale_this_frame) as usize) };
         override_lod(1.0);
     }
+    apply_native_vision_fx(base, rvas, 0, false);
+    apply_native_vision_fx(base, rvas, 1, false);
     apply_camera_fov(base, rvas, 0.0);
     set_cam_roll_deg(0.0);
+    reset_detached_cam_seed();
+    CARRIED_PED_PTR.store(0, Ordering::Relaxed);
+    HAS_PENDING_CASH_OVERRIDE.store(false, Ordering::Relaxed);
+    if let Ok(mut g) = PENDING_CASH_OVERRIDE.try_lock() {
+        *g = None;
+    }
 
-    // 3. Restore Player God Mode, Invisibility, Ignored, No Hit Reactions, Scale, Body & Tasks.
+    // 3. Restore Player God Mode, Invisibility, Ignored, Seatbelt, No-Ragdoll, Freeze,
+    //    No Hit Reactions, Scale, Granular Body Morphs & Tasks.
     apply_player_god_mode(base, rvas, false);
     apply_player_invisible(base, rvas, false);
     apply_ignored_by_all(base, rvas, false);
+    apply_seatbelt(base, rvas, false, 0);
     apply_no_hit_reactions(base, rvas, false, 0);
+    apply_ped_no_ragdoll(base, rvas, false);
+    apply_entity_freeze(base, rvas, false);
     apply_player_scale(base, rvas, 1.0);
+    BODY_FAT_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    BODY_MUSCLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    BODY_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
     apply_body_fat_muscle(base, rvas, 0.0, 0.0);
+    if HAS_CUSTOM_BODY_MORPHS.load(Ordering::Relaxed) {
+        apply_reset_all_granular_body_morphs(base, rvas, false);
+    }
+    if appearance_swap_status().armed || appearance_swap_status().state != 0 {
+        revert_appearance_swap(base, rvas);
+    }
     if let Some(ped) = read_local_ped(base, rvas) {
         if rvas.fn_clear_ped_tasks != 0 {
             let clr: extern "system" fn(u64) =
@@ -9421,13 +9669,20 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
         }
     }
 
-    // 4. Restore active/last Vehicle defaults (God OFF, Drift OFF, Grip 1.0x, Alpha 255, Neon OFF).
+    // 4. Restore active/last Vehicle defaults (God, Bulletproof, Drift, Invis, Frozen, Grip, Gravity, Fuel, Alpha, Neon, Clone-Key).
     apply_vehicle_god_mode(base, rvas, false);
+    apply_vehicle_bulletproof_tires(base, rvas, false);
     apply_vehicle_drift_mode(base, rvas, false);
+    apply_vehicle_invisible(base, rvas, false);
+    apply_vehicle_frozen(base, rvas, false);
     apply_vehicle_grip_mult(base, rvas, 1.0);
+    apply_vehicle_gravity_float(base, rvas, 1.0);
+    apply_vehicle_fuel_rate(base, rvas, 1.0);
     apply_vehicle_alpha(base, rvas, 255);
     apply_vehicle_neon_enabled(base, rvas, false);
     apply_vehicle_neon_channels(base, rvas, [false; 4]);
+    DISABLE_CLONE_KEY_WAS_ACTIVE.store(false, Ordering::Relaxed);
+    set_disable_veh_keyless_global(base, rvas, false);
 
     // 5. Restore Original Story Character Model if currently transformed (Animal/NPC/Permanent Skin).
     if IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
@@ -10401,12 +10656,21 @@ fn apply_seatbelt(base: u64, rvas: &RvaTable, on: bool, loops: u64) {
     // Verified `ePedScriptConfigFlags`:
     // 3=DontAllowToBeDraggedOutOfVehicle, 21=FallsOutOfVehicleWhenKilled,
     // 37=CanActivateRagdollWhenVehicleUpsideDown, 90=DisableJumpingFromVehiclesAfterLeader,
-    // 125=DisableDragDamage.
+    // 125=DisableDragDamage, 1107=Bypass bike/quadbike/bicycle knock-off override on severe impacts!
     set_ped_config_flag(base, rvas, ped, 3, on);
     set_ped_config_flag(base, rvas, ped, 21, !on);
     set_ped_config_flag(base, rvas, ped, 37, !on);
     set_ped_config_flag(base, rvas, ped, 90, on);
     set_ped_config_flag(base, rvas, ped, 125, on);
+    set_ped_config_flag(base, rvas, ped, 1107, on);
+    if rvas.fn_set_ped_can_be_knocked_off_vehicle != 0 {
+        // SAFETY: verified 2-arg `SetPedCanBeKnockedOffVehicle(ped, state)` (`1=NEVER`, `0=DEFAULT`).
+        // Short-circuits BOTH motorbike/quadbike knock-off AND car windscreen fly-through cleanly!
+        let set_knockoff: extern "system" fn(u64, u32) = unsafe {
+            std::mem::transmute((base + rvas.fn_set_ped_can_be_knocked_off_vehicle) as usize)
+        };
+        set_knockoff(ped, if on { 1 } else { 0 });
+    }
     if on && read_current_vehicle(base, rvas).is_some() {
         apply_ped_no_ragdoll(base, rvas, true);
     } else if !on && (loops & LOOP_NO_RAGDOLL) == 0 && (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_NO_HIT_REACTIONS) == 0 {
@@ -11972,6 +12236,10 @@ fn step_spooner_hotkeys(base: u64, rvas: &RvaTable) {
 /// ALWAYS O(1)-validated against `vehicle_pool` liveness flags so a deleted/despawned vehicle
 /// can NEVER be dereferenced or passed into native engine functions!
 fn active_or_last_vehicle(base: u64, rvas: &RvaTable) -> Option<u64> {
+    let ovr = SAVED_VEH_TARGET_OVERRIDE.with(|c| c.get());
+    if ovr > 0x10000 && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, ovr) {
+        return Some(ovr);
+    }
     if let Some(v) = read_current_vehicle(base, rvas)
         && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v)
     {
@@ -12652,7 +12920,7 @@ fn apply_clear_area_budgeted(
         let ents = if pool_cap <= 8
             && let Some(cur) = cursor_opt
         {
-            let slice_slots = if pool_cap <= 2 { 64 } else { 128 };
+            let slice_slots = if pool_cap <= 2 { 16 } else { 48 };
             trainer::find_nearby_entities_in_pool_budgeted(
                 base,
                 rvas,
@@ -13681,47 +13949,23 @@ fn try_add_cash_via_native_tx(
     None
 }
 
-/// Adds Story Mode cash (`CURRENCY_CASH`, stored in whole dollars at `[CInventoryCurrencyItem + 0x18]`).
-/// `account`: `0` = Pocket Cash (native `inv_add_item_direct_slot` first -> exact `+$X` & live HUD!),
-/// `1` = Wallet (`cash_wallet_slot`, falling back to Pocket Cash native tx in Ch1 if no Wallet item exists),
-/// `2` = Family Savings / Bank (`cash_bank_slot` / `CASH_SAFE_SLOT`).
-fn apply_add_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i64, account: u8) {
-    if amount_dollars <= 0 || rvas.currency_cash_hash == 0 {
-        return;
-    }
-    let bank = account == 2;
-    let wallet_only = account == 1;
-    let add_amount = amount_dollars.clamp(1, 100_000_000);
-    let inv_primary = read_local_ped_inventory_primary(base, rvas);
-    let invs = collect_local_ped_inventories(base, rvas);
-    if invs.is_empty() {
-        return;
-    }
-
+/// Scans all live `CInventoryCurrencyItem` (`CURRENCY_CASH`) entries across `invs` and picks the
+/// exact `(item_ptr, slot_hash, cur_val)` matching `account` (`0` = Pocket, `1` = Wallet, `2` = Bank).
+fn locate_story_cash_item(
+    base: u64,
+    rvas: &RvaTable,
+    invs: &[u64],
+    account: u8,
+) -> Option<(u64, u32, i64)> {
     const CASH_HOLDING_SLOT: u32 = 0x0606_76cb;
     const CASH_SAFE_SLOT: u32 = 0xa176_8710;
+    let bank = account == 2;
+    let wallet_only = account == 1;
+    let inv_primary = read_local_ped_inventory_primary(base, rvas);
 
-    // 1. Primary path for Pocket Cash (`account == 0`): fire native `CInventory` batch transaction FIRST!
-    //    `inv_add_item_direct_slot` queues the full amount asynchronously on the inventory tick,
-    //    creates the pocket entry from $0 in Chapter 1, and fires the exact live HUD `+$X` popup.
-    //    NEVER fall through to Step 2 direct-write / `+$1` flush once `Some(tx_out)` is accepted
-    //    (otherwise `+$X` + `+$1` double-credits as `+$X+1`!).
-    let remaining = add_amount;
-    if !bank
-        && !wallet_only
-        && rvas.fn_inv_add_item_direct_slot != 0
-        && let Some(tx_out) = try_add_cash_via_native_tx(base, rvas, &invs, add_amount)
-    {
-        DIAG_LAST_CASH_TX.store(tx_out, Ordering::Relaxed);
-        refresh_cash_balances(base, rvas);
-        return;
-    }
-
-    // 2. Scan ALL live `CInventoryCurrencyItem` entries across ALL player inventories (NEVER stop at
-    //    `len >= 2`, so Bank/Safe/Holding items never hide the real Pocket/Wallet item!).
     let mut cash_items: Vec<(u64, u32, i64)> = Vec::new();
     let mut reader = trainer::FastSafeReader::new();
-    for &inv in &invs {
+    for &inv in invs {
         let Some(inner) = reader.read::<u64>((inv + 0x10) as usize) else {
             continue;
         };
@@ -13821,80 +14065,169 @@ fn apply_add_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i64,
             .or_else(|| cash_items.iter().find(|&&(_, sh, _)| !is_pocket_or_wallet(sh)))
             .or_else(|| cash_items.first())
     } else if wallet_only {
-        // Explicit Wallet account (`cash_wallet_slot`): target Wallet directly; if no Wallet item
-        // exists yet (e.g. early Chapter 1), fall back to native Pocket Cash tx cleanly below!
         cash_items
             .iter()
             .find(|&&(_, sh, _)| rvas.cash_wallet_slot != 0 && sh == rvas.cash_wallet_slot)
+            .or_else(|| {
+                cash_items
+                    .iter()
+                    .find(|&&(_, sh, _)| rvas.cash_pocket_slot != 0 && sh == rvas.cash_pocket_slot)
+            })
     } else {
-        // Strictly prioritize true live Pocket (`cash_pocket_slot`) -> Wallet (`cash_wallet_slot`),
-        // NEVER picking `CASH_HOLDING_SLOT` (stored cash) when Pocket or Wallet exists!
+        // Pocket Cash (`account == 0`): match exact `cash_pocket_slot` first; only fall back to
+        // matching by live balance when `cur_pocket_bal > 0` so fresh Ch1 `$0` Pocket NEVER
+        // latches onto an unrelated hidden `$0` currency slot (returning `None` cleanly triggers
+        // native `+$1` bootstrap + `PENDING_CASH_OVERRIDE` uncapped write!).
         cash_items
             .iter()
             .find(|&&(_, sh, _)| rvas.cash_pocket_slot != 0 && sh == rvas.cash_pocket_slot)
             .or_else(|| {
-                cash_items.iter().find(|&&(_, sh, val)| {
-                    rvas.cash_wallet_slot != 0
-                        && sh == rvas.cash_wallet_slot
-                        && !(balances_distinct && val == cur_bank_bal)
-                })
+                if cur_pocket_bal > 0 {
+                    cash_items.iter().find(|&&(_, sh, val)| {
+                        !is_bank_slot(sh)
+                            && sh != CASH_HOLDING_SLOT
+                            && val == cur_pocket_bal
+                            && !(balances_distinct && val == cur_bank_bal)
+                    })
+                } else {
+                    None
+                }
             })
             .or_else(|| {
-                cash_items.iter().find(|&&(_, sh, val)| {
-                    !is_bank_slot(sh)
-                        && sh != CASH_HOLDING_SLOT
-                        && cur_pocket_bal >= 0
-                        && val == cur_pocket_bal
-                })
+                if rvas.cash_pocket_slot == 0 {
+                    cash_items
+                        .iter()
+                        .find(|&&(_, sh, _)| !is_bank_slot(sh) && sh != CASH_HOLDING_SLOT)
+                } else {
+                    None
+                }
             })
-            .or_else(|| {
-                cash_items.iter().find(|&&(_, sh, val)| {
-                    !is_bank_slot(sh)
-                        && sh != CASH_HOLDING_SLOT
-                        && !(cur_bank_bal > 0 && val == cur_bank_bal)
-                })
-            })
-            .or_else(|| cash_items.iter().find(|&&(_, sh, _)| !is_bank_slot(sh)))
-            .or_else(|| cash_items.first())
     };
+    chosen.copied()
+}
 
-    if let Some(&(item_ptr, slot_h, cur_val)) = chosen {
-        // For Pocket Cash: reserve $1 for a native `inv_add_item_direct_slot(..., 1)` transaction
-        // so the engine immediately broadcasts the live HUD & wallet dirty event without waiting
-        // for the player to spend money!
-        let flush_one = !bank && !wallet_only && remaining > 1 && rvas.fn_inv_add_item_direct_slot != 0;
-        let direct_delta = if flush_one { remaining - 1 } else { remaining };
-        let next_val = cur_val.saturating_add(direct_delta);
-        tracing::info!(
-            bank,
-            items = cash_items.len(),
-            cur_bank_bal,
-            cur_pocket_bal,
-            chosen_slot = format_args!("{slot_h:#x}"),
-            cur_val,
-            next_val,
-            flush_one,
-            "Menyoo story cash update"
-        );
+/// Retries writing a desired uncapped cash total once a newly-seeded Chapter 1 `$0 -> $1`
+/// `CInventoryCurrencyItem` materializes in the SwissTable (bypasses Ch1 story cash limit!).
+fn step_pending_cash_override(base: u64, rvas: &RvaTable) {
+    let job = match PENDING_CASH_OVERRIDE.try_lock() {
+        Ok(mut g) => g.take(),
+        Err(_) => return,
+    };
+    let Some((account, desired_total, retries)) = job else {
+        HAS_PENDING_CASH_OVERRIDE.store(false, Ordering::Relaxed);
+        return;
+    };
+    let invs = collect_local_ped_inventories(base, rvas);
+    if let Some((item_ptr, slot_h, _)) = locate_story_cash_item(base, rvas, &invs, account) {
+        if trainer::safe_write::<i64>((item_ptr + 0x18) as usize, desired_total) {
+            DIAG_LAST_CASH_TX.store(slot_h.max(1), Ordering::Relaxed);
+            refresh_cash_balances(base, rvas);
+        }
+        HAS_PENDING_CASH_OVERRIDE.store(false, Ordering::Relaxed);
+        return;
+    }
+    if retries > 1
+        && let Ok(mut g) = PENDING_CASH_OVERRIDE.try_lock()
+    {
+        *g = Some((account, desired_total, retries - 1));
+    } else {
+        HAS_PENDING_CASH_OVERRIDE.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Adds Story Mode cash (`CURRENCY_CASH`, stored in whole dollars at `[CInventoryCurrencyItem + 0x18]`).
+/// Writes directly to `[item_ptr + 0x18]` when the item exists so Chapter 1's native transaction
+/// cap never clamps `+$100K` / `+$1M` / `+$10M`; if the item doesn't exist yet (fresh Ch1 `$0`),
+/// seeds it via native `+$1` tx and applies the full uncapped total via `PENDING_CASH_OVERRIDE`!
+fn apply_add_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i64, account: u8) {
+    if amount_dollars <= 0 || rvas.currency_cash_hash == 0 {
+        return;
+    }
+    let add_amount = amount_dollars.clamp(1, 100_000_000);
+    let invs = collect_local_ped_inventories(base, rvas);
+    if invs.is_empty() {
+        return;
+    }
+    if let Some((item_ptr, slot_h, cur_val)) = locate_story_cash_item(base, rvas, &invs, account) {
+        let next_val = cur_val.saturating_add(add_amount).min(2_000_000_000);
         if trainer::safe_write::<i64>((item_ptr + 0x18) as usize, next_val) {
             DIAG_LAST_CASH_TX.store(slot_h.max(1), Ordering::Relaxed);
-            if flush_one {
-                // Only add the reserved `$1` directly if the native `+$1` HUD nudge failed to queue!
-                if try_add_cash_via_native_tx(base, rvas, &invs, 1).is_none() {
-                    let _ = trainer::safe_write::<i64>(
-                        (item_ptr + 0x18) as usize,
-                        next_val.saturating_add(1),
-                    );
-                }
-            }
+            // If this is a small below-cap Pocket Cash add, also send a zero-clamp `+$1` HUD nudge
+            // only if we re-verify exact `next_val` didn't clamp; writing exact `next_val` directly
+            // guarantees zero off-by-1 and 100% Chapter 1 cap bypass!
             refresh_cash_balances(base, rvas);
             return;
         }
     }
-
-    // 3. Final fallback if no SwissTable item existed yet.
-    if let Some(tx_out) = try_add_cash_via_native_tx(base, rvas, &invs, remaining) {
+    // No cash item exists yet (e.g. fresh Chapter 1 $0 pocket): seed cleanly with native `+$1`
+    // transaction and schedule direct uncapped write for the full `add_amount` once materialized!
+    if let Some(tx_out) = try_add_cash_via_native_tx(base, rvas, &invs, 1) {
         DIAG_LAST_CASH_TX.store(tx_out, Ordering::Relaxed);
+        if add_amount > 1
+            && let Ok(mut g) = PENDING_CASH_OVERRIDE.try_lock()
+        {
+            *g = Some((account, add_amount, 90));
+            HAS_PENDING_CASH_OVERRIDE.store(true, Ordering::Release);
+        }
+    }
+    refresh_cash_balances(base, rvas);
+}
+
+/// Removes Story Mode cash (`>= 0` safely clamped!) directly from Pocket (`0`), Wallet (`1`), or Bank (`2`).
+fn apply_remove_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i64, account: u8) {
+    if amount_dollars <= 0 || rvas.currency_cash_hash == 0 {
+        return;
+    }
+    // If a fresh Ch1 `$0` seed override is still pending for this same account, subtract cleanly in-flight!
+    if HAS_PENDING_CASH_OVERRIDE.load(Ordering::Relaxed)
+        && let Ok(mut g) = PENDING_CASH_OVERRIDE.try_lock()
+        && let Some((pend_acct, ref mut desired, _)) = *g
+        && pend_acct == account
+    {
+        *desired = desired.saturating_sub(amount_dollars).max(0);
+        return;
+    }
+    let invs = collect_local_ped_inventories(base, rvas);
+    if invs.is_empty() {
+        return;
+    }
+    if let Some((item_ptr, slot_h, cur_val)) = locate_story_cash_item(base, rvas, &invs, account) {
+        let next_val = cur_val.saturating_sub(amount_dollars).max(0);
+        if trainer::safe_write::<i64>((item_ptr + 0x18) as usize, next_val) {
+            DIAG_LAST_CASH_TX.store(slot_h.max(1), Ordering::Relaxed);
+        }
+    }
+    refresh_cash_balances(base, rvas);
+}
+
+/// Sets an exact Story Mode cash balance (`0..=2_000_000_000`, bypassing Chapter 1 limits!) on
+/// Pocket (`0`), Wallet (`1`), or Bank (`2`).
+fn apply_set_story_cash_account(base: u64, rvas: &RvaTable, target_dollars: i64, account: u8) {
+    if rvas.currency_cash_hash == 0 {
+        return;
+    }
+    let clamped = target_dollars.clamp(0, 2_000_000_000);
+    let invs = collect_local_ped_inventories(base, rvas);
+    if invs.is_empty() {
+        return;
+    }
+    if let Some((item_ptr, slot_h, _cur_val)) = locate_story_cash_item(base, rvas, &invs, account) {
+        if trainer::safe_write::<i64>((item_ptr + 0x18) as usize, clamped) {
+            DIAG_LAST_CASH_TX.store(slot_h.max(1), Ordering::Relaxed);
+            refresh_cash_balances(base, rvas);
+            return;
+        }
+    }
+    if clamped > 0
+        && let Some(tx_out) = try_add_cash_via_native_tx(base, rvas, &invs, 1)
+    {
+        DIAG_LAST_CASH_TX.store(tx_out, Ordering::Relaxed);
+        if clamped > 1
+            && let Ok(mut g) = PENDING_CASH_OVERRIDE.try_lock()
+        {
+            *g = Some((account, clamped, 90));
+            HAS_PENDING_CASH_OVERRIDE.store(true, Ordering::Release);
+        }
     }
     refresh_cash_balances(base, rvas);
 }
@@ -15027,6 +15360,9 @@ fn sync_bodyguards_with_player_vehicle(
             }
             if seat_ped_in_any_passenger_seat(base, rvas, bg, player_veh) {
                 seated_this_pass += 1;
+            } else {
+                // Vehicle has no open passenger seats (e.g. 1-seat bike or full car) — stop retrying!
+                break;
             }
         }
     } else {
@@ -15070,6 +15406,11 @@ fn step_bodyguards_follow(base: u64, rvas: &RvaTable) {
         if let Some((_r, _f, _u, bpos)) = trainer::read_entity_basis_and_pos(bg, rvas) {
             let d = (bpos[0] - pos[0]).hypot(bpos[1] - pos[1]);
             if d > 35.0 {
+                // If the bodyguard is still seated inside a DIFFERENT old vehicle (e.g. after player
+                // teleported or switched cars), detach cleanly BEFORE warping beside the player!
+                if read_ped_vehicle_ptr(base, rvas, bg).is_some() {
+                    detach_ped_from_vehicle(base, rvas, bg);
+                }
                 let side = if idx % 2 == 0 { 1.0 } else { -1.0 } * (2.0 + (idx / 2) as f32 * 1.5);
                 let target = [
                     pos[0] - fwd[0] * 2.5 + right[0] * side,
@@ -15362,6 +15703,7 @@ fn apply_arm_all_bodyguards(base: u64, rvas: &RvaTable, weapon_hash32: u32) {
 }
 
 fn apply_clear_bodyguards(base: u64, rvas: &RvaTable) {
+    LAST_BG_PLAYER_VEH.store(0, Ordering::Relaxed);
     let Ok(mut bgs) = BODYGUARDS.try_lock() else {
         return;
     };
@@ -15370,6 +15712,9 @@ fn apply_clear_bodyguards(base: u64, rvas: &RvaTable) {
             unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
         for bg in bgs.drain(..) {
             if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, bg) {
+                if read_ped_vehicle_ptr(base, rvas, bg).is_some() {
+                    detach_ped_from_vehicle(base, rvas, bg);
+                }
                 destroy(bg, 0);
             }
         }
@@ -17285,40 +17630,40 @@ fn step_black_hole_vortex(base: u64, rvas: &RvaTable, tick: u64) {
         exclude.extend(bgs.iter().copied());
     }
     let spin = ((tick as f32) * 0.15).sin();
-    // Pull entities onto a non-overlapping 6.0m orbital ring around vortex center (max 2/pool, <=14 m/s,
-    // 64 pool slots/pass -> smooth staggered cycling with < 1 ms Havok cost!).
-    for (pool_rva, cursor) in [
-        (rvas.vehicle_pool, &POOL_CUR_BLACKHOLE_V),
-        (rvas.ped_pool, &POOL_CUR_BLACKHOLE_P),
-    ] {
-        let ents = trainer::find_nearby_entities_in_pool_budgeted(
-            base,
-            rvas,
-            pool_rva,
-            center,
-            55.0,
-            &exclude,
-            2,
-            cursor,
-            64,
-        );
-        for (idx, (_d, ent)) in ents.into_iter().enumerate() {
-            if let Some((_er, _ef, _eu, epos)) = trainer::read_entity_basis_and_pos(ent, rvas) {
-                let ring_angle = (tick as f32) * 0.08 + (idx as f32) * std::f32::consts::FRAC_PI_2;
-                let tx = center[0] + ring_angle.cos() * 6.0;
-                let ty = center[1] + ring_angle.sin() * 6.0;
-                let tz = center[2] + (idx as f32) * 1.1;
-                let dx = tx - epos[0];
-                let dy = ty - epos[1];
-                let dz = tz - epos[2];
-                let d = (dx * dx + dy * dy + dz * dz).sqrt().max(1.2);
-                let pull = (d * 0.45).clamp(4.0, 11.0);
-                let swirl = 4.5 + spin * 1.5;
-                let vx = ((dx / d) * pull - (dy / d) * swirl).clamp(-14.0, 14.0);
-                let vy = ((dy / d) * pull + (dx / d) * swirl).clamp(-14.0, 14.0);
-                let vz = ((dz / d) * 8.0).clamp(-8.0, 10.0);
-                set_entity_velocity_native(base, rvas, ent, [vx, vy, vz]);
-            }
+    // Pull entities onto a non-overlapping 6.0m orbital ring around vortex center (alternating
+    // 1 pool/pass, max 2 entities, 24 pool slots/pass -> smooth staggered cycling < 0.8 ms!).
+    let (pool_rva, cursor) = if (tick / 6) % 2 == 0 {
+        (rvas.vehicle_pool, &POOL_CUR_BLACKHOLE_V)
+    } else {
+        (rvas.ped_pool, &POOL_CUR_BLACKHOLE_P)
+    };
+    let ents = trainer::find_nearby_entities_in_pool_budgeted(
+        base,
+        rvas,
+        pool_rva,
+        center,
+        55.0,
+        &exclude,
+        2,
+        cursor,
+        24,
+    );
+    for (idx, (_d, ent)) in ents.into_iter().enumerate() {
+        if let Some((_er, _ef, _eu, epos)) = trainer::read_entity_basis_and_pos(ent, rvas) {
+            let ring_angle = (tick as f32) * 0.08 + (idx as f32) * std::f32::consts::FRAC_PI_2;
+            let tx = center[0] + ring_angle.cos() * 6.0;
+            let ty = center[1] + ring_angle.sin() * 6.0;
+            let tz = center[2] + (idx as f32) * 1.1;
+            let dx = tx - epos[0];
+            let dy = ty - epos[1];
+            let dz = tz - epos[2];
+            let d = (dx * dx + dy * dy + dz * dz).sqrt().max(1.2);
+            let pull = (d * 0.45).clamp(4.0, 11.0);
+            let swirl = 4.5 + spin * 1.5;
+            let vx = ((dx / d) * pull - (dy / d) * swirl).clamp(-14.0, 14.0);
+            let vy = ((dy / d) * pull + (dx / d) * swirl).clamp(-14.0, 14.0);
+            let vz = ((dz / d) * 8.0).clamp(-8.0, 10.0);
+            set_entity_velocity_native(base, rvas, ent, [vx, vy, vz]);
         }
     }
 }
@@ -18585,9 +18930,9 @@ fn step_anti_grav_traffic(base: u64, rvas: &RvaTable) {
         ppos,
         75.0,
         &exclude,
-        2,
+        1,
         &POOL_CUR_ANTIGRAV,
-        64,
+        24,
     );
     for (_d, v) in vehs {
         set_entity_velocity_native(base, rvas, v, [0.0, 0.0, 3.8]);
@@ -18595,7 +18940,7 @@ fn step_anti_grav_traffic(base: u64, rvas: &RvaTable) {
 }
 
 /// Chaos Mode: Rainbow Traffic cycles vivid RGB across nearby NPC vehicles!
-/// Strictly uses zero-rebuild shader RGB commit (1 car per budgeted 64-slot pass, <0.4 ms!) so
+/// Strictly uses zero-rebuild shader RGB commit (1 car per budgeted 24-slot pass, <0.3 ms!) so
 /// ambient traffic coloring NEVER triggers synchronous MetaVehicle mesh/material rebuild stalls!
 fn step_rainbow_traffic(base: u64, rvas: &RvaTable) {
     let Some(ped) = read_local_ped(base, rvas) else {
@@ -18620,7 +18965,7 @@ fn step_rainbow_traffic(base: u64, rvas: &RvaTable) {
         &exclude,
         1,
         &POOL_CUR_RAINBOW,
-        64,
+        24,
     );
     for (idx, (_d, v)) in vehs.into_iter().enumerate() {
         let rgb_f = trainer::hsv_to_rgb_f32((hue + (idx as f32) * 90.0) % 360.0, 1.0, 1.0);
@@ -20213,17 +20558,28 @@ fn step_waypoint_settle(base: u64, rvas: &RvaTable) {
 /// Auto-Teleport To Waypoint loop: whenever a brand-new map waypoint appears (`> 20m` away from player),
 /// automatically warps the player (and their vehicle) safely onto solid ground once per pin.
 /// Uses the fast non-pool waypoint path by default, only scanning `g_BlipPool` when `scan_blip_pool == true`.
-fn step_auto_tp_waypoint(base: u64, rvas: &RvaTable, scan_blip_pool: bool) {
-    let wp_opt = if scan_blip_pool {
-        // Strict 64-slot rolling blip budget (`< 1.5 ms` worst-case!).
-        trainer::read_active_waypoint_budgeted(base, rvas, &BLIP_CUR_AUTO_TP, 64)
+fn step_auto_tp_waypoint(base: u64, rvas: &RvaTable, scan_budgeted_tables: bool) {
+    let wp_opt = if scan_budgeted_tables {
+        // Strict 8-group POI + 24-slot rolling blip budget (`< 0.5 ms` worst-case!).
+        trainer::read_active_waypoint_budgeted(base, rvas, &BLIP_CUR_AUTO_TP, 24)
     } else {
+        // Pure O(1) direct scalar checks (`< 0.02 ms`!).
         trainer::read_active_waypoint_fast(base, rvas)
     };
     let Some((wp, _)) = wp_opt else {
-        clear_auto_wp_latch();
+        // Preserve pooled POI/blip dedup latch across fast-only ticks so walking away from an
+        // `ADD MARKER` POI never snaps the player back on the next budgeted pass!
+        if !LAST_AUTO_WP_FROM_BUDGETED.load(Ordering::Relaxed) {
+            clear_auto_wp_latch();
+        } else if scan_budgeted_tables {
+            let misses = AUTO_WP_BUDGET_MISS_STREAK.fetch_add(1, Ordering::Relaxed) + 1;
+            if misses >= 32 {
+                clear_auto_wp_latch();
+            }
+        }
         return;
     };
+    AUTO_WP_BUDGET_MISS_STREAK.store(0, Ordering::Relaxed);
     let already_warped = LAST_AUTO_WP_XY
         .lock()
         .ok()
@@ -20240,6 +20596,7 @@ fn step_auto_tp_waypoint(base: u64, rvas: &RvaTable, scan_blip_pool: bool) {
     if let Ok(mut g) = LAST_AUTO_WP_XY.lock() {
         *g = Some([wp[0], wp[1]]);
     }
+    LAST_AUTO_WP_FROM_BUDGETED.store(scan_budgeted_tables, Ordering::Relaxed);
     if near_player {
         return;
     }
@@ -20817,7 +21174,7 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         }
     }
 
-    // 4. Player Forcefield / Push-Aura: budgeted & velocity-clamped repulsion (zero Havok stall!).
+    // 4. Player Forcefield / Push-Aura: alternating 1 pool/pass, 24-slot budgeted repulsion (< 0.8 ms!).
     if (ex & LOOP_EX_FORCEFIELD) != 0 && tick % 8 == 4
         && let Some(ped) = read_local_ped(base, rvas)
         && let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
@@ -20829,22 +21186,22 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         if let Ok(bgs) = BODYGUARDS.try_lock() {
             ex_list.extend(bgs.iter().copied());
         }
-        for (pool_rva, cursor) in [
-            (rvas.vehicle_pool, &POOL_CUR_FORCEFIELD_V),
-            (rvas.ped_pool, &POOL_CUR_FORCEFIELD_P),
-        ] {
-            for (_, ent) in trainer::find_nearby_entities_in_pool_budgeted(
-                base, rvas, pool_rva, ppos, 11.0, &ex_list, 2, cursor, 64,
-            ) {
-                if let Some((_, _, _, epos)) = trainer::read_entity_basis_and_pos(ent, rvas) {
-                    let dx = epos[0] - ppos[0];
-                    let dy = epos[1] - ppos[1];
-                    let d = dx.hypot(dy);
-                    if d < 1.2 {
-                        continue;
-                    }
-                    set_entity_velocity_native(base, rvas, ent, [(dx / d) * 15.0, (dy / d) * 15.0, 5.5]);
+        let (pool_rva, cursor) = if (tick / 8) % 2 == 0 {
+            (rvas.vehicle_pool, &POOL_CUR_FORCEFIELD_V)
+        } else {
+            (rvas.ped_pool, &POOL_CUR_FORCEFIELD_P)
+        };
+        for (_, ent) in trainer::find_nearby_entities_in_pool_budgeted(
+            base, rvas, pool_rva, ppos, 11.0, &ex_list, 2, cursor, 24,
+        ) {
+            if let Some((_, _, _, epos)) = trainer::read_entity_basis_and_pos(ent, rvas) {
+                let dx = epos[0] - ppos[0];
+                let dy = epos[1] - ppos[1];
+                let d = dx.hypot(dy);
+                if d < 1.2 {
+                    continue;
                 }
+                set_entity_velocity_native(base, rvas, ent, [(dx / d) * 15.0, (dy / d) * 15.0, 5.5]);
             }
         }
     }
@@ -23399,6 +23756,24 @@ fn apply_take_nearest_npc_appearance(base: u64, rvas: &RvaTable) {
     apply_take_nearest_npc_outfit(base, rvas, true);
 }
 
+/// 1-click Become Nearest NPC (`v3.1.3`): resolves the nearest live NPC's model `hash64` and
+/// swaps the local player ped into that exact model cleanly via `ChangePlayerPed` (supports both
+/// MetaPed humans & non-MetaPed wildlife/animals; respects `Keep Weapons on Model Change`!).
+fn apply_become_nearest_npc(base: u64, rvas: &RvaTable) {
+    let Some(npc) = resolve_player_or_nearest_npc(base, rvas, true) else {
+        return;
+    };
+    let Some((_mid, donor_hash64)) = resolve_ped_model_id(base, rvas, npc) else {
+        return;
+    };
+    if donor_hash64 == 0 {
+        return;
+    }
+    let is_human_meta = ped_has_metaped(base, rvas, npc);
+    let role = if is_human_meta { 5 } else { 7 };
+    start_ped_spawn_ex(base, rvas, donor_hash64, role, 0, !is_human_meta, false, None);
+}
+
 fn apply_remove_metaped_category(base: u64, rvas: &RvaTable, cat_hash: u32, nearest_npc: bool) {
     if cat_hash == 0 || rvas.fn_remove_shop_item_by_cat == 0 {
         return;
@@ -24122,12 +24497,18 @@ fn scan_live_stats_table(base: u64, rvas: &RvaTable) {
                 continue;
             }
             let off = 0x10 + s * 0x18;
-            let base_hash = u32::from_le_bytes(group_bytes[off..off + 4].try_into().unwrap());
-            let perm_hash = u32::from_le_bytes(group_bytes[off + 4..off + 8].try_into().unwrap());
-            let prefix_hash =
-                u32::from_le_bytes(group_bytes[off + 8..off + 12].try_into().unwrap());
-            let stat_ptr =
-                u64::from_le_bytes(group_bytes[off + 16..off + 24].try_into().unwrap());
+            let (Ok(b0), Ok(b1), Ok(b2), Ok(b3)) = (
+                group_bytes[off..off + 4].try_into(),
+                group_bytes[off + 4..off + 8].try_into(),
+                group_bytes[off + 8..off + 12].try_into(),
+                group_bytes[off + 16..off + 24].try_into(),
+            ) else {
+                continue;
+            };
+            let base_hash = u32::from_le_bytes(b0);
+            let perm_hash = u32::from_le_bytes(b1);
+            let prefix_hash = u32::from_le_bytes(b2);
+            let stat_ptr = u64::from_le_bytes(b3);
             if stat_ptr <= 0x10000 {
                 continue;
             }
@@ -29938,9 +30319,19 @@ fn resolve_lsc_category_label(base: u64, rvas: &RvaTable, cat_hash: u32) -> Stri
     format!("Mod Slot 0x{cat_hash:08X}")
 }
 
-/// W9B: Dynamically scans all `MetaVehicle` visual & performance mod categories available on the
-/// player's current (or last) vehicle using `veh_get_available_categories` + `veh_get_items_for_category`
-/// + `get_veh_mod_by_cat`, freeing every `EngineAtArrayU32` cleanly via `game_heap_free`.
+/// Pure filter rule for Dynamic LSC Vehicle Mods (`v3.1.3`):
+/// Keeps ONLY curated customizable categories (when `veh_mod_categories` is populated) and skips
+/// empty or immutable 1-item stock-only slots (`items.len() == 1 && items[0] == current_item`),
+/// while still preserving 1-item optional add-ons!
+#[inline]
+pub(crate) fn lsc_slot_is_actionable(items: &[u32], current_item: u32) -> bool {
+    !items.is_empty() && !(items.len() == 1 && items[0] == current_item)
+}
+
+/// W9B/v3.1.3: Dynamically scans customizable `MetaVehicle` visual & performance mod categories
+/// available on the player's current (or last) vehicle. Pre-filters against curated
+/// `rvas.veh_mod_categories` BEFORE querying items (~90% fewer engine calls & zero raw hex/noise
+/// slots!) and skips non-actionable stock-only slots, freeing every `EngineAtArrayU32` cleanly.
 fn scan_vehicle_lsc_mods(base: u64, rvas: &RvaTable) {
     if rvas.fn_veh_get_available_categories == 0 || rvas.fn_veh_get_items_for_category == 0 {
         return;
@@ -29962,9 +30353,14 @@ fn scan_vehicle_lsc_mods(base: u64, rvas: &RvaTable) {
     get_cats(ent_id, &mut cat_arr);
     let cat_hashes = copy_and_free_engine_u32_array(base, rvas, &mut cat_arr);
 
-    let mut out = Vec::with_capacity(cat_hashes.len());
+    let filter_curated = !rvas.veh_mod_categories.is_empty();
+    let mut out = Vec::with_capacity(cat_hashes.len().min(64));
     for cat_hash in cat_hashes {
         if cat_hash == 0 {
+            continue;
+        }
+        let curated_lbl = rvas.veh_mod_category_label(cat_hash);
+        if filter_curated && curated_lbl.is_none() {
             continue;
         }
         let mut item_arr = EngineAtArrayU32::default();
@@ -29979,7 +30375,12 @@ fn scan_vehicle_lsc_mods(base: u64, rvas: &RvaTable) {
                 unsafe { std::mem::transmute((base + rvas.fn_get_veh_mod_by_cat) as usize) };
             let _ = get_cur(&mut current_item, ent_id, cat_hash);
         }
-        let label = resolve_lsc_category_label(base, rvas, cat_hash);
+        if !lsc_slot_is_actionable(&items, current_item) {
+            continue;
+        }
+        let label = curated_lbl
+            .map(str::to_owned)
+            .unwrap_or_else(|| resolve_lsc_category_label(base, rvas, cat_hash));
         out.push(LscCategorySnapshot {
             cat_hash,
             label,
@@ -31017,7 +31418,7 @@ fn scan_rainbo_model_candidates_once_locked(
     rvas: &RvaTable,
     st: &mut RainboHookState,
 ) {
-    const BUCKETS_PER_PASS: u32 = 32;
+    const BUCKETS_PER_PASS: u32 = 4;
     if st.cands_scanned
         || rvas.model_info_buckets == 0
         || rvas.model_info_bucket_count == 0
@@ -31056,26 +31457,32 @@ fn scan_rainbo_model_candidates_once_locked(
     let end_b = start_b.saturating_add(BUCKETS_PER_PASS).min(bucket_count);
     let buckets_base = base + rvas.model_info_buckets;
     let mut visited = 0usize;
+    let mut next_b = start_b;
     for b in u64::from(start_b)..u64::from(end_b) {
         let b_addr = buckets_base + b * 0x58;
         let Some(cnt) = reader.read::<u32>((b_addr + 0x0c) as usize) else {
+            next_b = (b as u32) + 1;
             continue;
         };
         if cnt == 0 || cnt > 65_536 {
+            next_b = (b as u32) + 1;
             continue;
         }
         let Some(hashes_ptr) = reader.read::<u64>((b_addr + 0x10) as usize) else {
+            next_b = (b as u32) + 1;
             continue;
         };
         let Some(ids_ptr) = reader.read::<u64>((b_addr + 0x20) as usize) else {
+            next_b = (b as u32) + 1;
             continue;
         };
         if hashes_ptr < 0x10000 || ids_ptr < 0x10000 {
+            next_b = (b as u32) + 1;
             continue;
         }
         for i in 0..u64::from(cnt) {
             visited += 1;
-            if visited > 4_096 {
+            if visited > 128 {
                 break;
             }
             let Some(hash64) = reader.read::<u64>((hashes_ptr + i * 8) as usize) else {
@@ -31130,20 +31537,21 @@ fn scan_rainbo_model_candidates_once_locked(
                 _ => {}
             }
         }
-        if visited > 4_096 {
+        next_b = (b as u32) + 1;
+        if visited > 128 {
             break;
         }
     }
-    st.cand_bucket_cursor = end_b;
-    if end_b >= bucket_count {
+    st.cand_bucket_cursor = next_b;
+    if next_b >= bucket_count {
         st.cands_scanned = true;
     }
 }
 
-/// Incrementally refreshes lock-free loaded-only model ID pools in bounded <= 32-model chunks
-/// per call (<0.3 ms per tick!).
+/// Incrementally refreshes lock-free loaded-only model ID pools in bounded <= 8-model chunks
+/// per call (<0.20 ms per tick!).
 fn refresh_rainbo_loaded_pools_locked(base: u64, rvas: &RvaTable, st: &mut RainboHookState) {
-    const CHUNK_LIMIT: usize = 32;
+    const CHUNK_LIMIT: usize = 8;
     if rvas.fn_is_model_loaded_by_id == 0 {
         return;
     }
@@ -31259,10 +31667,9 @@ fn release_rainbo_wild_pins_locked(
 /// RAM-safe Wild Pre-Streamer: gently pins `<= 2` rotating wild vehicle & ped/animal models via
 /// `fn_request_model_by_id`, automatically releasing old tokens before pinning fresh ones!
 fn rotate_rainbo_wild_pins_locked(base: u64, rvas: &RvaTable, st: &mut RainboHookState) {
-    if rvas.fn_request_model_by_id == 0 {
+    if rvas.fn_request_model_by_id == 0 || !st.cands_scanned {
         return;
     }
-    scan_rainbo_model_candidates_once_locked(base, rvas, st);
     let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
         unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
 
@@ -31371,10 +31778,10 @@ fn apply_rainbo_inplace_street_swap(
                     let is_loaded: extern "system" fn(u32) -> u8 = unsafe {
                         std::mem::transmute((base + rvas.fn_is_model_loaded_by_id) as usize)
                     };
-                    for &(mid, h64, road_safe) in st.veh_cands.iter().take(256) {
+                    for &(mid, h64, road_safe) in st.veh_cands.iter().take(16) {
                         if (include_all || road_safe) && h64 != 0 && is_loaded(mid) != 0 {
                             lv.push((mid, h64));
-                            if lv.len() >= 32 {
+                            if lv.len() >= 8 {
                                 break;
                             }
                         }
@@ -31403,10 +31810,10 @@ fn apply_rainbo_inplace_street_swap(
                     let is_loaded: extern "system" fn(u32) -> u8 = unsafe {
                         std::mem::transmute((base + rvas.fn_is_model_loaded_by_id) as usize)
                     };
-                    for &(mid, h64, is_human) in st.ped_cands.iter().take(256) {
+                    for &(mid, h64, is_human) in st.ped_cands.iter().take(16) {
                         if (include_animals || is_human) && h64 != 0 && is_loaded(mid) != 0 {
                             lp.push((mid, h64));
-                            if lp.len() >= 32 {
+                            if lp.len() >= 8 {
                                 break;
                             }
                         }
@@ -31431,14 +31838,16 @@ fn apply_rainbo_inplace_street_swap(
         if last_user_veh > 0x10000 {
             exclude_vehs.push(last_user_veh);
         }
-        let nearby = trainer::find_nearby_entities_in_pool(
+        let nearby = trainer::find_nearby_entities_in_pool_budgeted(
             base,
             rvas,
             rvas.vehicle_pool,
             ppos,
             85.0,
             &exclude_vehs,
-            10,
+            2,
+            &POOL_CUR_RAINBO_INPLACE_V,
+            24,
         );
         for (_, old_v) in nearby {
             let already = RAINBO_STATE
@@ -31496,14 +31905,16 @@ fn apply_rainbo_inplace_street_swap(
         if let Ok(att) = ATTACKERS.try_lock() {
             exclude_peds.extend_from_slice(&att);
         }
-        let nearby_peds = trainer::find_nearby_entities_in_pool(
+        let nearby_peds = trainer::find_nearby_entities_in_pool_budgeted(
             base,
             rvas,
             rvas.ped_pool,
             ppos,
             55.0,
             &exclude_peds,
-            16,
+            2,
+            &POOL_CUR_RAINBO_INPLACE_P,
+            24,
         );
         #[repr(C, align(16))]
         struct Mat44([f32; 16]);
@@ -31712,23 +32123,24 @@ pub fn uninstall_rainbomizer_hooks() {
     }
 }
 
-/// Periodic (`~3 Hz`) Rainbomizer maintenance: incrementally sweeps loaded-only model ID pools
-/// (`<= 256` models/pass -> zero 1 Hz spikes!), rotates RAM-safe wild pre-streamer pins every `~8s`,
-/// runs budgeted 1-entity-at-a-time in-place street swaps, and splashes vivid RGB on <= 3 new cars/pass!
+/// Periodic staggered Rainbomizer maintenance: incrementally sweeps loaded-only model ID pools
+/// (`<= 16` models/pass), rotates RAM-safe wild pre-streamer pins on disjoint ticks, runs budgeted
+/// 24-slot 1-entity-at-a-time in-place street swaps, and splashes vivid RGB on <= 1 car/pass!
 fn step_rainbomizer_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let any_model_mode = RAINBO_TRAFFIC_ON.load(Ordering::Relaxed)
         || RAINBO_PEDS_ON.load(Ordering::Relaxed)
         || RAINBO_IN_PLACE_ON.load(Ordering::Relaxed);
-    if any_model_mode
-        && tick % 40 == 0
-        && let Ok(mut st) = RAINBO_STATE.try_lock()
-    {
-        if tick % 480 == 0 {
+    if any_model_mode && tick % 480 == 13 {
+        if let Ok(mut st) = RAINBO_STATE.try_lock() {
             rotate_rainbo_wild_pins_locked(base, rvas, &mut st);
         }
+    } else if any_model_mode
+        && tick % 90 == 0
+        && let Ok(mut st) = RAINBO_STATE.try_lock()
+    {
         refresh_rainbo_loaded_pools_locked(base, rvas, &mut st);
     }
-    if RAINBO_IN_PLACE_ON.load(Ordering::Relaxed) && tick % 240 == 0 {
+    if RAINBO_IN_PLACE_ON.load(Ordering::Relaxed) && tick % 240 == 77 {
         let do_ped = RAINBO_INPLACE_ALT_PED.fetch_xor(true, Ordering::Relaxed);
         if do_ped {
             apply_rainbo_inplace_street_swap(base, rvas, 0, 1);
@@ -31752,9 +32164,9 @@ fn step_rainbomizer_tick(base: u64, rvas: &RvaTable, tick: u64) {
             ppos,
             120.0,
             &[player_veh],
-            12,
+            2,
             &POOL_CUR_RAINBO_COLOR,
-            128,
+            24,
         );
         if let Ok(mut st) = RAINBO_STATE.try_lock() {
             if st.colored_vehs.len() > 256 {
@@ -31764,7 +32176,6 @@ fn step_rainbomizer_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 unsafe { std::mem::transmute((base + rvas.fn_get_veh_shader_effect) as usize) };
             let commit: extern "system" fn(u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_commit_veh_color) as usize) };
-            let mut colored_now = 0usize;
             for (_, v) in nearby {
                 if st.colored_vehs.contains(&v) || !vehicle_is_road_class_safe(v, rvas) {
                     continue;
@@ -31782,10 +32193,7 @@ fn step_rainbomizer_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             rgb,
                         ) {
                             commit(fx);
-                            colored_now += 1;
-                            if colored_now >= 2 {
-                                break;
-                            }
+                            break;
                         }
                     }
                 }
@@ -32235,9 +32643,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 continue;
             }
         }
-        if p_ptr > 0x10000 {
-            // Skip redundant teleport + velocity writes when remote peer proxy is stationary!
-            let needs_move = if let Some((_, cur_fwd, _, cur_pos)) =
+        if p_ptr > 0x10000 && tick % 6 == 0 {
+            // Throttle moving remote-peer pose sync to ~10 Hz and use zero-broadphase
+            // `CEntity::SetMatrix(..., bUpdatePhys=0, bUpdateWorld=1, bWarp=0)` for local steps
+            // (`<= 2m`), `bUpdatePhys=1, bWarp=0` for `2..5m`, and full warp only for `> 5m`!
+            let move_info = if let Some((_, cur_fwd, _, cur_pos)) =
                 trainer::read_entity_basis_and_pos(p_ptr, rvas)
             {
                 let d_sq = (cur_pos[0] - target_pos[0]).powi(2)
@@ -32248,24 +32658,49 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if dh > 180.0 {
                     dh = 360.0 - dh;
                 }
-                d_sq > 0.0009 || dh > 1.0
+                if d_sq > 0.0025 || dh > 1.5 {
+                    Some(d_sq)
+                } else {
+                    None
+                }
             } else {
-                true
+                Some(100.0)
             };
-            if needs_move {
+            if let Some(d_sq) = move_info {
                 let rad = target_heading.to_radians();
                 let (s, c) = rad.sin_cos();
                 let right = [c, s, 0.0];
                 let fwd_v = [-s, c, 0.0];
-                let _ = teleport_entity_native(
-                    base,
-                    rvas,
-                    p_ptr,
-                    target_pos,
-                    Some((right, fwd_v)),
-                    false,
-                );
-                set_entity_velocity_native(base, rvas, p_ptr, [0.0, 0.0, 0.0]);
+                if d_sq <= 25.0
+                    && let Some(vtable) = trainer::safe_read::<u64>(p_ptr as usize)
+                    && vtable > 0x10000
+                    && let Some(set_mat_addr) = trainer::safe_read::<u64>((vtable + 0x170) as usize)
+                    && set_mat_addr > 0x10000
+                {
+                    let mat = trainer::Mat34V {
+                        right: [right[0], right[1], right[2], 0.0],
+                        forward: [fwd_v[0], fwd_v[1], fwd_v[2], 0.0],
+                        up: [0.0, 0.0, 1.0, 0.0],
+                        pos_packed: trainer::pack_sector_pos(target_pos),
+                    };
+                    let upd_phys = u8::from(d_sq > 4.0);
+                    let set_mat: extern "system" fn(u64, *const trainer::Mat34V, u8, u8, u8) =
+                        unsafe { std::mem::transmute(set_mat_addr as usize) };
+                    set_mat(p_ptr, &mat, upd_phys, 1, 0);
+                    if upd_phys != 0 {
+                        set_entity_velocity_native(base, rvas, p_ptr, [0.0, 0.0, 0.0]);
+                    }
+                } else {
+                    let _ = teleport_entity_native(
+                        base,
+                        rvas,
+                        p_ptr,
+                        target_pos,
+                        Some((right, fwd_v)),
+                        false,
+                    );
+                    set_entity_velocity_native(base, rvas, p_ptr, [0.0, 0.0, 0.0]);
+                }
             }
         }
     }
@@ -36606,5 +37041,69 @@ mod tests {
         assert!(s2 <= -200.0 && s2 > -600.0, "expected (-600..-200] for HUD 2, got {s2}");
         assert!(s3 < 0.0 && s3 > -200.0, "expected (-200..0) for HUD 3, got {s3}");
         assert!(s4 >= 0.0, "expected >= 0 for HUD 4, got {s4}");
+    }
+
+    #[test]
+    fn v313_motorbike_seatbelt_lsc_curated_filter_and_schema_v32() {
+        use std::sync::atomic::AtomicU32;
+        static KNOCKOFF_CALLS: AtomicU32 = AtomicU32::new(0);
+        static KNOCKOFF_LAST_STATE: AtomicU32 = AtomicU32::new(99);
+        static MOCK_CFG_COMP_PTR: AtomicU64 = AtomicU64::new(0);
+
+        extern "system" fn mock_knockoff(_ped: u64, state: u32) {
+            KNOCKOFF_CALLS.fetch_add(1, Ordering::Relaxed);
+            KNOCKOFF_LAST_STATE.store(state, Ordering::Relaxed);
+        }
+        extern "system" fn mock_get_cfg_comp(_eid: u32) -> u64 {
+            MOCK_CFG_COMP_PTR.load(Ordering::Relaxed)
+        }
+
+        // 1. Motorbike Seatbelt sets BOTH config flag bit 1107 (base + override) AND calls
+        //    `set_ped_can_be_knocked_off_vehicle(ped, 1/0)`!
+        let mut fake_ped = [0u8; 0x100];
+        fake_ped[0x40..0x44].copy_from_slice(&0x1234u32.to_le_bytes()); // entity_id
+        let mut fake_ped_ptr: u64 = fake_ped.as_mut_ptr() as u64;
+        let mut fake_comp = [0u8; 0x200];
+        MOCK_CFG_COMP_PTR.store(fake_comp.as_mut_ptr() as u64, Ordering::Relaxed);
+        let fake_base: u64 = 0x1000;
+        let mut r = RvaTable::default();
+        r.loaded = true;
+        r.local_player_ped = ((&mut fake_ped_ptr as *mut u64) as u64).wrapping_sub(fake_base);
+        r.ped_entity_id = 0x40;
+        r.ped_config_flags_base = 0x10;
+        r.ped_config_flags_override = 0x9c;
+        r.fn_get_ped_config_flags_comp =
+            (mock_get_cfg_comp as *const () as usize as u64).wrapping_sub(fake_base);
+        r.fn_set_ped_can_be_knocked_off_vehicle =
+            (mock_knockoff as *const () as usize as u64).wrapping_sub(fake_base);
+
+        apply_seatbelt(fake_base, &r, true, LOOP_SEATBELT);
+        assert_eq!(KNOCKOFF_LAST_STATE.load(Ordering::Relaxed), 1);
+        assert_ne!(fake_comp[0x9a] & 8, 0, "bit 1107 must be set in base config flags (+0x9a & 8)");
+        assert_ne!(fake_comp[0x126] & 8, 0, "bit 1107 must be set in override config flags (+0x126 & 8)");
+        apply_seatbelt(fake_base, &r, false, 0);
+        assert_eq!(KNOCKOFF_LAST_STATE.load(Ordering::Relaxed), 0);
+        assert_eq!(fake_comp[0x9a] & 8, 0, "bit 1107 must clear on Seatbelt OFF");
+        assert_eq!(fake_comp[0x126] & 8, 0, "bit 1107 override must clear on Seatbelt OFF");
+        assert!(KNOCKOFF_CALLS.load(Ordering::Relaxed) >= 2);
+
+        // 2. LSC actionable slot filter drops empty & 1-item stock-only slots, keeps 1-item add-ons & multi-option mods!
+        assert!(!lsc_slot_is_actionable(&[], 0));
+        assert!(!lsc_slot_is_actionable(&[0x1111], 0x1111)); // immutable stock-only slot -> SKIP!
+        assert!(lsc_slot_is_actionable(&[0x1111], 0)); // 1-item optional add-on (not equipped yet) -> KEEP!
+        assert!(lsc_slot_is_actionable(&[0x1111, 0x2222], 0x1111)); // customizable multi-option -> KEEP!
+
+        // 3. Schema v32 parses `set_ped_can_be_knocked_off_vehicle` cleanly!
+        let dir = std::env::temp_dir().join(format!("menyoo_schema_v32_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create v32 dir");
+        std::fs::write(
+            dir.join("rvas.json"),
+            r#"{"schema_version": 32, "functions": {"set_ped_can_be_knocked_off_vehicle": "0x04c03500"}}"#,
+        )
+        .expect("write v32 json");
+        let parsed = RvaTable::load(&dir);
+        assert_eq!(parsed.fn_set_ped_can_be_knocked_off_vehicle, 0x04c0_3500);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

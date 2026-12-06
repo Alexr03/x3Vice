@@ -495,6 +495,7 @@ pub enum SubmenuId {
     PluginCustom(u32),
     Scripts,
     CoopOnline,
+    VipNightlifeHub,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -594,6 +595,8 @@ pub enum TextPromptKind {
     SaveBookmarkName,
     CoopJoinAddr,
     GlobalMenuSearch,
+    RemoveCustomCash,
+    SetCustomCash,
 }
 
 /// Cached hit produced on-demand by Global Menu Search (`MainMenu -> Search Menu Options... [Ctrl+F]`).
@@ -1344,6 +1347,10 @@ pub enum Action {
     TakeNearestNpcOutfit,
     TakeNearestNpcAppearance,
     ToggleWardrobeClearBeforeApply,
+    // v3.1.3 Community QA & Polish: Cash Remover, Set Cash & 1-Click Become Nearest NPC
+    RemoveStoryCashSelected(i64),
+    ZeroStoryCashSelected,
+    BecomeNearestNpc,
 }
 
 #[derive(Clone, Debug)]
@@ -4221,6 +4228,16 @@ impl MenyooState {
                 "Type any option name across all submenus (e.g. god, cash, sea level, unflinchable, strip, mission)",
                 self.global_menu_search_query.clone(),
             ),
+            TextPromptKind::RemoveCustomCash => (
+                "Remove Custom Cash ($)",
+                "Enter dollar amount to subtract from selected account (e.g. 50000; safely clamped >= $0)",
+                String::new(),
+            ),
+            TextPromptKind::SetCustomCash => (
+                "Set Exact Cash Balance ($)",
+                "Enter exact dollar total for selected account (0 - 2000000000; bypasses Chapter 1 limit!)",
+                String::new(),
+            ),
         };
         self.text_prompt = Some(TextPrompt {
             kind,
@@ -4280,6 +4297,7 @@ impl MenyooState {
                 self.rebuild_veh_filter();
                 self.current_op = 0;
                 self.clamp_selection(true);
+                self.sync_ghost_vehicle_preview();
                 sound::play(MenuSound::Select);
                 self.push_toast(
                     "Vehicle Search",
@@ -4435,10 +4453,14 @@ impl MenyooState {
                     primary_rgb: self.veh_custom_rgb,
                     secondary_rgb: self.veh_sec_rgb,
                     paint_preset_idx: self.veh_paint_ids[0] as u16,
+                    paint_ids: self.veh_paint_ids,
                     mod_kit: self.veh_mod_kit,
                     mod_items: hook::active_veh_lsc_mods(),
+                    mod_bits_mask: self.veh_mod_bits_mask,
                     dirt_level: self.veh_dirt_level,
                     invincible: self.veh_invincible,
+                    bulletproof_tires: self.veh_bulletproof_tires,
+                    drift_mode: self.veh_drift_mode,
                     power_mult: self.veh_power_mult,
                     plate_text: self.veh_plate_text.clone(),
                     window_tint: self.veh_tint_id,
@@ -4916,6 +4938,73 @@ impl MenyooState {
             TextPromptKind::GlobalMenuSearch => {
                 self.run_global_menu_search(val);
             }
+            TextPromptKind::RemoveCustomCash => {
+                let digits: String = val.chars().filter(|c| c.is_ascii_digit()).collect();
+                if let Ok(amount) = digits.parse::<i64>()
+                    && amount > 0
+                {
+                    let acct = self.cash_account_idx % 3;
+                    let acct_lbl = match acct {
+                        0 => "Pocket Cash",
+                        1 => "Wallet Cash",
+                        _ => "Bank / Family Savings",
+                    };
+                    let _ = hook::enqueue(MainThreadCmd::RemoveStoryCashAccount {
+                        amount,
+                        account: acct,
+                    });
+                    sound::play(MenuSound::Select);
+                    self.push_toast(
+                        "Cash & Bank",
+                        acct_lbl,
+                        &format!("Removed -${amount} from {acct_lbl} (clamped >= $0)!"),
+                        Duration::from_secs(4),
+                        true,
+                    );
+                } else {
+                    sound::play(MenuSound::Error);
+                    self.push_toast(
+                        "Cash & Bank",
+                        "Invalid Amount",
+                        "Enter a positive whole dollar amount (e.g. 50000).",
+                        Duration::from_secs(3),
+                        false,
+                    );
+                }
+            }
+            TextPromptKind::SetCustomCash => {
+                let digits: String = val.chars().filter(|c| c.is_ascii_digit()).collect();
+                if let Ok(amount) = digits.parse::<i64>() {
+                    let clamped = amount.clamp(0, 2_000_000_000);
+                    let acct = self.cash_account_idx % 3;
+                    let acct_lbl = match acct {
+                        0 => "Pocket Cash",
+                        1 => "Wallet Cash",
+                        _ => "Bank / Family Savings",
+                    };
+                    let _ = hook::enqueue(MainThreadCmd::SetStoryCashAccount {
+                        amount: clamped,
+                        account: acct,
+                    });
+                    sound::play(MenuSound::Select);
+                    self.push_toast(
+                        "Cash & Bank",
+                        acct_lbl,
+                        &format!("Set {acct_lbl} directly to ${clamped} (Ch1 cap bypass)!"),
+                        Duration::from_secs(4),
+                        true,
+                    );
+                } else {
+                    sound::play(MenuSound::Error);
+                    self.push_toast(
+                        "Cash & Bank",
+                        "Invalid Amount",
+                        "Enter a whole dollar total (0 - 2000000000).",
+                        Duration::from_secs(3),
+                        false,
+                    );
+                }
+            }
         }
     }
 
@@ -5016,6 +5105,7 @@ impl MenyooState {
             SubmenuId::Plugins,
             SubmenuId::Scripts,
             SubmenuId::CoopOnline,
+            SubmenuId::VipNightlifeHub,
         ];
         const UNIVERSAL_SUBS: &[SubmenuId] = &[
             SubmenuId::Players,
@@ -6116,6 +6206,20 @@ impl MenyooState {
         } else if next == SubmenuId::CoopOnline {
             self.coop_lan_hosts = crate::coop::poll_lan_hosts();
             self.coop_lan_last_poll = Some(Instant::now());
+        } else if next == SubmenuId::VipNightlifeHub {
+            if self.atlas_locations.is_empty() && crate::names::location_count() > 0 {
+                self.refresh_wave9_catalogs();
+            }
+            if self.anim_catalog.is_empty() {
+                let loaded_anims = crate::names::animations();
+                if !loaded_anims.is_empty() {
+                    self.anim_catalog = loaded_anims;
+                    self.rebuild_anim_filter();
+                }
+            }
+            if self.live_peds.is_empty() {
+                self.rescan_live_peds(true);
+            }
         } else if matches!(next, SubmenuId::ObjectSpooner | SubmenuId::SpoonerDatabase | SubmenuId::RvaInspector) {
             if !self.live_props_scanned && self.world.ped_ptr != 0 {
                 self.rescan_live_props(true);
@@ -6266,6 +6370,7 @@ impl MenyooState {
             SubmenuId::Plugins => "Plugins".into(),
             SubmenuId::Scripts => "Scripts & Macros".into(),
             SubmenuId::CoopOnline => "Online (P2P Co-Op) [EXPERIMENTAL]".into(),
+            SubmenuId::VipNightlifeHub => "VIP Nightlife & Party Hub".into(),
             SubmenuId::PluginCustom(id) => {
                 crate::plugins::submenu_title(id).unwrap_or_else(|| "Plugin Menu".into())
             }
@@ -6407,6 +6512,12 @@ impl MenyooState {
                     );
                     items.push(MenuItem::tag("World Clock", clk_str, "Live g_Clock world time read from RAM", true));
                     items.push(MenuItem::tag("World Pools", format!("Peds {}/{}  Vehs {}/{}", self.world.peds_active, self.world.peds_max, self.world.vehs_active, self.world.vehs_max), "Active ped & vehicle pool occupancy", true));
+                    items.push(MenuItem::submenu(
+                        "VIP Nightlife & Party Hub",
+                        SubmenuId::VipNightlifeHub,
+                        "All-in-one Strip Clothes, Nightlife/Dance animations, Club teleports & Quick Spawn/Become shortcuts!",
+                        true,
+                    ));
                 }
                 items.push(MenuItem::tag("RVA Trainer Map", if has_trainer && self.rvas.loaded { format!("{} RVAs (Ctrl+F7)", self.rvas.populated_count()) } else { "None (Universal Mode)".into() }, "Drop a matching menyooStuff/rvas.json to unlock game trainer tabs", true));
                 items.push(MenuItem::tag("Menyoo Version", concat!("v", env!("CARGO_PKG_VERSION"), " Universal DX12").into(), "Pure-Rust DirectX 12 Overlay, Vision Hax & Trainer", true));
@@ -6417,6 +6528,7 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Skin / Model Changer", SubmenuId::PlayerModelChanger, "Play as ANY live ped skin/model + Permanent Gameplay & Cutscene Skin Override!", true));
                 items.push(MenuItem::submenu("Play As Animals", SubmenuId::PlayAsAnimals, "Play as 261 live dogs, gators, sharks, birds & wildlife + Fur Variation & Flight Boost!", true));
                 items.push(MenuItem::submenu("Wardrobe & Saved Outfits", SubmenuId::WardrobeOutfits, "Quick Strip, Saved Outfits, Clothing Part Saver, Hair/Accessories & Story Mode Outfits!", true));
+                items.push(MenuItem::submenu("VIP Nightlife & Party Hub", SubmenuId::VipNightlifeHub, "All-in-one Strip Clothes, Dance/Nightlife animations, Club teleports & Quick Spawn/Become characters!", true));
                 items.push(MenuItem::submenu("Body, Nutrition & Profiles", SubmenuId::BodyProfiles, "Phone Body & Nutrition (Fat, Muscle, Calories, Strength/Cardio/Focus, Height), Relationship & Criminal Profiles + Live Stats Browser!", true));
                 items.push(MenuItem::submenu("Body, Fat & Muscle", SubmenuId::PlayerBodyPhysique, "Live Body Fat, Muscle / Brawniness, Body Scale/Height & Physique Presets!", true));
 
@@ -6463,7 +6575,7 @@ impl MenyooState {
                     "Persisted unflinchable mode: disables melee/bullet/explosion flinch, stagger, takedowns & prop drops (ePedScriptConfigFlags)!",
                     true,
                 ));
-                items.push(MenuItem::toggle("Seatbelt", self.player_seatbelt, Action::ToggleSeatbelt, "LIVE CPedScriptConfigFlags + in-vehicle anti-eject / anti-ragdoll!", true));
+                items.push(MenuItem::toggle("Seatbelt & Motorbike Grip (No Fall-Off)", self.player_seatbelt, Action::ToggleSeatbelt, "Keeps player glued in cars & on motorbikes during high-speed crashes (anti-eject + anti-knockoff)!", true));
                 items.push(MenuItem::toggle("Invisibility", self.player_invisible, Action::TogglePlayerInvisible, "LIVE native SetEntityAlpha(0) / ResetEntityAlpha on local player ped!", true));
                 items.push(MenuItem::toggle("Tap R3 for Random Voice (NPC/Animal)", self.cfg.r3_random_voice, Action::ToggleR3RandomVoice, "Tap Right Stick (R3) with menu closed to play a random animal bark/roar or NPC ambient voice line!", true));
                 items.push(MenuItem::option("Speak / Bark / Roar Random Now", Action::TriggerRandomVoiceNow, "Immediately plays a non-repeating random animal vocalization or human voice line!", true));
@@ -6683,21 +6795,28 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::option("Refresh Live Balances", Action::RefreshCashBalances, "Queries CInventory::GetCurrencyBalance on main simulation thread", true));
-                let acct_names = ["Pocket Cash", "Wallet", "Family Savings"];
+                let acct_names = ["Pocket Cash", "Wallet Cash", "Bank / Family Savings"];
                 let acct_lbl = acct_names[(self.cash_account_idx as usize) % acct_names.len()];
                 items.push(MenuItem::sep("---Add Story Mode Cash (LIVE)---"));
                 items.push(MenuItem::slider(
                     "Cash Account",
                     acct_lbl.into(),
                     Action::CycleCashAccount,
-                    "Choose target Story Mode account: Pocket Cash (instant HUD + Ch1), Wallet, or Family Savings (Bank)!",
+                    "Choose target Story Mode account: Pocket Cash, Wallet Cash, or Bank / Family Savings (bypasses Chapter 1 cap)!",
                     true,
                 ));
-                items.push(MenuItem::option(&format!("Add $1,000 ({acct_lbl})"), Action::AddStoryCashSelected(1_000), "Adds exact +$1,000 into the selected Story Mode account!", true));
-                items.push(MenuItem::option(&format!("Add $10,000 ({acct_lbl})"), Action::AddStoryCashSelected(10_000), "Adds exact +$10,000 into the selected Story Mode account!", true));
-                items.push(MenuItem::option(&format!("Add $100,000 ({acct_lbl})"), Action::AddStoryCashSelected(100_000), "Adds exact +$100,000 into the selected Story Mode account!", true));
-                items.push(MenuItem::option(&format!("Add $1,000,000 ({acct_lbl})"), Action::AddStoryCashSelected(1_000_000), "Adds exact +$1,000,000 into the selected Story Mode account!", true));
-                items.push(MenuItem::option(&format!("Add $10,000,000 ({acct_lbl})"), Action::AddStoryCashSelected(10_000_000), "Adds exact +$10,000,000 into the selected Story Mode account!", true));
+                items.push(MenuItem::option(&format!("Add $1,000 ({acct_lbl})"), Action::AddStoryCashSelected(1_000), "Adds +$1,000 directly into the selected account (bypasses Chapter 1 cap)!", true));
+                items.push(MenuItem::option(&format!("Add $10,000 ({acct_lbl})"), Action::AddStoryCashSelected(10_000), "Adds +$10,000 directly into the selected account (bypasses Chapter 1 cap)!", true));
+                items.push(MenuItem::option(&format!("Add $100,000 ({acct_lbl})"), Action::AddStoryCashSelected(100_000), "Adds +$100,000 directly into the selected account (bypasses Chapter 1 cap)!", true));
+                items.push(MenuItem::option(&format!("Add $1,000,000 ({acct_lbl})"), Action::AddStoryCashSelected(1_000_000), "Adds +$1,000,000 directly into the selected account (bypasses Chapter 1 cap)!", true));
+                items.push(MenuItem::option(&format!("Add $10,000,000 ({acct_lbl})"), Action::AddStoryCashSelected(10_000_000), "Adds +$10,000,000 directly into the selected account (bypasses Chapter 1 cap)!", true));
+                items.push(MenuItem::option(&format!("Set Exact Cash... ({acct_lbl})"), Action::OpenTextPrompt(TextPromptKind::SetCustomCash), "Type an exact dollar balance (0 - 2B) for the selected account — bypasses Chapter 1 story limit!", true));
+                items.push(MenuItem::sep("---Remove Story Mode Cash (LIVE)---"));
+                items.push(MenuItem::option(&format!("Remove $1,000 ({acct_lbl})"), Action::RemoveStoryCashSelected(1_000), "Subtracts -$1,000 from the selected account (safely clamped >= $0)!", true));
+                items.push(MenuItem::option(&format!("Remove $10,000 ({acct_lbl})"), Action::RemoveStoryCashSelected(10_000), "Subtracts -$10,000 from the selected account (safely clamped >= $0)!", true));
+                items.push(MenuItem::option(&format!("Remove $100,000 ({acct_lbl})"), Action::RemoveStoryCashSelected(100_000), "Subtracts -$100,000 from the selected account (safely clamped >= $0)!", true));
+                items.push(MenuItem::option(&format!("Remove Custom Cash... ({acct_lbl})"), Action::OpenTextPrompt(TextPromptKind::RemoveCustomCash), "Type a custom dollar amount to subtract from the selected account (clamped >= $0)!", true));
+                items.push(MenuItem::option(&format!("Zero Out Account ({acct_lbl})"), Action::ZeroStoryCashSelected, "Resets the selected Story Mode account balance cleanly to $0!", true));
                 items.push(MenuItem::sep("---Direct Family Savings Shortcuts---"));
                 items.push(MenuItem::option("Deposit $100,000 to Family Savings", Action::AddStoryCash { amount: 100_000, bank: true }, "Deposits +$100,000 directly into live Story Mode Family Savings / Bank!", true));
                 items.push(MenuItem::option("Deposit $1,000,000 to Family Savings", Action::AddStoryCash { amount: 1_000_000, bank: true }, "Deposits +$1,000,000 directly into live Story Mode Family Savings / Bank!", true));
@@ -7022,6 +7141,12 @@ impl MenyooState {
                 let filter_lbl = PED_CATEGORY_FILTERS[self.skin_filter_idx % PED_CATEGORY_FILTERS.len()];
                 items.push(MenuItem::sep("---Active Player Skin---"));
                 items.push(MenuItem::tag("Active Skin", self.active_skin_label.clone(), "Currently active playable ped model", true));
+                items.push(MenuItem::option(
+                    "Become Nearest NPC (Swap Model)",
+                    Action::BecomeNearestNpc,
+                    "1-click model swap: resolves the nearest live NPC/animal and swaps your player model directly into them!",
+                    true,
+                ));
                 items.push(MenuItem::toggle(
                     "Wear Appearance Mode (Keep Protag Rig)",
                     self.wear_appearance_mode,
@@ -8738,7 +8863,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Invisible Vehicle", self.veh_invisible, Action::ToggleVehInvisible, "LIVE SetEntityAlpha(0) / ResetEntityAlpha on your current vehicle!", true));
                 items.push(MenuItem::toggle("Freeze Vehicle Position", self.veh_frozen, Action::ToggleVehFrozen, "Freezes or unfreezes vehicle physics immediately!", true));
                 items.push(MenuItem::toggle("Auto-Flip Upright Loop", self.veh_auto_flip, Action::ToggleVehAutoFlip, "Automatically flips your car upright if it rolls upside-down!", true));
-                items.push(MenuItem::toggle("Seatbelt", self.player_seatbelt, Action::ToggleSeatbelt, "LIVE CPedScriptConfigFlags + anti-windshield-eject while driving!", true));
+                items.push(MenuItem::toggle("Seatbelt & Motorbike Grip (No Fall-Off)", self.player_seatbelt, Action::ToggleSeatbelt, "Keeps player glued in cars & on motorbikes during high-speed crashes (anti-eject + anti-knockoff)!", true));
                 items.push(MenuItem::toggle("Auto-Repair Loop", self.veh_auto_repair, Action::ToggleVehAutoRepair, "Continuously repairs current vehicle on main game thread", true));
                 items.push(MenuItem::toggle("Rainbow Paint Mode", self.veh_rainbow, Action::ToggleVehRainbow, "LIVE 30 Hz HSV rainbow shader paint cycle on vehicle!", true));
                 items.push(MenuItem::toggle("Rainbow Underglow Neon", self.veh_rainbow_neon, Action::ToggleVehRainbowNeon, "LIVE 30 Hz HSV rainbow underglow neon cycle across all 4 tubes!", true));
@@ -11008,16 +11133,37 @@ impl MenyooState {
 
             SubmenuId::CoopOnline => {
                 let st = crate::coop::status();
-                let mode_str = match st.mode {
-                    crate::coop::COOP_MODE_HOST => "HOSTING",
-                    crate::coop::COOP_MODE_CLIENT => "CONNECTED",
-                    _ => "OFFLINE",
+                let status_val = match st.mode {
+                    crate::coop::COOP_MODE_HOST => format!(
+                        "HOSTING | {} Peer(s) | TX:{} RX:{}",
+                        st.peer_count, st.tx_packets, st.rx_packets
+                    ),
+                    crate::coop::COOP_MODE_CLIENT if st.peer_count == 0 => format!(
+                        "CONNECTING... (0 Replies — Check Host UDP :{})",
+                        if st.remote_port != 0 {
+                            st.remote_port
+                        } else {
+                            crate::coop::DEFAULT_COOP_PORT
+                        }
+                    ),
+                    crate::coop::COOP_MODE_CLIENT => {
+                        let peer_word = if st.peer_count == 1 { "PEER" } else { "PEERS" };
+                        if let Some(ms) = st.rtt_ms {
+                            format!("CONNECTED | {} {peer_word} ({ms} ms)", st.peer_count)
+                        } else {
+                            format!(
+                                "CONNECTED | {} {peer_word} | TX:{} RX:{}",
+                                st.peer_count, st.tx_packets, st.rx_packets
+                            )
+                        }
+                    }
+                    _ => "OFFLINE | 0 Peers".to_owned(),
                 };
                 items.push(MenuItem::sep("---[EXPERIMENTAL] P2P Co-Op Alpha (LAN & IPv6)---"));
                 items.push(MenuItem::tag(
                     "Status [EXPERIMENTAL]",
-                    format!("{mode_str} | {} Peer(s) | TX:{} RX:{}", st.peer_count, st.tx_packets, st.rx_packets),
-                    "Early experimental P2P prototype — LAN/IPv6 alpha; work in progress (0.00 ms idle, <0.3 ms connected)!",
+                    status_val,
+                    "Early experimental P2P prototype — shows CONNECTING until the host replies over UDP (0.00 ms idle, <0.3 ms connected)!",
                     true,
                 ));
                 if st.mode == crate::coop::COOP_MODE_HOST {
@@ -11138,6 +11284,188 @@ impl MenyooState {
                 ));
             }
 
+            SubmenuId::VipNightlifeHub => {
+                items.push(MenuItem::sep("---Quick Strip & Outfit Actions---"));
+                items.push(MenuItem::option(
+                    "Strip All Clothes (Player)",
+                    Action::StripPlayerClothes,
+                    "Removes wearable outer clothes cleanly while keeping your character's body intact!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Restore Default Outfit (Player)",
+                    Action::RestoreDefaultOutfit,
+                    "Restores your character's default Story Mode outfit!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Strip Nearby NPCs (One-Shot)",
+                    Action::StripNearbyNpcsClothes,
+                    "Strips wearable outer clothes from nearby roaming world NPCs!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Auto-Strip World NPCs",
+                    self.strip_world_npcs,
+                    Action::ToggleStripWorldNpcs,
+                    "Continuously strips wearable outer clothes from nearby world NPCs in real time!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Take Nearest NPC's Outfit (1-Click Exact)",
+                    Action::TakeNearestNpcOutfit,
+                    "Copies the nearest NPC's worn MetaPed clothes & swatches 1:1 onto your character!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Wear Nearest NPC Appearance",
+                    Action::TakeNearestNpcAppearance,
+                    "Applies the nearest NPC's MetaPed look while preserving protagonist moves, melee & cutscenes!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Become Nearest NPC (Swap Model)",
+                    Action::BecomeNearestNpc,
+                    "1-click full model swap into whichever live NPC or animal is closest to you!",
+                    true,
+                ));
+
+                items.push(MenuItem::sep("---Quick Dance & Nightlife Animations---"));
+                items.push(MenuItem::slider(
+                    "Animation Target",
+                    if self.anim_target_npc { "Nearest NPC" } else { "Local Player" }.into(),
+                    Action::ToggleAnimTargetNpc,
+                    "Choose whether quick nightlife & dance animations play on You or the Nearest NPC!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Stop Animation / Clear Tasks",
+                    Action::StopCatalogAnim(false),
+                    "Blends out and clears the active dance or nightlife animation cleanly!",
+                    true,
+                ));
+                let mut dance_rows = 0usize;
+                for (idx, a) in self.anim_catalog.iter().enumerate() {
+                    let cat_l = a.category.to_ascii_lowercase();
+                    let name_l = a.name.to_ascii_lowercase();
+                    if cat_l.contains("strip")
+                        || cat_l.contains("pole")
+                        || cat_l.contains("dance")
+                        || name_l.contains("strip")
+                        || name_l.contains("pole")
+                        || name_l.contains("dance")
+                    {
+                        items.push(MenuItem::option(
+                            &truncate_menu_label(&a.name, 38),
+                            Action::PlayCatalogAnim(idx),
+                            &format!(
+                                "Play \"{}\" [{}] (dict 0x{:08X} / clip 0x{:08X})",
+                                a.name, a.category, a.dict_hash, a.clip_hash
+                            ),
+                            true,
+                        ));
+                        dance_rows += 1;
+                        if dance_rows >= 18 {
+                            break;
+                        }
+                    }
+                }
+                if dance_rows == 0 {
+                    items.push(MenuItem::submenu(
+                        "Browse Full Animation Player",
+                        SubmenuId::AnimationPlayer,
+                        "Open the full Animation Player catalog (load menyooStuff/names.json for quick dance clips)!",
+                        true,
+                    ));
+                }
+
+                items.push(MenuItem::sep("---Quick Nightlife & Club Teleports---"));
+                let mut club_rows = 0usize;
+                for (idx, loc) in self.atlas_locations.iter().enumerate() {
+                    let cat_l = loc.category.to_ascii_lowercase();
+                    let name_l = loc.name.to_ascii_lowercase();
+                    if cat_l.contains("nightlife") || cat_l.contains("club") || name_l.contains("club") {
+                        items.push(MenuItem::option(
+                            &truncate_menu_label(&loc.name, 38),
+                            Action::TeleportToAtlasLocation(idx),
+                            &format!(
+                                "Teleport to {} ({:.0}, {:.0}, {:.0}) [{}]",
+                                loc.name, loc.x, loc.y, loc.z, loc.category
+                            ),
+                            true,
+                        ));
+                        club_rows += 1;
+                        if club_rows >= 16 {
+                            break;
+                        }
+                    }
+                }
+                if club_rows == 0 {
+                    items.push(MenuItem::submenu(
+                        "Open Teleport Atlas & Bookmarks",
+                        SubmenuId::TeleportBookmarks,
+                        "Browse all categorized world venues & saved bookmarks!",
+                        true,
+                    ));
+                }
+
+                items.push(MenuItem::sep("---Quick Featured Characters (Spawn / Become)---"));
+                let mut featured: Vec<(usize, u8)> = Vec::new();
+                for (idx, p) in self.live_peds.iter().enumerate() {
+                    if !p.has_display_name {
+                        continue;
+                    }
+                    let prio = if p.category == crate::names::PedCatalogCategory::Player {
+                        0u8
+                    } else {
+                        let dl = p.display_name.to_ascii_lowercase();
+                        let ml = p.model_name.to_ascii_lowercase();
+                        let is_club = dl.contains("dancer")
+                            || dl.contains("club")
+                            || dl.contains("nightlife")
+                            || dl.contains("vip")
+                            || dl.contains("bartender")
+                            || dl.contains("bouncer")
+                            || dl.contains(" dj")
+                            || ml.contains("dancer")
+                            || ml.contains("club")
+                            || ml.contains("strip");
+                        if is_club {
+                            if p.is_loaded { 1u8 } else { 2u8 }
+                        } else {
+                            continue;
+                        }
+                    };
+                    featured.push((idx, prio));
+                }
+                featured.sort_by_key(|&(idx, prio)| (prio, self.live_peds[idx].display_name.as_str()));
+                featured.truncate(10);
+                if featured.is_empty() {
+                    items.push(MenuItem::option(
+                        "Scan Live Ped Catalog",
+                        Action::ScanLivePeds,
+                        "Scans live world ped models to populate quick Spawn & Become character shortcuts!",
+                        true,
+                    ));
+                } else {
+                    for (idx, _) in featured {
+                        let p = &self.live_peds[idx];
+                        items.push(MenuItem::option(
+                            &truncate_menu_label(&format!("Spawn {}", p.display_name), 38),
+                            Action::SpawnLivePed { idx, bodyguard: false },
+                            &format!("Spawn {} beside you in-world (0x{:016X})", p.display_name, p.hash64),
+                            true,
+                        ));
+                        items.push(MenuItem::option(
+                            &truncate_menu_label(&format!("Become {}", p.display_name), 38),
+                            Action::BecomePlayerSkin(idx),
+                            &format!("Swap your playable character into {} (0x{:016X})", p.display_name, p.hash64),
+                            true,
+                        ));
+                    }
+                }
+            }
+
             SubmenuId::MiscOptions => {
                 items.push(MenuItem::option(
                     "Reset Everything to Default (Vanilla)",
@@ -11161,6 +11489,7 @@ impl MenyooState {
                 items.push(MenuItem::submenu(&ml_lbl, SubmenuId::MissionLauncher, "Non-blocking async story mission launcher with chapter filter, search, shuffle bag & abort!", true));
                 items.push(MenuItem::submenu("TRUE Rainbomizer (Ambient World)", SubmenuId::Rainbomizer, "Zero-RAM mission-safe natural traffic vehicle & pedestrian spawn randomizer!", true));
                 items.push(MenuItem::submenu("Online (P2P Co-Op) [EXPERIMENTAL]", SubmenuId::CoopOnline, "Early experimental P2P prototype — LAN/IPv6 alpha; work in progress!", true));
+                items.push(MenuItem::submenu("VIP Nightlife & Party Hub", SubmenuId::VipNightlifeHub, "All-in-one Strip Clothes, Dance/Nightlife animations, Club teleports & Quick Spawn/Become characters!", true));
                 items.push(MenuItem::submenu("Chaos Randomizer (RAM-Safe)", SubmenuId::ChaosRandomizer, "Random street cars/boats/planes + paint (<=6 FIFO ring), NPC/cop weapons, police swaps & mission shuffle!", true));
                 items.push(MenuItem::toggle("Mayhem / Aggressive Traffic", self.mayhem_traffic, Action::ToggleMayhemTraffic, "Floors nearby NPC traffic forward at high speed for wild street mayhem!", true));
                 items.push(MenuItem::toggle("Freeze World (Mannequin Photo Mode)", self.freeze_world_photo, Action::ToggleFreezeWorldPhoto, "Freezes nearby NPCs, traffic & world clock mid-action for Photo Cam shots!", true));
@@ -12157,14 +12486,52 @@ impl MenyooState {
                 let acct = self.cash_account_idx % 3;
                 let acct_lbl = match acct {
                     0 => "Pocket Cash",
-                    1 => "Wallet",
-                    _ => "Family Savings",
+                    1 => "Wallet Cash",
+                    _ => "Bank / Family Savings",
                 };
                 if hook::enqueue(MainThreadCmd::AddStoryCashAccount { amount, account: acct }) {
                     self.push_toast(
                         "Cash & Bank",
                         acct_lbl,
-                        &format!("Added exact +${amount} to {acct_lbl}!"),
+                        &format!("Added +${amount} directly to {acct_lbl} (Ch1 cap bypass)!"),
+                        Duration::from_secs(4),
+                        true,
+                    );
+                } else {
+                    self.push_toast("Cash & Bank", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
+                }
+            }
+            Action::RemoveStoryCashSelected(amount) => {
+                let acct = self.cash_account_idx % 3;
+                let acct_lbl = match acct {
+                    0 => "Pocket Cash",
+                    1 => "Wallet Cash",
+                    _ => "Bank / Family Savings",
+                };
+                if hook::enqueue(MainThreadCmd::RemoveStoryCashAccount { amount, account: acct }) {
+                    self.push_toast(
+                        "Cash & Bank",
+                        acct_lbl,
+                        &format!("Removed -${amount} from {acct_lbl} (clamped >= $0)!"),
+                        Duration::from_secs(4),
+                        true,
+                    );
+                } else {
+                    self.push_toast("Cash & Bank", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
+                }
+            }
+            Action::ZeroStoryCashSelected => {
+                let acct = self.cash_account_idx % 3;
+                let acct_lbl = match acct {
+                    0 => "Pocket Cash",
+                    1 => "Wallet Cash",
+                    _ => "Bank / Family Savings",
+                };
+                if hook::enqueue(MainThreadCmd::SetStoryCashAccount { amount: 0, account: acct }) {
+                    self.push_toast(
+                        "Cash & Bank",
+                        acct_lbl,
+                        &format!("Zeroed out {acct_lbl} cleanly to $0!"),
                         Duration::from_secs(4),
                         true,
                     );
@@ -12453,6 +12820,7 @@ impl MenyooState {
                 self.rescan_live_vehicles(false);
                 self.current_op = 0;
                 self.clamp_selection(true);
+                self.sync_ghost_vehicle_preview();
             }
             Action::CycleVehicleCategory => {
                 self.veh_category_idx = ((self.veh_category_idx as i32 + step_dir)
@@ -12640,17 +13008,26 @@ impl MenyooState {
                 {
                     self.veh_custom_rgb = v.primary_rgb;
                     self.veh_sec_rgb = v.secondary_rgb;
-                    self.veh_paint_ids[0] = v.paint_preset_idx.min(255) as u8;
+                    self.veh_paint_ids = v.paint_ids;
+                    if self.veh_paint_ids[0] == 0 && v.paint_preset_idx > 0 {
+                        self.veh_paint_ids[0] = v.paint_preset_idx.min(255) as u8;
+                    }
                     self.veh_mod_kit = if v.driving_style != 0 {
                         u32::from(v.driving_style)
                     } else {
                         v.mod_kit
                     };
+                    self.veh_mod_bits_mask = v.mod_bits_mask;
                     self.veh_dirt_level = v.dirt_level;
                     self.veh_invincible = v.invincible;
+                    self.veh_bulletproof_tires = v.bulletproof_tires;
+                    self.veh_drift_mode = v.drift_mode;
                     self.veh_power_mult = v.power_mult;
                     self.veh_plate_text = v.plate_text.clone();
                     self.veh_tint_id = v.window_tint;
+                    if v.window_tint > 0 {
+                        self.veh_tint_param = (f32::from(v.window_tint) / 6.0).clamp(0.0, 1.0);
+                    }
                     self.veh_neon_rgb = v.neon_rgb;
                     self.veh_neon_channels = [
                         (v.neon_channels & 1) != 0,
@@ -12668,74 +13045,19 @@ impl MenyooState {
                     self.disable_veh_tracker = v.disable_tracker;
                     self.veh_rainbow = false;
                     self.sync_hook_loops();
-                    if v.hash64 != 0 {
-                        let _ = hook::enqueue(MainThreadCmd::SpawnVehicleHash64 {
-                            hash64: v.hash64,
-                            keep_prev: self.cfg.keep_spawned_vehicles,
-                            warp_inside: self.cfg.spawn_inside_vehicle,
-                        });
-                    }
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleCustomRgb(v.primary_rgb));
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleSecondaryRgb(v.secondary_rgb));
-                    if v.paint_preset_idx > 0 {
-                        let _ = hook::enqueue(MainThreadCmd::VehicleSetPaintPresetId {
-                            slot: 0,
-                            id: v.paint_preset_idx.min(255) as u8,
-                        });
-                    }
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleModKit(self.veh_mod_kit));
-                    if v.driving_style != 0 {
-                        let _ = hook::enqueue(MainThreadCmd::VehicleSetDrivingStyleId(u32::from(
-                            v.driving_style,
-                        )));
-                    }
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleDirtLevel(v.dirt_level));
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleGodMode(v.invincible));
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleNeonRgb(v.neon_rgb));
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleNeonChannels(
-                        self.veh_neon_channels,
-                    ));
-                    if v.window_tint > 0 {
-                        let tint_param = (f32::from(v.window_tint) / 6.0).clamp(0.0, 1.0);
-                        self.veh_tint_param = tint_param;
-                        let _ = hook::enqueue(MainThreadCmd::SetVehicleTintParam(tint_param));
-                    }
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleGloss(v.gloss));
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleLivery(v.livery));
-                    if !v.plate_text.trim().is_empty() {
-                        let _ = hook::enqueue(MainThreadCmd::SetVehiclePlateText(
-                            hook::sanitize_license_plate_text(&v.plate_text),
-                        ));
-                    }
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleFuelRate(v.fuel_rate));
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleGripMult(self.veh_grip_mult));
-                    let _ = hook::enqueue(MainThreadCmd::SetDisableCloneKey(self.disable_clone_key));
-                    let _ = hook::enqueue(MainThreadCmd::SetDisableVehicleTracker(
-                        self.disable_veh_tracker,
-                    ));
-                    for extra_id in 1..=13u32 {
-                        if (v.extras_mask & (1u32 << extra_id)) != 0 {
-                            let _ = hook::enqueue(MainThreadCmd::SetVehicleExtra {
-                                extra_id,
-                                enable: true,
-                            });
-                        }
-                    }
-                    for &(cat_hash, item_hash) in &v.mod_items {
-                        if item_hash != 0 {
-                            let _ = hook::enqueue(MainThreadCmd::ApplyVehicleLscItem {
-                                cat_hash,
-                                item_hash,
-                            });
-                        }
-                    }
+                    let toast_msg = format!(
+                        "Loaded {} [{}] (Grip {:.2}x, Tint #{})",
+                        v.name, v.plate_text, self.veh_grip_mult, v.window_tint
+                    );
+                    let _ = hook::enqueue_load_saved_vehicle(
+                        v,
+                        self.cfg.keep_spawned_vehicles,
+                        self.cfg.spawn_inside_vehicle,
+                    );
                     self.push_toast(
                         "Apex Customs",
                         "Loaded Ride",
-                        &format!(
-                            "Loaded {} [{}] (Grip {:.2}x, Tint #{})",
-                            v.name, v.plate_text, self.veh_grip_mult, v.window_tint
-                        ),
+                        &toast_msg,
                         Duration::from_secs(4),
                         true,
                     );
@@ -13886,7 +14208,7 @@ impl MenyooState {
                 );
             }
             Action::PluginInvokeItem(item_id) => {
-                let _ = crate::plugins::invoke_item(item_id, step_dir);
+                let _ = crate::plugins::invoke_item(item_id, dir);
                 for (title, sub, body) in crate::plugins::drain_notifications() {
                     self.push_toast(&title, &sub, &body, Duration::from_secs(4), true);
                 }
@@ -18620,6 +18942,26 @@ impl MenyooState {
                     );
                 }
             }
+            Action::BecomeNearestNpc => {
+                if hook::enqueue(MainThreadCmd::BecomeNearestNpc) {
+                    self.active_skin_label = "Nearest Live NPC".into();
+                    self.push_toast(
+                        "Skin / Model Changer",
+                        "Swapping to Nearest NPC",
+                        "Resolving nearest live NPC/animal model & swapping player ped cleanly!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                } else {
+                    self.push_toast(
+                        "Skin / Model Changer",
+                        "Hook Off",
+                        "Enable Main-Thread Hook in RVA Inspector first.",
+                        Duration::from_secs(4),
+                        false,
+                    );
+                }
+            }
             Action::ToggleWardrobeClearBeforeApply => {
                 self.wardrobe_clear_before_apply = !self.wardrobe_clear_before_apply;
                 self.push_toast(
@@ -18876,7 +19218,10 @@ impl MenyooState {
             Action::ToggleCentreOptions => self.cfg.centre_options = !self.cfg.centre_options,
             Action::ToggleCentreBreaks => self.cfg.centre_breaks = !self.cfg.centre_breaks,
             Action::ToggleMouseSupport => self.cfg.mouse_support = !self.cfg.mouse_support,
-            Action::ToggleCategoryBanners => self.cfg.category_banners = !self.cfg.category_banners,
+            Action::ToggleCategoryBanners => {
+                self.cfg.category_banners = !self.cfg.category_banners;
+                self.clamp_selection(true);
+            }
             Action::ToggleShowPreviews => {
                 self.cfg.show_previews = !self.cfg.show_previews;
                 self.push_toast(
@@ -18959,7 +19304,7 @@ impl MenyooState {
                 self.sync_bridge();
             }
             Action::RebindFreeCam(slot) => {
-                if step_dir == 0 {
+                if dir == 0 {
                     // Enter/Select: enter live "Press any key..." capture mode!
                     self.pending_rebind = Some(slot);
                     BRIDGE.awaiting_rebind.store(true, Ordering::Relaxed);
@@ -18977,7 +19322,7 @@ impl MenyooState {
                         .iter()
                         .position(|&k| k == cur_vk)
                         .unwrap_or(0);
-                    let next = ((idx as i32 + step_dir)
+                    let next = ((idx as i32 + dir)
                         .rem_euclid(FREECAM_CYCLE_KEYS.len() as i32)) as usize;
                     let new_vk = FREECAM_CYCLE_KEYS[next];
                     self.set_freecam_vk(slot, new_vk);
@@ -19409,6 +19754,9 @@ impl MenyooState {
         self.veh_sticky_tires = false;
         self.veh_auto_flip = false;
         self.veh_invisible = false;
+        self.veh_frozen = false;
+        self.veh_ghost_preview = false;
+        self.clear_ghost_vehicle_preview();
         self.veh_drive_on_water = false;
         self.veh_super_downforce = false;
         self.veh_ramp_plow = false;
@@ -20671,6 +21019,102 @@ mod tests {
                 .any(|h| h.label.contains("Reset Everything to Default (Vanilla)")),
             "Global Search must index Reset Everything to Default (Vanilla)"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v313_rebind_dir0_cash_remover_coop_connecting_and_nightlife_hub() {
+        let dir = std::env::temp_dir().join(format!("menyoo_v313_qa_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = MenyooState::new_in_dir(dir.clone());
+        s.rvas.loaded = true;
+        s.open_menu();
+
+        // 1. Pressing Enter (`dir == 0`) on `RebindFreeCam(0)` MUST enter live capture mode (not dead code!).
+        assert!(s.pending_rebind.is_none());
+        s.execute(Action::RebindFreeCam(0), 0);
+        assert_eq!(s.pending_rebind, Some(0), "Enter on FreeCam keybind must enter live capture mode");
+        s.pending_rebind = None;
+        BRIDGE.awaiting_rebind.store(false, Ordering::Relaxed);
+        let old_vk = s.cfg.freecam_fwd_vk;
+        s.execute(Action::RebindFreeCam(0), 1);
+        assert_ne!(s.cfg.freecam_fwd_vk, old_vk, "Right on FreeCam keybind must cycle key");
+
+        // 2. Cash Editor exposes 3 clear accounts + Set Exact Cash + Remove Cash + Zero Out!
+        s.enter_sub(SubmenuId::CashEditor);
+        let cash_items = s.build_items();
+        assert!(cash_items.iter().any(|it| it.label.contains("Set Exact Cash")));
+        assert!(cash_items.iter().any(|it| it.label.contains("Remove $1,000")));
+        assert!(cash_items.iter().any(|it| it.label.contains("Remove Custom Cash")));
+        assert!(cash_items.iter().any(|it| it.label.contains("Zero Out Account")));
+
+        // 3. Co-Op Client with 0 replies MUST display `CONNECTING...` (NEVER misleading `CONNECTED | 0 PEERS`)!
+        let _ = crate::coop::leave_lobby();
+        let _ = crate::coop::join_lobby("127.0.0.1:17799", "Tester").expect("join dead port");
+        s.enter_sub(SubmenuId::CoopOnline);
+        let coop_items = s.build_items();
+        let status_item = coop_items
+            .iter()
+            .find(|it| it.label.contains("Status"))
+            .expect("coop status row");
+        match &status_item.right {
+            ItemRight::Tag(v) => {
+                assert!(
+                    v.starts_with("CONNECTING..."),
+                    "Expected CONNECTING... when 0 peers, got: {v}"
+                );
+                assert!(v.contains("17799"));
+            }
+            other => panic!("expected Tag status, got {other:?}"),
+        }
+        let _ = crate::coop::leave_lobby();
+
+        // 4. VIP Nightlife & Party Hub is 100% data-driven & dynamically populates Strip, Animations, Clubs & Peds!
+        s.anim_catalog.push(crate::names::AnimCatalogEntry {
+            category: "Dances".into(),
+            name: "Club Groove Dance".into(),
+            dict_hash: 0x1111,
+            clip_hash: 0x2222,
+            looped: true,
+            upper_body: false,
+        });
+        s.atlas_locations.push(crate::names::LocationEntry {
+            category: "Nightlife & Strip Clubs".into(),
+            name: "Neon Lounge".into(),
+            desc: "Test club venue".into(),
+            x: 10.0,
+            y: 20.0,
+            z: 5.0,
+        });
+        s.live_peds.push(trainer::PedCatalogEntry {
+            name: "Lead Alpha".into(),
+            display_name: "Lead Alpha".into(),
+            model_name: "player_zero".into(),
+            category: crate::names::PedCatalogCategory::Player,
+            has_display_name: true,
+            is_loaded: true,
+            is_law: false,
+            hash64: 0xAABB_CCDD_0001,
+        });
+        s.enter_sub(SubmenuId::VipNightlifeHub);
+        let hub_items = s.build_items();
+        assert!(hub_items.iter().any(|it| it.label == "Strip All Clothes (Player)"));
+        assert!(hub_items.iter().any(|it| it.label == "Become Nearest NPC (Swap Model)"));
+        assert!(hub_items.iter().any(|it| it.label == "Club Groove Dance"));
+        assert!(hub_items.iter().any(|it| it.label == "Neon Lounge"));
+        assert!(hub_items.iter().any(|it| it.label == "Spawn Lead Alpha"));
+        assert!(hub_items.iter().any(|it| it.label == "Become Lead Alpha"));
+
+        // 5. ResetAllToVanilla clears `veh_frozen` and `veh_ghost_preview` too!
+        s.veh_frozen = true;
+        s.veh_ghost_preview = true;
+        s.execute(Action::ResetAllToVanilla, 0);
+        assert!(!s.veh_frozen && !s.veh_ghost_preview);
+
+        // 6. Global Search indexes `VIP Nightlife & Party Hub` and `Become Nearest NPC`!
+        s.run_global_menu_search("VIP Nightlife");
+        assert!(s.global_search_hits.iter().any(|h| h.label.contains("VIP Nightlife")));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

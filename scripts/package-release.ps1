@@ -4,7 +4,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "v3.1.2",
+    [string]$Version = "v3.1.3",
     [string]$OutDir = "",
     [string]$RvasPath = "",
     [string]$NamesPath = "",
@@ -12,8 +12,23 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$RepoRoot = (Resolve-Path "$PSScriptRoot\..").Path
+$RepoRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
 if (-not $OutDir) { $OutDir = Join-Path $RepoRoot "dist" }
+
+function Copy-TreeLiteral([string]$SrcDir, [string]$DstDir) {
+    if (-not $SrcDir -or (-not (Test-Path -LiteralPath $SrcDir -PathType Container))) { return }
+    if (-not (Test-Path -LiteralPath $DstDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $DstDir -Force | Out-Null
+    }
+    foreach ($item in @(Get-ChildItem -LiteralPath $SrcDir -Force -ErrorAction SilentlyContinue)) {
+        $dstPath = Join-Path $DstDir $item.Name
+        if ($item.PSIsContainer) {
+            Copy-TreeLiteral $item.FullName $dstPath
+        } else {
+            Copy-Item -LiteralPath $item.FullName -Destination $dstPath -Force
+        }
+    }
+}
 
 if (-not $SkipBuild) {
     Push-Location $RepoRoot
@@ -155,12 +170,12 @@ if (Test-Path -LiteralPath "$RepoRoot\config\names.example.json") {
     Copy-Item "$RepoRoot\config\names.example.json"    "$stage\menyooStuff\names.example.json" -Force
 }
 if (Test-Path -LiteralPath "$RepoRoot\config\languages" -PathType Container) {
-    Copy-Item "$RepoRoot\config\languages\*"           "$stage\config\languages" -Recurse -Force
-    Copy-Item "$RepoRoot\config\languages\*"           "$stage\menyooStuff\languages" -Recurse -Force
+    Copy-TreeLiteral "$RepoRoot\config\languages" "$stage\config\languages"
+    Copy-TreeLiteral "$RepoRoot\config\languages" "$stage\menyooStuff\languages"
 }
 if (Test-Path -LiteralPath "$RepoRoot\config\scripts" -PathType Container) {
-    Copy-Item "$RepoRoot\config\scripts\*"             "$stage\config\scripts" -Recurse -Force
-    Copy-Item "$RepoRoot\config\scripts\*"             "$stage\menyooStuff\scripts" -Recurse -Force
+    Copy-TreeLiteral "$RepoRoot\config\scripts" "$stage\config\scripts"
+    Copy-TreeLiteral "$RepoRoot\config\scripts" "$stage\menyooStuff\scripts"
 }
 if ($RvasPath) {
     if (-not (Test-Path -LiteralPath $RvasPath)) {
@@ -168,7 +183,7 @@ if ($RvasPath) {
     }
     $rvaJson = Get-Content -LiteralPath $RvasPath -Raw | ConvertFrom-Json
     $nzCount = 0
-    foreach ($sec in @("globals", "functions", "hooks")) {
+    foreach ($sec in @("globals", "offsets", "functions", "hooks")) {
         if ($rvaJson.$sec) {
             foreach ($p in $rvaJson.$sec.PSObject.Properties) {
                 if ($p.Value -and ($p.Value -ne "0x0") -and ($p.Value -ne 0)) { $nzCount++ }
@@ -233,10 +248,10 @@ if ($NamesPath) {
     Copy-Item -LiteralPath $NamesPath -Destination "$stage\config\names.json" -Force
     Write-Host "[Bundle] Bundled names.json ($namesCount catalog names) in menyooStuff/ and config/." -ForegroundColor Green
 }
-Copy-Item "$RepoRoot\assets\Previews\*"                "$stage\menyooStuff\Previews" -Recurse -Force
-Copy-Item "$RepoRoot\LICENSE"                          "$stage\LICENSE" -Force
-Copy-Item "$RepoRoot\README.md"                        "$stage\README.md" -Force
-Copy-Item "$RepoRoot\CHANGELOG.md"                     "$stage\CHANGELOG.md" -Force
+Copy-TreeLiteral "$RepoRoot\assets\Previews"           "$stage\menyooStuff\Previews"
+Copy-Item -LiteralPath "$RepoRoot\LICENSE"             -Destination "$stage\LICENSE" -Force
+Copy-Item -LiteralPath "$RepoRoot\README.md"           -Destination "$stage\README.md" -Force
+Copy-Item -LiteralPath "$RepoRoot\CHANGELOG.md"        -Destination "$stage\CHANGELOG.md" -Force
 
 @"
 MENYOO DX12 ($Version) - All-In-One Quick Start (No Rust Needed!)
@@ -264,6 +279,6 @@ IN-GAME:
 - Discord: https://discord.gg/P5yrCNCDFT
 "@ | Set-Content -LiteralPath "$stage\README.txt" -Encoding ASCII
 
-Compress-Archive -Path $stage -DestinationPath $zipPath -Force
-$szMB = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+Compress-Archive -LiteralPath $stage -DestinationPath $zipPath -Force
+$szMB = [math]::Round((Get-Item -LiteralPath $zipPath).Length / 1MB, 2)
 Write-Host "Packaged Release ZIP: $zipPath ($szMB MB)" -ForegroundColor Green

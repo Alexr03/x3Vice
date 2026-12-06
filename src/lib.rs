@@ -62,8 +62,26 @@ static PENDING_WHEEL: AtomicI32 = AtomicI32::new(0);
 /// ensuring `F7` toggles reliably even on `< 8 ms` taps or multi-window focus edge cases.
 static PENDING_WNDPROC_OPEN: AtomicBool = AtomicBool::new(false);
 static PENDING_WNDPROC_RELOAD: AtomicBool = AtomicBool::new(false);
+static PENDING_FOCUS_RESET: AtomicBool = AtomicBool::new(false);
+static WAS_FOCUSED: AtomicBool = AtomicBool::new(false);
+static KEY_TIMER_NEEDS_SYNC: AtomicBool = AtomicBool::new(true);
+static PAD_TIMER_NEEDS_SYNC: AtomicBool = AtomicBool::new(true);
 static LAST_POLL_OPEN_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_WNDPROC_OPEN_MS: AtomicU64 = AtomicU64::new(0);
+static PREV_RELOAD: AtomicBool = AtomicBool::new(false);
+static PREV_OPEN_KEY: AtomicBool = AtomicBool::new(false);
+static PREV_F6: AtomicBool = AtomicBool::new(false);
+static PREV_FC_TOG: AtomicBool = AtomicBool::new(false);
+static PREV_QUICK_BITS: AtomicU32 = AtomicU32::new(0);
+static REBIND_WAIT_RELEASE: AtomicBool = AtomicBool::new(true);
+static PREV_TEXT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
+static PREV_CTRL_F: AtomicBool = AtomicBool::new(false);
+static PREV_LMB: AtomicBool = AtomicBool::new(false);
+static PREV_RMB: AtomicBool = AtomicBool::new(false);
+static PREV_KEYS: Mutex<[bool; 256]> = Mutex::new([false; 256]);
+static BACKSPACE_REPEAT: Mutex<(Option<Instant>, Option<Instant>)> = Mutex::new((None, None));
+static PAD_PREV_OPEN: AtomicBool = AtomicBool::new(false);
+static PAD_TIMER: Mutex<PressTimer> = Mutex::new(PressTimer::new_const());
 static START_INSTANT: OnceLock<Instant> = OnceLock::new();
 /// Lock-free mirror of `MenyooState::text_prompt.is_some()` for zero-contention OS input hooks.
 static TEXT_PROMPT_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -98,9 +116,12 @@ const XINPUT_DISCONNECTED_REPROBE_MS: u64 = 1000;
 const JOY_IDLE_RESCAN_MS: u64 = 250;
 const RAW_HID_STALE_MS: u64 = 500;
 const HOST_XINPUT_STALE_MS: u64 = 400;
-/// Active WinMM joystick/HID slot (`-1` = none) and auto-detected controller family (`0=Xbox`, `1=PlayStation`, `2=Generic`).
+/// Active WinMM joystick/HID slot (`-1` = none), auto-detected controller family (`0=Xbox`, `1=PlayStation`, `2=Generic`),
+/// and whether `JOYCAPSW.wCaps` advertises `JOYCAPS_HASPOV` (`0x0010`) so non-POV HID devices returning `dwPOV == 0`
+/// can NEVER decode as a phantom permanent `D-Pad Up`!
 static JOY_ACTIVE_SLOT: AtomicI32 = AtomicI32::new(-1);
 static JOY_ACTIVE_KIND: AtomicU8 = AtomicU8::new(0);
+static JOY_ACTIVE_HAS_POV: AtomicBool = AtomicBool::new(false);
 static JOY_LAST_PROBE_MS: AtomicU64 = AtomicU64::new(0);
 /// Lock-free snapshot of the latest Sony DualSense / DualShock 4 RawInput HID report snooped by `dxgi.dll`.
 static RAW_HID_PAD_LAST_MS: AtomicU64 = AtomicU64::new(0);
@@ -205,6 +226,10 @@ fn sync_capture_flags(state: &MenyooState) {
     DISPLAY_FPS_ACTIVE.store(state.cfg.display_fps, Ordering::Relaxed);
     DISPLAY_TELEMETRY_ACTIVE.store(state.cfg.display_telemetry, Ordering::Relaxed);
     QUICK_HOTKEYS_ACTIVE.store(state.cfg.quick_hotkeys, Ordering::Relaxed);
+    if !state.is_open {
+        KEY_TIMER_NEEDS_SYNC.store(true, Ordering::Relaxed);
+        PAD_TIMER_NEEDS_SYNC.store(true, Ordering::Relaxed);
+    }
     if prompt_active || rebind_active {
         PAD_CAPTURE_PREV_ACTIVE.store(true, Ordering::Release);
     } else if PAD_CAPTURE_PREV_ACTIVE.swap(false, Ordering::AcqRel) {
@@ -346,6 +371,76 @@ pub fn notify_wndproc_open_key(ctrl_held: bool) {
         PENDING_WNDPROC_RELOAD.store(true, Ordering::Release);
     } else {
         PENDING_WNDPROC_OPEN.store(true, Ordering::Release);
+    }
+}
+
+/// Clears all snooped SDL3/SDL2 gamepad button states (e.g. on `SDL_EVENT_GAMEPAD_REMOVED`
+/// or window focus loss) so disconnecting a controller mid-press never leaves a button stuck.
+pub fn clear_host_sdl_gamepad() {
+    HOST_SDL_BUTTONS.store(0, Ordering::Relaxed);
+    HOST_SDL_RAW_MASK.store(0, Ordering::Relaxed);
+    HOST_SDL_LAST_MS.store(0, Ordering::Release);
+    MENU_NAV_CLOSE_SDL_HELD.store(0, Ordering::Relaxed);
+}
+
+/// Lock-free notification called from `proxy_wndproc` on `WM_KILLFOCUS` / `WM_ACTIVATE(WA_INACTIVE)`
+/// (`Alt+Tab`). Clears transient input latches immediately and schedules a full edge/repeat reset on
+/// the next input poll without ever locking `RUNTIME` inside `WndProc`!
+pub fn notify_focus_lost() {
+    PENDING_FOCUS_RESET.store(true, Ordering::Release);
+    PAD_TOGGLE_CHORD_ACTIVE.store(false, Ordering::Relaxed);
+    PENDING_WHEEL.store(0, Ordering::Relaxed);
+    PENDING_WNDPROC_OPEN.store(false, Ordering::Release);
+    PENDING_WNDPROC_RELOAD.store(false, Ordering::Release);
+    PREV_MOUSE_CX.store(i32::MIN, Ordering::Relaxed);
+    PREV_MOUSE_CY.store(i32::MIN, Ordering::Relaxed);
+    BRIDGE.freecam_roll_input.store(0, Ordering::Relaxed);
+    RAW_HID_PAD_MASK.store(0, Ordering::Relaxed);
+    HOST_XINPUT_BUTTONS.store(0, Ordering::Relaxed);
+    clear_host_sdl_gamepad();
+    clear_capture_close_latch();
+    clear_menu_close_nav_latch();
+    KEY_TIMER_NEEDS_SYNC.store(true, Ordering::Relaxed);
+    PAD_TIMER_NEEDS_SYNC.store(true, Ordering::Relaxed);
+}
+
+fn reset_focus_input_state() {
+    PREV_RELOAD.store(false, Ordering::Relaxed);
+    PREV_OPEN_KEY.store(false, Ordering::Relaxed);
+    PREV_F6.store(false, Ordering::Relaxed);
+    PREV_FC_TOG.store(false, Ordering::Relaxed);
+    PREV_QUICK_BITS.store(0, Ordering::Relaxed);
+    REBIND_WAIT_RELEASE.store(true, Ordering::Relaxed);
+    PREV_TEXT_PROMPT_OPEN.store(false, Ordering::Relaxed);
+    PREV_CTRL_F.store(false, Ordering::Relaxed);
+    PREV_LMB.store(false, Ordering::Relaxed);
+    PREV_RMB.store(false, Ordering::Relaxed);
+    PAD_PREV_OPEN.store(false, Ordering::Relaxed);
+    PAD_TOGGLE_CHORD_ACTIVE.store(false, Ordering::Relaxed);
+    PENDING_WHEEL.store(0, Ordering::Relaxed);
+    PREV_MOUSE_CX.store(i32::MIN, Ordering::Relaxed);
+    PREV_MOUSE_CY.store(i32::MIN, Ordering::Relaxed);
+    BRIDGE.freecam_roll_input.store(0, Ordering::Relaxed);
+    KEY_TIMER_NEEDS_SYNC.store(true, Ordering::Relaxed);
+    PAD_TIMER_NEEDS_SYNC.store(true, Ordering::Relaxed);
+    clear_capture_close_latch();
+    clear_menu_close_nav_latch();
+    if let Ok(mut prev) = PREV_KEYS.lock() {
+        prev.fill(false);
+    }
+    if let Ok(mut rep) = BACKSPACE_REPEAT.lock() {
+        *rep = (None, None);
+    }
+    if let Ok(mut q) = PENDING_SYNTH_CHARS.lock() {
+        q.clear();
+    }
+    if let Ok(mut pt) = PAD_TIMER.lock() {
+        pt.reset_held();
+    }
+    if let Some(rt_lock) = RUNTIME.get()
+        && let Ok(mut rt) = rt_lock.try_lock()
+    {
+        rt.timer.reset_held();
     }
 }
 
@@ -655,6 +750,7 @@ pub(crate) fn force_enable_for_preview() {
 /// 630 ms initial hold delay before rapid scroll repeats every 55 ms.
 #[derive(Default)]
 struct PressTimer {
+    was_open: bool,
     prev_open: bool,
     prev_up: bool,
     prev_down: bool,
@@ -671,6 +767,36 @@ impl PressTimer {
     const INITIAL_DELAY: Duration = Duration::from_millis(630);
     const REPEAT_INTERVAL: Duration = Duration::from_millis(55);
 
+    const fn new_const() -> Self {
+        Self {
+            was_open: false,
+            prev_open: false,
+            prev_up: false,
+            prev_down: false,
+            prev_left: false,
+            prev_right: false,
+            prev_select: false,
+            prev_back: false,
+            held_dir: 0,
+            hold_started: None,
+            last_repeat: None,
+        }
+    }
+
+    fn reset_held(&mut self) {
+        self.prev_open = false;
+        self.prev_up = false;
+        self.prev_down = false;
+        self.prev_left = false;
+        self.prev_right = false;
+        self.prev_select = false;
+        self.prev_back = false;
+        self.held_dir = 0;
+        self.hold_started = None;
+        self.last_repeat = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn step(
         &mut self,
         open: bool,
@@ -681,6 +807,7 @@ impl PressTimer {
         select: bool,
         back: bool,
         via_controller: bool,
+        needs_sync: &AtomicBool,
         state: &mut MenyooState,
     ) {
         let now = Instant::now();
@@ -691,6 +818,7 @@ impl PressTimer {
         self.prev_open = open;
 
         if !state.is_open {
+            self.was_open = false;
             self.prev_up = up;
             self.prev_down = down;
             self.prev_left = left;
@@ -699,6 +827,27 @@ impl PressTimer {
             self.prev_back = back;
             self.held_dir = 0;
             self.hold_started = None;
+            self.last_repeat = None;
+            needs_sync.store(true, Ordering::Relaxed);
+            return;
+        }
+
+        // Open-transition anti-phantom-scroll guard: on ANY closed -> open transition (via F7,
+        // WndProc fallback, RB + D-Pad Left, or programmatic open), latch `prev_*` to the live
+        // inputs and clear `held_dir` so an already-held or drifting/stuck direction can NEVER
+        // trigger infinite scrolling until it genuinely releases and presses fresh!
+        let sync_requested = needs_sync.swap(false, Ordering::AcqRel);
+        if !self.was_open || sync_requested {
+            self.was_open = true;
+            self.prev_up = up;
+            self.prev_down = down;
+            self.prev_left = left;
+            self.prev_right = right;
+            self.prev_select = select;
+            self.prev_back = back;
+            self.held_dir = 0;
+            self.hold_started = None;
+            self.last_repeat = None;
             return;
         }
 
@@ -736,6 +885,7 @@ impl PressTimer {
         if !still_held {
             self.held_dir = 0;
             self.hold_started = None;
+            self.last_repeat = None;
         } else if let (Some(started), Some(last)) = (self.hold_started, self.last_repeat)
             && now.duration_since(started) >= Self::INITIAL_DELAY
             && now.duration_since(last) >= Self::REPEAT_INTERVAL
@@ -1411,6 +1561,9 @@ fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
 const JOY_RETURNALL: u32 = 0x0000_00FF;
 const JOY_RETURN_BASIC: u32 = 0x0000_00C3; // X | Y | POV | BUTTONS fallback for picky HID drivers
 const JOY_POVCENTERED: u32 = 0xFFFF;
+/// `JOYCAPS_HASPOV` (`mmsystem.h`): set when `JOYCAPSW.wCaps` advertises a real POV hat.
+/// Devices without this bit often report `dwPOV == 0`, which MUST NOT decode as D-Pad Up!
+const JOYCAPS_HASPOV: u32 = 0x0010;
 const SONY_VID: u16 = 0x054C;
 const MICROSOFT_VID: u16 = 0x045E;
 
@@ -1584,13 +1737,15 @@ fn norm_joy_axis(raw: u32, invert: bool) -> f32 {
 /// - **R1 + D-Pad Left** toggles Menyoo open/close (`0x0800 | 0x0100`).
 /// - **Cross (`Bit 1`)** = Select (`0x0004`), **Circle (`Bit 2`)** = Back (`0x0008`).
 /// - **L1/R1 (`Bits 4/5`)** = LB/RB (`0x0400`/`0x0800`), **Left Stick** = FreeCam/NoClip.
-fn translate_joy_to_bridge(info: &JoyInfoEx, pad_kind: u8) -> (u32, u8, u8, f32, f32) {
+/// - `has_pov` MUST come from `(JOYCAPSW.wCaps & JOYCAPS_HASPOV) != 0` so non-POV HID devices
+///   (analog keyboards, pedals, wheels, virtual joysticks) returning `dwPOV == 0` never phantom-scroll Up!
+fn translate_joy_to_bridge(info: &JoyInfoEx, pad_kind: u8, has_pov: bool) -> (u32, u8, u8, f32, f32) {
     let b = info.dw_buttons;
     let mut mask = 0u32;
 
     // D-Pad from `dwPOV` (hundredths of a degree, 0 = Up, 9000 = Right, 18000 = Down, 27000 = Left),
-    // accepting diagonals cleanly so firm thumb presses still trigger `R1 + D-Pad Left` reliably.
-    if info.dw_pov != JOY_POVCENTERED && info.dw_pov < 36000 {
+    // strictly gated on `has_pov` (`JOYCAPS_HASPOV`) and accepting diagonals cleanly!
+    if has_pov && info.dw_pov != JOY_POVCENTERED && info.dw_pov < 36000 {
         let pov = info.dw_pov;
         if pov <= 4500 || pov >= 31500 {
             mask |= 0x0040; // D-Pad Up
@@ -1660,8 +1815,8 @@ struct PadSample {
 }
 
 #[inline]
-fn joy_has_activity(info: &JoyInfoEx) -> bool {
-    let pov_active = info.dw_pov != JOY_POVCENTERED && info.dw_pov < 36000;
+fn joy_has_activity(info: &JoyInfoEx, has_pov: bool) -> bool {
+    let pov_active = has_pov && info.dw_pov != JOY_POVCENTERED && info.dw_pov < 36000;
     let lx_delta = (info.dw_xpos.min(65535) as i32 - 32767).abs();
     let ly_delta = (info.dw_ypos.min(65535) as i32 - 32767).abs();
     info.dw_buttons != 0 || pov_active || lx_delta > 8000 || ly_delta > 8000
@@ -1684,9 +1839,9 @@ fn read_joy_pos_ex(get_pos_ex: JoyGetPosExFn, slot: u32) -> Option<JoyInfoEx> {
 }
 
 #[inline]
-fn pad_sample_from_joy(info: &JoyInfoEx, pad_kind: u8) -> PadSample {
-    let (mask, lt, rt, lx, ly) = translate_joy_to_bridge(info, pad_kind);
-    let active = joy_has_activity(info) || mask != 0 || lt > 12 || rt > 12;
+fn pad_sample_from_joy(info: &JoyInfoEx, pad_kind: u8, has_pov: bool) -> PadSample {
+    let (mask, lt, rt, lx, ly) = translate_joy_to_bridge(info, pad_kind, has_pov);
+    let active = joy_has_activity(info, has_pov) || mask != 0 || lt > 12 || rt > 12;
     PadSample {
         mask,
         lt,
@@ -1968,15 +2123,17 @@ fn choose_winning_pad_sample(
 fn poll_winmm_sample(now_ms: u64, skip_xbox_slots: bool) -> Option<PadSample> {
     let joy = resolve_winmm_joy()?;
 
-    let probe_slot_kind = |slot: u32| -> u8 {
+    let probe_slot_caps = |slot: u32| -> (u8, bool) {
         let mut caps = JoyCapsW::default();
         if unsafe {
             (joy.get_dev_caps_w)(slot as usize, &mut caps, std::mem::size_of::<JoyCapsW>() as u32)
         } == 0
         {
-            classify_joy_pad_with_name(caps.w_mid, caps.w_pid, &caps.sz_pname)
+            let kind = classify_joy_pad_with_name(caps.w_mid, caps.w_pid, &caps.sz_pname);
+            let has_pov = (caps.w_caps & JOYCAPS_HASPOV) != 0;
+            (kind, has_pov)
         } else {
-            PAD_KIND_GENERIC
+            (PAD_KIND_GENERIC, false)
         }
     };
 
@@ -1986,9 +2143,10 @@ fn poll_winmm_sample(now_ms: u64, skip_xbox_slots: bool) -> Option<PadSample> {
         let active_u32 = active_slot as u32;
         if let Some(info) = read_joy_pos_ex(joy.get_pos_ex, active_u32) {
             let kind = JOY_ACTIVE_KIND.load(Ordering::Relaxed);
+            let has_pov = JOY_ACTIVE_HAS_POV.load(Ordering::Relaxed);
             let allowed = !skip_xbox_slots || kind != PAD_KIND_XBOX;
             if allowed {
-                let sample = pad_sample_from_joy(&info, kind);
+                let sample = pad_sample_from_joy(&info, kind, has_pov);
                 if sample.active {
                     return Some(sample);
                 }
@@ -1997,7 +2155,7 @@ fn poll_winmm_sample(now_ms: u64, skip_xbox_slots: bool) -> Option<PadSample> {
                 let last_probe = JOY_LAST_PROBE_MS.load(Ordering::Relaxed);
                 if now_ms.saturating_sub(last_probe) >= JOY_IDLE_RESCAN_MS {
                     JOY_LAST_PROBE_MS.store(now_ms, Ordering::Relaxed);
-                    let mut upgrade_ps: Option<(i32, PadSample)> = None;
+                    let mut upgrade_ps: Option<(i32, bool, PadSample)> = None;
                     for slot in 0u32..16u32 {
                         if slot == active_u32 {
                             continue;
@@ -2005,26 +2163,28 @@ fn poll_winmm_sample(now_ms: u64, skip_xbox_slots: bool) -> Option<PadSample> {
                         let Some(other_info) = read_joy_pos_ex(joy.get_pos_ex, slot) else {
                             continue;
                         };
-                        let other_kind = probe_slot_kind(slot);
+                        let (other_kind, other_has_pov) = probe_slot_caps(slot);
                         if skip_xbox_slots && other_kind == PAD_KIND_XBOX {
                             continue;
                         }
-                        let other_sample = pad_sample_from_joy(&other_info, other_kind);
+                        let other_sample = pad_sample_from_joy(&other_info, other_kind, other_has_pov);
                         if other_sample.active {
                             JOY_ACTIVE_SLOT.store(slot as i32, Ordering::Relaxed);
                             JOY_ACTIVE_KIND.store(other_kind, Ordering::Relaxed);
+                            JOY_ACTIVE_HAS_POV.store(other_has_pov, Ordering::Relaxed);
                             return Some(other_sample);
                         }
                         if kind != PAD_KIND_PLAYSTATION
                             && other_kind == PAD_KIND_PLAYSTATION
                             && upgrade_ps.is_none()
                         {
-                            upgrade_ps = Some((slot as i32, other_sample));
+                            upgrade_ps = Some((slot as i32, other_has_pov, other_sample));
                         }
                     }
-                    if let Some((ps_slot, ps_sample)) = upgrade_ps {
+                    if let Some((ps_slot, ps_has_pov, ps_sample)) = upgrade_ps {
                         JOY_ACTIVE_SLOT.store(ps_slot, Ordering::Relaxed);
                         JOY_ACTIVE_KIND.store(PAD_KIND_PLAYSTATION, Ordering::Relaxed);
+                        JOY_ACTIVE_HAS_POV.store(ps_has_pov, Ordering::Relaxed);
                         return Some(ps_sample);
                     }
                 }
@@ -2032,6 +2192,7 @@ fn poll_winmm_sample(now_ms: u64, skip_xbox_slots: bool) -> Option<PadSample> {
             }
         }
         JOY_ACTIVE_SLOT.store(-1, Ordering::Relaxed);
+        JOY_ACTIVE_HAS_POV.store(false, Ordering::Relaxed);
         JOY_LAST_PROBE_MS.store(now_ms, Ordering::Relaxed);
     }
 
@@ -2042,46 +2203,50 @@ fn poll_winmm_sample(now_ms: u64, skip_xbox_slots: bool) -> Option<PadSample> {
     }
     JOY_LAST_PROBE_MS.store(now_ms, Ordering::Relaxed);
 
-    let mut active_generic: Option<(i32, u8, PadSample)> = None;
-    let mut idle_ps: Option<(i32, PadSample)> = None;
-    let mut idle_generic: Option<(i32, u8, PadSample)> = None;
+    let mut active_generic: Option<(i32, u8, bool, PadSample)> = None;
+    let mut idle_ps: Option<(i32, bool, PadSample)> = None;
+    let mut idle_generic: Option<(i32, u8, bool, PadSample)> = None;
     for slot in 0u32..16u32 {
         let Some(info) = read_joy_pos_ex(joy.get_pos_ex, slot) else {
             continue;
         };
-        let kind = probe_slot_kind(slot);
+        let (kind, has_pov) = probe_slot_caps(slot);
         if skip_xbox_slots && kind == PAD_KIND_XBOX {
             continue;
         }
-        let sample = pad_sample_from_joy(&info, kind);
+        let sample = pad_sample_from_joy(&info, kind, has_pov);
         // Priority 1: Active PlayStation DualSense / DS4 wins immediately!
         if sample.active && kind == PAD_KIND_PLAYSTATION {
             JOY_ACTIVE_SLOT.store(slot as i32, Ordering::Relaxed);
             JOY_ACTIVE_KIND.store(kind, Ordering::Relaxed);
+            JOY_ACTIVE_HAS_POV.store(has_pov, Ordering::Relaxed);
             return Some(sample);
         }
         if sample.active && active_generic.is_none() {
-            active_generic = Some((slot as i32, kind, sample));
+            active_generic = Some((slot as i32, kind, has_pov, sample));
         } else if kind == PAD_KIND_PLAYSTATION && idle_ps.is_none() {
-            idle_ps = Some((slot as i32, sample));
+            idle_ps = Some((slot as i32, has_pov, sample));
         } else if idle_generic.is_none() {
-            idle_generic = Some((slot as i32, kind, sample));
+            idle_generic = Some((slot as i32, kind, has_pov, sample));
         }
     }
 
-    if let Some((slot, kind, sample)) = active_generic {
+    if let Some((slot, kind, has_pov, sample)) = active_generic {
         JOY_ACTIVE_SLOT.store(slot, Ordering::Relaxed);
         JOY_ACTIVE_KIND.store(kind, Ordering::Relaxed);
+        JOY_ACTIVE_HAS_POV.store(has_pov, Ordering::Relaxed);
         return Some(sample);
     }
-    if let Some((slot, sample)) = idle_ps {
+    if let Some((slot, has_pov, sample)) = idle_ps {
         JOY_ACTIVE_SLOT.store(slot, Ordering::Relaxed);
         JOY_ACTIVE_KIND.store(PAD_KIND_PLAYSTATION, Ordering::Relaxed);
+        JOY_ACTIVE_HAS_POV.store(has_pov, Ordering::Relaxed);
         return Some(sample);
     }
-    if let Some((slot, kind, sample)) = idle_generic {
+    if let Some((slot, kind, has_pov, sample)) = idle_generic {
         JOY_ACTIVE_SLOT.store(slot, Ordering::Relaxed);
         JOY_ACTIVE_KIND.store(kind, Ordering::Relaxed);
+        JOY_ACTIVE_HAS_POV.store(has_pov, Ordering::Relaxed);
         return Some(sample);
     }
     None
@@ -2289,6 +2454,9 @@ fn poll_keyboard_now() {
     if !enabled() {
         return;
     }
+    if PENDING_FOCUS_RESET.swap(false, Ordering::AcqRel) {
+        reset_focus_input_state();
+    }
     let now_ms = monotonic_ms();
     let wnd_reload = PENDING_WNDPROC_RELOAD.swap(false, Ordering::AcqRel);
     let wnd_open = PENDING_WNDPROC_OPEN.swap(false, Ordering::AcqRel);
@@ -2297,15 +2465,21 @@ fn poll_keyboard_now() {
     let mut pid = 0u32;
     let fg_tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if pid != std::process::id() {
+        if WAS_FOCUSED.swap(false, Ordering::AcqRel) {
+            reset_focus_input_state();
+        }
         if wnd_reload || wnd_open {
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
             if wnd_reload {
                 rt.state.hot_reload_all();
                 rt.renderer.clear_preview_cache();
             }
-            if wnd_open && now_ms.saturating_sub(LAST_POLL_OPEN_MS.load(Ordering::Relaxed)) >= 160 {
+            let last_poll = LAST_POLL_OPEN_MS.load(Ordering::Relaxed);
+            if wnd_open && (last_poll == 0 || now_ms.saturating_sub(last_poll) >= 160) {
                 LAST_WNDPROC_OPEN_MS.store(now_ms, Ordering::Relaxed);
                 rt.state.toggle_open(false);
+                rt.timer.was_open = false;
+                rt.timer.reset_held();
             }
             sync_capture_flags(&rt.state);
         }
@@ -2315,6 +2489,7 @@ fn poll_keyboard_now() {
         poll_xinput_analog(false);
         return;
     }
+    WAS_FOCUSED.store(true, Ordering::Release);
     poll_xinput_analog(true);
 
     let open_vk = BRIDGE.open_vk.load(Ordering::Relaxed) as i32;
@@ -2322,30 +2497,29 @@ fn poll_keyboard_now() {
     let ctrl = open_raw && key_down(0x11); // Only query VK_CONTROL when open_vk is held!
 
     // Hot-reload `menyooConfig.ini`, `rvas.json`, `Favourites.ini`, and `Sounds/*.wav` on Ctrl + OpenKey!
-    static PREV_RELOAD: AtomicBool = AtomicBool::new(false);
     let reload_chord = ctrl && open_raw;
     let trigger_reload =
         (reload_chord && !PREV_RELOAD.swap(reload_chord, Ordering::Relaxed)) || wnd_reload;
 
-    static PREV_OPEN_KEY: AtomicBool = AtomicBool::new(false);
     let open = open_raw && !ctrl;
     let was_open_key = PREV_OPEN_KEY.swap(open, Ordering::Relaxed);
     let open_rising = open && !was_open_key;
-    let poll_suppressed_by_wnd = open_rising
-        && now_ms.saturating_sub(LAST_WNDPROC_OPEN_MS.load(Ordering::Relaxed)) < 160;
+    let last_wnd = LAST_WNDPROC_OPEN_MS.load(Ordering::Relaxed);
+    let poll_suppressed_by_wnd =
+        open_rising && last_wnd != 0 && now_ms.saturating_sub(last_wnd) < 160;
     let effective_poll_open = if poll_suppressed_by_wnd { false } else { open };
     if open_rising && !poll_suppressed_by_wnd {
         LAST_POLL_OPEN_MS.store(now_ms, Ordering::Relaxed);
     }
+    let last_poll = LAST_POLL_OPEN_MS.load(Ordering::Relaxed);
     let wnd_open_fallback = wnd_open
         && !open_raw
         && !was_open_key
-        && now_ms.saturating_sub(LAST_POLL_OPEN_MS.load(Ordering::Relaxed)) >= 160;
+        && (last_poll == 0 || now_ms.saturating_sub(last_poll) >= 160);
     if wnd_open_fallback {
         LAST_WNDPROC_OPEN_MS.store(now_ms, Ordering::Relaxed);
     }
 
-    static PREV_F6: AtomicBool = AtomicBool::new(false);
     let f6_down = key_down(0x75); // VK_F6
     let trigger_f6 = f6_down && !PREV_F6.swap(f6_down, Ordering::Relaxed);
     if !f6_down {
@@ -2358,6 +2532,7 @@ fn poll_keyboard_now() {
     // Closed-menu fast path: skip all 12 nav-key syscalls AND never lock `RUNTIME` at 125 Hz
     // unless the open key (press/release), hot-reload, or a closed-menu hotkey actually fired!
     if !menu_open && !capture_active {
+        KEY_TIMER_NEEDS_SYNC.store(true, Ordering::Relaxed);
         let cam_roll_active = (hook::active_loop_mask_ex() & hook::LOOP_EX_DETACHED_CAM) != 0
             || (hook::active_loop_mask() & hook::LOOP_FREECAM_NOCLIP) != 0;
         if cam_roll_active {
@@ -2372,7 +2547,6 @@ fn poll_keyboard_now() {
         }
 
         let fc_tog_vk = BRIDGE.fc_toggle_vk.load(Ordering::Relaxed) as i32;
-        static PREV_FC_TOG: AtomicBool = AtomicBool::new(false);
         let fc_down = fc_tog_vk != 0 && key_down(fc_tog_vk);
         let trigger_fc = fc_down && !PREV_FC_TOG.swap(fc_down, Ordering::Relaxed);
         if !fc_down {
@@ -2382,7 +2556,6 @@ fn poll_keyboard_now() {
         let mut quick_triggered: Option<u8> = None;
         if QUICK_HOTKEYS_ACTIVE.load(Ordering::Relaxed) {
             let alt = key_down(0x12);
-            static PREV_QUICK_BITS: AtomicU32 = AtomicU32::new(0);
             if alt {
                 let mut prev_bits = PREV_QUICK_BITS.load(Ordering::Relaxed);
                 for (i, vk) in [(0u32, 0x48), (1, 0x42), (2, 0x56), (3, 0x54)] {
@@ -2437,9 +2610,23 @@ fn poll_keyboard_now() {
         if wnd_open_fallback {
             rt.state.toggle_open(false);
             rt.timer.prev_open = false;
+            rt.timer.was_open = false;
+            rt.timer.reset_held();
+            KEY_TIMER_NEEDS_SYNC.store(true, Ordering::Relaxed);
         } else if effective_poll_open || was_open_key {
             let Runtime { state, timer, .. } = &mut *rt;
-            timer.step(effective_poll_open, false, false, false, false, false, false, false, state);
+            timer.step(
+                effective_poll_open,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                &KEY_TIMER_NEEDS_SYNC,
+                state,
+            );
         }
         sync_capture_flags(&rt.state);
         return;
@@ -2465,28 +2652,29 @@ fn poll_keyboard_now() {
     // 0. If awaiting a live "Press Any Key" FreeCam keybind capture, wait for Enter release
     //    then capture the very next pressed key (Esc cancels, Backspace clears to None)!
     if rt.state.pending_rebind.is_some() {
-        static WAIT_RELEASE: AtomicBool = AtomicBool::new(true);
-        if WAIT_RELEASE.load(Ordering::Relaxed) {
+        if REBIND_WAIT_RELEASE.load(Ordering::Relaxed) {
             if !key_down(0x0D) && !key_down(0x65) && !key_down(0x01) {
-                WAIT_RELEASE.store(false, Ordering::Relaxed);
+                REBIND_WAIT_RELEASE.store(false, Ordering::Relaxed);
             }
             sync_capture_flags(&rt.state);
             return;
         }
         if key_down(0x1B) {
-            WAIT_RELEASE.store(true, Ordering::Relaxed);
+            REBIND_WAIT_RELEASE.store(true, Ordering::Relaxed);
             arm_capture_close_latch(0x1B);
             rt.state.cancel_rebind();
             sync_capture_flags(&rt.state);
             return;
         }
         if key_down(0x08) {
-            WAIT_RELEASE.store(true, Ordering::Relaxed);
+            REBIND_WAIT_RELEASE.store(true, Ordering::Relaxed);
             arm_capture_close_latch(0x08);
             rt.state.finish_rebind(0);
             sync_capture_flags(&rt.state);
             return;
         }
+        // Never accidentally bind `Alt` or `Tab` during an OS `Alt+Tab` task switch!
+        let alt_tab_chord = key_down(0x12) && key_down(0x09);
         // Scan all standard keyboard virtual-key codes (skip mouse buttons 0x01..0x06, Enter, Esc, Backspace).
         const CANDIDATE_VKS: &[u8] = &[
             0x09, 0x10, 0x11, 0x12, 0x14, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
@@ -2497,8 +2685,11 @@ fn poll_keyboard_now() {
             0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B,
         ];
         for &vk in CANDIDATE_VKS {
+            if alt_tab_chord && matches!(vk, 0x09 | 0x12) {
+                continue;
+            }
             if key_down(i32::from(vk)) {
-                WAIT_RELEASE.store(true, Ordering::Relaxed);
+                REBIND_WAIT_RELEASE.store(true, Ordering::Relaxed);
                 arm_capture_close_latch(u32::from(vk));
                 rt.state.finish_rebind(vk);
                 sync_capture_flags(&rt.state);
@@ -2511,13 +2702,9 @@ fn poll_keyboard_now() {
 
     // 1. If an in-menu keyboard text prompt is open, capture ALL printable ASCII symbols,
     //    international layouts (`ToUnicodeEx`), synthetic touch/virtual chars, and `Ctrl+V` paste!
-    static PREV_TEXT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
-    static PREV_CTRL_F: AtomicBool = AtomicBool::new(false);
-    static BACKSPACE_REPEAT: Mutex<(Option<Instant>, Option<Instant>)> = Mutex::new((None, None));
     if rt.state.text_prompt.is_some() {
         sync_capture_flags(&rt.state);
         PREV_CTRL_F.store(key_down(0x11) && key_down(0x46), Ordering::Relaxed);
-        static PREV_KEYS: Mutex<[bool; 256]> = Mutex::new([false; 256]);
         let mut prev = PREV_KEYS.lock().unwrap_or_else(|e| e.into_inner());
         let mut synth_chars = Vec::new();
         drain_synthetic_text_chars(&mut synth_chars);
@@ -2673,14 +2860,26 @@ fn poll_keyboard_now() {
     if wnd_open_fallback {
         state.toggle_open(false);
         timer.prev_open = false;
+        timer.was_open = false;
+        timer.reset_held();
+        KEY_TIMER_NEEDS_SYNC.store(true, Ordering::Relaxed);
     } else {
-        timer.step(effective_poll_open, up, down, left, right, select, back, false, state);
+        timer.step(
+            effective_poll_open,
+            up,
+            down,
+            left,
+            right,
+            select,
+            back,
+            false,
+            &KEY_TIMER_NEEDS_SYNC,
+            state,
+        );
     }
 
     // Classic Menyoo Mouse Support (`Menu::bit_mouse`) while menu is open.
     if state.is_open && state.cfg.mouse_support {
-        static PREV_LMB: AtomicBool = AtomicBool::new(false);
-        static PREV_RMB: AtomicBool = AtomicBool::new(false);
         let lmb = key_down(0x01);
         let rmb = key_down(0x02);
         let left_click = lmb && !PREV_LMB.swap(lmb, Ordering::Relaxed);
@@ -2839,20 +3038,6 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
     const RIGHT: u32 = 0x200;
     const RB: u32 = 0x800;
 
-    static PAD_PREV_OPEN: AtomicBool = AtomicBool::new(false);
-    static PAD_TIMER: Mutex<PressTimer> = Mutex::new(PressTimer {
-        prev_open: false,
-        prev_up: false,
-        prev_down: false,
-        prev_left: false,
-        prev_right: false,
-        prev_select: false,
-        prev_back: false,
-        held_dir: 0,
-        hold_started: None,
-        last_repeat: None,
-    });
-
     let nav_suppress = pad_capture_nav_suppress_mask(buttons, pad_connected);
     let effective = buttons & !nav_suppress;
     BRIDGE.pad_buttons.store(effective, Ordering::Relaxed);
@@ -2897,6 +3082,9 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
     let back = effective & B != 0;
 
     let was_open_before = BRIDGE.menu_open.load(Ordering::Relaxed);
+    if !was_open_before {
+        PAD_TIMER_NEEDS_SYNC.store(true, Ordering::Relaxed);
+    }
     let was_open_chord = PAD_PREV_OPEN.swap(open, Ordering::Relaxed);
     if open || was_open_chord || was_open_before {
         let mut pt = PAD_TIMER.lock().unwrap_or_else(|e| e.into_inner());
@@ -2914,7 +3102,18 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
             sync_timer_to_raw(&mut pt, buttons);
             return true;
         }
-        pt.step(open, up, down, left, right, select, back, true, &mut rt.state);
+        pt.step(
+            open,
+            up,
+            down,
+            left,
+            right,
+            select,
+            back,
+            true,
+            &PAD_TIMER_NEEDS_SYNC,
+            &mut rt.state,
+        );
         if was_open_before && !rt.state.is_open {
             arm_menu_close_nav_latch(buttons);
         }
@@ -3812,9 +4011,9 @@ mod tests {
         };
         check_live(&mut state, menu::SubmenuId::MainMenu, "Object Spooner");
         check_live(&mut state, menu::SubmenuId::PlayerOptions, "Invisibility");
-        check_live(&mut state, menu::SubmenuId::PlayerOptions, "Seatbelt");
+        check_live(&mut state, menu::SubmenuId::PlayerOptions, "Seatbelt & Motorbike Grip (No Fall-Off)");
         check_live(&mut state, menu::SubmenuId::PlayerOptions, "Ignored By Everyone");
-        check_live(&mut state, menu::SubmenuId::VehicleOptions, "Seatbelt");
+        check_live(&mut state, menu::SubmenuId::VehicleOptions, "Seatbelt & Motorbike Grip (No Fall-Off)");
         check_live(&mut state, menu::SubmenuId::MainMenu, "Teleport & Waypoints");
         check_live(&mut state, menu::SubmenuId::TeleportOptions, "Teleport To Waypoint [F6]");
         check_live(&mut state, menu::SubmenuId::TeleportOptions, "Auto-Teleport To Waypoint");
@@ -4322,7 +4521,7 @@ mod tests {
         info.dw_pov = 27000;
         info.dw_xpos = 65535;
         info.dw_ypos = 0; // Up in WinMM -> +1.0 in Menyoo!
-        let (mask, lt, rt, lx, ly) = translate_joy_to_bridge(&info, PAD_KIND_PLAYSTATION);
+        let (mask, lt, rt, lx, ly) = translate_joy_to_bridge(&info, PAD_KIND_PLAYSTATION, true);
         assert_eq!(mask & 0x0900, 0x0900, "R1 + D-Pad Left must map to RB | LEFT");
         assert_eq!(mask & 0x0004, 0x0004, "Cross must map to Select (A)");
         assert_eq!(lt, 255);
@@ -4335,7 +4534,7 @@ mod tests {
         info.dw_pov = 31500;
         info.dw_xpos = 32767;
         info.dw_ypos = 32767;
-        let (mask2, lt2, rt2, lx2, ly2) = translate_joy_to_bridge(&info, PAD_KIND_PLAYSTATION);
+        let (mask2, lt2, rt2, lx2, ly2) = translate_joy_to_bridge(&info, PAD_KIND_PLAYSTATION, true);
         assert_eq!(mask2 & 0x0140, 0x0140, "31500 diagonal must set Up | Left");
         assert_eq!(mask2 & 0x0008, 0x0008, "Circle must map to Back (B)");
         assert_eq!(mask2 & 0x0400, 0x0400, "L1 must map to LB");
@@ -4370,17 +4569,17 @@ mod tests {
         // PlayStation DualSense L1 (bit 4) / R1 (bit 5) map cleanly via `translate_joy_to_bridge`.
         let mut l1 = JoyInfoEx::default();
         l1.dw_buttons = 1 << 4;
-        let (l1_mask, ..) = translate_joy_to_bridge(&l1, PAD_KIND_PLAYSTATION);
+        let (l1_mask, ..) = translate_joy_to_bridge(&l1, PAD_KIND_PLAYSTATION, true);
         assert_eq!(compute_freecam_roll_input(false, false, l1_mask), -1);
 
         let mut r1 = JoyInfoEx::default();
         r1.dw_buttons = 1 << 5;
-        let (r1_mask, ..) = translate_joy_to_bridge(&r1, PAD_KIND_PLAYSTATION);
+        let (r1_mask, ..) = translate_joy_to_bridge(&r1, PAD_KIND_PLAYSTATION, true);
         assert_eq!(compute_freecam_roll_input(false, false, r1_mask), 1);
 
         // PlayStation R1 + D-Pad Left toggle chord also stays neutral.
         r1.dw_pov = 27000;
-        let (r1_left_mask, ..) = translate_joy_to_bridge(&r1, PAD_KIND_PLAYSTATION);
+        let (r1_left_mask, ..) = translate_joy_to_bridge(&r1, PAD_KIND_PLAYSTATION, true);
         assert_eq!(compute_freecam_roll_input(false, false, r1_left_mask), 0);
     }
 
@@ -4397,11 +4596,11 @@ mod tests {
 
         // 2. joy_has_activity detects R1 / D-Pad POV / Cross / Stick while ignoring centered idle.
         let idle_joy = JoyInfoEx::default();
-        assert!(!joy_has_activity(&idle_joy));
+        assert!(!joy_has_activity(&idle_joy, true));
         let mut r1_left = JoyInfoEx::default();
         r1_left.dw_buttons = 1 << 5; // R1
         r1_left.dw_pov = 27000; // D-Pad Left
-        assert!(joy_has_activity(&r1_left));
+        assert!(joy_has_activity(&r1_left, true));
 
         // 3. Idle XInput virtual/Xbox slot NEVER blocks an active PS5 DualSense (WinMM OR RawHID)!
         let idle_xbox = PadSample {
@@ -4414,14 +4613,14 @@ mod tests {
             active: false,
             src: PAD_SRC_XINPUT,
         };
-        let active_ps_winmm = pad_sample_from_joy(&r1_left, PAD_KIND_PLAYSTATION);
+        let active_ps_winmm = pad_sample_from_joy(&r1_left, PAD_KIND_PLAYSTATION, true);
         assert!(active_ps_winmm.active);
         assert_eq!(active_ps_winmm.mask, 0x0800 | 0x0100);
         let w1 = choose_winning_pad_sample(Some(idle_xbox), None, Some(active_ps_winmm), None, None, PAD_SRC_XINPUT);
         assert_eq!(w1, Some(active_ps_winmm));
 
         // 4. After releasing buttons, sticky PlayStation backend stays in control (no glyph flicker!).
-        let idle_ps_winmm = pad_sample_from_joy(&idle_joy, PAD_KIND_PLAYSTATION);
+        let idle_ps_winmm = pad_sample_from_joy(&idle_joy, PAD_KIND_PLAYSTATION, true);
         let w2 = choose_winning_pad_sample(Some(idle_xbox), None, Some(idle_ps_winmm), None, None, PAD_SRC_WINMM);
         assert_eq!(w2, Some(idle_ps_winmm));
 
@@ -4881,5 +5080,105 @@ mod tests {
                 let _ = write_clipboard_unicode_text(&old);
             }
         }
+    }
+
+    #[test]
+    fn v313_winmm_non_pov_zero_and_open_menu_stuck_direction_never_infinite_scroll() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_en = PREVIEW_FORCED.swap(true, Ordering::SeqCst);
+
+        // 1. Non-POV WinMM HID device (e.g. analog keyboard / pedal / vJoy without `JOYCAPS_HASPOV`)
+        //    reporting `dw_pov == 0` MUST decode as `mask == 0` & `active == false`, NEVER D-Pad Up!
+        let mut non_pov = JoyInfoEx::default();
+        non_pov.dw_pov = 0;
+        let (mask_no_pov, lt, rt, lx, ly) = translate_joy_to_bridge(&non_pov, PAD_KIND_GENERIC, false);
+        assert_eq!(mask_no_pov, 0, "dw_pov==0 without JOYCAPS_HASPOV must NEVER decode as D-Pad Up");
+        assert_eq!((lt, rt, lx, ly), (0, 0, 0.0, 0.0));
+        assert!(!joy_has_activity(&non_pov, false));
+        let non_pov_sample = pad_sample_from_joy(&non_pov, PAD_KIND_GENERIC, false);
+        assert!(!non_pov_sample.active);
+
+        // Genuine POV device (`has_pov == true`) with `dw_pov == 0` still decodes D-Pad Up cleanly.
+        let (mask_with_pov, ..) = translate_joy_to_bridge(&non_pov, PAD_KIND_PLAYSTATION, true);
+        assert_eq!(mask_with_pov, 0x0040);
+        assert!(joy_has_activity(&non_pov, true));
+
+        // 2. Anti-phantom-scroll guard: even if `D-Pad Up (0x0040)` is ALREADY stuck HIGH before
+        //    Menyoo opens (via F7 OR via RB + Left), opening the menu MUST NOT scroll or latch repeat!
+        const PAD_UP: u32 = 0x0040;
+        const PAD_DOWN: u32 = 0x0080;
+        with_state_mut(|s| {
+            s.text_prompt = None;
+            s.pending_rebind = None;
+            s.close_menu();
+        });
+        let _ = feed_gamepad_buttons_inner(PAD_UP, true);
+        with_state_mut(|s| {
+            s.open_menu();
+            s.current_sub = menu::SubmenuId::MainMenu;
+            s.current_op = 2;
+        });
+        for _ in 0..16 {
+            assert!(feed_gamepad_buttons_inner(PAD_UP, true));
+        }
+        assert_eq!(
+            with_state_mut(|s| s.current_op),
+            2,
+            "pre-held / stuck D-Pad Up on menu open must NEVER scroll"
+        );
+        // Releasing and pressing D-Pad Down fresh immediately navigates normally!
+        assert!(feed_gamepad_buttons_inner(0, true));
+        assert!(feed_gamepad_buttons_inner(PAD_DOWN, true));
+        assert!(feed_gamepad_buttons_inner(0, true));
+        assert_eq!(with_state_mut(|s| s.current_op), 3);
+
+        // 3. Keyboard `PressTimer` also ignores pre-held Up Arrow on closed -> open transition,
+        //    and resets cleanly after `notify_focus_lost()` (`Alt+Tab`)!
+        let mut kb_timer = PressTimer::default();
+        let kb_sync = AtomicBool::new(true);
+        let mut state = MenyooState::new();
+        state.open_menu();
+        state.current_sub = menu::SubmenuId::MainMenu;
+        state.current_op = 4;
+        for _ in 0..8 {
+            kb_timer.step(false, true, false, false, false, false, false, false, &kb_sync, &mut state);
+        }
+        assert_eq!(state.current_op, 4, "pre-held Up Arrow must NEVER scroll on open");
+        // Release, then fresh Down tap moves 4 -> 5.
+        kb_timer.step(false, false, false, false, false, false, false, false, &kb_sync, &mut state);
+        kb_timer.step(false, false, true, false, false, false, false, false, &kb_sync, &mut state);
+        assert_eq!(state.current_op, 5);
+        assert_eq!(kb_timer.held_dir, 2);
+
+        // 4. `notify_focus_lost()` clears ALL transient latches, wheel deltas & snooped pad masks!
+        PENDING_WHEEL.store(240, Ordering::Relaxed);
+        PAD_TOGGLE_CHORD_ACTIVE.store(true, Ordering::Relaxed);
+        PREV_MOUSE_CX.store(500, Ordering::Relaxed);
+        PREV_MOUSE_CY.store(300, Ordering::Relaxed);
+        note_host_sdl_gamepad_button(11, true);
+        note_raw_hid_gamepad(PAD_UP, 0, 0, 0.0, 0.0, PAD_KIND_PLAYSTATION);
+        note_host_xinput_gamepad(0x0001, 0, 0, 0, 0);
+        arm_capture_close_latch(0x1B);
+        notify_wndproc_open_key(false);
+
+        notify_focus_lost();
+        assert!(PENDING_FOCUS_RESET.swap(false, Ordering::AcqRel));
+        reset_focus_input_state();
+
+        assert_eq!(PENDING_WHEEL.load(Ordering::Relaxed), 0);
+        assert!(!PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed));
+        assert_eq!(PREV_MOUSE_CX.load(Ordering::Relaxed), i32::MIN);
+        assert_eq!(PREV_MOUSE_CY.load(Ordering::Relaxed), i32::MIN);
+        assert_eq!(HOST_SDL_BUTTONS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_SDL_RAW_MASK.load(Ordering::Relaxed), 0);
+        assert_eq!(RAW_HID_PAD_MASK.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_XINPUT_BUTTONS.load(Ordering::Relaxed), 0);
+        assert!(!PENDING_WNDPROC_OPEN.load(Ordering::Acquire));
+        assert_eq!(CAPTURE_CLOSE_VK.load(Ordering::Acquire), 0);
+
+        // Cleanup
+        with_state_mut(|s| s.close_menu());
+        let _ = feed_gamepad_buttons_inner(0, true);
+        PREVIEW_FORCED.store(prev_en, Ordering::SeqCst);
     }
 }

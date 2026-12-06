@@ -20,11 +20,144 @@ param(
     [switch]$Interactive,
     [switch]$Uninstall,
     [switch]$SkipBuild,
-    [switch]$LaunchPreview
+    [switch]$LaunchPreview,
+    [switch]$AllowCoopFirewall,
+    [switch]$RemoveCoopFirewall
 )
 
 $ErrorActionPreference = 'Stop'
-$RepoRoot = (Resolve-Path "$PSScriptRoot\..").Path
+$RepoRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
+
+function Copy-TreeLiteral([string]$SrcDir, [string]$DstDir) {
+    if (-not $SrcDir -or (-not (Test-Path -LiteralPath $SrcDir -PathType Container))) { return }
+    if (-not (Test-Path -LiteralPath $DstDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $DstDir -Force | Out-Null
+    }
+    foreach ($item in @(Get-ChildItem -LiteralPath $SrcDir -Force -ErrorAction SilentlyContinue)) {
+        $dstPath = Join-Path $DstDir $item.Name
+        if ($item.PSIsContainer) {
+            Copy-TreeLiteral $item.FullName $dstPath
+        } else {
+            if (Test-Path -LiteralPath $dstPath -PathType Leaf) {
+                try {
+                    $fi = Get-Item -LiteralPath $dstPath -Force -ErrorAction SilentlyContinue
+                    if ($fi -and $fi.IsReadOnly) { $fi.IsReadOnly = $false }
+                } catch {}
+            }
+            Copy-Item -LiteralPath $item.FullName -Destination $dstPath -Force
+        }
+    }
+}
+
+function Unblock-MenyooFiles([string]$RootDir) {
+    if (-not $RootDir -or (-not (Test-Path -LiteralPath $RootDir -PathType Container))) { return }
+    try {
+        foreach ($f in @(Get-ChildItem -LiteralPath $RootDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
+            ($_.Extension -match '^\.(dll|exe|ps1|cmd|bat|json)$')
+        })) {
+            try { Unblock-File -LiteralPath $f.FullName -ErrorAction SilentlyContinue } catch {}
+        }
+    } catch {}
+}
+
+function Copy-ProxyDllSafe([string]$SrcDll, [string]$DstDll, [string]$TargetDir) {
+    if (Test-Path -LiteralPath $DstDll -PathType Leaf) {
+        try {
+            $fi = Get-Item -LiteralPath $DstDll -Force -ErrorAction SilentlyContinue
+            if ($fi -and $fi.IsReadOnly) {
+                $fi.IsReadOnly = $false
+                Write-Host "[Repair] Cleared Read-Only attribute on existing $DstDll" -ForegroundColor Yellow
+            }
+        } catch {}
+    }
+    try {
+        Copy-Item -LiteralPath $SrcDll -Destination $DstDll -Force -ErrorAction Stop
+    } catch {
+        $lockers = @()
+        try {
+            $normDir = $TargetDir.TrimEnd('\') + '\'
+            foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
+                if ($p.ExecutablePath -and $p.ExecutablePath.StartsWith($normDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $lockers += ("{0} (PID {1})" -f $p.Name, $p.ProcessId)
+                }
+            }
+        } catch {}
+        Write-Host ""
+        Write-Host "  [!] FAILED TO WRITE '$DstDll' (file is locked or access denied)!" -ForegroundColor Red
+        if ($lockers.Count -gt 0) {
+            Write-Host ("      Running process locking this folder: {0}" -f ($lockers -join ", ")) -ForegroundColor Yellow
+        }
+        Write-Host "      Close your running game/runner completely (check Task Manager) and re-run Install-Menyoo.cmd." -ForegroundColor Yellow
+        Write-Host "      (If installed under Program Files, right-click Install-Menyoo.cmd -> Run as Administrator.)" -ForegroundColor Yellow
+        Write-Host ""
+        throw "Could not copy dxgi.dll to '$DstDll': $($_.Exception.Message)"
+    }
+}
+
+$COOP_FW_RULE_NAME = "Menyoo DX12 P2P Co-Op (UDP 7788/27016)"
+
+function Test-IsAdministrator {
+    try {
+        $id = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        $pr = New-Object System.Security.Principal.WindowsPrincipal($id)
+        return $pr.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
+function Test-CoopFirewallRuleExists {
+    try {
+        $null = & netsh advfirewall firewall show rule name="$COOP_FW_RULE_NAME" 2>$null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
+
+function Invoke-CoopFirewallRule([switch]$Remove) {
+    if (-not (Test-IsAdministrator)) {
+        $flag = if ($Remove) { "-RemoveCoopFirewall" } else { "-AllowCoopFirewall" }
+        Write-Host ""
+        if ($Remove) {
+            Write-Host "  [Firewall] Requesting Administrator permission to remove '$COOP_FW_RULE_NAME'..." -ForegroundColor Yellow
+        } else {
+            Write-Host "  [Firewall] Requesting Administrator permission to allow Co-Op UDP ports 7788 & 27016..." -ForegroundColor Cyan
+        }
+        try {
+            $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"", $flag)
+            $proc = Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -Wait -PassThru
+            if ($proc.ExitCode -eq 0) {
+                if ($Remove) {
+                    Write-Host "  [Firewall] Removed Windows Firewall rule '$COOP_FW_RULE_NAME'." -ForegroundColor Green
+                } else {
+                    Write-Host "  [Firewall] Allowed Inbound & Outbound UDP 7788, 27016 ('$COOP_FW_RULE_NAME')!" -ForegroundColor Green
+                }
+            } else {
+                Write-Host "  [Firewall] Elevated netsh exited with code $($proc.ExitCode)." -ForegroundColor Yellow
+            }
+        } catch {
+            Write-Host "  [Firewall] Elevation cancelled or unavailable ($($_.Exception.Message))." -ForegroundColor Yellow
+        }
+        return
+    }
+
+    # Remove any prior rules with the same exact name so re-running stays idempotent (zero duplicates).
+    $null = & netsh advfirewall firewall delete rule name="$COOP_FW_RULE_NAME" 2>$null
+    if ($Remove) {
+        Write-Host "[Firewall] Removed Windows Firewall rule '$COOP_FW_RULE_NAME'." -ForegroundColor Green
+        return
+    }
+
+    $null = & netsh advfirewall firewall add rule name="$COOP_FW_RULE_NAME" dir=in action=allow protocol=UDP localport=7788,27016 enable=yes
+    $rcIn = $LASTEXITCODE
+    $null = & netsh advfirewall firewall add rule name="$COOP_FW_RULE_NAME" dir=out action=allow protocol=UDP localport=7788,27016 enable=yes
+    $rcOut = $LASTEXITCODE
+    if ($rcIn -ne 0 -or $rcOut -ne 0) {
+        throw "netsh advfirewall failed (in=$rcIn, out=$rcOut)"
+    }
+    Write-Host "[Firewall] Added Inbound & Outbound UDP 7788, 27016 rule '$COOP_FW_RULE_NAME'." -ForegroundColor Green
+}
 
 function Show-Banner {
     Write-Host ""
@@ -536,9 +669,9 @@ OPTION B: NATIVE 64-BIT .dll PLUGINS (Rust or C/C++, SDK v2)
     $srcPreviews = @(
         "$RepoRoot\menyooStuff\Previews",
         "$RepoRoot\assets\Previews"
-    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
     if ($srcPreviews) {
-        Copy-Item -Path "$srcPreviews\*" -Destination "$TargetStuff\Previews" -Recurse -Force
+        Copy-TreeLiteral $srcPreviews "$TargetStuff\Previews"
     }
 
     $srcCfg = @(
@@ -731,16 +864,14 @@ function Resolve-ConflictingUltrawideDxgi([string]$TargetDir, [string]$StuffDir,
 
 function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
     $Dir = $Dir.Trim().Trim('"')
+    if ($Dir.Length -gt 3) { $Dir = $Dir.TrimEnd('\', '/') }
     if (-not $Dir -or -not (Test-Path -LiteralPath $Dir -PathType Container)) {
         throw "Folder not found: '$Dir'"
     }
     $Dir = (Resolve-Path -LiteralPath $Dir).Path
 
-    # Clear Windows Mark-of-the-Web (Zone.Identifier) on downloaded Release binaries so LoadLibrary never blocks dxgi.dll.
-    try {
-        Get-ChildItem -LiteralPath $RepoRoot -Include "dxgi.dll","menyoo-preview.exe","*.ps1","*.cmd" -Recurse -ErrorAction SilentlyContinue |
-            Unblock-File -ErrorAction SilentlyContinue
-    } catch {}
+    # Clear Windows Mark-of-the-Web (Zone.Identifier) on downloaded Release binaries so SmartScreen/LoadLibrary never blocks dxgi.dll.
+    Unblock-MenyooFiles $RepoRoot
 
     # Detect whether the picked folder actually contains a DirectX 12 executable vs a GUI launcher/data folder!
     $hasMsGameCfg = Test-Path -LiteralPath (Join-Path $Dir "MicrosoftGame.Config")
@@ -852,13 +983,19 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
         }
     }
 
-    Copy-Item -LiteralPath $srcDll -Destination $dstDll -Force
+    Copy-ProxyDllSafe $srcDll $dstDll $Dir
     try { Unblock-File -LiteralPath $dstDll -ErrorAction SilentlyContinue } catch {}
     $stuff = Join-Path $Dir "menyooStuff"
     Stage-StuffDir $stuff
     Set-Content -LiteralPath $marker -Value "menyoo-dx12-proxy" -Encoding ASCII
     Register-InstalledMenyooDir $Dir
     Resolve-ConflictingUltrawideDxgi $Dir $stuff $AllowRedirect
+    try {
+        if (Test-Path -LiteralPath (Join-Path $Dir "dxgi_chain.dll") -PathType Leaf) {
+            Unblock-File -LiteralPath (Join-Path $Dir "dxgi_chain.dll") -ErrorAction SilentlyContinue
+        }
+        Unblock-MenyooFiles $stuff
+    } catch {}
 
     # Drop a 1-click uninstaller right into the target folder.
     $uninst = Join-Path $Dir "Uninstall-Menyoo.cmd"
@@ -897,23 +1034,33 @@ del /f /q "%~f0" >nul 2>&1
     if (Test-Path -LiteralPath (Join-Path $Dir "dxgi_chain.dll") -PathType Leaf) {
         Write-Host "  Chained DXGI Mod     : $(Join-Path $Dir 'dxgi_chain.dll') (auto-chained)" -ForegroundColor Green
     }
-    if (Test-Path -LiteralPath "$stuff\rvas.json" -PathType Leaf) {
-        $instSchema = Get-RvaSchemaVersion "$stuff\rvas.json"
-        $instRvas   = Get-PopulatedRvaCount "$stuff\rvas.json"
-        $expSchema  = Get-RvaSchemaVersion "$RepoRoot\config\rvas.example.json"
-        $schemaTag  = if ($expSchema -gt 0 -and $instSchema -lt $expSchema) { "v$instSchema ($instRvas entries -- WARNING: build expects v$expSchema!)" } elseif ($instSchema -gt 0) { "v$instSchema ($instRvas entries -- OK)" } else { "$instRvas entries" }
-        $schemaClr  = if ($expSchema -gt 0 -and $instSchema -lt $expSchema) { "Yellow" } else { "Green" }
+    $installedRvasPath = "$stuff\rvas.json"
+    $instSchema = Get-RvaSchemaVersion $installedRvasPath
+    $instRvas   = Get-PopulatedRvaCount $installedRvasPath
+    $expSchema  = Get-RvaSchemaVersion "$RepoRoot\config\rvas.example.json"
+    if (Test-Path -LiteralPath $installedRvasPath -PathType Leaf) {
+        $schemaTag  = if ($instRvas -eq 0) { "EMPTY TEMPLATE (0 active entries -- live cheats disabled!)" } elseif ($expSchema -gt 0 -and $instSchema -lt $expSchema) { "v$instSchema ($instRvas entries -- WARNING: build expects v$expSchema!)" } elseif ($instSchema -gt 0) { "v$instSchema ($instRvas entries -- OK)" } else { "$instRvas entries" }
+        $schemaClr  = if ($instRvas -eq 0 -or ($expSchema -gt 0 -and $instSchema -lt $expSchema)) { "Yellow" } else { "Green" }
         Write-Host "  RVA Schema           : $schemaTag" -ForegroundColor $schemaClr
+    } else {
+        Write-Host "  RVA Schema           : MISSING (live trainer cheats disabled!)" -ForegroundColor Yellow
     }
     Write-Host "  Uninstaller          : $uninst" -ForegroundColor DarkGray
     Write-Host ""
+    if ($instRvas -eq 0) {
+        Write-Host "  [!] WARNING: '$installedRvasPath' is missing or has 0 active RVAs!" -ForegroundColor Yellow
+        Write-Host "      The F7 overlay UI will still open, but live trainer cheats cannot attach without a populated rvas.json." -ForegroundColor Yellow
+        Write-Host "      FIX: Download the prebuilt 'Menyoo-DX12-v*-Windows-x64.zip' from GitHub Releases" -ForegroundColor Cyan
+        Write-Host "           (NOT GitHub's 'Source code (zip)'!) and unzip the FULL folder before running Install-Menyoo.cmd." -ForegroundColor Cyan
+        Write-Host ""
+    }
     Write-Host "  NEXT STEPS:" -ForegroundColor Green
-    if (Test-Path -LiteralPath "$stuff\rvas.json") {
+    if ($instRvas -gt 0) {
         Write-Host "   1. Launch your game normally." -ForegroundColor White
         Write-Host "   2. Press F7 (or RB + D-Pad Left on controller) in-game!" -ForegroundColor White
     } else {
-        Write-Host "   1. (Optional for live trainer cheats) Put your rvas.json inside:" -ForegroundColor White
-        Write-Host "      $stuff\rvas.json" -ForegroundColor Yellow
+        Write-Host "   1. Put a populated rvas.json (from the prebuilt Release .zip) inside:" -ForegroundColor White
+        Write-Host "      $installedRvasPath" -ForegroundColor Yellow
         Write-Host "   2. Launch your game normally." -ForegroundColor White
         Write-Host "   3. Press F7 (or RB + D-Pad Left on controller) in-game!" -ForegroundColor White
     }
@@ -1121,6 +1268,9 @@ function Uninstall-FromGameFolder([string]$Dir) {
         $removedAny = $true
     }
     Unregister-InstalledMenyooDir $Dir
+    if (Test-CoopFirewallRuleExists) {
+        Invoke-CoopFirewallRule -Remove
+    }
     if ($removedAny) {
         Write-Host "[Uninstall] Cleanly removed Menyoo DX12 from $Dir (game files and saves untouched)." -ForegroundColor Cyan
     } else {
@@ -1285,6 +1435,16 @@ function Invoke-InteractiveInstall {
 
 Show-Banner
 
+if ($AllowCoopFirewall) {
+    Invoke-CoopFirewallRule
+    exit 0
+}
+
+if ($RemoveCoopFirewall) {
+    Invoke-CoopFirewallRule -Remove
+    exit 0
+}
+
 if ($Uninstall) {
     if ($GameDir) {
         Uninstall-FromGameFolder $GameDir
@@ -1299,8 +1459,9 @@ if ($Interactive -and (-not $GameDir) -and (-not $InstallDir) -and (-not $Launch
     Write-Host "   [1] Install into ANY DirectX 12 game or runner (drop-in dxgi.dll)" -ForegroundColor Green
     Write-Host "   [2] Launch Standalone Desktop Preview (test UI without a game)" -ForegroundColor Cyan
     Write-Host "   [3] Uninstall Menyoo DX12 (auto-detect or pick folder)" -ForegroundColor Yellow
+    Write-Host "   [4] Allow Co-Op UDP Ports (7788 & 27016) in Windows Firewall [Optional]" -ForegroundColor Magenta
     Write-Host ""
-    $choice = Read-Host "  Enter 1, 2, or 3"
+    $choice = Read-Host "  Enter 1, 2, 3, or 4"
     switch ($choice.Trim()) {
         "1" {
             Invoke-InteractiveInstall
@@ -1311,6 +1472,10 @@ if ($Interactive -and (-not $GameDir) -and (-not $InstallDir) -and (-not $Launch
         }
         "3" {
             Invoke-InteractiveUninstall
+            exit 0
+        }
+        { $_ -eq "4" -or $_ -eq "5" } {
+            Invoke-CoopFirewallRule
             exit 0
         }
         default {

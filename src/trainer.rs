@@ -65,10 +65,16 @@ pub struct SavedCustomVehicle {
     pub primary_rgb: [u8; 3],
     pub secondary_rgb: [u8; 3],
     pub paint_preset_idx: u16,
+    /// Full 4-slot classic paint preset IDs `[Primary, Secondary, Pearlescent, Accent]` (v3.1.3+).
+    pub paint_ids: [u8; 4],
     pub mod_kit: u32,
     pub mod_items: Vec<(u32, u32)>,
+    /// Bitmask of enabled toggle mods (Turbo, Nitrous, Hydraulics, Subwoofer, Xenon, etc., v3.1.3+).
+    pub mod_bits_mask: u64,
     pub dirt_level: f32,
     pub invincible: bool,
+    pub bulletproof_tires: bool,
+    pub drift_mode: bool,
     pub power_mult: f32,
     pub plate_text: String,
     pub window_tint: u8,
@@ -2094,6 +2100,8 @@ pub struct RvaTable {
     pub wep_group_bow: u32,
     pub wep_group_melee: u32,
     pub wep_group_unarmed: u32,
+    // Schema v32 (v3.1.3): Motorbike Seatbelt (`SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE` core)
+    pub fn_set_ped_can_be_knocked_off_vehicle: u64,
     /// Dynamic MetaVehicle mod category label -> hash pairs loaded from `veh_mod_categories`.
     pub veh_mod_categories: Vec<(String, u32)>,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
@@ -3436,6 +3444,9 @@ impl RvaTable {
         t.wep_group_bow = parse_json_hex(&text, "wep_group_bow").unwrap_or(0) as u32;
         t.wep_group_melee = parse_json_hex(&text, "wep_group_melee").unwrap_or(0) as u32;
         t.wep_group_unarmed = parse_json_hex(&text, "wep_group_unarmed").unwrap_or(0) as u32;
+        // Schema v32 (v3.1.3): Motorbike Seatbelt (`SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE` core)
+        t.fn_set_ped_can_be_knocked_off_vehicle =
+            parse_json_hex(&text, "set_ped_can_be_knocked_off_vehicle").unwrap_or(0);
         t.veh_mod_categories = parse_veh_mod_categories(&text);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
@@ -4501,6 +4512,7 @@ impl RvaTable {
             u64::from(self.wep_group_bow),
             u64::from(self.wep_group_melee),
             u64::from(self.wep_group_unarmed),
+            self.fn_set_ped_can_be_knocked_off_vehicle,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -4843,6 +4855,7 @@ pub fn load_custom_theme(stuff_dir: &Path, name: &str, cfg: &mut MenyooConfig) -
 // ---------------------------------------------------------------------------
 
 const PAGE_CACHE_SLOTS: usize = 1024;
+const REGION_MRU_SLOTS: usize = 16;
 static SAFE_MEM_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Advances the global safe-memory page validity cache epoch (invalidates cached `VirtualQuery`
@@ -4869,9 +4882,19 @@ impl PageCacheEntry {
     };
 }
 
+struct PageValidityState {
+    mru: [PageCacheEntry; REGION_MRU_SLOTS],
+    mru_next: usize,
+    pages: Box<[PageCacheEntry; PAGE_CACHE_SLOTS]>,
+}
+
 thread_local! {
-    static PAGE_VALIDITY_CACHE: std::cell::RefCell<Box<[PageCacheEntry; PAGE_CACHE_SLOTS]>> =
-        std::cell::RefCell::new(Box::new([PageCacheEntry::EMPTY; PAGE_CACHE_SLOTS]));
+    static PAGE_VALIDITY_CACHE: std::cell::RefCell<PageValidityState> =
+        std::cell::RefCell::new(PageValidityState {
+            mru: [PageCacheEntry::EMPTY; REGION_MRU_SLOTS],
+            mru_next: 0,
+            pages: Box::new([PageCacheEntry::EMPTY; PAGE_CACHE_SLOTS]),
+        });
 }
 
 #[inline]
@@ -4879,7 +4902,8 @@ fn page_cache_index(addr: usize) -> usize {
     ((addr >> 16) ^ (addr >> 26)) & (PAGE_CACHE_SLOTS - 1)
 }
 
-/// Checks `[cur..]` using a thread-local 1,024-entry direct-mapped 64 KiB page validity cache
+/// Checks `[cur..]` using a 2-tier thread-local validity cache — a 1,024-entry direct-mapped
+/// 64 KiB table plus a 16-entry whole-region MRU ring covering multi-megabyte pools/images —
 /// before issuing a kernel `VirtualQuery` syscall. Returns `Some((lo, hi))` of the validated
 /// committed region covering `cur`, or `None` if inaccessible / non-committed / read-only when
 /// `need_write == true`. Never caches negative/inaccessible pages!
@@ -4891,13 +4915,17 @@ fn query_page_cached(cur: usize, need_write: bool) -> Option<(usize, usize)> {
     let epoch = SAFE_MEM_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
     let idx = page_cache_index(cur);
     let hit = PAGE_VALIDITY_CACHE.with(|c| {
-        let tbl = c.borrow();
-        let e = tbl[idx];
+        let st = c.borrow();
+        let e = st.pages[idx];
         if e.epoch == epoch && cur >= e.lo && cur < e.hi && (!need_write || e.writable) {
-            Some((e.lo, e.hi))
-        } else {
-            None
+            return Some((e.lo, e.hi));
         }
+        for &re in &st.mru {
+            if re.epoch == epoch && cur >= re.lo && cur < re.hi && (!need_write || re.writable) {
+                return Some((re.lo, re.hi));
+            }
+        }
+        None
     });
     if hit.is_some() {
         return hit;
@@ -4931,14 +4959,22 @@ fn query_page_cached(cur: usize, need_write: bool) -> Option<(usize, usize)> {
     if hi <= cur {
         return None;
     }
+    let entry = PageCacheEntry {
+        lo,
+        hi,
+        epoch,
+        writable: is_writable,
+    };
     PAGE_VALIDITY_CACHE.with(|c| {
-        let mut tbl = c.borrow_mut();
-        tbl[idx] = PageCacheEntry {
-            lo,
-            hi,
-            epoch,
-            writable: is_writable,
-        };
+        let mut st = c.borrow_mut();
+        st.pages[idx] = entry;
+        if let Some(slot) = st.mru.iter_mut().find(|re| re.lo == lo && re.hi == hi) {
+            *slot = entry;
+        } else {
+            let slot_idx = st.mru_next;
+            st.mru[slot_idx] = entry;
+            st.mru_next = (slot_idx + 1) & (REGION_MRU_SLOTS - 1);
+        }
     });
     if need_write && !is_writable {
         return None;
@@ -5152,9 +5188,11 @@ pub fn poll_world_telemetry(base: u64, rvas: &RvaTable) -> WorldTelemetry {
         out.objs_max = reader.read::<u32>((pool + rvas.pool_max_count) as usize).unwrap_or(0);
         out.objs_active = reader.read::<u32>((pool + rvas.pool_active_count) as usize).unwrap_or(0);
     }
-    // Overlay telemetry ALWAYS uses the fast waypoint/pin path (Priorities 1-5 & 7, <0.1 ms with
-    // the 64 KiB page validity cache; never runs 16k-slot `g_BlipPool` sweeps on the overlay thread!).
-    if let Some((wp, _)) = read_active_waypoint_with_reader(&mut reader, base, rvas, false, None) {
+    // Overlay telemetry ALWAYS uses the fast O(1) scalar waypoint/pin path (Priorities 1-3, 5-7,
+    // < 0.01 ms; skips both the 256-group POI Swiss-table and 16k-slot `g_BlipPool` on the overlay thread!).
+    if let Some((wp, _)) =
+        read_active_waypoint_with_reader(&mut reader, base, rvas, false, None, false, None)
+    {
         out.waypoint_xyz = Some(wp);
     }
     if rvas.weather_struct != 0 {
@@ -6401,13 +6439,14 @@ pub fn read_cblip_pos_and_flags(blip_addr: usize) -> Option<([f32; 3], u16, bool
 /// Returns `Some((blip_id, [x, y, z]))` for telemetry & live verification.
 pub fn read_pausemap_poi_marker_diag(base: u64, rvas: &RvaTable) -> Option<(u32, [f32; 3])> {
     let mut reader = FastSafeReader::new();
-    read_pausemap_poi_marker_diag_with_reader(&mut reader, base, rvas)
+    read_pausemap_poi_marker_diag_with_reader(&mut reader, base, rvas, None)
 }
 
 fn read_pausemap_poi_marker_diag_with_reader(
     reader: &mut FastSafeReader,
     base: u64,
     rvas: &RvaTable,
+    group_budget: Option<(&std::sync::atomic::AtomicU32, u32)>,
 ) -> Option<(u32, [f32; 3])> {
     if !rvas.loaded
         || rvas.g_map_marker_mgr == 0
@@ -6438,8 +6477,21 @@ fn read_pausemap_poi_marker_diag_with_reader(
     let cnt_off = rvas.map_marker_count_off;
     let max_cnt = rvas.map_marker_max_entries.min(256) as i32;
 
+    let (start_g, step_cnt) = if let Some((cursor, max_groups)) = group_budget {
+        let s = cursor.load(std::sync::atomic::Ordering::Relaxed) % group_count;
+        let n = max_groups.clamp(1, group_count);
+        cursor.store(
+            (s.wrapping_add(n)) % group_count,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        (s, n)
+    } else {
+        (0u32, group_count)
+    };
+
     let mut best: Option<(u32, [f32; 3])> = None;
-    for g in 0..u64::from(group_count) {
+    for step in 0..step_cnt {
+        let g = u64::from((start_g + step) % group_count);
         let Some(group) = groups_ptr.checked_add(g.checked_mul(g_stride)?) else {
             break;
         };
@@ -6497,18 +6549,21 @@ pub fn read_pausemap_poi_marker(base: u64, rvas: &RvaTable) -> Option<[f32; 3]> 
 
 pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], bool)> {
     let mut reader = FastSafeReader::new();
-    read_active_waypoint_with_reader(&mut reader, base, rvas, true, None)
+    read_active_waypoint_with_reader(&mut reader, base, rvas, true, None, true, None)
 }
 
-/// Fast waypoint/pin query skipping the expensive 16k-slot `g_BlipPool` fallback scan
-/// (`< 0.1 ms` with 64 KiB page cache; suitable for HUD polling and high-frequency Auto-TP!).
+/// Fast O(1) scalar waypoint/pin query skipping both the 256-group `g_map_marker_mgr` Swiss-table
+/// and the 16k-slot `g_BlipPool` fallback (`< 0.02 ms`; ideal for HUD polling & high-frequency Auto-TP!).
 pub fn read_active_waypoint_fast(base: u64, rvas: &RvaTable) -> Option<([f32; 3], bool)> {
     let mut reader = FastSafeReader::new();
-    read_active_waypoint_with_reader(&mut reader, base, rvas, false, None)
+    read_active_waypoint_with_reader(&mut reader, base, rvas, false, None, false, None)
 }
 
-/// Budgeted waypoint/pin query that scans at most `max_blip_slots` of `g_BlipPool` per call
-/// using a rolling `cursor` when direct Priorities 1-6 found nothing (`< 0.5 ms` worst-case!).
+static POI_GROUP_CUR_BUDGETED: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Budgeted waypoint/pin query scanning at most `8` rolling `g_map_marker_mgr` Swiss-table groups
+/// and `max_blip_slots` rolling `g_BlipPool` slots per call when direct scalars find nothing (`< 0.5 ms`!).
 pub fn read_active_waypoint_budgeted(
     base: u64,
     rvas: &RvaTable,
@@ -6521,6 +6576,8 @@ pub fn read_active_waypoint_budgeted(
         base,
         rvas,
         true,
+        Some((&POI_GROUP_CUR_BUDGETED, 8)),
+        true,
         Some((cursor, max_blip_slots)),
     )
 }
@@ -6529,6 +6586,8 @@ fn read_active_waypoint_with_reader(
     reader: &mut FastSafeReader,
     base: u64,
     rvas: &RvaTable,
+    scan_poi_table: bool,
+    poi_budget: Option<(&std::sync::atomic::AtomicU32, u32)>,
     scan_blip_pool: bool,
     blip_budget: Option<(&std::sync::atomic::AtomicU32, u32)>,
 ) -> Option<([f32; 3], bool)> {
@@ -6573,7 +6632,10 @@ fn read_active_waypoint_with_reader(
         return Some(([v[0], v[1], v[2]], true));
     }
     // Priority 4: Pause-Map `ADD MARKER (X)` Point-of-Interest Swiss-Table (`g_map_marker_mgr`)
-    if let Some((_, pos)) = read_pausemap_poi_marker_diag_with_reader(reader, base, rvas) {
+    if scan_poi_table
+        && let Some((_, pos)) =
+            read_pausemap_poi_marker_diag_with_reader(reader, base, rvas, poi_budget)
+    {
         return Some((pos, true));
     }
     // Priority 5: Portal / Secondary User-Placed Map Pin (`waypoint_pin_active == 1` -> `waypoint_pin_pos`)
@@ -9926,14 +9988,20 @@ fn find_nearby_entities_in_pool_inner(
     let (start_i, step_cnt) = if let Some((cursor, max_slots)) = budget {
         let s = cursor.load(std::sync::atomic::Ordering::Relaxed) % max_count;
         let n = max_slots.clamp(1, max_count);
-        cursor.store((s.wrapping_add(n)) % max_count, std::sync::atomic::Ordering::Relaxed);
         (s, n)
     } else {
         (0u32, max_count)
     };
+    let early_cap = if budget.is_some() {
+        limit.saturating_add(2)
+    } else {
+        usize::MAX
+    };
     let max_d2 = max_dist * max_dist;
     let mut hits = Vec::<(f32, u64)>::new();
+    let mut scanned = 0u32;
     for step in 0..step_cnt {
+        scanned = step + 1;
         let i = u64::from((start_i + step) % max_count);
         let Some(fl) = reader.read::<u32>((flags_ptr + i * 4) as usize) else {
             break;
@@ -9968,14 +10036,29 @@ fn find_nearby_entities_in_pool_inner(
         let d2 = dx * dx + dy * dy + dz * dz;
         if d2 <= max_d2 {
             hits.push((d2.sqrt(), ent));
+            if hits.len() >= early_cap {
+                break;
+            }
         }
+    }
+    if let Some((cursor, _)) = budget {
+        let advance = scanned.max(1);
+        cursor.store(
+            (start_i.wrapping_add(advance)) % max_count,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
     hits.sort_by(|a, b| a.0.total_cmp(&b.0));
     hits.truncate(limit);
     hits
 }
 
-/// Probes nearby streamed vehicles/peds/objects within 120m of `(x, y)` for a valid ground Z.
+static PROBE_Z_CUR_V: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PROBE_Z_CUR_P: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PROBE_Z_CUR_O: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Probes nearby streamed vehicles/peds/objects within 120m of `(x, y)` for a valid ground Z
+/// using bounded rolling pool slices (`<= 128` slots/pool, early-exit when a `< 25m` hit is found!).
 pub fn probe_ground_z_near_xy_opt(
     base: u64,
     rvas: &RvaTable,
@@ -9988,15 +10071,21 @@ pub fn probe_ground_z_near_xy_opt(
     }
     let mut best_d2 = 120.0f32 * 120.0;
     let mut best_z = None;
-    for pool_rva in [rvas.vehicle_pool, rvas.ped_pool, rvas.object_pool] {
-        for &(_d, ent) in &find_nearby_entities_in_pool(
+    for (pool_rva, cursor) in [
+        (rvas.vehicle_pool, &PROBE_Z_CUR_V),
+        (rvas.ped_pool, &PROBE_Z_CUR_P),
+        (rvas.object_pool, &PROBE_Z_CUR_O),
+    ] {
+        for &(_d, ent) in &find_nearby_entities_in_pool_budgeted(
             base,
             rvas,
             pool_rva,
             [x, y, ref_z],
             250.0,
             &[],
-            12,
+            6,
+            cursor,
+            128,
         ) {
             if let Some(raw) = safe_read::<[u32; 4]>((ent + rvas.ped_pos_packed) as usize) {
                 let p = unpack_sector_pos(raw);
@@ -10006,6 +10095,9 @@ pub fn probe_ground_z_near_xy_opt(
                     best_z = Some(p[2] + 1.2);
                 }
             }
+        }
+        if best_d2 < 25.0 * 25.0 {
+            break;
         }
     }
     best_z
@@ -10110,6 +10202,25 @@ fn parse_json_rgb(body: &str, key: &str) -> Option<[u8; 3]> {
     ])
 }
 
+fn parse_json_u8_array4(body: &str, key: &str) -> Option<[u8; 4]> {
+    let needle = format!("\"{key}\"");
+    let pos = body.find(&needle)?;
+    let rest = &body[pos + needle.len()..];
+    let open = rest.find('[')?;
+    let close = rest[open..].find(']')?;
+    let mut vals = [0u8; 4];
+    let mut count = 0usize;
+    for tok in rest[open + 1..open + close].split(',') {
+        if count >= 4 {
+            break;
+        }
+        let n = tok.trim().parse::<f32>().ok()?;
+        vals[count] = n.clamp(0.0, 255.0).round() as u8;
+        count += 1;
+    }
+    (count == 4).then_some(vals)
+}
+
 /// Lists saved custom vehicle preset names in `menyooStuff/Vehicles/*.json`.
 pub fn list_saved_vehicles(stuff_dir: &Path) -> Vec<String> {
     list_json_stems(&stuff_dir.join("Vehicles"))
@@ -10144,7 +10255,7 @@ pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::i
     }
     mods_json.push(']');
     let json = format!(
-        "{{\n  \"name\": \"{}\",\n  \"hash64\": \"0x{:016x}\",\n  \"model_name\": \"{}\",\n  \"primary_rgb\": [{}, {}, {}],\n  \"secondary_rgb\": [{}, {}, {}],\n  \"paint_preset_idx\": {},\n  \"mod_kit\": {},\n  \"mod_items\": {},\n  \"dirt_level\": {:.3},\n  \"invincible\": {},\n  \"power_mult\": {:.2},\n  \"plate_text\": \"{}\",\n  \"window_tint\": {},\n  \"neon_enabled\": {},\n  \"neon_rgb\": [{}, {}, {}],\n  \"neon_channels\": {},\n  \"extras_mask\": \"0x{:08x}\",\n  \"gloss\": {:.2},\n  \"livery\": {},\n  \"fuel_rate\": {:.2},\n  \"driving_style\": {},\n  \"grip_mult\": {:.2},\n  \"disable_clone_key\": {},\n  \"disable_tracker\": {}\n}}\n",
+        "{{\n  \"name\": \"{}\",\n  \"hash64\": \"0x{:016x}\",\n  \"model_name\": \"{}\",\n  \"primary_rgb\": [{}, {}, {}],\n  \"secondary_rgb\": [{}, {}, {}],\n  \"paint_preset_idx\": {},\n  \"paint_ids\": [{}, {}, {}, {}],\n  \"mod_kit\": {},\n  \"mod_items\": {},\n  \"mod_bits_mask\": \"0x{:016x}\",\n  \"dirt_level\": {:.3},\n  \"invincible\": {},\n  \"bulletproof_tires\": {},\n  \"drift_mode\": {},\n  \"power_mult\": {:.2},\n  \"plate_text\": \"{}\",\n  \"window_tint\": {},\n  \"neon_enabled\": {},\n  \"neon_rgb\": [{}, {}, {}],\n  \"neon_channels\": {},\n  \"extras_mask\": \"0x{:08x}\",\n  \"gloss\": {:.2},\n  \"livery\": {},\n  \"fuel_rate\": {:.2},\n  \"driving_style\": {},\n  \"grip_mult\": {:.2},\n  \"disable_clone_key\": {},\n  \"disable_tracker\": {}\n}}\n",
         stem,
         veh.hash64,
         model_esc,
@@ -10155,10 +10266,17 @@ pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::i
         veh.secondary_rgb[1],
         veh.secondary_rgb[2],
         veh.paint_preset_idx,
+        veh.paint_ids[0],
+        veh.paint_ids[1],
+        veh.paint_ids[2],
+        veh.paint_ids[3],
         veh.mod_kit,
         mods_json,
+        veh.mod_bits_mask,
         veh.dirt_level.clamp(0.0, 1.0),
         veh.invincible,
+        veh.bulletproof_tires,
+        veh.drift_mode,
         veh.power_mult.clamp(0.5, 10.0),
         plate,
         veh.window_tint,
@@ -10247,17 +10365,24 @@ fn parse_u32_f32_pair_array(text: &str, key: &str, k1: &str, k2: &str) -> Vec<(u
 pub fn load_custom_vehicle(stuff_dir: &Path, name: &str) -> Option<SavedCustomVehicle> {
     let text = std::fs::read_to_string(stuff_dir.join("Vehicles").join(format!("{name}.json"))).ok()?;
     let neon_channels = parse_json_hex(&text, "neon_channels").unwrap_or(0x0F) as u8;
+    let paint_preset_idx = parse_json_hex(&text, "paint_preset_idx").unwrap_or(0) as u16;
+    let paint_ids = parse_json_u8_array4(&text, "paint_ids")
+        .unwrap_or([paint_preset_idx.min(255) as u8, 0, 0, 0]);
     Some(SavedCustomVehicle {
         name: extract_json_str(&text, "name").unwrap_or_else(|| name.to_owned()),
         hash64: parse_json_hex(&text, "hash64").unwrap_or(0),
         model_name: extract_json_str(&text, "model_name").unwrap_or_default(),
         primary_rgb: parse_json_rgb(&text, "primary_rgb").unwrap_or([0, 210, 255]),
         secondary_rgb: parse_json_rgb(&text, "secondary_rgb").unwrap_or([255, 68, 168]),
-        paint_preset_idx: parse_json_hex(&text, "paint_preset_idx").unwrap_or(0) as u16,
+        paint_preset_idx,
+        paint_ids,
         mod_kit: parse_json_hex(&text, "mod_kit").unwrap_or(0) as u32,
         mod_items: parse_u32_pair_array(&text, "mod_items", "cat", "item"),
+        mod_bits_mask: parse_json_hex(&text, "mod_bits_mask").unwrap_or(0),
         dirt_level: parse_json_f32(&text, "dirt_level").unwrap_or(0.0).clamp(0.0, 1.0),
         invincible: parse_json_bool(&text, "invincible").unwrap_or(false),
+        bulletproof_tires: parse_json_bool(&text, "bulletproof_tires").unwrap_or(false),
+        drift_mode: parse_json_bool(&text, "drift_mode").unwrap_or(false),
         power_mult: parse_json_f32(&text, "power_mult").unwrap_or(1.0).clamp(0.5, 10.0),
         plate_text: extract_json_str(&text, "plate_text").unwrap_or_else(|| "MENYOO".into()),
         window_tint: parse_json_hex(&text, "window_tint").unwrap_or(0) as u8,
@@ -10802,10 +10927,14 @@ mod tests {
             primary_rgb: [0, 240, 255],
             secondary_rgb: [255, 64, 180],
             paint_preset_idx: 4,
+            paint_ids: [4, 27, 70, 111],
             mod_kit: 3,
             mod_items: vec![(0x1111_0001, 0x2222_0002), (0x3333_0003, 0x4444_0004)],
+            mod_bits_mask: (1u64 << 18) | (1u64 << 22) | (1u64 << 26),
             dirt_level: 0.125,
             invincible: true,
+            bulletproof_tires: true,
+            drift_mode: true,
             power_mult: 2.25,
             plate_text: "MENYOO9".into(),
             window_tint: 2,
@@ -11854,5 +11983,120 @@ mod tests {
         assert_eq!(classify_weapon_from_engine(&r, 0, u32::MAX, Some(&f_1h), "Unknown", true), "Pistols & Sidearms");
         // WeaponType fallback: 4 -> Heavy & Throwables
         assert_eq!(classify_weapon_from_engine(&r, 0, 4, None, "Unknown", false), "Heavy & Throwables");
+    }
+
+    #[test]
+    fn v313_region_mru_early_break_budgeted_poi_and_saved_vehicle_parity() {
+        use std::sync::atomic::AtomicU32;
+
+        // 1. 2-tier REGION_MRU covers contiguous multi-64KiB buffer across pages + epoch invalidation.
+        let big = vec![0xA5u8; 256 * 1024];
+        let base_ptr = big.as_ptr() as usize;
+        assert_eq!(safe_read::<u8>(base_ptr), Some(0xA5));
+        assert_eq!(safe_read::<u8>(base_ptr + 65_536), Some(0xA5));
+        assert_eq!(safe_read::<u8>(base_ptr + 131_072), Some(0xA5));
+        assert_eq!(safe_read::<u8>(base_ptr + 196_608), Some(0xA5));
+        bump_safe_mem_epoch();
+        assert_eq!(safe_read::<u8>(base_ptr + 196_608), Some(0xA5));
+
+        // 2. Budgeted pool scan early-breaks after `limit + 2` hits & advances cursor ONLY by scanned slots!
+        let mut ents = [[0u8; 0x90]; 6];
+        let mut r = RvaTable::default();
+        r.loaded = true;
+        r.ped_pos_packed = 0x70;
+        r.pool_storage = 0x00;
+        r.pool_flags = 0x08;
+        r.pool_max_count = 0x10;
+        r.pool_elem_size = 0x14;
+        for (i, ent) in ents.iter_mut().enumerate() {
+            ent[0..8].copy_from_slice(&0x0000_0001_4000_1234u64.to_le_bytes());
+            let p = pack_sector_pos([10.0 + (i as f32) * 2.0, 0.0, 5.0]);
+            for (k, w) in p.iter().enumerate() {
+                ent[0x70 + k * 4..0x70 + k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        let flags = [0x01u32; 6];
+        let mut pool_hdr = [0u8; 0x38];
+        pool_hdr[0x00..0x08].copy_from_slice(&(ents.as_ptr() as u64).to_le_bytes());
+        pool_hdr[0x08..0x10].copy_from_slice(&(flags.as_ptr() as u64).to_le_bytes());
+        pool_hdr[0x10..0x14].copy_from_slice(&6u32.to_le_bytes());
+        pool_hdr[0x14..0x18].copy_from_slice(&0x90u32.to_le_bytes());
+        let pool_ptr: u64 = pool_hdr.as_ptr() as u64;
+        let fake_base: u64 = 0x1000;
+        let pool_rva = ((&pool_ptr as *const u64) as u64) - fake_base;
+
+        let cur = AtomicU32::new(0);
+        // limit=1, max_slots=6 -> collects 1+2=3 hits (slots 0,1,2) then early-breaks -> cursor == 3!
+        let h1 = find_nearby_entities_in_pool_budgeted(
+            fake_base,
+            &r,
+            pool_rva,
+            [10.0, 0.0, 5.0],
+            100.0,
+            &[],
+            1,
+            &cur,
+            6,
+        );
+        assert_eq!(h1.len(), 1);
+        assert_eq!(
+            cur.load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "early-break must advance cursor ONLY by scanned slots (3), never skipping slots 3..5!"
+        );
+
+        // 3. SavedCustomVehicle v3.1.3 full-field roundtrip + legacy JSON backward compatibility!
+        let dir = std::env::temp_dir().join(format!("menyoo_v313_saved_veh_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let full = SavedCustomVehicle {
+            name: "ApexGT_v313".into(),
+            hash64: 0xDEAD_BEEF_0001_0002,
+            model_name: "apex_gt".into(),
+            primary_rgb: [10, 20, 30],
+            secondary_rgb: [40, 50, 60],
+            paint_preset_idx: 27,
+            paint_ids: [27, 44, 70, 111],
+            mod_kit: 4,
+            mod_items: vec![(0xAA01, 0xBB02)],
+            mod_bits_mask: (1u64 << 18) | (1u64 << 22) | (1u64 << 26),
+            dirt_level: 0.0,
+            invincible: true,
+            bulletproof_tires: true,
+            drift_mode: true,
+            power_mult: 3.5,
+            plate_text: "APEX313".into(),
+            window_tint: 3,
+            neon_enabled: true,
+            neon_rgb: [0, 255, 180],
+            neon_channels: 0x0F,
+            extras_mask: 0x03,
+            gloss: 0.95,
+            livery: 1,
+            fuel_rate: 0.0,
+            driving_style: 4,
+            grip_mult: 1.8,
+            disable_clone_key: true,
+            disable_tracker: true,
+        };
+        save_custom_vehicle(&dir, &full).expect("save v313 vehicle");
+        let loaded = load_custom_vehicle(&dir, "ApexGT_v313").expect("load v313 vehicle");
+        assert_eq!(loaded.paint_ids, [27, 44, 70, 111]);
+        assert_eq!(loaded.mod_bits_mask, (1u64 << 18) | (1u64 << 22) | (1u64 << 26));
+        assert!(loaded.bulletproof_tires && loaded.drift_mode && loaded.invincible);
+
+        // Legacy v3.1.2 JSON without paint_ids / mod_bits_mask / bulletproof_tires / drift_mode:
+        let legacy_json = r#"{
+  "name": "LegacyRide",
+  "hash64": "0x0000000012345678",
+  "paint_preset_idx": 14,
+  "plate_text": "OLD1"
+}"#;
+        std::fs::write(dir.join("Vehicles").join("LegacyRide.json"), legacy_json)
+            .expect("write legacy json");
+        let leg = load_custom_vehicle(&dir, "LegacyRide").expect("load legacy json");
+        assert_eq!(leg.paint_ids, [14, 0, 0, 0]);
+        assert_eq!(leg.mod_bits_mask, 0);
+        assert!(!leg.bulletproof_tires && !leg.drift_mode);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
