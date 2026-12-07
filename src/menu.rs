@@ -714,6 +714,9 @@ pub enum Action {
     ToggleCleanRecording,
     ToggleGhostObserver,
     ToggleEsp,
+    LoadoutAddLast,
+    LoadoutGive,
+    LoadoutClear,
     TeleportWaypoint,
     TeleportNearestVehicle,
     TeleportPreset(usize),
@@ -2443,6 +2446,11 @@ pub struct X3ViceState {
     pub clean_recording: bool,
     /// Ghost Observer: invisible, ignored and on the drone camera, switched together.
     pub ghost_observer: bool,
+    /// My Loadout: weapons the player picked (hash, award, ammo award, name), kept in
+    /// `my_loadout.txt`; `None` until first used.
+    pub my_loadout: Option<Vec<(u32, u32, u32, String)>>,
+    /// The weapon last given from the list, for Add Last Weapon.
+    pub last_given_weapon: Option<(u32, u32, u32, String)>,
     pub atlas_categories: Vec<String>,
     pub atlas_category_idx: usize,
     pub cam_roll_deg: f32,
@@ -2974,6 +2982,8 @@ impl X3ViceState {
             atlas_locations: Vec::new(),
             clean_recording: false,
             ghost_observer: false,
+            my_loadout: None,
+            last_given_weapon: None,
             atlas_categories: vec!["All".to_string()],
             atlas_category_idx: 0,
             cam_roll_deg: 0.0,
@@ -13849,8 +13859,51 @@ impl X3ViceState {
                 self.close_menu();
                 self.clean_recording = true;
             }
-            Action::ToggleEsp => {
-                let on = !hook::esp::is_on();
+            Action::LoadoutAddLast | Action::LoadoutGive | Action::LoadoutClear => {
+                let path = self.stuff_dir.join("my_loadout.txt");
+                // First use: read what an earlier session saved (hash, award, ammo award, name).
+                let mut list = self.my_loadout.take().unwrap_or_else(|| {
+                    std::fs::read_to_string(&path)
+                        .unwrap_or_default()
+                        .lines()
+                        .filter_map(|l| {
+                            let f: Vec<&str> = l.splitn(4, '\t').collect();
+                            let hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+                            Some((hex(f.first()?)?, hex(f.get(1)?)?, hex(f.get(2)?)?, (*f.get(3)?).to_owned()))
+                        })
+                        .collect()
+                });
+                let text = match action {
+                    Action::LoadoutAddLast => match self.last_given_weapon.clone() {
+                        None => "Give yourself a weapon from Get Weapons first, then add it.".to_owned(),
+                        Some(w) if list.iter().any(|x| x.0 == w.0) => format!("{} is already in My Loadout.", w.3),
+                        Some(w) => {
+                            let said = format!("{} added. My Loadout has {} weapons.", w.3, list.len() + 1);
+                            list.push(w);
+                            said
+                        }
+                    },
+                    Action::LoadoutGive if list.is_empty() => "My Loadout is empty.".to_owned(),
+                    Action::LoadoutGive => {
+                        let items: Vec<(u32, u32, u32)> = list.iter().map(|w| (w.0, w.1, w.2)).collect();
+                        if hook::enqueue_give_weapon_list(&items) {
+                            format!("Giving My Loadout: {} weapons.", items.len())
+                        } else {
+                            "Needs the game hook.".to_owned()
+                        }
+                    }
+                    _ => {
+                        list.clear();
+                        "My Loadout cleared.".to_owned()
+                    }
+                };
+                let saved: String =
+                    list.iter().map(|w| format!("0x{:08x}\t0x{:08x}\t0x{:08x}\t{}\n", w.0, w.1, w.2, w.3)).collect();
+                let _ = std::fs::write(&path, saved);
+                self.my_loadout = Some(list);
+                self.push_toast("", "", &text, Duration::from_secs(4), false);
+            }
+            Action::ToggleEsp => {                let on = !hook::esp::is_on();
                 hook::esp::set_on(on);
                 let text = if on { "ESP on: peds and vehicles within 120 m are marked." } else { "ESP off." };
                 self.push_toast("", "", text, Duration::from_secs(3), false);
@@ -14130,6 +14183,7 @@ impl X3ViceState {
             }
             Action::GiveLiveWeapon(idx) => {
                 if let Some(w) = self.live_weapons.get(idx).cloned() {
+                    self.last_given_weapon = Some((w.hash32, w.award_hash32, w.ammo_award_hash32, w.name.clone()));
                     if hook::enqueue(MainThreadCmd::GiveWeapon {
                         hash32: w.hash32,
                         award_hash32: w.award_hash32,

@@ -351,6 +351,10 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
                 "OpenTextPrompt(WeaponSearch)", "ClearWeaponSearch", "CycleWeaponCategory", "ScanLiveWeapons",
                 "GiveLiveWeapon", "=No Weapons",
             ]),
+            Head("My Loadout"),
+            Own("Give My Loadout", Action::LoadoutGive, "Gives you every weapon you added to My Loadout. It is kept between sessions.", None),
+            Own("Add Last Weapon", Action::LoadoutAddLast, "Adds the weapon you last took from the list to My Loadout.", None),
+            Own("Clear My Loadout", Action::LoadoutClear, "Empties My Loadout.", None),
         ] },
         // 24 W_AMMO
         Page { title: "Ammo", like: S::WeaponOptions, rows: &[
