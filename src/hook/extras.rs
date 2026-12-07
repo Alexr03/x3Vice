@@ -52,6 +52,8 @@ pub const EXTRAS: &[Extra] = &[
     /* 22 */ Extra { label: "Kill", desc: "Kills the nearest ped within 25 m.", kind: Kind::Action },
     /* 23 */ Extra { label: "Delete", desc: "Removes the nearest ped within 25 m from the world.", kind: Kind::Action },
     /* 24 */ Extra { label: "Minimap Blips", desc: "Puts peds and vehicles within 60 m on the game's own minimap.", kind: Kind::Hold(60) },
+    /* 25 */ Extra { label: "Go To Second Character", desc: "Teleports you to the story's other lead, when they are in the world.", kind: Kind::Action },
+    /* 26 */ Extra { label: "Bring Second Character", desc: "Moves the story's other lead to just in front of you.", kind: Kind::Action },
 ];
 
 /// The game's blips made by Minimap Blips: entity pointer and blip id.
@@ -345,6 +347,39 @@ pub(super) fn apply(base: u64, rvas: &RvaTable, id: u16, on: bool) {
             }
         }
         24 => sync_blips(base, rvas, on),
+        25 | 26 => {
+            // The other lead exists as a ped in free roam (ScriptHook VI, TRAINER.md).
+            let Some(other) = natives::call(0xDA47D31E9BE29968 /* PLAYER::VI_GET_SECONDARY_PLAYER_PED */, &[])
+                .map(natives::ret_handle)
+                .filter(|h| *h != NONE)
+            else {
+                return;
+            };
+            if id == 25 {
+                if let Some(at) = natives::call(0x6C660BB25792A0F9 /* ENTITY::GET_ENTITY_COORDS */, &[Arg::H(other), Arg::B(true)])
+                    .map(natives::ret_v3)
+                    .filter(|p| p.iter().any(|v| *v != 0.0))
+                {
+                    apply_teleport_safe(base, rvas, [at[0] + 1.0, at[1], at[2]]);
+                }
+            } else if let Some(me) = read_local_ped(base, rvas)
+                && let Some((_, fwd, _, pos)) = trainer::read_entity_basis_and_pos(me, rvas)
+            {
+                // One call, keeping the ped's tasks (first flag): repeated calls with it false fault.
+                natives::call(
+                    0xF9F5FD94F97BC258, /* ENTITY::SET_ENTITY_COORDS */
+                    &[
+                        Arg::H(other),
+                        Arg::V([pos[0] + fwd[0] * 3.0, pos[1] + fwd[1] * 3.0, pos[2]]),
+                        Arg::B(true),
+                        Arg::B(false),
+                        Arg::B(false),
+                        Arg::B(false),
+                        Arg::F(-1.0),
+                    ],
+                );
+            }
+        }
         _ => {}
     }
 }

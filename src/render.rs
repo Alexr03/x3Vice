@@ -3258,6 +3258,9 @@ impl X3ViceRenderer {
         if crate::hook::esp::is_on() {
             self.draw_esp(state.cfg.accent);
         }
+        if crate::hook::esp::radar_on() {
+            self.draw_radar(state.cfg.accent);
+        }
 
         // 4e. Experimental IPv6/UDP P2P Co-Op floating 3D peer nametag pills (0.00 ms when idle).
         if allow_ext && super::coop::should_draw_nametags() {
@@ -5952,6 +5955,38 @@ impl X3ViceRenderer {
                         Some((Rgba::new(0, 0, 0, 190), 1)),
                     );
                 }
+            }
+        }
+    }
+
+    /// Radar: a square panel in the x3Vice look at the bottom left, the camera at its centre
+    /// looking up the panel. Peds are accent dots, vehicles white squares; what is out of
+    /// range sits on the edge.
+    fn draw_radar(&mut self, accent: Rgba) {
+        const SIZE: i32 = 190;
+        const RANGE_M: f32 = 120.0;
+        let (x, y) = (36, CANVAS_H as i32 - SIZE - 150);
+        self.canvas.fill_rect(x, y, SIZE, SIZE, Rgba::new(8, 12, 22, 205));
+        let edge = Rgba::new(accent.r, accent.g, accent.b, 150);
+        let (x0, y0, x1, y1) = (x as f32, y as f32, (x + SIZE) as f32, (y + SIZE) as f32);
+        for (a, b) in [((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))] {
+            self.canvas.draw_line(a.0, a.1, b.0, b.1, 1.2, edge);
+        }
+        self.canvas.cut_corner(x + SIZE, y, 12, true);
+        let (cx, cy) = (x as f32 + SIZE as f32 / 2.0, y as f32 + SIZE as f32 / 2.0);
+        // A faint cross through the centre, and the player's arrow pointing up the panel.
+        let faint = Rgba::new(accent.r, accent.g, accent.b, 60);
+        self.canvas.draw_line(cx, y0 + 6.0, cx, y1 - 6.0, 1.0, faint);
+        self.canvas.draw_line(x0 + 6.0, cy, x1 - 6.0, cy, 1.0, faint);
+        self.canvas.fill_triangle((cx, cy - 7.0), (cx + 5.0, cy + 5.0), (cx - 5.0, cy + 5.0), Rgba::new(255, 255, 255, 235));
+        let half = SIZE as f32 / 2.0 - 7.0;
+        for (right, ahead, vehicle) in crate::hook::esp::radar_points() {
+            let px = cx + (right / RANGE_M * half).clamp(-half, half);
+            let py = cy - (ahead / RANGE_M * half).clamp(-half, half);
+            if vehicle {
+                self.canvas.fill_rect(px as i32 - 3, py as i32 - 3, 6, 6, Rgba::new(255, 255, 255, 220));
+            } else {
+                self.canvas.fill_rect(px as i32 - 2, py as i32 - 2, 4, 4, Rgba::new(accent.r, accent.g, accent.b, 255));
             }
         }
     }

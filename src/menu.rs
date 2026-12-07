@@ -714,6 +714,7 @@ pub enum Action {
     ToggleCleanRecording,
     ToggleGhostObserver,
     ToggleEsp,
+    ToggleRadar,
     LoadoutAddLast,
     LoadoutGive,
     LoadoutClear,
@@ -1393,6 +1394,28 @@ pub struct MenuItem {
     pub preview_colour: Option<Rgba>,
     pub preview_spec: Option<PreviewSpec>,
     pub action: Action,
+}
+
+/// Upstream's toasts shout and name internals ("Infinite Ammo ON — Native SetPedInfiniteAmmo
+/// active!"). The x3Vice look takes the shouting out: no exclamation marks, no "LIVE", "Native"
+/// or "True" as decoration. What the toast says is left alone.
+fn plain_toast(body: &str) -> String {
+    if !x3vice_style() {
+        return body.to_owned();
+    }
+    let mut s = body.to_owned();
+    for noise in ["LIVE ", "Live ", "TRUE ", "True native ", "True Native ", "Native ", "100% ", "Instantly ", "instantly "] {
+        s = s.replace(noise, "");
+    }
+    let s = s.replace("!!", "!").replace('!', ".").replace("..", ".");
+    let mut out = s.trim().to_owned();
+    // A sentence that lost its first word starts lower-case: put the capital back.
+    if let Some(first) = out.chars().next()
+        && first.is_lowercase()
+    {
+        out.replace_range(..first.len_utf8(), &first.to_uppercase().to_string());
+    }
+    out
 }
 
 impl MenuItem {
@@ -6097,7 +6120,7 @@ impl X3ViceState {
         self.toasts.push(FeedToast {
             sender: sender.to_owned(),
             subtitle: subtitle.to_owned(),
-            body: body.to_owned(),
+            body: plain_toast(body),
             created_at: Instant::now(),
             duration,
         });
@@ -13903,7 +13926,14 @@ impl X3ViceState {
                 self.my_loadout = Some(list);
                 self.push_toast("", "", &text, Duration::from_secs(4), false);
             }
-            Action::ToggleEsp => {                let on = !hook::esp::is_on();
+            Action::ToggleRadar => {
+                let on = !hook::esp::radar_on();
+                hook::esp::set_radar(on);
+                let text = if on { "Radar on: peds and vehicles within 120 m, seen from above." } else { "Radar off." };
+                self.push_toast("", "", text, Duration::from_secs(3), false);
+            }
+            Action::ToggleEsp => {
+                let on = !hook::esp::is_on();
                 hook::esp::set_on(on);
                 let text = if on { "ESP on: peds and vehicles within 120 m are marked." } else { "ESP off." };
                 self.push_toast("", "", text, Duration::from_secs(3), false);

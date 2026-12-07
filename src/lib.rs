@@ -4027,7 +4027,7 @@ pub fn record_present_overlay(
     let now = Instant::now();
     rt.state.tick_animations(now);
     sync_capture_flags(&rt.state);
-    let has_ext_draws = plugins::has_plugin_draw_cmds() || coop::should_draw_nametags() || hook::esp::is_on();
+    let has_ext_draws = plugins::has_plugin_draw_cmds() || coop::should_draw_nametags() || hook::esp::active();
     let had_ext_draws = PREV_PLUGIN_DRAWS.load(Ordering::Relaxed);
     let need_ext_clear = had_ext_draws && !has_ext_draws;
     if !rt.state.has_visible_hud() && !has_ext_draws && !need_ext_clear {

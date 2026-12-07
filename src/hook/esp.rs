@@ -21,6 +21,7 @@ struct Snapshot {
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
+static RADAR: AtomicBool = AtomicBool::new(false);
 static DIRTY: AtomicBool = AtomicBool::new(false);
 static SEEN: Mutex<Option<(Snapshot, Vec<([f32; 3], bool)>)>> = Mutex::new(None);
 
@@ -38,14 +39,48 @@ pub fn set_on(on: bool) {
     }
 }
 
+pub fn radar_on() -> bool {
+    RADAR.load(Ordering::Relaxed)
+}
+
+pub fn set_radar(on: bool) {
+    RADAR.store(on, Ordering::Relaxed);
+    DIRTY.store(true, Ordering::Release);
+}
+
+/// ESP markers or the radar are showing: the snapshot is being taken.
+pub fn active() -> bool {
+    is_on() || radar_on()
+}
+
 /// True once after each new snapshot: the overlay redraws then.
 pub fn take_dirty() -> bool {
-    is_on() && DIRTY.swap(false, Ordering::AcqRel)
+    active() && DIRTY.swap(false, Ordering::AcqRel)
+}
+
+/// The snapshot seen from above, for the radar: each entity as metres to the camera's right
+/// and ahead of it, and whether it is a vehicle.
+pub fn radar_points() -> Vec<(f32, f32, bool)> {
+    let Ok(seen) = SEEN.try_lock() else { return Vec::new() };
+    let Some((snap, ref list)) = *seen else { return Vec::new() };
+    let (right, fwd, _, cam) = snap.cam;
+    // Flatten the camera's axes so looking up or down does not squash the radar.
+    let flat = |v: [f32; 3]| {
+        let len = v[0].hypot(v[1]).max(0.001);
+        [v[0] / len, v[1] / len]
+    };
+    let (r, f) = (flat(right), flat(fwd));
+    list.iter()
+        .map(|&(pos, vehicle)| {
+            let d = [pos[0] - cam[0], pos[1] - cam[1]];
+            (d[0] * r[0] + d[1] * r[1], d[0] * f[0] + d[1] * f[1], vehicle)
+        })
+        .collect()
 }
 
 /// Called every game tick; samples about five times a second while ESP is on.
 pub(super) fn tick(tick: u64) {
-    if !is_on() || tick % 6 != 0 {
+    if !active() || tick % 6 != 0 {
         return;
     }
     let Some((base, rvas)) = HOOK_STATE.try_lock().ok().and_then(|g| g.as_ref().map(|h| (h.base, Arc::clone(&h.rvas))))

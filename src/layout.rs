@@ -443,6 +443,8 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Take(S::PedSpawner, &["ToggleRideNearestPed", "WarpToNearestTrain"]),
             Head("Nearest Ped"),
             Extra(&[18, 19, 20, 21, 22, 23]),
+            Head("Second Character"),
+            Extra(&[25, 26]),
         ] },
         // 35 PED_SPAWN
         Page { title: "Spawn Ped", like: S::PedSpawner, rows: &[
@@ -571,6 +573,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Own("Recording Mode", Action::ToggleCleanRecording, "Hides everything x3Vice draws, for clean footage. Press the menu key to bring it back.", None),
             Own("ESP", Action::ToggleEsp, "Marks peds and vehicles within 120 metres, with their distance.", Some(|_| crate::hook::esp::is_on())),
             Extra(&[24]),
+            Own("Radar", Action::ToggleRadar, "A small top-down view of peds and vehicles within 120 metres, turning with the camera.", Some(|_| crate::hook::esp::radar_on())),
         ] },
         // 47 SYSTEM
         Page { title: "System", like: S::Settings, rows: &[
