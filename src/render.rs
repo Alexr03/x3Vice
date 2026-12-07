@@ -2102,6 +2102,25 @@ impl Canvas {
         });
     }
 
+    /// x3Vice's switch: a slanted bar, like the selection bar. Solid accent when on (white on the
+    /// selected row, where accent would vanish), a hollow outline when off.
+    pub fn draw_x3_toggle(&mut self, cx: f32, cy: f32, on: bool, selected: bool, accent: Rgba) {
+        let (w, h, slant) = (20.0, 9.0, 4.0);
+        let (x, y) = (cx - w + 6.0, cy - h / 2.0);
+        let p = [(x + slant, y), (x + w, y), (x + w - slant, y + h), (x, y + h)];
+        if on {
+            let c = if selected { Rgba::new(255, 255, 255, 255) } else { Rgba::new(accent.r, accent.g, accent.b, 255) };
+            self.fill_triangle(p[0], p[1], p[2], c);
+            self.fill_triangle(p[0], p[2], p[3], c);
+        } else {
+            let c = if selected { Rgba::new(255, 255, 255, 200) } else { Rgba::new(100, 116, 139, 200) };
+            for i in 0..4 {
+                let (a, b) = (p[i], p[(i + 1) % 4]);
+                self.draw_line(a.0, a.1, b.0, b.1, 1.3, c);
+            }
+        }
+    }
+
     /// Sleek modern glowing emerald indicator for ON (`#10B981` + subtle halo) and clean muted ring for OFF.
     pub fn draw_modern_toggle(&mut self, cx: f32, cy: f32, on: bool, light_surface: bool) {
         if on {
@@ -2240,7 +2259,14 @@ fn derive_modern_palette(cfg: &super::config::X3ViceConfig) -> ModernPalette {
 
     // Pick signature glow color for outer border & subtle glass tint.
     let sig = if tb_is_dark || tb_is_white { ac } else { tb };
-    let border = if tb_is_dark { Rgba::new(255, 255, 255, 30) } else { Rgba::new(sig.r, sig.g, sig.b, 185) };
+    let border = if tb_is_dark && flat_panels() {
+        // x3Vice: boxes are edged in the accent, not white.
+        Rgba::new(ac.r, ac.g, ac.b, 120)
+    } else if tb_is_dark {
+        Rgba::new(255, 255, 255, 30)
+    } else {
+        Rgba::new(sig.r, sig.g, sig.b, 185)
+    };
 
     // Header diagonal gradient (`hero.svg`: bright top-left -> slightly richer bottom-right).
     let (head_top, head_bot) = if tb_is_dark {
@@ -4344,6 +4370,9 @@ impl X3ViceRenderer {
                     };
                     self.canvas.draw_chevron(chev_x, cy + 0.5, 4.4, 3, chev_col);
                 }
+                ItemRight::ToggleGlobe(on) if flat_panels() => {
+                    self.canvas.draw_x3_toggle((right_edge - 10) as f32, cy, *on, is_sel, state.cfg.accent);
+                }
                 ItemRight::ToggleGlobe(on) => {
                     self.canvas.draw_modern_toggle(
                         (right_edge - 10) as f32,
@@ -4391,7 +4420,7 @@ impl X3ViceRenderer {
                         } else {
                             Rgba::new(255, 255, 255, 18)
                         };
-                        self.canvas.fill_rounded_rect(px, py, pill_w, pill_h, 6.0, pill_bg);
+                        self.canvas.fill_rounded_rect(px, py, pill_w, pill_h, if flat_panels() { 0.0 } else { 6.0 }, pill_bg);
                         self.text.draw(
                             &mut self.canvas,
                             shown,
@@ -4417,7 +4446,7 @@ impl X3ViceRenderer {
                     } else {
                         Rgba::new(255, 255, 255, 20)
                     };
-                    self.canvas.fill_rounded_rect(px, py, pill_w, pill_h, 6.0, pill_bg);
+                    self.canvas.fill_rounded_rect(px, py, pill_w, pill_h, if flat_panels() { 0.0 } else { 6.0 }, pill_bg);
                     self.text.draw(
                         &mut self.canvas,
                         shown,
@@ -4629,8 +4658,10 @@ impl X3ViceRenderer {
 
         // 2. Frosted circular glass pill + ambient drop shadow + subtle rim glow.
         let shadow_a = (72.0 + 48.0 * hover_t) as u8;
-        self.canvas
-            .fill_circle(cx, cy + 1.8, r + 0.8, Rgba::new(0, 0, 0, shadow_a));
+        if !flat_panels() {
+            self.canvas
+                .fill_circle(cx, cy + 1.8, r + 0.8, Rgba::new(0, 0, 0, shadow_a));
+        }
         let base_glass = if is_modern {
             Rgba::new(10, 16, 28, 148)
         } else {
@@ -4648,7 +4679,12 @@ impl X3ViceRenderer {
             hover_t,
             (f32::from(base_glass.a) + (218.0 - f32::from(base_glass.a)) * hover_t) as u8,
         );
-        self.canvas.fill_circle(cx, cy, r, fill_col);
+        if flat_panels() {
+            // x3Vice: a square button, like everything else on the panel.
+            self.canvas.fill_rect((cx - r) as i32, (cy - r) as i32, (r * 2.0) as i32, (r * 2.0) as i32, fill_col);
+        } else {
+            self.canvas.fill_circle(cx, cy, r, fill_col);
+        }
 
         // 3. Welcome diagonal glass glint shimmer (`0.85s` sweep on menu open) clipped strictly inside `r`.
         if let Some(glint_at) = state.search_btn_glint_at {
@@ -4694,8 +4730,15 @@ impl X3ViceRenderer {
             245,
         );
         let rim_col = mix_rgba(idle_rim, hot_rim, hover_t, (118.0 + 127.0 * hover_t) as u8);
-        self.canvas
-            .stroke_circle(cx, cy, r - 0.6, 1.2 + 0.65 * hover_t, rim_col);
+        if flat_panels() {
+            let (x0, y0, x1, y1) = (cx - r, cy - r, cx + r, cy + r);
+            for (a, b) in [((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))] {
+                self.canvas.draw_line(a.0, a.1, b.0, b.1, 1.2 + 0.65 * hover_t, rim_col);
+            }
+        } else {
+            self.canvas
+                .stroke_circle(cx, cy, r - 0.6, 1.2 + 0.65 * hover_t, rim_col);
+        }
 
         // 4. Analytical anti-aliased SDF Magnifying Glass (`scale = 1.0 + 0.14*hover - click_kick`, `-12°*hover`).
         let scale = (1.0 + 0.14 * hover_t - click_kick).clamp(0.82, 1.20);
@@ -5449,7 +5492,7 @@ impl X3ViceRenderer {
                             bar_y + 6,
                             bw,
                             bar_h - 12,
-                            5.0,
+                            if flat_panels() { 0.0 } else { 5.0 },
                             Rgba::new(241, 245, 249, 240),
                         );
                     } else {
