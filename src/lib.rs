@@ -2547,6 +2547,13 @@ fn mouse_hover_should_dispatch(
     (cx - prev_cx).abs() >= 2 || (cy - prev_cy).abs() >= 2
 }
 
+/// Where the 16:9 canvas sits across a target `w` wide and `h` high: `(left, width)`. On a
+/// wider screen it keeps its shape and is centred instead of being stretched.
+pub(crate) fn canvas_span(w: i32, h: i32) -> (i32, i32) {
+    let fit = (i64::from(h) * CANVAS_W as i64 / CANVAS_H as i64) as i32;
+    if fit > 0 && fit < w { ((w - fit) / 2, fit) } else { (0, w) }
+}
+
 /// Maps a client-area cursor coordinate `(pt_x, pt_y)` inside a window of client size `(cw, ch)`
 /// to x3Vice's `1920x1080` logical canvas. Safely rejects minimized / degenerate windows (`<= 0`)
 /// and out-of-bounds coordinates (including negative multi-monitor coordinates) while clamping
@@ -2556,7 +2563,8 @@ fn map_client_point_to_canvas(pt_x: i32, pt_y: i32, cw: i32, ch: i32) -> Option<
     if cw <= 0 || ch <= 0 || pt_x < 0 || pt_y < 0 || pt_x >= cw || pt_y >= ch {
         return None;
     }
-    let cx = (((pt_x as f64) * (CANVAS_W as f64)) / (cw as f64)) as i32;
+    let (span_x, span_w) = canvas_span(cw, ch);
+    let cx = ((((pt_x - span_x) as f64) * (CANVAS_W as f64)) / (span_w as f64)) as i32;
     let cy = (((pt_y as f64) * (CANVAS_H as f64)) / (ch as f64)) as i32;
     Some((
         cx.clamp(0, CANVAS_W as i32 - 1),

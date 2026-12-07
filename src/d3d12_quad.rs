@@ -695,10 +695,11 @@ pub fn record_fullscreen_quad(
         };
         device.CreateRenderTargetView(back, Some(&rtv_desc), rtv_cpu);
 
+        let (vp_x, vp_w) = crate::canvas_span(back_desc.Width as i32, back_desc.Height as i32);
         let vp = D3D12_VIEWPORT {
-            TopLeftX: 0.0,
+            TopLeftX: vp_x as f32,
             TopLeftY: 0.0,
-            Width: back_desc.Width as f32,
+            Width: vp_w as f32,
             Height: back_desc.Height as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
@@ -809,10 +810,11 @@ pub fn record_postfx(
         };
         device.CreateRenderTargetView(back, Some(&rtv_desc), rtv_cpu);
 
+        let (vp_x, vp_w) = crate::canvas_span(back_desc.Width as i32, back_desc.Height as i32);
         let vp = D3D12_VIEWPORT {
-            TopLeftX: 0.0,
+            TopLeftX: vp_x as f32,
             TopLeftY: 0.0,
-            Width: back_desc.Width as f32,
+            Width: vp_w as f32,
             Height: back_desc.Height as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
