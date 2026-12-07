@@ -6644,6 +6644,95 @@ pub fn uninstall() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// `X3VICE_FEATURE_TEST=1`: once the player exists, runs the features that have a native path
+/// one after another on the game tick and writes each step to
+/// `x3viceStuff/natives_featuretest.log` before it runs, so a crash names the step. Steps that
+/// can be read back (clock, vehicle) are checked on the next step; the rest are "ran".
+fn feature_test_tick(tick: u64) {
+    use std::io::Write;
+    static ON: OnceLock<bool> = OnceLock::new();
+    static STEP: AtomicU32 = AtomicU32::new(0);
+    if !*ON.get_or_init(|| std::env::var("X3VICE_FEATURE_TEST").is_ok_and(|v| v == "1"))
+        || tick % 90 != 0
+        || natives::count() == 0
+    {
+        return;
+    }
+    let log = |line: String| {
+        let path = crate::config::resolve_stuff_dir().join("natives_featuretest.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{line}");
+        }
+    };
+    let ped = natives::call(0x6471F11FF69D8A77 /* PLAYER::PLAYER_PED_ID */, &[]).map(natives::ret_handle);
+    let Some(ped) = ped.filter(|h| h[0] != 0 || h[1] != 0) else { return };
+    // The player exists during the loading screen, when the world's managers do not: a native
+    // that reaches for one faults there. Wait until the world has been up for a while.
+    static SEEN: OnceLock<Instant> = OnceLock::new();
+    if SEEN.get_or_init(Instant::now).elapsed() < Duration::from_secs(100) {
+        return;
+    }
+    let hours = || natives::call(0x3D4E6E6637D30DF7 /* CLOCK::GET_CLOCK_HOURS */, &[]).map_or(-1, |r| r[0] as i32);
+    let in_vehicle = || {
+        HOOK_STATE.try_lock().ok().and_then(|g| g.as_ref().map(|h| read_current_vehicle(h.base, &h.rvas).is_some()))
+    };
+    use MainThreadCmd as C;
+    let steps: &[(&str, C)] = &[
+        ("clock 15:00", C::SetClockTime { hour: 15, minute: 0, second: 0 }),
+        ("clock pause on", C::SetClockPaused(true)),
+        ("clock pause off", C::SetClockPaused(false)),
+        ("time scale 0.5", C::SetTimeScale(0.5)),
+        ("time scale 1.0", C::SetTimeScale(1.0)),
+        ("wanted level 2", C::SetWantedLevel(2)),
+        ("wanted level 0", C::SetWantedLevel(0)),
+        ("god mode on", C::SetPlayerGodMode(true)),
+        ("no ragdoll on", C::SetPedNoRagdoll(true)),
+        ("no ragdoll off", C::SetPedNoRagdoll(false)),
+        ("invisible on", C::SetPlayerInvisible(true)),
+        ("invisible off", C::SetPlayerInvisible(false)),
+        ("night vision on", C::SetNativeVisionFx { kind: 0, enable: true }),
+        ("night vision off", C::SetNativeVisionFx { kind: 0, enable: false }),
+        ("lod scale 1.0", C::SetLodScale(1.0)),
+        ("clear waypoint", C::ClearWaypoint),
+        ("into nearest vehicle", C::TeleportIntoNearestVehicle),
+        ("door 0 open", C::VehicleDoors { mode: 0, door_idx: 0 }),
+        ("door 0 shut", C::VehicleDoors { mode: 1, door_idx: 0 }),
+        ("headlights on", C::SetVehicleHeadlights(true)),
+        ("siren on", C::SetVehicleSiren(true)),
+        ("siren off", C::SetVehicleSiren(false)),
+        ("lock", C::SetVehicleLockState(true)),
+        ("unlock", C::SetVehicleLockState(false)),
+        ("dirt 0", C::SetVehicleDirtLevel(0.0)),
+        ("wash", C::WashVehicleNative),
+        ("repair", C::VehicleRepairSilent),
+        ("delete current vehicle", C::DeleteCurrentVehicle),
+        ("clear area 40 m", C::ClearArea { vehicles: true, peds: true, props: false, radius: 40.0 }),
+        ("god mode off", C::SetPlayerGodMode(false)),
+    ];
+    // `X3VICE_FEATURE_TEST_FROM=<n>` starts at step n, to carry on after a step that crashed.
+    static FROM: OnceLock<u32> = OnceLock::new();
+    let from = *FROM.get_or_init(|| std::env::var("X3VICE_FEATURE_TEST_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    let step = (STEP.fetch_add(1, Ordering::Relaxed) + from) as usize;
+    if step > steps.len() {
+        return;
+    }
+    // What the previous step left behind.
+    log(format!(
+        "  state: clock hour {}, in vehicle {:?}, player handle {:x?}",
+        hours(),
+        in_vehicle(),
+        ped
+    ));
+    match steps.get(step) {
+        Some((label, cmd)) => {
+            log(format!("step {step} at tick {tick}: {label}"));
+            if !enqueue(cmd.clone()) {
+                log("  not queued".into());
+            }
+        }
+        None => log("feature test done".into()),
+    }
+}
 /// Whether the foreground window belongs to this process (the game has keyboard focus).
 pub(crate) fn host_focused() -> bool {
     // SAFETY: plain Win32 window queries.
@@ -6785,6 +6874,7 @@ extern "system" fn x3vice_main_tick_trampoline() {
     let _reentrancy_guard = MainTickReentrancyGuard;
     let tick = MAIN_TICKS_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     crate::natives::selftest_tick(tick);
+    feature_test_tick(tick);
     if tick % 1800 == 0 {
         trainer::bump_safe_mem_epoch();
     }
@@ -15119,6 +15209,9 @@ fn apply_delete_current_vehicle(base: u64, rvas: &RvaTable) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    // The delete native faults on a vehicle the player is sitting in (seen in game), even after
+    // the step-out below: an occupied vehicle goes by address.
+    let occupied = read_current_vehicle(base, rvas) == Some(veh);
     // If local ped is seated inside `veh`, step ped out safely 2m to the side first!
     if read_current_vehicle(base, rvas) == Some(veh)
         && let Some(ped) = read_local_ped(base, rvas)
@@ -15127,7 +15220,7 @@ fn apply_delete_current_vehicle(base: u64, rvas: &RvaTable) {
         let exit_pos = [pos[0] - right[0] * 2.4, pos[1] - right[1] * 2.4, pos[2] + 0.5];
         let _ = teleport_entity_native(base, rvas, ped, exit_pos, None, true);
     }
-    if let Some(native) = native {
+    if let Some(native) = native.filter(|_| !occupied || rvas.fn_destroy_entity == 0) {
         delete_entity_native(base, rvas, native, veh, 2);
     } else {
         let destroy: extern "system" fn(u64, u8) =
