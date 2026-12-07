@@ -852,7 +852,18 @@ fn clean(label: &str) -> String {
     s
 }
 
+/// Plain-word descriptions by row key, sorted by key (`src/layout_descs.in`, generated).
+/// Upstream's say how a thing is built; these say what it does.
+const DESCS: &[(&str, &str)] = include!("layout_descs.in");
+
+fn redescribe(key: &str) -> Option<&'static str> {
+    DESCS.binary_search_by(|(k, _)| (*k).cmp(key)).ok().map(|i| DESCS[i].1)
+}
+
 fn finish(mut item: MenuItem) -> MenuItem {
+    if let Some(desc) = redescribe(&key(&item)) {
+        item.description = desc.to_owned();
+    }
     if let Some(name) = relabel(&key(&item)).filter(|_| !item.is_break) {
         item.label = name.to_owned();
     } else {
@@ -1114,9 +1125,17 @@ mod tests {
         }
     }
 
+    /// The description table is looked up by binary search: it must be sorted, without repeats.
+    #[test]
+    fn descriptions_are_sorted_by_key() {
+        assert!(DESCS.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(DESCS.iter().all(|(_, d)| !d.is_empty() && !d.contains('!')));
+    }
+
     /// `X3VICE_TREE=<file>` writes the whole menu as text, to read it in one go.
     #[test]
     fn dump_tree() {
+        let mut descs = String::new();
         let Ok(path) = std::env::var("X3VICE_TREE") else { return };
         let mut s = state();
         let mut out = String::new();
@@ -1126,6 +1145,9 @@ mod tests {
 ## {} [{sub:?}]
 ", s.current_title());
             for it in build(&s, sub) {
+                if !it.is_break && !it.description.is_empty() {
+                    descs += &format!("{}\t{}\t{}\n", key(&it), it.label, it.description.replace(['\t', '\n'], " "));
+                }
                 out += &if it.is_break {
                     format!("  -- {}
 ", it.label)
@@ -1135,6 +1157,8 @@ mod tests {
                 };
             }
         }
+        // Beside it, every row's key, label and description, for rewriting descriptions.
+        std::fs::write(format!("{path}.descs.tsv"), descs).unwrap();
         std::fs::write(path, out).unwrap();
     }
 }
