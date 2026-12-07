@@ -234,7 +234,7 @@ function Ensure-Built {
             Write-Host "[Ready] Using existing dxgi.dll (no Rust required)." -ForegroundColor Green
             return $bins
         }
-        throw "Could not find prebuilt dxgi.dll in '$RepoRoot' and Rust/Cargo is not installed. Did Windows Defender quarantine dxgi.dll, or did you download the GitHub Source Code zip instead of the prebuilt Release .zip (Menyoo-DX12-v3.1.7-Windows-x64.zip)? You can also install Rust 1.88+ from https://rustup.rs/."
+        throw "Could not find prebuilt dxgi.dll in '$RepoRoot' and Rust/Cargo is not installed. Did Windows Defender quarantine dxgi.dll, or did you download the GitHub Source Code zip instead of the prebuilt Release .zip (Menyoo-DX12-v3.1.8-Windows-x64.zip)? You can also install Rust 1.88+ from https://rustup.rs/."
     }
     Write-Host "[Build] Building dxgi.dll + menyoo-preview.exe (cargo build --release)..." -ForegroundColor Green
     Push-Location $RepoRoot
@@ -275,7 +275,7 @@ function Get-PopulatedRvaCount([string]$Path) {
                     $v = $p.Value
                     if ($null -eq $v) { continue }
                     $s = "$v".Trim()
-                    if ($s -and ($s -ne "0") -and ($s -ne "0x0") -and ($s -ne "0x00")) {
+                    if ($s -and ($s -notmatch '^(0x)?0+$')) {
                         $n++
                     }
                 }
@@ -608,6 +608,19 @@ function Test-IsMenyooProxyDll([string]$DllPath) {
     }
 }
 
+function Get-LanguagePackStringCount([string]$Path) {
+    if (-not $Path -or (-not (Test-Path -LiteralPath $Path -PathType Leaf))) { return -1 }
+    try {
+        $j = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+        if ($j -and $j.strings) {
+            return @($j.strings.PSObject.Properties).Count
+        }
+        return 0
+    } catch {
+        return -1
+    }
+}
+
 function Stage-StuffDir([string]$TargetStuff) {
     $folders = @(
         $TargetStuff,
@@ -669,9 +682,16 @@ OPTION B: NATIVE 64-BIT .dll PLUGINS (Rust or C/C++, SDK v2)
                 Copy-Item -LiteralPath $lf.FullName -Destination $dstLang -Force
                 if ($lf.Extension -ieq ".json") { $langInstalled++ }
             } elseif ($lf.Extension -ieq ".json") {
-                # Upgrade starter language pack only if bundled file is larger (more translated strings).
-                $existingLen = (Get-Item -LiteralPath $dstLang).Length
-                if ($lf.Length -gt $existingLen) {
+                # Upgrade starter language pack whenever bundled string count exceeds installed count
+                # (avoids false skips when LF vs CRLF line endings make an older file slightly larger in bytes).
+                $srcCount = Get-LanguagePackStringCount $lf.FullName
+                $dstCount = Get-LanguagePackStringCount $dstLang
+                $shouldUpgrade = if ($srcCount -ge 0 -and $dstCount -ge 0) {
+                    $srcCount -gt $dstCount
+                } else {
+                    $lf.Length -gt (Get-Item -LiteralPath $dstLang).Length
+                }
+                if ($shouldUpgrade) {
                     Copy-Item -LiteralPath $lf.FullName -Destination $dstLang -Force
                     $langInstalled++
                 }
@@ -871,11 +891,16 @@ function Resolve-ConflictingUltrawideDxgi([string]$TargetDir, [string]$StuffDir,
         $ans = (Read-Host "  Press Enter for [1], or enter 1, 2, or 3").Trim()
         if (-not $ans -or $ans -eq "1") {
             if ((Test-Path -LiteralPath $chainDst -PathType Leaf) -and (-not (Test-IsMenyooProxyDll $chainDst))) {
-                Copy-Item -LiteralPath $chainDst -Destination "$chainDst.bak" -Force
+                # Never overwrite an already-chained third-party dxgi_chain.dll (e.g. Streamline/ReShade/OptiScaler)
+                # into an unloaded .bak; disable ultrawide\dxgi.dll cleanly so both primary chain & Menyoo survive!
+                Move-Item -LiteralPath $uwDll -Destination $uwDisabled -Force
+                Write-Host "  [Keep Chain] Preserved existing third-party $chainDst intact (not overwritten!)." -ForegroundColor Green
+                Write-Host "  [Disabled]   Renamed ultrawide\dxgi.dll -> ultrawide\dxgi.dll.disabled to stop launcher overwrite (restored on uninstall)." -ForegroundColor Yellow
+            } else {
+                Move-Item -LiteralPath $uwDll -Destination $chainDst -Force
+                Set-Content -LiteralPath $chainMark -Value "ultrawide\dxgi.dll" -Encoding ASCII
+                Write-Host "  [Chain] Moved ultrawide\dxgi.dll -> $chainDst (Menyoo will auto-chain it; restored on uninstall)." -ForegroundColor Green
             }
-            Move-Item -LiteralPath $uwDll -Destination $chainDst -Force
-            Set-Content -LiteralPath $chainMark -Value "ultrawide\dxgi.dll" -Encoding ASCII
-            Write-Host "  [Chain] Moved ultrawide\dxgi.dll -> $chainDst (Menyoo will auto-chain it; restored on uninstall)." -ForegroundColor Green
         } elseif ($ans -eq "2") {
             Move-Item -LiteralPath $uwDll -Destination $uwDisabled -Force
             Write-Host "  [Disabled] Renamed ultrawide\dxgi.dll -> ultrawide\dxgi.dll.disabled (restored on uninstall)." -ForegroundColor Green
@@ -996,11 +1021,12 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
     }
     $dstDll = Join-Path $Dir "dxgi.dll"
     $chainDll = Join-Path $Dir "dxgi_chain.dll"
+    $origDll = Join-Path $Dir "dxgi_orig.dll"
     $stuff = Join-Path $Dir "menyooStuff"
     $marker = Join-Path $stuff ".menyoo_dxgi_installed"
     $thirdPartyChainMark = Join-Path $stuff ".menyoo_chained_from_thirdparty_dxgi"
 
-    # Clean up any accidental self-backup of an older Menyoo dxgi.dll from a prior manual install.
+    # Clean up any accidental self-backup / self-chain of an older Menyoo dxgi.dll from a prior manual install.
     $bak = "$dstDll.bak"
     if ((Test-Path -LiteralPath $bak) -and (Test-IsMenyooProxyDll $bak)) {
         Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
@@ -1010,10 +1036,14 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
         Remove-Item -LiteralPath $chainDll -Force -ErrorAction SilentlyContinue
         Write-Host "[Upgrade] Removed stale Menyoo self-chain DLL: $chainDll" -ForegroundColor Yellow
     }
+    if ((Test-Path -LiteralPath $origDll) -and (Test-IsMenyooProxyDll $origDll)) {
+        Remove-Item -LiteralPath $origDll -Force -ErrorAction SilentlyContinue
+        Write-Host "[Upgrade] Removed stale Menyoo self-orig DLL: $origDll" -ForegroundColor Yellow
+    }
 
-    # Preserve ANY non-Menyoo dxgi.dll (camera mod, ultrawide mod, ReShade, OptiScaler, Special K)
-    # as `dxgi_chain.dll` (or `dxgi.dll.bak` if a different third-party `dxgi_chain.dll` already exists)
-    # so users NEVER lose another mod's dxgi.dll -- even when reinstalling over a previous install!
+    # Preserve ANY non-Menyoo dxgi.dll (camera mod, ultrawide mod, ReShade, OptiScaler, Special K, Streamline)
+    # as `dxgi_chain.dll` so users NEVER lose another mod's dxgi.dll -- and refresh `dxgi_chain.dll` cleanly
+    # when reinstalling over an updated third-party `dxgi.dll` we previously chained!
     $preservedThirdPartyTarget = ""
     if ((Test-Path -LiteralPath $dstDll -PathType Leaf) -and (-not (Test-IsMenyooProxyDll $dstDll))) {
         $modDesc = ""
@@ -1035,18 +1065,24 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
             Copy-Item -LiteralPath $dstDll -Destination $chainDll -Force
             $preservedThirdPartyTarget = $chainDll
         } else {
-            # Another third-party dxgi_chain.dll is already chained; keep it intact and back up this dxgi.dll to dxgi.dll.bak.
             $sameAsChain = $false
             try {
                 $hDst = (Get-FileHash -LiteralPath $dstDll -Algorithm SHA256).Hash
                 $hChain = (Get-FileHash -LiteralPath $chainDll -Algorithm SHA256).Hash
                 $sameAsChain = ($hDst -eq $hChain)
             } catch {}
-            if (-not $sameAsChain) {
+            if ($sameAsChain) {
+                $preservedThirdPartyTarget = $chainDll
+            } elseif (Test-Path -LiteralPath $thirdPartyChainMark -PathType Leaf) {
+                # User upgraded their third-party mod's dxgi.dll after a previous Menyoo install:
+                # back up the older dxgi_chain.dll and promote the NEW dxgi.dll into dxgi_chain.dll!
+                Copy-Item -LiteralPath $chainDll -Destination "$chainDll.prev.bak" -Force -ErrorAction SilentlyContinue
+                Copy-Item -LiteralPath $dstDll -Destination $chainDll -Force
+                $preservedThirdPartyTarget = $chainDll
+            } else {
+                # User manually placed a separate dxgi_chain.dll; keep it intact and back up this dxgi.dll.
                 Copy-Item -LiteralPath $dstDll -Destination $bak -Force
                 $preservedThirdPartyTarget = $bak
-            } else {
-                $preservedThirdPartyTarget = $chainDll
             }
         }
         Write-Host ""
@@ -1069,6 +1105,9 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
     try {
         if (Test-Path -LiteralPath $chainDll -PathType Leaf) {
             Unblock-File -LiteralPath $chainDll -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $origDll -PathType Leaf) {
+            Unblock-File -LiteralPath $origDll -ErrorAction SilentlyContinue
         }
         Unblock-MenyooFiles $stuff
     } catch {}
@@ -1115,6 +1154,8 @@ del /f /q "%~f0" >nul 2>&1
     Write-Host "  Log (after launch)   : $stuff\menyoo_proxy.log" -ForegroundColor White
     if (Test-Path -LiteralPath (Join-Path $Dir "dxgi_chain.dll") -PathType Leaf) {
         Write-Host "  Chained DXGI Mod     : $(Join-Path $Dir 'dxgi_chain.dll') (auto-chained)" -ForegroundColor Green
+    } elseif (Test-Path -LiteralPath (Join-Path $Dir "dxgi_orig.dll") -PathType Leaf) {
+        Write-Host "  Chained DXGI Mod     : $(Join-Path $Dir 'dxgi_orig.dll') (auto-chained)" -ForegroundColor Green
     }
     $installedRvasPath = "$stuff\rvas.json"
     $instSchema = Get-RvaSchemaVersion $installedRvasPath

@@ -2151,6 +2151,16 @@ pub struct RvaTable {
     pub fn_ped_get_scale_metab: u64,
     pub fn_ped_set_scale_override: u64,
     pub fn_ped_clear_scale_override: u64,
+    // Schema v38 functions (True Crosshair-Lock Aimbot, Orbit Controller, SKEL_Head Bone World Pos, Persistent RPG Attribute Ranks)
+    pub fn_cam_set_world_heading_and_pitch: u64,
+    pub fn_cam_has_orbit: u64,
+    pub fn_cam_get_orbit: u64,
+    pub fn_cam_orbit_set_angles: u64,
+    pub fn_ped_get_skeleton: u64,
+    pub fn_skel_get_bone_obj_mtx: u64,
+    pub fn_protag_set_attr_rank: u64,
+    pub fn_ped_set_attr_rank: u64,
+    pub fn_ped_get_attr_obj: u64,
     /// Dynamic MetaVehicle mod category label -> hash pairs loaded from `veh_mod_categories`.
     pub veh_mod_categories: Vec<(String, u32)>,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
@@ -3560,6 +3570,35 @@ impl RvaTable {
         t.fn_ped_clear_scale_override = parse_json_hex(&text, "ped_clear_scale_override")
             .or_else(|| parse_json_hex(&text, "fn_ped_clear_scale_override"))
             .unwrap_or(0);
+        // Schema v38 functions (True Aimbot Camera Aim, Orbit Controller, Head Bone World Pos, Persistent RPG Attribute Ranks)
+        t.fn_cam_set_world_heading_and_pitch =
+            parse_json_hex(&text, "cam_set_world_heading_and_pitch")
+                .or_else(|| parse_json_hex(&text, "fn_cam_set_world_heading_and_pitch"))
+                .unwrap_or(0);
+        t.fn_cam_has_orbit = parse_json_hex(&text, "cam_has_orbit")
+            .or_else(|| parse_json_hex(&text, "fn_cam_has_orbit"))
+            .unwrap_or(0);
+        t.fn_cam_get_orbit = parse_json_hex(&text, "cam_get_orbit")
+            .or_else(|| parse_json_hex(&text, "fn_cam_get_orbit"))
+            .unwrap_or(0);
+        t.fn_cam_orbit_set_angles = parse_json_hex(&text, "cam_orbit_set_angles")
+            .or_else(|| parse_json_hex(&text, "fn_cam_orbit_set_angles"))
+            .unwrap_or(0);
+        t.fn_ped_get_skeleton = parse_json_hex(&text, "ped_get_skeleton")
+            .or_else(|| parse_json_hex(&text, "fn_ped_get_skeleton"))
+            .unwrap_or(0);
+        t.fn_skel_get_bone_obj_mtx = parse_json_hex(&text, "skel_get_bone_obj_mtx")
+            .or_else(|| parse_json_hex(&text, "fn_skel_get_bone_obj_mtx"))
+            .unwrap_or(0);
+        t.fn_protag_set_attr_rank = parse_json_hex(&text, "protag_set_attr_rank")
+            .or_else(|| parse_json_hex(&text, "fn_protag_set_attr_rank"))
+            .unwrap_or(0);
+        t.fn_ped_set_attr_rank = parse_json_hex(&text, "ped_set_attr_rank")
+            .or_else(|| parse_json_hex(&text, "fn_ped_set_attr_rank"))
+            .unwrap_or(0);
+        t.fn_ped_get_attr_obj = parse_json_hex(&text, "ped_get_attr_obj")
+            .or_else(|| parse_json_hex(&text, "fn_ped_get_attr_obj"))
+            .unwrap_or(0);
         t.veh_mod_categories = parse_veh_mod_categories(&text);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
@@ -4670,6 +4709,15 @@ impl RvaTable {
             self.fn_ped_get_scale_metab,
             self.fn_ped_set_scale_override,
             self.fn_ped_clear_scale_override,
+            self.fn_cam_set_world_heading_and_pitch,
+            self.fn_cam_has_orbit,
+            self.fn_cam_get_orbit,
+            self.fn_cam_orbit_set_angles,
+            self.fn_ped_get_skeleton,
+            self.fn_skel_get_bone_obj_mtx,
+            self.fn_protag_set_attr_rank,
+            self.fn_ped_set_attr_rank,
+            self.fn_ped_get_attr_obj,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -12682,5 +12730,48 @@ mod tests {
         assert_eq!(t.fn_ped_set_scale_override, 0x0105_0020);
         assert_eq!(t.fn_ped_clear_scale_override, 0x0105_0030);
         assert_eq!(t.populated_count(), base_count + 3);
+    }
+
+    #[test]
+    fn v318_schema_v38_aimbot_and_rpg_attr_rvas() {
+        let json = r#"{
+            "schema_version": 38,
+            "functions": {
+                "cam_set_world_heading_and_pitch": "0x01060010",
+                "cam_has_orbit": "0x01060011",
+                "cam_get_orbit": "0x01060012",
+                "cam_orbit_set_angles": "0x01060013",
+                "ped_get_skeleton": "0x01060020",
+                "skel_get_bone_obj_mtx": "0x01060030",
+                "protag_set_attr_rank": "0x01060040",
+                "ped_set_attr_rank": "0x01060050",
+                "ped_get_attr_obj": "0x01060060"
+            }
+        }"#;
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_v38_rva_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir v38 test");
+        std::fs::write(dir.join("rvas.json"), "{}").expect("write empty rvas.json");
+        let base_count = RvaTable::load(&dir).populated_count();
+        std::fs::write(dir.join("rvas.json"), json).expect("write rvas.json");
+        let t = RvaTable::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(t.fn_cam_set_world_heading_and_pitch, 0x0106_0010);
+        assert_eq!(t.fn_cam_has_orbit, 0x0106_0011);
+        assert_eq!(t.fn_cam_get_orbit, 0x0106_0012);
+        assert_eq!(t.fn_cam_orbit_set_angles, 0x0106_0013);
+        assert_eq!(t.fn_ped_get_skeleton, 0x0106_0020);
+        assert_eq!(t.fn_skel_get_bone_obj_mtx, 0x0106_0030);
+        assert_eq!(t.fn_protag_set_attr_rank, 0x0106_0040);
+        assert_eq!(t.fn_ped_set_attr_rank, 0x0106_0050);
+        assert_eq!(t.fn_ped_get_attr_obj, 0x0106_0060);
+        assert_eq!(t.populated_count(), base_count + 9);
     }
 }

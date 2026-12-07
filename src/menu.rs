@@ -6149,6 +6149,25 @@ impl MenyooState {
         for (title, sub, body) in crate::scripts::drain_script_toasts() {
             self.push_toast(&title, &sub, &body, Duration::from_secs(4), true);
         }
+        // Mirror `.ms` script toggles into `MenyooState` so `sync_loop_mask()` never clobbers them!
+        let mut script_synced = false;
+        for ev in crate::scripts::drain_ui_sync() {
+            match ev {
+                crate::scripts::ScriptUiSync::GodMode(on) => self.player_invincible = on,
+                crate::scripts::ScriptUiSync::NeverWanted(on) => self.player_never_wanted = on,
+                crate::scripts::ScriptUiSync::RainboTraffic(on) => self.rainbo_traffic_on = on,
+                crate::scripts::ScriptUiSync::RainboPeds(on) => self.rainbo_peds_on = on,
+                crate::scripts::ScriptUiSync::TimeScale(s) => {
+                    let clamped = s.clamp(0.10, 2.00);
+                    self.timescale = clamped;
+                    self.world_time_scale = clamped;
+                }
+            }
+            script_synced = true;
+        }
+        if script_synced {
+            self.dirty = true;
+        }
         // Auto-rescan LSC mod slots automatically if player entered a different vehicle while in LSC menu!
         if self.is_open
             && self.current_sub == SubmenuId::VehicleLscMods
@@ -7005,7 +7024,7 @@ impl MenyooState {
                 items.push(MenuItem::option("Replenish Player", Action::ReplenishPlayer, "Calls built-in Cheat #2 (Health + Armor + Stamina + Vehicle Repair)", true));
                 items.push(MenuItem::option("Max All Player Stats", Action::MaxAllPlayerStats, "Maxes Health, Armor, Survival Cores, Stamina, Special Bar & Combat Flags!", true));
                 items.push(MenuItem::toggle("Invincibility (God Mode)", self.player_invincible, Action::TogglePlayerInvincible, "True native DPF_NotDamagedByAnything + health & armor replenish", true));
-                items.push(MenuItem::toggle("Infinite Stamina", self.player_inf_stamina, Action::ToggleInfStamina, "Continuously replenishes player stamina & health silently", true));
+                items.push(MenuItem::toggle("Infinite Stamina", self.player_inf_stamina, Action::ToggleInfStamina, "Continuously replenishes player stamina only (leaves health untouched)", true));
                 items.push(MenuItem::toggle("Never Wanted", self.player_never_wanted, Action::ToggleNeverWanted, "Clears & locks Metro PD wanted level at 0 stars", true));
                 items.push(MenuItem::slider("Wanted Level (6-Star Scale)", format!("{} / 6", self.player_wanted_level), Action::AdjustWantedLevel, "True 6-Star Metro Wanted Scale (0 - 6, uncapped max_wanted_level)!", true));
                 items.push(MenuItem::option("Wipe All Crime Heat & ID", Action::WipeAllCrimeHeat, "Clears wanted stars, vehicle plate heat, hot-area timer & bounty!", true));
@@ -7221,7 +7240,7 @@ impl MenyooState {
                 items.push(MenuItem::option("Clean Ped Blood & Dirt", Action::CleanPedDamage, "Clears blood splatters, mud & wound decals via native ped_clean_damage!", true));
                 items.push(MenuItem::option("Clear Bounty & Regional Heat", Action::ClearBountyAndHeat, "Clears global bounty state, PCF_HasBounty flag & active wanted stars!", true));
                 items.push(MenuItem::option("Wipe All Crime-ID & Vehicle Heat", Action::WipeAllCrimeHeat, "Full Metro crime wiper: clears stars, vehicle plate heat & hot-zone timers!", true));
-                items.push(MenuItem::toggle("Infinite Eagle Eye / Focus", self.player_eagle_eye, Action::ToggleEagleEye, "Locks Sandbox Engine Special Ability / Eagle Eye focus bar & cores at 100%!", true));
+                items.push(MenuItem::toggle("Infinite Eagle Eye / Focus", self.player_eagle_eye, Action::ToggleEagleEye, "Continuously refills Focus / Special Ability bar only (leaves health untouched)", true));
                 items.push(MenuItem::toggle("CCTV / Surveillance Shield", self.player_cctv_shield, Action::ToggleCctvStealthShield, "Shields player from security cameras, witnesses & crime recognition!", true));
                 items.push(MenuItem::toggle("No Open-Carry Civilian Panic", self.player_no_open_carry_panic, Action::ToggleNoOpenCarryPanic, "Clears HasBrandishedWeapon so holding firearms never panics NPCs!", true));
                 items.push(MenuItem::sep("---Regional Heat & Combat Flags---"));
@@ -8026,25 +8045,33 @@ impl MenyooState {
                     "Sets Fitness Weight Level (1..=5) AND live 3D body weight/metabolism immediately!",
                     true,
                 ));
+                let [(str_r, str_m), (car_r, car_m), (foc_r, foc_m)] = hook::gym_attr_ranks_diag();
+                let fmt_gym_val = |lvl: i32, cur: i32, max_r: i32| -> String {
+                    if cur >= 0 && max_r > 0 {
+                        format!("Lv.{lvl} ({cur}/{max_r})")
+                    } else {
+                        format!("Lv. {lvl} / 5")
+                    }
+                };
                 items.push(MenuItem::slider(
                     "Gym Muscle / Strength Level",
-                    format!("Lv. {} / 5", self.strength_level),
+                    fmt_gym_val(self.strength_level, str_r, str_m),
                     Action::AdjustStrengthLevel,
-                    "Sets Fitness Muscle Level (1..=5), Max Health & live 3D muscle sculpt immediately!",
+                    "Sets persistent Strength RPG rank, live max health & 3D muscle sculpt!",
                     true,
                 ));
                 items.push(MenuItem::slider(
                     "Gym Cardio Level",
-                    format!("Lv. {} / 5", self.cardio_level),
+                    fmt_gym_val(self.cardio_level, car_r, car_m),
                     Action::AdjustCardioLevel,
-                    "Sets Phone Fitness Cardio Level (1..=5) & Stamina Max (0..100 scale)!",
+                    "Sets persistent Cardio RPG rank & live Stamina Max (saves across reload!)",
                     true,
                 ));
                 items.push(MenuItem::slider(
                     "Gym Focus Level",
-                    format!("Lv. {} / 5", self.focus_level),
+                    fmt_gym_val(self.focus_level, foc_r, foc_m),
                     Action::AdjustFocusLevel,
-                    "Sets Phone Fitness Focus Level (1..=5), Focus Max & Special Ability Max (0..100 scale)!",
+                    "Sets persistent Focus & Special Ability RPG ranks (saves across reload!)",
                     true,
                 ));
                 items.push(MenuItem::option(
@@ -10483,8 +10510,8 @@ impl MenyooState {
                     "Choose Lightning, Firework, Hydrant, Molotov, Gas, Dynamite & more for Fun Guns!",
                     true,
                 ));
-                items.push(MenuItem::toggle("Soft-Lock Aimbot (RMB+LMB / LT+RT)", self.wep_aimbot, Action::ToggleAimbot, "Crosshair aim assist: hold Aim + Fire (KB+M or Controller) for lethal strike on aimed ped!", true));
-                items.push(MenuItem::toggle("Triggerbot (Auto-Fire on RMB / LT)", self.wep_triggerbot, Action::ToggleTriggerbot, "Automatically fires lethal hit when aiming crosshair (RMB or LT) over any hostile NPC!", true));
+                items.push(MenuItem::toggle("Soft-Lock Aimbot (RMB / LT)", self.wep_aimbot, Action::ToggleAimbot, "True head-bone crosshair lock while aiming (3P & 1P, alive-only, zero explosions!)", true));
+                items.push(MenuItem::toggle("Triggerbot (Auto-Fire on RMB / LT)", self.wep_triggerbot, Action::ToggleTriggerbot, "Fires real weapon shots automatically when aiming directly over a live NPC!", true));
                 items.push(MenuItem::toggle("Tranquilizer / Knockout Rounds", self.wep_tranq_rounds, Action::ToggleTranqRounds, "Non-lethal LMB / RT rounds knock down & surrender aimed NPCs without killing!", true));
                 items.push(MenuItem::slider("Fun Gun Mode (22 Guns)", FUN_GUN_MODES[self.fun_gun_mode % FUN_GUN_MODES.len()].into(), Action::CycleFunGunMode, "22 Raycast Fun Guns (LMB/RT): Teleport, Explosive, Fire, Lightning, Delete & more!", true));
                 items.push(MenuItem::toggle("Engine Rapid Fire (CWeaponInfo)", self.wep_engine_rapid_fire, Action::ToggleEngineRapidFire, "Live weapon fire-rate scaling (saves & restores original fire rates cleanly!)", true));
@@ -15916,6 +15943,10 @@ impl MenyooState {
             Action::ToggleSuperSwim => {
                 self.player_super_swim = !self.player_super_swim;
                 self.sync_hook_loops();
+                if !self.player_super_swim && !self.player_never_drown && !self.player_scuba_dive {
+                    let _ = hook::enqueue(MainThreadCmd::SetPedConfigFlag { flag: 211, enable: true });
+                    let _ = hook::enqueue(MainThreadCmd::SetPedConfigFlag { flag: 213, enable: true });
+                }
                 self.push_toast("Player Physics", if self.player_super_swim { "Super Swim ON" } else { "Super Swim OFF" }, if self.player_super_swim { "Hold Shift + W in water for turbo swim + infinite breath!" } else { "Normal swim speed restored." }, Duration::from_secs(3), false);
             }
             Action::SpawnEscortConvoy => {
@@ -16001,7 +16032,7 @@ impl MenyooState {
             Action::ToggleAimbot => {
                 self.wep_aimbot = !self.wep_aimbot;
                 self.sync_hook_loops();
-                self.push_toast("Armory", if self.wep_aimbot { "Soft-Lock Aimbot ON" } else { "Aimbot OFF" }, if self.wep_aimbot { "Hold RMB + LMB to lock lethal strikes onto aimed hostile peds!" } else { "Manual aim restored." }, Duration::from_secs(3), self.wep_aimbot);
+                self.push_toast("Armory", if self.wep_aimbot { "Head-Lock Aimbot ON" } else { "Aimbot OFF" }, if self.wep_aimbot { "Hold RMB / LT to smoothly lock crosshair onto live ped heads (real bullets)!" } else { "Manual aim restored." }, Duration::from_secs(3), self.wep_aimbot);
             }
             Action::ToggleWeaponFlashlight => {
                 self.wep_flashlight = !self.wep_flashlight;
@@ -16098,6 +16129,13 @@ impl MenyooState {
             Action::ToggleScubaDive => {
                 self.player_scuba_dive = !self.player_scuba_dive;
                 self.sync_hook_loops();
+                if !self.player_scuba_dive {
+                    let _ = hook::enqueue(MainThreadCmd::SetPedConfigFlag { flag: 206, enable: false });
+                    if !self.player_never_drown && !self.player_super_swim {
+                        let _ = hook::enqueue(MainThreadCmd::SetPedConfigFlag { flag: 211, enable: true });
+                        let _ = hook::enqueue(MainThreadCmd::SetPedConfigFlag { flag: 213, enable: true });
+                    }
+                }
                 self.push_toast("Underwater", if self.player_scuba_dive { "Scuba Deep Dive ON" } else { "Scuba Mode OFF" }, if self.player_scuba_dive { "Infinite oxygen + hold W underwater for jet dive propulsion!" } else { "Normal diving restored." }, Duration::from_secs(3), false);
             }
             Action::ToggleEagleEye => {
@@ -17998,7 +18036,7 @@ impl MenyooState {
             Action::ToggleTriggerbot => {
                 self.wep_triggerbot = !self.wep_triggerbot;
                 self.sync_hook_loops();
-                self.push_toast("Armory", if self.wep_triggerbot { "Triggerbot ON" } else { "Triggerbot OFF" }, if self.wep_triggerbot { "Hold RMB over any hostile ped to auto-strike!" } else { "Triggerbot disabled." }, Duration::from_secs(3), self.wep_triggerbot);
+                self.push_toast("Armory", if self.wep_triggerbot { "Triggerbot ON" } else { "Triggerbot OFF" }, if self.wep_triggerbot { "Hold RMB / LT over any live NPC to auto-fire real weapon shots!" } else { "Triggerbot disabled." }, Duration::from_secs(3), self.wep_triggerbot);
             }
             Action::ToggleTranqRounds => {
                 self.wep_tranq_rounds = !self.wep_tranq_rounds;
@@ -20656,6 +20694,7 @@ impl MenyooState {
         self.player_hand_flame_ptfx = false;
         self.player_scale = 1.0;
         self.player_alpha = 255;
+        self.player_proofs_mask = 0;
         self.body_fat = 0.0;
         self.body_muscle = 0.0;
         self.body_muscle_def = 0.0;
@@ -20742,6 +20781,8 @@ impl MenyooState {
         self.veh_slam_z = 0.0;
         self.veh_max_speed = 0.0;
         self.veh_radio_muted = false;
+        self.veh_headlights_on = false;
+        self.veh_highbeams_on = false;
         self.veh_locked = false;
         self.veh_alarm_on = true;
         self.veh_siren = false;
@@ -20753,7 +20794,7 @@ impl MenyooState {
         self.water_sea_state_idx = 0;
         self.world_gravity = 1.0;
         self.moon_gravity = false;
-        self.veh_gravity_idx = 0;
+        self.veh_gravity_idx = 3; // Earth (9.8 m/s^2) — NEVER 0 (Zero-G)!
         self.engine_weather_locked = false;
         self.lod_scale = 1.0;
         self.ped_density = 1.0;
@@ -22666,5 +22707,27 @@ mod tests {
         assert_eq!(s.current_title(), "Online (P2P Co-Op)");
         s.current_sub = SubmenuId::VehicleLscMods;
         assert_eq!(s.current_title(), "Vehicle LSC Mods");
+    }
+
+    #[test]
+    fn v318_vanilla_reset_gravity_and_aimbot_labels() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = MenyooState::new();
+        s.veh_gravity_idx = 0; // Zero-G
+        s.player_proofs_mask = 0xFF;
+        s.reset_all_to_vanilla();
+        // ResetAllToVanilla MUST restore Earth 9.8 (index 3), NEVER index 0 (Zero-G)!
+        assert_eq!(s.veh_gravity_idx, 3);
+        assert!((VEH_GRAVITY_PRESETS[s.veh_gravity_idx].0 - 9.8).abs() < 1e-4);
+        assert_eq!(s.player_proofs_mask, 0);
+
+        // Verify updated Aimbot & Triggerbot descriptions stay crisp & <= 92 chars.
+        s.enter_sub(SubmenuId::WeaponOptions);
+        let w_items = s.build_items();
+        let aim = w_items.iter().find(|it| it.label == "Soft-Lock Aimbot (RMB / LT)").expect("aimbot row");
+        assert!(aim.description.chars().count() <= 92);
+        assert!(!aim.description.to_ascii_lowercase().contains("lethal strike"));
+        let trig = w_items.iter().find(|it| it.label == "Triggerbot (Auto-Fire on RMB / LT)").expect("triggerbot row");
+        assert!(trig.description.chars().count() <= 92);
     }
 }

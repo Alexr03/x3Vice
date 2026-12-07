@@ -497,9 +497,10 @@ fn step_composited_snapshot(
 #[allow(dead_code)]
 fn _keep_path_import(_: &Path) {}
 
-/// Number of upload staging buffers in the ring (`2` slots = `16.6 MB`, halving staging VRAM vs 4;
-/// safe because CPU->GPU uploads are throttled to `>= 32 ms` / `<= 30 Hz`).
-const UPLOAD_RING: usize = 2;
+/// Number of upload staging buffers in the ring (`4` slots — matches proxy `NUM_ALLOCS = 4` 1:1
+/// so consecutive uploads at `<= 31 FPS` on triple-buffered / Frame-Gen queues can never overwrite
+/// an in-flight `CopyTextureRegion` buffer; closed-menu idle VRAM still reclaims back to `0.0 MB`).
+const UPLOAD_RING: usize = 4;
 
 struct GpuSurface {
     device_ptr: usize,
@@ -588,7 +589,10 @@ impl GpuSurface {
             Height: CANVAS_H as u32,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            // Use `_TYPELESS` so `d3d12_quad` can legally create either `B8G8R8A8_UNORM` (SDR /
+            // HDR10 backbuffers) or `B8G8R8A8_UNORM_SRGB` (`_SRGB` / linear scRGB HDR backbuffers)
+            // SRVs without violating D3D12 typed-resource format-cast rules.
+            Format: DXGI_FORMAT_B8G8R8A8_TYPELESS,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -838,7 +842,7 @@ pub(crate) fn record_overlay_rect(
         list,
         back,
         &s.texture,
-        DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS,
     );
     step_composited_snapshot(device, list, back);
     drawn
@@ -1017,6 +1021,6 @@ mod tests {
         release_device_resources(0xCAFE_BABE);
         assert!(!has_live_surface());
         assert!(!composited_png_pending());
-        assert_eq!(UPLOAD_RING, 2);
+        assert_eq!(UPLOAD_RING, 4);
     }
 }

@@ -70,6 +70,11 @@ static BASE_SCAN_STARTED: AtomicBool = AtomicBool::new(false);
 static FN_CREATE_FACTORY: AtomicUsize = AtomicUsize::new(0);
 static FN_CREATE_FACTORY1: AtomicUsize = AtomicUsize::new(0);
 static FN_CREATE_FACTORY2: AtomicUsize = AtomicUsize::new(0);
+/// Direct `System32\dxgi.dll!CreateDXGIFactory1` entrypoint (never routed through `dxgi_chain.dll`,
+/// `dxgi_orig.dll`, or Streamline/upscaler interposers) used strictly for internal VRAM queries.
+static SYS_CREATE_FACTORY1: AtomicUsize = AtomicUsize::new(0);
+
+const CHAIN_DXGI_CANDIDATES: [&str; 3] = ["dxgi_chain.dll", "dxgi_orig.dll", "dxgi.dll.bak"];
 
 static mut PASSTHRU_APPLY_COMPAT: usize = 0;
 static mut PASSTHRU_COMPAT_STRING: usize = 0;
@@ -190,12 +195,13 @@ extern "system" fn init_real_dxgi_exports() {
             return;
         }
 
-        // Optional ReShade / Ultrawide / OptiScaler / Special K chain-loading:
-        // if `dxgi_chain.dll` or `dxgi.dll.bak` exists next to our proxy DLL, chain into it first
-        // while falling back to `System32\dxgi.dll` for any unexported or self-forwarding exports!
+        // Optional ReShade / Ultrawide / OptiScaler / Special K / DLSS chain-loading:
+        // if `dxgi_chain.dll`, `dxgi_orig.dll`, or `dxgi.dll.bak` exists next to our proxy DLL,
+        // chain into it first while falling back to `System32\dxgi.dll` for any unexported or
+        // self-forwarding exports!
         let mut primary_h = sys_h;
         if let Some(dir) = DLL_DIR.get() {
-            for cand_name in ["dxgi_chain.dll", "dxgi.dll.bak"] {
+            for cand_name in CHAIN_DXGI_CANDIDATES {
                 let cand = dir.join(cand_name);
                 if cand.is_file() {
                     let wide: Vec<u16> = cand
@@ -218,9 +224,10 @@ extern "system" fn init_real_dxgi_exports() {
                                 || GetProcAddress(ch, b"CreateDXGIFactory2\0".as_ptr()).is_some()
                                 || GetProcAddress(ch, b"CreateDXGIFactory\0".as_ptr()).is_some()
                         };
-                        // Explicit `dxgi_chain.dll` stays loaded even for pure `DllMain` patchers
-                        // (e.g. ultrawide hooks) whose DXGI exports forward straight to System32!
-                        if has_factory || cand_name == "dxgi_chain.dll" {
+                        // Explicit `dxgi_chain.dll` / `dxgi_orig.dll` stays loaded even for pure
+                        // `DllMain` patchers (e.g. ultrawide / upscaler hooks) whose DXGI exports
+                        // forward straight to System32!
+                        if has_factory || cand_name == "dxgi_chain.dll" || cand_name == "dxgi_orig.dll" {
                             primary_h = ch;
                             let _ = CHAINED_BACKEND.set(cand_name.to_owned());
                             break;
@@ -233,6 +240,11 @@ extern "system" fn init_real_dxgi_exports() {
             }
         }
         REAL_DXGI.store(primary_h as usize, Ordering::Release);
+
+        let sys_create_factory1 = unsafe {
+            GetProcAddress(sys_h, b"CreateDXGIFactory1\0".as_ptr()).map_or(0, |f| f as usize)
+        };
+        SYS_CREATE_FACTORY1.store(sys_create_factory1, Ordering::Release);
 
         let resolve = |name: &[u8]| -> usize {
             let sys_addr = unsafe { GetProcAddress(sys_h, name.as_ptr()).map_or(0, |f| f as usize) };
@@ -950,7 +962,15 @@ fn swapchains() -> &'static Mutex<SwapChainRegistry> {
 }
 
 fn query_adapter3_for_device(device: &ID3D12Device) -> Option<IDXGIAdapter3> {
-    let create_fn = FN_CREATE_FACTORY1.load(Ordering::Acquire);
+    // Always query `System32\dxgi.dll!CreateDXGIFactory1` directly (never through `dxgi_chain.dll`,
+    // `dxgi_orig.dll`, or Streamline/upscaler interposers) so VRAM telemetry polling never creates
+    // an extra factory inside a third-party upscaler/overlay chain!
+    let sys_fn = SYS_CREATE_FACTORY1.load(Ordering::Acquire);
+    let create_fn = if sys_fn != 0 {
+        sys_fn
+    } else {
+        FN_CREATE_FACTORY1.load(Ordering::Acquire)
+    };
     if create_fn == 0 {
         return None;
     }
@@ -8497,5 +8517,13 @@ mod tests {
         let mut tiny = [0u8; 16];
         let nt = format_crash_breadcrumb_line(&mut tiny, 0xC000_0005, 0x1, 0x2, 0, 0, 0, 0, None);
         assert_eq!(nt, 16);
+    }
+
+    #[test]
+    fn v318_chain_candidates_include_dxgi_orig_in_priority_order() {
+        assert_eq!(
+            CHAIN_DXGI_CANDIDATES,
+            ["dxgi_chain.dll", "dxgi_orig.dll", "dxgi.dll.bak"]
+        );
     }
 }

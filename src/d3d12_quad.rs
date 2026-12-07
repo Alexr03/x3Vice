@@ -57,8 +57,6 @@ struct QuadPipeline {
     rtv_step: u32,
     next: u32,
     device_ptr: usize,
-    cached_srv_tex: [usize; QUAD_RING as usize],
-    cached_srv_fmt: [u32; QUAD_RING as usize],
 }
 
 #[cfg(windows)]
@@ -131,7 +129,7 @@ cbuffer PostFx : register(b0) {
     float contrast;
     float saturation;
     float time_sec;
-    float _pad0;
+    float hdr_scrgb;
     float _pad1;
 };
 Texture2D<float4> gScene : register(t0);
@@ -178,6 +176,12 @@ float4 PSMain(VSOut i) : SV_Target {
         col.b = gScene.Sample(gSamp, saturate(uv + d - float2(ca, 0.0))).b;
     } else {
         col = gScene.Sample(gSamp, uv).rgb;
+    }
+
+    float hdr_peak = 1.0;
+    if (hdr_scrgb > 0.5) {
+        hdr_peak = max(max(col.r, col.g), max(col.b, 1.0));
+        col /= hdr_peak;
     }
 
     col = saturate((col * exp2(exposure) - 0.5) * contrast + 0.5);
@@ -228,6 +232,9 @@ float4 PSMain(VSOut i) : SV_Target {
     }
 
     float3 out_c = (mode == 0u || mode == 8u) ? graded : lerp(col, graded, s);
+    if (hdr_scrgb > 0.5) {
+        return float4(max(out_c, 0.0) * hdr_peak, 1.0);
+    }
     return float4(saturate(out_c), 1.0);
 }
 "#;
@@ -425,8 +432,6 @@ fn create_pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> Option<QuadPip
             rtv_step,
             next: 0,
             device_ptr: windows::core::Interface::as_raw(device) as usize,
-            cached_srv_tex: [0; QUAD_RING as usize],
-            cached_srv_fmt: [0; QUAD_RING as usize],
         })
     }
 }
@@ -559,8 +564,6 @@ fn create_postfx_pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> Option<
             rtv_step,
             next: 0,
             device_ptr: windows::core::Interface::as_raw(device) as usize,
-            cached_srv_tex: [0; QUAD_RING as usize],
-            cached_srv_fmt: [0; QUAD_RING as usize],
         })
     }
 }
@@ -576,6 +579,41 @@ pub fn normalize_rtv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
         DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
         DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
         other => other,
+    }
+}
+
+/// Chooses a D3D12-legal SRV format for Menyoo's sRGB-encoded 2D overlay canvas:
+/// `_TYPELESS` overlay textures (`GpuSurface`) resolve to `_UNORM_SRGB` on `_SRGB` and linear
+/// scRGB HDR (`R16G16B16A16_FLOAT`) swapchains for accurate gamma decode without double-gamma
+/// washout, and to `_UNORM` on standard `_UNORM` / HDR10 swapchains. Already-typed textures keep
+/// their exact format so D3D12 typed-resource SRV validation is never violated.
+#[cfg(windows)]
+pub(crate) fn overlay_srv_format_for_rtv(
+    tex_format: DXGI_FORMAT,
+    rtv_format: DXGI_FORMAT,
+) -> DXGI_FORMAT {
+    let wants_linear_decode = matches!(
+        normalize_rtv_format(rtv_format),
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+    );
+    match tex_format {
+        DXGI_FORMAT_B8G8R8A8_TYPELESS => {
+            if wants_linear_decode {
+                DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            } else {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+            }
+        }
+        DXGI_FORMAT_R8G8B8A8_TYPELESS => {
+            if wants_linear_decode {
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            } else {
+                DXGI_FORMAT_R8G8B8A8_UNORM
+            }
+        }
+        other => normalize_rtv_format(other),
     }
 }
 
@@ -616,9 +654,7 @@ pub fn record_fullscreen_quad(
     let pipe = &mut guard[idx];
     let slot = pipe.next % QUAD_RING;
     pipe.next = pipe.next.wrapping_add(1);
-    let slot_i = slot as usize;
-    let srv_fmt = normalize_rtv_format(tex_format);
-    let tex_ptr = windows::core::Interface::as_raw(texture) as usize;
+    let srv_fmt = overlay_srv_format_for_rtv(tex_format, rtv_fmt);
 
     unsafe {
         let srv_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -633,23 +669,20 @@ pub fn record_fullscreen_quad(
             ptr: pipe.rtv_heap.GetCPUDescriptorHandleForHeapStart().ptr
                 + (slot * pipe.rtv_step) as usize,
         };
-        if pipe.cached_srv_tex[slot_i] != tex_ptr || pipe.cached_srv_fmt[slot_i] != srv_fmt.0 as u32
-        {
-            let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: srv_fmt,
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_SRV {
-                        MipLevels: 1,
-                        ..Default::default()
-                    },
+        // Always write the SRV descriptor unconditionally (~40 ns CPU write): completely eliminates
+        // COM pointer-reuse (ABA) stale-GPU-VA hazards after idle `GpuSurface` VRAM reclamation!
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: srv_fmt,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
                 },
-            };
-            device.CreateShaderResourceView(texture, Some(&srv_desc), srv_cpu);
-            pipe.cached_srv_tex[slot_i] = tex_ptr;
-            pipe.cached_srv_fmt[slot_i] = srv_fmt.0 as u32;
-        }
+            },
+        };
+        device.CreateShaderResourceView(texture, Some(&srv_desc), srv_cpu);
         let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
             Format: pipe.rtv_format,
             ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
@@ -729,9 +762,13 @@ pub fn record_postfx(
     let pipe = &mut guard[idx];
     let slot = pipe.next % QUAD_RING;
     pipe.next = pipe.next.wrapping_add(1);
-    let slot_i = slot as usize;
     let srv_fmt = normalize_rtv_format(scene_format);
-    let scene_ptr = windows::core::Interface::as_raw(scene) as usize;
+    let mut gpu_params = params;
+    gpu_params._pad0 = if pipe.rtv_format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        1.0
+    } else {
+        0.0
+    };
 
     unsafe {
         let srv_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -746,24 +783,20 @@ pub fn record_postfx(
             ptr: pipe.rtv_heap.GetCPUDescriptorHandleForHeapStart().ptr
                 + (slot * pipe.rtv_step) as usize,
         };
-        if pipe.cached_srv_tex[slot_i] != scene_ptr
-            || pipe.cached_srv_fmt[slot_i] != srv_fmt.0 as u32
-        {
-            let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: srv_fmt,
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_SRV {
-                        MipLevels: 1,
-                        ..Default::default()
-                    },
+        // Always write the SRV descriptor unconditionally (~40 ns CPU write): completely immune
+        // to COM pointer-reuse (ABA) hazards after `on_swapchain_resize` drops `POSTFX_SCRATCH`!
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: srv_fmt,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
                 },
-            };
-            device.CreateShaderResourceView(scene, Some(&srv_desc), srv_cpu);
-            pipe.cached_srv_tex[slot_i] = scene_ptr;
-            pipe.cached_srv_fmt[slot_i] = srv_fmt.0 as u32;
-        }
+            },
+        };
+        device.CreateShaderResourceView(scene, Some(&srv_desc), srv_cpu);
         let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
             Format: pipe.rtv_format,
             ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
@@ -797,7 +830,7 @@ pub fn record_postfx(
         list.SetPipelineState(&pipe.pso);
         let heaps = [Some(pipe.srv_heap.clone())];
         list.SetDescriptorHeaps(&heaps);
-        list.SetGraphicsRoot32BitConstants(0, 8, (&params as *const super::postfx::PostFxParams).cast(), 0);
+        list.SetGraphicsRoot32BitConstants(0, 8, (&gpu_params as *const super::postfx::PostFxParams).cast(), 0);
         list.SetGraphicsRootDescriptorTable(1, srv_gpu);
         list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list.DrawInstanced(3, 1, 0, 0);
@@ -992,6 +1025,43 @@ mod tests {
         assert!(!p1.0.is_empty() && !p1.1.is_empty());
         assert_eq!(p1.0.as_ptr(), p2.0.as_ptr());
         assert_eq!(p1.1.as_ptr(), p2.1.as_ptr());
+
+        // Typeless overlay textures promote to `_SRGB` on sRGB & scRGB HDR swapchains for accurate
+        // gamma decode, stay `_UNORM` on UNORM & HDR10 swapchains, and already-typed `_UNORM`
+        // resources never trigger an illegal D3D12 typed-resource SRV format cast.
+        assert_eq!(
+            overlay_srv_format_for_rtv(DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM),
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        );
+        assert_eq!(
+            overlay_srv_format_for_rtv(
+                DXGI_FORMAT_B8G8R8A8_TYPELESS,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            ),
+            DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        );
+        assert_eq!(
+            overlay_srv_format_for_rtv(
+                DXGI_FORMAT_B8G8R8A8_TYPELESS,
+                DXGI_FORMAT_R16G16B16A16_FLOAT
+            ),
+            DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        );
+        assert_eq!(
+            overlay_srv_format_for_rtv(
+                DXGI_FORMAT_R8G8B8A8_TYPELESS,
+                DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            ),
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        );
+        assert_eq!(
+            overlay_srv_format_for_rtv(DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM),
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        );
+        assert_eq!(
+            overlay_srv_format_for_rtv(DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        );
 
         // Resize & teardown hooks execute cleanly even with no active device entries.
         on_swapchain_resize(0xDEAD_BEEF);

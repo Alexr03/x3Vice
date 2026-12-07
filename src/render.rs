@@ -5768,10 +5768,11 @@ impl MenyooRenderer {
         );
     }
 
-    /// Consumes and draws all queued Plugin SDK v2 2D overlay primitives (`Rect` & `Text`).
-    /// Colors are unpacked from `0xRR_GG_BB_AA` into premultiplied BGRA on the 1920x1080 canvas.
+    /// Draws all active double-buffered Plugin SDK v2 2D overlay primitives (`Rect` & `Text`).
+    /// Uses non-destructive snapshotting (zero strobe flicker at >60 FPS) and `draw_volatile`
+    /// (zero GDI text-cache churn on dynamic plugin counters).
     fn draw_plugin_overlay_cmds(&mut self) {
-        let cmds = super::plugins::take_plugin_draw_cmds();
+        let cmds = super::plugins::snapshot_plugin_draw_cmds();
         for cmd in cmds {
             match cmd {
                 super::plugins::PluginDrawCmd::Rect { x, y, w, h, rgba } => {
@@ -5790,7 +5791,7 @@ impl MenyooRenderer {
                         ((rgba >> 8) & 0xFF) as u8,
                         (rgba & 0xFF) as u8,
                     );
-                    self.text.draw(
+                    self.text.draw_volatile(
                         &mut self.canvas,
                         &text,
                         x,

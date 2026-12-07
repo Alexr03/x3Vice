@@ -4,7 +4,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "v3.1.7",
+    [string]$Version = "v3.1.8",
     [string]$OutDir = "",
     [string]$RvasPath = "",
     [string]$NamesPath = "",
@@ -186,7 +186,8 @@ if ($RvasPath) {
     foreach ($sec in @("globals", "offsets", "functions", "hooks")) {
         if ($rvaJson.$sec) {
             foreach ($p in $rvaJson.$sec.PSObject.Properties) {
-                if ($p.Value -and ($p.Value -ne "0x0") -and ($p.Value -ne 0)) { $nzCount++ }
+                $sv = "$($p.Value)".Trim()
+                if ($sv -and ($sv -notmatch '^(0x)?0+$')) { $nzCount++ }
             }
         }
     }

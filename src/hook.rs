@@ -18,7 +18,10 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEINPUT, SendInput,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, SetCursorPos,
 };
@@ -3957,6 +3960,61 @@ static EXPLOSION_TAG: AtomicU32 = AtomicU32::new(4); // Default EXP_TAG_HI_OCTAN
 static CAM_FOV_OVERRIDE_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 static VEH_MAX_SPEED_BITS: AtomicU32 = AtomicU32::new(90.0f32.to_bits());
 static VEH_SLAM_Z_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static SKY_TC_INSTALLED: AtomicBool = AtomicBool::new(false);
+static SKIN_MTX_INSTALLED: AtomicBool = AtomicBool::new(false);
+static AIMBOT_LOCKED_PED: AtomicU64 = AtomicU64::new(0);
+static DIAG_AIMBOT_LOCK_TICKS: AtomicU32 = AtomicU32::new(0);
+static DIAG_AIMBOT_LAST_HEAD_Z_BITS: AtomicU32 = AtomicU32::new(0);
+static TRIGGERBOT_COOLDOWN: AtomicU32 = AtomicU32::new(0);
+static DIAG_TRIGGERBOT_SHOTS: AtomicU32 = AtomicU32::new(0);
+static FUN_GUN_FROZEN_ENTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static DIAG_ATTR_STRENGTH_RANK: AtomicI32 = AtomicI32::new(-1);
+static DIAG_ATTR_STRENGTH_MAX: AtomicI32 = AtomicI32::new(0);
+static DIAG_ATTR_CARDIO_RANK: AtomicI32 = AtomicI32::new(-1);
+static DIAG_ATTR_CARDIO_MAX: AtomicI32 = AtomicI32::new(0);
+static DIAG_ATTR_FOCUS_RANK: AtomicI32 = AtomicI32::new(-1);
+static DIAG_ATTR_FOCUS_MAX: AtomicI32 = AtomicI32::new(0);
+
+/// Returns `(sky_tc_hook_installed, skin_mtx_hook_installed)` for lazy-hook verification.
+pub fn lazy_render_hooks_installed() -> (bool, bool) {
+    (
+        SKY_TC_INSTALLED.load(Ordering::Relaxed),
+        SKIN_MTX_INSTALLED.load(Ordering::Relaxed),
+    )
+}
+
+/// Lock-free telemetry for the True Crosshair-Lock Aimbot: `(lock_ticks, locked_ped, last_head_z)`.
+pub fn aimbot_diag() -> (u32, u64, f32) {
+    (
+        DIAG_AIMBOT_LOCK_TICKS.load(Ordering::Relaxed),
+        AIMBOT_LOCKED_PED.load(Ordering::Relaxed),
+        f32::from_bits(DIAG_AIMBOT_LAST_HEAD_Z_BITS.load(Ordering::Relaxed)),
+    )
+}
+
+/// Lock-free count of real Triggerbot shots fired.
+pub fn triggerbot_shots_diag() -> u32 {
+    DIAG_TRIGGERBOT_SHOTS.load(Ordering::Relaxed)
+}
+
+/// Live `(cur_rank, max_rank)` readback for `[Strength, Cardio, Focus]` RPG attributes (`cur < 0` if unread).
+pub fn gym_attr_ranks_diag() -> [(i32, i32); 3] {
+    [
+        (
+            DIAG_ATTR_STRENGTH_RANK.load(Ordering::Relaxed),
+            DIAG_ATTR_STRENGTH_MAX.load(Ordering::Relaxed),
+        ),
+        (
+            DIAG_ATTR_CARDIO_RANK.load(Ordering::Relaxed),
+            DIAG_ATTR_CARDIO_MAX.load(Ordering::Relaxed),
+        ),
+        (
+            DIAG_ATTR_FOCUS_RANK.load(Ordering::Relaxed),
+            DIAG_ATTR_FOCUS_MAX.load(Ordering::Relaxed),
+        ),
+    ]
+}
+
 static PLAYER_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static PLAYER_SCALE_NATIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_NATIVE_SCALE_PED: AtomicU64 = AtomicU64::new(0);
@@ -4526,7 +4584,7 @@ pub fn set_fun_gun_mode(mode: u32) {
         GRAVITY_GUN_TARGET.store(0, Ordering::Relaxed);
     }
     PREV_FIRE_KEY.store(false, Ordering::Relaxed);
-    FUN_GUN_MODE.store(mode.min(17), Ordering::Relaxed);
+    FUN_GUN_MODE.store(mode.min(21), Ordering::Relaxed);
 }
 
 pub fn set_water_plane_z(z: f32) {
@@ -4905,10 +4963,8 @@ pub fn install(base: u64, rvas: &RvaTable) -> Result<(), &'static str> {
     {
         install_cam_fov_hook(base, rvas);
     }
-    // Install optional live skeleton skinning-matrix physique sculptor hooks.
-    install_skin_mtx_hook(base, rvas);
-    // Install optional reversible `CTimeCycle` Sky Color hook (`sky_tc_apply_callsite`).
-    install_sky_tc_hook(base, rvas);
+    // `skin_mtx*` and `sky_tc_apply_callsite` are installed LAZILY only when Body Sculpt or
+    // Custom Sky Color is enabled (0 render/timecycle/skinning bytes patched at boot!).
     Ok(())
 }
 
@@ -5621,10 +5677,33 @@ fn install_sky_tc_hook(base: u64, rvas: &RvaTable) {
         menyoo_sky_tc_apply_wrapper as *const () as usize,
     ) {
         *guard = Some(h);
+        SKY_TC_INSTALLED.store(true, Ordering::Release);
     } else {
-        SKY_TC_ORIG_TARGET.store(0, Ordering::Release);
+        SKY_TC_INSTALLED.store(false, Ordering::Release);
         SKY_TC_BUF_A.store(0, Ordering::Release);
         SKY_TC_BUF_B.store(0, Ordering::Release);
+    }
+}
+
+/// Restores exact original 5-byte `CALL rel32` at `sky_tc_apply_callsite` lazily when Sky Color is OFF.
+/// Keeps `SKY_TC_ORIG_TARGET` intact so any concurrently executing frame still forwards to `orig` cleanly!
+fn uninstall_sky_tc_hook() {
+    SKY_COLOR_ACTIVE.store(false, Ordering::Release);
+    let Ok(mut sky_guard) = SKY_TC_HOOK_STATE.lock() else {
+        return;
+    };
+    if let Some(sh) = sky_guard.take() {
+        SKY_TC_INSTALLED.store(false, Ordering::Release);
+        let mut old_prot = 0u32;
+        unsafe {
+            if VirtualProtect(sh.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
+                std::ptr::write_unaligned((sh.callsite + 1) as *mut i32, sh.orig_rel32);
+                let mut tmp = 0u32;
+                let _ = VirtualProtect(sh.callsite as *const _, 5, old_prot, &mut tmp);
+                let _ = FlushInstructionCache(GetCurrentProcess(), sh.callsite as *const _, 5);
+            }
+            let _ = sh.stub_mem;
+        }
     }
 }
 
@@ -6117,6 +6196,35 @@ fn install_skin_mtx_hook(base: u64, rvas: &RvaTable) {
             SKIN_MTX_PED_ORIG_TARGET.store(0, Ordering::Release);
         }
     }
+    if !guard.is_empty() {
+        SKIN_MTX_INSTALLED.store(true, Ordering::Release);
+    }
+}
+
+/// Restores exact original 5-byte `CALL rel32` bytes across all lazy `skin_mtx*` callsites when
+/// Body Sculpt is inactive (`0` patched skinning bytes while default!).
+fn uninstall_skin_mtx_hook() {
+    BODY_SKEL_ACTIVE.store(false, Ordering::Release);
+    let Ok(mut skin_guard) = SKIN_MTX_HOOK_STATE.lock() else {
+        return;
+    };
+    if skin_guard.is_empty() {
+        SKIN_MTX_INSTALLED.store(false, Ordering::Release);
+        return;
+    }
+    SKIN_MTX_INSTALLED.store(false, Ordering::Release);
+    let mut old_prot = 0u32;
+    for sh in skin_guard.drain(..) {
+        unsafe {
+            if VirtualProtect(sh.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
+                std::ptr::write_unaligned((sh.callsite + 1) as *mut i32, sh.orig_rel32);
+                let mut tmp = 0u32;
+                let _ = VirtualProtect(sh.callsite as *const _, 5, old_prot, &mut tmp);
+                let _ = FlushInstructionCache(GetCurrentProcess(), sh.callsite as *const _, 5);
+            }
+            let _ = sh.stub_mem;
+        }
+    }
 }
 
 fn install_raw_callsite(
@@ -6461,42 +6569,13 @@ pub fn uninstall() -> Result<(), &'static str> {
     }
     let mut old_prot = 0u32;
     // Restore optional Sky Color `CTimeCycle` callsite hook & wind overrides cleanly.
-    SKY_COLOR_ACTIVE.store(false, Ordering::Release);
     apply_wind_speed(h.base, &h.rvas, None);
     apply_wind_direction(h.base, &h.rvas, None);
-    if let Ok(mut sky_guard) = SKY_TC_HOOK_STATE.lock()
-        && let Some(sh) = sky_guard.take()
-    {
-        SKY_TC_ORIG_TARGET.store(0, Ordering::Release);
-        SKY_TC_BUF_A.store(0, Ordering::Release);
-        SKY_TC_BUF_B.store(0, Ordering::Release);
-        unsafe {
-            if VirtualProtect(sh.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
-                std::ptr::write_unaligned((sh.callsite + 1) as *mut i32, sh.orig_rel32);
-                let mut tmp = 0u32;
-                let _ = VirtualProtect(sh.callsite as *const _, 5, old_prot, &mut tmp);
-                let _ = FlushInstructionCache(GetCurrentProcess(), sh.callsite as *const _, 5);
-            }
-            let _ = sh.stub_mem;
-        }
-    }
+    uninstall_sky_tc_hook();
     // Restore optional skin-matrix physique hooks cleanly before restoring the main tick hook.
-    if let Ok(mut skin_guard) = SKIN_MTX_HOOK_STATE.lock() {
-        BODY_SKEL_ACTIVE.store(false, Ordering::Release);
-        BODY_SKEL_TARGET_PTR.store(0, Ordering::Release);
-        BODY_SKEL_EXTRA_COUNT.store(0, Ordering::Release);
-        for sh in skin_guard.drain(..) {
-            unsafe {
-                if VirtualProtect(sh.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
-                    std::ptr::write_unaligned((sh.callsite + 1) as *mut i32, sh.orig_rel32);
-                    let mut tmp = 0u32;
-                    let _ = VirtualProtect(sh.callsite as *const _, 5, old_prot, &mut tmp);
-                    let _ = FlushInstructionCache(GetCurrentProcess(), sh.callsite as *const _, 5);
-                }
-                let _ = sh.stub_mem;
-            }
-        }
-    }
+    BODY_SKEL_TARGET_PTR.store(0, Ordering::Release);
+    BODY_SKEL_EXTRA_COUNT.store(0, Ordering::Release);
+    uninstall_skin_mtx_hook();
     // Restore optional pause-safe main-thread callsite hook cleanly.
     if let Ok(mut pguard) = PAUSE_SAFE_HOOK_STATE.lock()
         && let Some(ph) = pguard.take()
@@ -6812,6 +6891,12 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || (!CASH_BOOT_OVERCAP_CHECKED.load(Ordering::Relaxed) && tick >= 90 && tick % 30 == 0)
         || (PRESET_VEH_ACTIVE.load(Ordering::Relaxed) && tick % 15 == 0)
         || (PRESET_WATCH_PED_SWAP.load(Ordering::Relaxed) && tick % 30 == 0)
+        || (SEA_LEVEL_OFFSET_BITS.load(Ordering::Relaxed) != 0 && tick % 30 == 0)
+        || ((PLAYER_SCALE_NATIVE_ACTIVE.load(Ordering::Relaxed)
+            || BODY_FAT_BITS.load(Ordering::Relaxed) != 0
+            || BODY_MUSCLE_BITS.load(Ordering::Relaxed) != 0
+            || BODY_MUSCLE_DEF_BITS.load(Ordering::Relaxed) != 0)
+            && tick % 30 == 0)
         || !BASELINE_MISSION_CAPTURED.load(Ordering::Relaxed);
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
@@ -7251,13 +7336,12 @@ extern "system" fn menyoo_main_tick_trampoline() {
         } else {
             LAST_VEH_GOD_PTR.store(0, Ordering::Relaxed);
         }
-        if !repaired_veh_this_tick
-            && (((loops & LOOP_VEH_AUTO_REPAIR) != 0 && tick % 45 == 0)
-                || ((loops & LOOP_AUTO_CLEAN) != 0 && tick % 45 == 0))
-        {
+        if !repaired_veh_this_tick && (loops & LOOP_VEH_AUTO_REPAIR) != 0 && tick % 45 == 0 {
             run_cmd_on_main_thread(base, &rvas, MainThreadCmd::VehicleRepairSilent);
         }
         if (loops & LOOP_AUTO_CLEAN) != 0 && tick % 45 == 0 {
+            // Auto-Clean washes vehicle dirt & cleans player blood/decals ONLY — NEVER repairs vehicle damage!
+            apply_vehicle_dirt_level(base, &rvas, 0.0);
             apply_ped_clean_damage(base, &rvas);
         }
         if (loops & LOOP_NO_RAGDOLL) != 0 {
@@ -8469,8 +8553,14 @@ fn step_extra_powers_and_photo_freeze(
         }
     }
 
+    if PENDING_RAINBO_PLAYER_OUTFIT.load(Ordering::Relaxed) {
+        step_pending_rainbo_player_outfit(base, rvas);
+    }
+
     if menu_open {
         release_gravity_gun_target();
+        release_telekinesis_target();
+        AIMBOT_LOCKED_PED.store(0, Ordering::Relaxed);
         return;
     }
 
@@ -8479,9 +8569,6 @@ fn step_extra_powers_and_photo_freeze(
     step_telekinesis(base, rvas, (loops_ex & LOOP_EX_TELEKINESIS) != 0, tick);
     if (loops_ex & LOOP_EX_SUPER_PUNCH) != 0 {
         step_super_punch(base, rvas);
-    }
-    if PENDING_RAINBO_PLAYER_OUTFIT.load(Ordering::Relaxed) {
-        step_pending_rainbo_player_outfit(base, rvas);
     }
     if (loops_ex & LOOP_EX_CAR_LAUNCH_GUN) != 0 {
         step_car_launch_gun(base, rvas);
@@ -10529,16 +10616,16 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             apply_spawn_random_small_prop_at_crosshair(base, rvas);
         }
         MainThreadCmd::SetSkyColor { enabled, rgb } => {
-            apply_sky_color(enabled, rgb);
+            apply_sky_color(base, rvas, enabled, rgb);
         }
         MainThreadCmd::SetRainbomizerSky(enabled) => {
             RAINBO_SKY_ON.store(enabled, Ordering::Release);
             if enabled {
                 let hue = ((rainbo_next_rand() >> 16) % 360) as f32;
                 let rgb = trainer::hsv_to_rgb_f32(hue, 0.90, 0.96);
-                apply_sky_color(true, rgb);
+                apply_sky_color(base, rvas, true, rgb);
             } else {
-                apply_sky_color(false, [0.0, 0.0, 0.0]);
+                apply_sky_color(base, rvas, false, [0.0, 0.0, 0.0]);
             }
         }
         MainThreadCmd::SetWindSpeed(speed_opt) => {
@@ -10776,7 +10863,12 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     RAINBO_NPC_OUTFITS_ON.store(false, Ordering::Release);
     RAINBO_SKY_ON.store(false, Ordering::Release);
     PENDING_RAINBO_PLAYER_OUTFIT.store(false, Ordering::Relaxed);
-    apply_sky_color(false, [0.0, 0.0, 0.0]);
+    AIMBOT_LOCKED_PED.store(0, Ordering::Relaxed);
+    TRIGGERBOT_COOLDOWN.store(0, Ordering::Relaxed);
+    if let Ok(mut fg) = FUN_GUN_FROZEN_ENTS.try_lock() {
+        fg.clear();
+    }
+    apply_sky_color(base, rvas, false, [0.0, 0.0, 0.0]);
     apply_wind_speed(base, rvas, None);
     apply_wind_direction(base, rvas, None);
     if let Ok(mut st) = RAINBO_STATE.try_lock() {
@@ -10787,6 +10879,7 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     clear_ghost_vehicle_preview(base, rvas);
     apply_set_rapid_fire(base, rvas, false, 1.0);
     apply_weapon_damage_mult(base, rvas, 1.0);
+    apply_weapon_inf_ammo(base, rvas, false);
     apply_weapon_never_degrade(base, rvas, false);
     apply_weapon_no_reload(base, rvas, false);
     apply_weapon_flashlight(base, rvas, false);
@@ -10803,6 +10896,8 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
             0,
         );
     }
+    PED_DENSITY_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+    VEH_DENSITY_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
     let _ = trainer::direct_set_ped_density(base, rvas, 1.0);
     let _ = trainer::direct_set_veh_density(base, rvas, 1.0);
     if rvas.fn_override_lodscale_this_frame != 0 {
@@ -10826,6 +10921,9 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     apply_player_god_mode(base, rvas, false);
     apply_player_invisible(base, rvas, false);
     apply_ignored_by_all(base, rvas, false);
+    apply_cctv_stealth_shield(base, rvas, false);
+    apply_set_relationship_lock(base, rvas, false);
+    apply_set_temperament_lock(base, rvas, 2, false);
     apply_seatbelt(base, rvas, false, 0);
     apply_no_hit_reactions(base, rvas, false, 0);
     apply_ped_no_ragdoll(base, rvas, false);
@@ -10841,16 +10939,22 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     if HAS_CUSTOM_BODY_MORPHS.load(Ordering::Relaxed) {
         apply_reset_all_granular_body_morphs(base, rvas, false);
     }
+    clear_player_body_skeleton();
     if appearance_swap_status().armed || appearance_swap_status().state != 0 {
         revert_appearance_swap(base, rvas);
     }
     if let Some(ped) = read_local_ped(base, rvas) {
-        // Restore vanilla ped config flags changed by Player Options toggles.
+        // Restore vanilla ped config flags changed by Player Options / Survival / Armory toggles.
         set_ped_config_flag(base, rvas, ped, 72, false);  // LeaveEngineOnWhenExiting
         set_ped_config_flag(base, rvas, ped, 108, false); // DisablePlayerAutoHolster
         set_ped_config_flag(base, rvas, ped, 123, false); // RequestStealthMovement
+        set_ped_config_flag(base, rvas, ped, 206, false); // IsScuba
+        set_ped_config_flag(base, rvas, ped, 211, true);  // DrownsInWater (vanilla=true)
+        set_ped_config_flag(base, rvas, ped, 213, true);  // DrownsInSinkingVehicle (vanilla=true)
+        set_ped_config_flag(base, rvas, ped, 216, true);  // CanBeShotInVehicle (vanilla=true)
         set_ped_config_flag(base, rvas, ped, 242, false); // DisableMeleeKnockout
         set_ped_config_flag(base, rvas, ped, 310, true);  // CanLosePropsOnDamage (vanilla=true)
+        set_ped_config_flag(base, rvas, ped, 424, false); // DisableReloadMultiplier
         set_ped_config_flag(base, rvas, ped, 477, false); // RagdollFloatsIndefinitely
         if rvas.fn_clear_ped_tasks != 0 {
             let clr: extern "system" fn(u64) =
@@ -10864,14 +10968,14 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
         }
     }
 
-    // 4. Restore active/last Vehicle defaults (God, Bulletproof, Drift, Invis, Frozen, Grip, Gravity, Fuel, Alpha, Neon, Clone-Key).
+    // 4. Restore active/last Vehicle defaults (God, Bulletproof, Drift, Invis, Frozen, Grip, Earth Gravity 9.8, Fuel, Alpha, Neon, Clone-Key).
     apply_vehicle_god_mode(base, rvas, false);
     apply_vehicle_bulletproof_tires(base, rvas, false);
     apply_vehicle_drift_mode(base, rvas, false);
     apply_vehicle_invisible(base, rvas, false);
     apply_vehicle_frozen(base, rvas, false);
     apply_vehicle_grip_mult(base, rvas, 1.0);
-    apply_vehicle_gravity_float(base, rvas, 1.0);
+    apply_vehicle_gravity_float(base, rvas, 9.8);
     apply_vehicle_fuel_rate(base, rvas, 1.0);
     apply_vehicle_alpha(base, rvas, 255);
     apply_vehicle_neon_enabled(base, rvas, false);
@@ -10957,6 +11061,7 @@ fn clear_player_body_skeleton() {
     if let Ok(mut ck) = BODY_SKEL_CACHED_KEY.lock() {
         *ck = (0, 0, 0, 0, 0, 0);
     }
+    uninstall_skin_mtx_hook();
 }
 
 /// Resolves secondary attached `crSkeleton*` pointers on a `CPed` (e.g. hair/accessories at
@@ -11203,10 +11308,15 @@ fn sync_player_body_skeleton(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) 
         clear_player_body_skeleton();
         return;
     }
-    if SKIN_MTX_ORIG_TARGET.load(Ordering::Relaxed) == 0
-        && SKIN_MTX_LOD_ORIG_TARGET.load(Ordering::Relaxed) == 0
-        && SKIN_MTX_MP_ORIG_TARGET.load(Ordering::Relaxed) == 0
-        && SKIN_MTX_PED_ORIG_TARGET.load(Ordering::Relaxed) == 0
+    // Lazy-install `skin_mtx*` hooks ONLY when Body Sculpt (or fallback skeleton scale) is actually active!
+    if !SKIN_MTX_INSTALLED.load(Ordering::Acquire) && base > 0x10000 {
+        install_skin_mtx_hook(base, rvas);
+    }
+    if !SKIN_MTX_INSTALLED.load(Ordering::Acquire)
+        || (SKIN_MTX_ORIG_TARGET.load(Ordering::Relaxed) == 0
+            && SKIN_MTX_LOD_ORIG_TARGET.load(Ordering::Relaxed) == 0
+            && SKIN_MTX_MP_ORIG_TARGET.load(Ordering::Relaxed) == 0
+            && SKIN_MTX_PED_ORIG_TARGET.load(Ordering::Relaxed) == 0)
     {
         return;
     }
@@ -15244,31 +15354,64 @@ fn step_fun_gun(base: u64, rvas: &RvaTable) {
             spawn_explosion_at(base, rvas, tag, aim_pt);
         }
         3 => {
-            // Delete Gun: checks free-aim / target entity first (never deletes player!), then ray scan!
-            if rvas.fn_destroy_entity != 0 {
-                let destroy: extern "system" fn(u64, u8) =
-                    unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-                let mut target_ent = find_free_aim_entity_ptr(base, rvas, ped).unwrap_or(0);
-                if target_ent <= 0x10000 || target_ent == ped {
-                    target_ent = 0;
-                    for pool_rva in [rvas.vehicle_pool, rvas.object_pool, rvas.ped_pool] {
-                        if let Some((_, ent)) = trainer::find_entity_along_ray(
-                            base, rvas, pool_rva, ray_origin, ray_dir, 90.0, 2.0, &[ped],
-                        ) {
-                            target_ent = ent;
-                            break;
-                        }
+            // Delete Gun: checks free-aim / target entity first (never deletes player or current vehicle!),
+            // and routes vehicles through serialized `destroy_vehicle_safe` (`fn_delete_vehicle_helper`)!
+            let cur_veh = read_current_vehicle(base, rvas).unwrap_or(0);
+            let mut ex_list = vec![ped];
+            if cur_veh > 0x10000 {
+                ex_list.push(cur_veh);
+            }
+            let mut target_ent = find_free_aim_entity_ptr(base, rvas, ped).unwrap_or(0);
+            if target_ent <= 0x10000 || target_ent == ped || target_ent == cur_veh {
+                target_ent = 0;
+                for pool_rva in [rvas.vehicle_pool, rvas.object_pool, rvas.ped_pool] {
+                    if let Some((_, ent)) = trainer::find_entity_along_ray(
+                        base, rvas, pool_rva, ray_origin, ray_dir, 90.0, 2.0, &ex_list,
+                    ) {
+                        target_ent = ent;
+                        break;
                     }
                 }
-                if target_ent > 0x10000 && target_ent != ped {
+            }
+            if target_ent > 0x10000 && target_ent != ped && target_ent != cur_veh {
+                if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, target_ent) {
+                    let _ = destroy_vehicle_safe(base, rvas, target_ent);
+                } else if rvas.fn_destroy_entity != 0 {
+                    let destroy: extern "system" fn(u64, u8) =
+                        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
                     destroy(target_ent, 0);
                 }
             }
         }
         4 => {
-            // Vehicle Launcher Gun: spawn first built-in vehicle ahead and launch it forward!
-            if let Some(v) = rvas.builtin_vehicles.first() {
-                start_vehicle_spawn(base, rvas, v.hash64, true, false);
+            // Vehicle Launcher Gun: launches selected vehicle (or resident fallback) forward along camera ray!
+            if let Some(hash64) = pick_car_launch_hash(base, rvas)
+                .or_else(|| rvas.builtin_vehicles.first().map(|v| v.hash64))
+            {
+                let speed = f32::from_bits(CAR_LAUNCH_SPEED_BITS.load(Ordering::Relaxed)).clamp(40.0, 150.0);
+                let (cr, cf, cp) = trainer::read_camera_mat34(base, rvas)
+                    .map(|(r, f, _, p)| (r, f, p))
+                    .unwrap_or(([1.0, 0.0, 0.0], ray_dir, ray_origin));
+                let flen = cf[0].hypot(cf[1]).max(0.001);
+                let rlen = cr[0].hypot(cr[1]).max(0.001);
+                let spec = CarLaunchSpec {
+                    pos: [
+                        cp[0] + cf[0] * 6.5,
+                        cp[1] + cf[1] * 6.5,
+                        (cp[2] + cf[2] * 6.5).max(ppos[2] + 0.6),
+                    ],
+                    right: [cr[0] / rlen, cr[1] / rlen, 0.0],
+                    fwd: [cf[0] / flen, cf[1] / flen, 0.0],
+                    vel: [cf[0] * speed, cf[1] * speed, cf[2] * speed + 2.0],
+                };
+                start_vehicle_spawn_ex(
+                    base,
+                    rvas,
+                    hash64,
+                    true,
+                    false,
+                    Some(VehPostSpawn::Launch(spec)),
+                );
             }
         }
         6 => {
@@ -15359,23 +15502,44 @@ fn step_fun_gun(base: u64, rvas: &RvaTable) {
             set_entity_velocity_native(base, rvas, ped, pull_dir);
         }
         12 => {
-            // Freeze / Unfreeze Entity Gun: stops aimed car, ped, or prop in mid-air!
-            if rvas.fn_phys_freeze != 0 {
-                let freeze: extern "system" fn(u64) =
-                    unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
-                for pool_rva in [rvas.vehicle_pool, rvas.ped_pool, rvas.object_pool] {
-                    if let Some((_, ent)) = trainer::find_entity_along_ray(
-                        base, rvas, pool_rva, ray_origin, ray_dir, 95.0, 2.2, &[ped],
-                    ) {
+            // Freeze / Unfreeze Entity Gun: toggles aimed car, ped, or prop between frozen and unfrozen!
+            for pool_rva in [rvas.vehicle_pool, rvas.ped_pool, rvas.object_pool] {
+                if let Some((_, ent)) = trainer::find_entity_along_ray(
+                    base, rvas, pool_rva, ray_origin, ray_dir, 95.0, 2.2, &[ped],
+                ) {
+                    let was_frozen = if let Ok(mut fg) = FUN_GUN_FROZEN_ENTS.try_lock() {
+                        if let Some(idx) = fg.iter().position(|&e| e == ent) {
+                            fg.swap_remove(idx);
+                            true
+                        } else {
+                            if fg.len() >= 64 {
+                                fg.remove(0);
+                            }
+                            fg.push(ent);
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if was_frozen {
+                        if rvas.fn_phys_unfreeze != 0 {
+                            let unfreeze: extern "system" fn(u64) = unsafe {
+                                std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize)
+                            };
+                            unfreeze(ent);
+                        }
+                    } else if rvas.fn_phys_freeze != 0 {
+                        let freeze: extern "system" fn(u64) =
+                            unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
                         freeze(ent);
                         set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
-                        break;
                     }
+                    break;
                 }
             }
         }
         13 => {
-            // Vehicle Hijack Gun: instantaneously warps player straight into the driver's seat of any aimed car!
+            // Vehicle Hijack Gun: unlocks & warps player straight into the driver's seat of any aimed car!
             if let Some((_, veh)) = trainer::find_entity_along_ray(
                 base,
                 rvas,
@@ -15386,7 +15550,8 @@ fn step_fun_gun(base: u64, rvas: &RvaTable) {
                 2.8,
                 &[ped],
             ) {
-                let _ = warp_local_ped_into_vehicle(base, rvas, veh, 0);
+                let _ = bypass_vehicle_immobilizer(base, rvas, veh, false);
+                let _ = warp_local_ped_into_vehicle_reliable(base, rvas, veh, 0);
             }
         }
         14 => {
@@ -18717,7 +18882,7 @@ fn spawn_placed_prop_with_spec(
 // Schema v8.0 GTA Exclusive Systems & Classic Menyoo Live Helpers
 // ---------------------------------------------------------------------------
 
-/// Replenishes player stamina & health silently (uses real `CPedStaminaComp` when mapped).
+/// Replenishes ONLY player stamina via `CPedStaminaComp` — NEVER touches Health or Armor!
 fn apply_ped_replenish_stamina_only(base: u64, rvas: &RvaTable) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
@@ -18736,10 +18901,18 @@ fn apply_ped_replenish_stamina_only(base: u64, rvas: &RvaTable) {
             rep_st(comp);
         }
     }
-    if rvas.fn_ped_replenish_silent != 0 {
-        let f: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_silent) as usize) };
-        f(ped);
+}
+
+/// Replenishes STRICTLY Focus / Special Ability bar & core via `fn_ped_replenish_special_cores` —
+/// ZERO writes to Health, Stamina, Armor, Metabolism, or Survival Core!
+fn apply_ped_replenish_focus_only(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if rvas.fn_ped_replenish_special_cores != 0 {
+        let rep_spec: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_special_cores) as usize) };
+        rep_spec(ped);
     }
 }
 
@@ -21033,42 +21206,379 @@ fn step_veh_ramp_plow(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Classic Menyoo Soft-Lock Aimbot / Lethal Crosshair Assist: while aiming (RMB / LT) + firing (LMB / RT),
-/// automatically locks a lethal pinpoint strike onto the closest ped within 9° of your camera crosshair!
-fn step_soft_aimbot(base: u64, rvas: &RvaTable) {
-    if !input_fire_held() || !input_aim_held() || read_current_vehicle(base, rvas).is_some() {
-        return;
+#[repr(C, align(16))]
+struct Align16Mat34([f32; 16]);
+
+#[repr(C, align(16))]
+struct Align16Vec4([f32; 4]);
+
+/// Wraps an angle in radians cleanly into `[-PI, PI]`.
+#[inline]
+pub(crate) fn wrap_angle_pi(mut a: f32) -> f32 {
+    if !a.is_finite() {
+        return 0.0;
     }
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
+    while a > std::f32::consts::PI {
+        a -= std::f32::consts::TAU;
+    }
+    while a < -std::f32::consts::PI {
+        a += std::f32::consts::TAU;
+    }
+    a
+}
+
+/// Computes the next smooth world `(heading_rad, pitch_rad)` step toward `target_pos` from
+/// `cam_pos` / `cam_fwd`, using exact engine camera angle convention (`heading = (-dx).atan2(dy)`,
+/// `pitch = asin(dz)`). Returns `None` if target is outside `[0.6, max_dist]` or outside `min_dot`.
+pub(crate) fn compute_aimbot_heading_pitch_step(
+    cam_pos: [f32; 3],
+    cam_fwd: [f32; 3],
+    target_pos: [f32; 3],
+    alpha: f32,
+    min_dot: f32,
+    max_dist: f32,
+) -> Option<(f32, f32)> {
+    let dx = target_pos[0] - cam_pos[0];
+    let dy = target_pos[1] - cam_pos[1];
+    let dz = target_pos[2] - cam_pos[2];
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    if !dist.is_finite() || dist < 0.6 || dist > max_dist {
+        return None;
+    }
+    let dir = [dx / dist, dy / dist, dz / dist];
+    let f_len = (cam_fwd[0] * cam_fwd[0] + cam_fwd[1] * cam_fwd[1] + cam_fwd[2] * cam_fwd[2]).sqrt();
+    if !f_len.is_finite() || f_len < 1e-4 {
+        return None;
+    }
+    let cf = [cam_fwd[0] / f_len, cam_fwd[1] / f_len, cam_fwd[2] / f_len];
+    let dot = dir[0] * cf[0] + dir[1] * cf[1] + dir[2] * cf[2];
+    if dot < min_dot {
+        return None;
+    }
+    let cur_h = if cf[2].abs() >= 0.9999 {
+        0.0
+    } else {
+        (-cf[0]).atan2(cf[1])
     };
-    let Some((_cr, ray_dir, _cu, ray_origin)) = trainer::read_camera_mat34(base, rvas) else {
-        return;
+    let cur_p = cf[2].clamp(-1.0, 1.0).asin().clamp(-1.48, 1.48);
+    let tgt_h = if dir[2].abs() >= 0.9999 {
+        cur_h
+    } else {
+        (-dir[0]).atan2(dir[1])
     };
-    let mut exclude = vec![ped];
+    let tgt_p = dir[2].clamp(-1.0, 1.0).asin().clamp(-1.48, 1.48);
+    let t = alpha.clamp(0.05, 1.0);
+    let next_h = wrap_angle_pi(cur_h + wrap_angle_pi(tgt_h - cur_h) * t);
+    let next_p = (cur_p + (tgt_p - cur_p) * t).clamp(-1.48, 1.48);
+    Some((next_h, next_p))
+}
+
+/// Strictly verifies a target ped is alive (`is_ped_dead(ent_id) == 0` AND `health > 0.0` when
+/// health component is readable) so Aimbot, Triggerbot, and Tranq Rounds NEVER lock onto corpses!
+fn is_ped_alive_for_combat(base: u64, rvas: &RvaTable, target_ped: u64) -> bool {
+    if target_ped <= 0x10000 {
+        return false;
+    }
+    if rvas.fn_is_ped_dead != 0
+        && let Some(ent_id) = trainer::safe_read::<u32>((target_ped + rvas.ped_entity_id) as usize)
+    {
+        let is_dead: extern "system" fn(u32) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_is_ped_dead) as usize) };
+        if is_dead(ent_id) != 0 {
+            return false;
+        }
+    }
+    if let Some((cur_hp, _max_hp)) = read_ped_health(base, rvas, target_ped)
+        && cur_hp <= 0.0
+    {
+        return false;
+    }
+    true
+}
+
+/// Resolves exact world-space `SKEL_Head` bone coordinates on `target_ped` via Schema v38
+/// (`ped_get_skeleton` + `skel_bone_id_to_idx` + `skel_get_bone_obj_mtx` + ped `Mat34V`),
+/// cleanly falling back to `ped_pos + up * 0.62` when bone lookup is unavailable.
+fn resolve_ped_head_world_pos(base: u64, rvas: &RvaTable, target_ped: u64) -> Option<[f32; 3]> {
+    let (right, fwd, up, pos) = trainer::read_entity_basis_and_pos(target_ped, rvas)?;
+    if rvas.fn_ped_get_skeleton != 0
+        && rvas.fn_skel_bone_id_to_idx != 0
+        && rvas.fn_skel_get_bone_obj_mtx != 0
+    {
+        let get_skel: extern "system" fn(u64) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_ped_get_skeleton) as usize) };
+        let skel = get_skel(target_ped);
+        if skel > 0x10000 {
+            let lookup: extern "system" fn(u64, u32, *mut i32) -> bool =
+                unsafe { std::mem::transmute((base + rvas.fn_skel_bone_id_to_idx) as usize) };
+            let mut bone_idx = -1i32;
+            if lookup(skel, joaat_lower_const(b"SKEL_Head"), &mut bone_idx) && bone_idx >= 0 {
+                let mut out_mtx = Align16Mat34([0.0; 16]);
+                let get_mtx: extern "system" fn(u64, i32, *mut [f32; 16]) =
+                    unsafe { std::mem::transmute((base + rvas.fn_skel_get_bone_obj_mtx) as usize) };
+                get_mtx(skel, bone_idx, &mut out_mtx.0);
+                let lx = out_mtx.0[12];
+                let ly = out_mtx.0[13];
+                let lz = out_mtx.0[14];
+                if lx.is_finite()
+                    && ly.is_finite()
+                    && lz.is_finite()
+                    && lx.abs() < 4.0
+                    && ly.abs() < 4.0
+                    && lz.abs() < 4.0
+                {
+                    return Some([
+                        pos[0] + right[0] * lx + fwd[0] * ly + up[0] * lz,
+                        pos[1] + right[1] * lx + fwd[1] * ly + up[1] * lz,
+                        pos[2] + right[2] * lx + fwd[2] * ly + up[2] * lz,
+                    ]);
+                }
+            }
+        }
+    }
+    Some([pos[0] + up[0] * 0.62, pos[1] + up[1] * 0.62, pos[2] + up[2] * 0.62])
+}
+
+/// Finds the closest-to-crosshair **alive**, non-bodyguard ped within `max_dist` and `min_dot`.
+fn find_best_alive_ped_in_cone(
+    base: u64,
+    rvas: &RvaTable,
+    local_ped: u64,
+    cam_pos: [f32; 3],
+    cam_fwd: [f32; 3],
+    max_dist: f32,
+    min_dot: f32,
+    sticky_ped: u64,
+    allow_chest_hit: bool,
+) -> Option<(u64, [f32; 3])> {
+    let f_len = (cam_fwd[0] * cam_fwd[0] + cam_fwd[1] * cam_fwd[1] + cam_fwd[2] * cam_fwd[2]).sqrt();
+    if !f_len.is_finite() || f_len < 1e-4 {
+        return None;
+    }
+    let cf = [cam_fwd[0] / f_len, cam_fwd[1] / f_len, cam_fwd[2] / f_len];
+    let mut exclude = vec![local_ped];
     if let Ok(bgs) = BODYGUARDS.try_lock() {
         exclude.extend(bgs.iter().copied());
     }
-    if let Some((_, target_ped)) = trainer::find_entity_along_ray(
+    let candidates = trainer::find_nearby_entities_in_pool(
         base,
         rvas,
         rvas.ped_pool,
-        ray_origin,
-        ray_dir,
-        95.0,
-        2.5,
+        cam_pos,
+        max_dist,
         &exclude,
-    ) {
-        // Apply immediate stagger/knockdown impulse + low health on locked target!
-        set_entity_velocity_native(
-            base,
-            rvas,
-            target_ped,
-            [ray_dir[0] * 14.0, ray_dir[1] * 14.0, 4.5],
-        );
-        if let Some((_tr, _tf, _tu, tpos)) = trainer::read_entity_basis_and_pos(target_ped, rvas) {
-            spawn_explosion_at(base, rvas, 2, [tpos[0], tpos[1], tpos[2] + 0.5]);
+        48,
+    );
+    let mut best: Option<(f32, u64, [f32; 3])> = None;
+    for (_, cand) in candidates {
+        if !is_ped_alive_for_combat(base, rvas, cand) {
+            continue;
         }
+        let Some(head_pos) = resolve_ped_head_world_pos(base, rvas, cand) else {
+            continue;
+        };
+        let eval_dot = |pt: [f32; 3]| -> Option<f32> {
+            let dx = pt[0] - cam_pos[0];
+            let dy = pt[1] - cam_pos[1];
+            let dz = pt[2] - cam_pos[2];
+            let d = (dx * dx + dy * dy + dz * dz).sqrt();
+            if !d.is_finite() || d < 0.8 || d > max_dist {
+                return None;
+            }
+            Some((dx * cf[0] + dy * cf[1] + dz * cf[2]) / d)
+        };
+        let mut best_dot = eval_dot(head_pos);
+        let mut chosen_pt = head_pos;
+        if allow_chest_hit
+            && let Some((_, _, up, base_pos)) = trainer::read_entity_basis_and_pos(cand, rvas)
+        {
+            let chest = [
+                base_pos[0] + up[0] * 0.25,
+                base_pos[1] + up[1] * 0.25,
+                base_pos[2] + up[2] * 0.25,
+            ];
+            if let Some(cd) = eval_dot(chest)
+                && best_dot.is_none_or(|hd| cd > hd)
+            {
+                best_dot = Some(cd);
+                chosen_pt = chest;
+            }
+        }
+        let Some(dot) = best_dot else {
+            continue;
+        };
+        if dot < min_dot {
+            continue;
+        }
+        let score = dot + if cand == sticky_ped { 0.004 } else { 0.0 };
+        if best.is_none_or(|(b_sc, _, _)| score > b_sc) {
+            best = Some((score, cand, chosen_pt));
+        }
+    }
+    best.map(|(_, p, pt)| (p, pt))
+}
+
+/// Unconditionally rotates active 3P (hipfire/ADS) & 1P gameplay camera orbit controllers
+/// (`camOrbitController`) to world `(next_h, next_p)` via Schema v38 `cam_has_orbit` +
+/// `cam_get_orbit` + 16-byte aligned `cam_orbit_set_angles`.
+fn apply_aimbot_orbit_angles(base: u64, rvas: &RvaTable, next_h: f32, next_p: f32) -> bool {
+    if rvas.cam_director_ptr == 0
+        || rvas.fn_cam_has_orbit == 0
+        || rvas.fn_cam_get_orbit == 0
+        || rvas.fn_cam_orbit_set_angles == 0
+    {
+        return false;
+    }
+    let Some(dir) = trainer::safe_read::<u64>((base + rvas.cam_director_ptr) as usize) else {
+        return false;
+    };
+    if dir <= 0x10000 {
+        return false;
+    }
+    let cam_a = trainer::safe_read::<u64>((dir + 0x238) as usize).unwrap_or(0);
+    let cam_b = trainer::safe_read::<u64>((dir + 0x910) as usize).unwrap_or(0);
+    let mut cams = [0u64; 2];
+    let mut n = 0usize;
+    if cam_a > 0x10000 {
+        cams[n] = cam_a;
+        n += 1;
+    }
+    if cam_b > 0x10000 && cam_b != cam_a {
+        cams[n] = cam_b;
+        n += 1;
+    }
+    if n == 0 {
+        return false;
+    }
+    // SAFETY: Schema v38 verified `cam_has_orbit` guards `cam_get_orbit`, and `Align16Vec4` satisfies
+    // `cam_orbit_set_angles`'s 16-byte `vmovaps` read requirement.
+    let has_orbit: extern "system" fn(u64) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_cam_has_orbit) as usize) };
+    let get_orbit: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_cam_get_orbit) as usize) };
+    let set_angles: extern "system" fn(u64, *const Align16Vec4) =
+        unsafe { std::mem::transmute((base + rvas.fn_cam_orbit_set_angles) as usize) };
+    let hp = Align16Vec4([next_h, next_p, 0.0, 0.0]);
+    let mut applied = false;
+    for &cam in &cams[..n] {
+        let comps = cam.wrapping_add(0x198);
+        if trainer::safe_read::<u64>(comps as usize).is_none() {
+            continue;
+        }
+        if has_orbit(comps) != 0 {
+            let orbit = get_orbit(comps);
+            if orbit > 0x10000 {
+                set_angles(orbit, &hp);
+                applied = true;
+            }
+        }
+    }
+    applied
+}
+
+/// True Zero-Explosion Crosshair-Lock Aimbot (Schema v38): while aiming on foot (RMB / LT),
+/// smoothly steers the real gameplay camera (`cam_orbit_set_angles`, fallback `cam_set_world_heading_and_pitch`)
+/// directly onto the closest alive ped's `SKEL_Head` bone (3P & 1P) so the player's own weapon fires real bullets!
+fn step_soft_aimbot(base: u64, rvas: &RvaTable) {
+    let has_orbit_api = rvas.cam_director_ptr != 0
+        && rvas.fn_cam_has_orbit != 0
+        && rvas.fn_cam_get_orbit != 0
+        && rvas.fn_cam_orbit_set_angles != 0;
+    if read_current_vehicle(base, rvas).is_some()
+        || (!has_orbit_api && rvas.fn_cam_set_world_heading_and_pitch == 0)
+    {
+        AIMBOT_LOCKED_PED.store(0, Ordering::Relaxed);
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        AIMBOT_LOCKED_PED.store(0, Ordering::Relaxed);
+        return;
+    };
+    if !is_player_aiming_live(base, rvas, ped) {
+        AIMBOT_LOCKED_PED.store(0, Ordering::Relaxed);
+        return;
+    }
+    let Some((_cr, cam_fwd, _cu, cam_pos)) = trainer::read_camera_mat34(base, rvas) else {
+        return;
+    };
+    const MIN_DOT_12_DEG: f32 = 0.97815; // cos(12°)
+    let sticky = AIMBOT_LOCKED_PED.load(Ordering::Relaxed);
+    let Some((target_ped, head_pos)) = find_best_alive_ped_in_cone(
+        base,
+        rvas,
+        ped,
+        cam_pos,
+        cam_fwd,
+        95.0,
+        MIN_DOT_12_DEG,
+        sticky,
+        false,
+    ) else {
+        AIMBOT_LOCKED_PED.store(0, Ordering::Relaxed);
+        return;
+    };
+    let Some((next_h, next_p)) = compute_aimbot_heading_pitch_step(
+        cam_pos,
+        cam_fwd,
+        head_pos,
+        0.42,
+        MIN_DOT_12_DEG,
+        95.0,
+    ) else {
+        AIMBOT_LOCKED_PED.store(0, Ordering::Relaxed);
+        return;
+    };
+    let applied = if has_orbit_api {
+        apply_aimbot_orbit_angles(base, rvas, next_h, next_p)
+    } else if rvas.fn_cam_set_world_heading_and_pitch != 0 {
+        let set_aim: extern "system" fn(f32, f32, f32, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_cam_set_world_heading_and_pitch) as usize) };
+        set_aim(next_h, next_p, 0.0, 0, 0);
+        true
+    } else {
+        false
+    };
+    if applied {
+        AIMBOT_LOCKED_PED.store(target_ped, Ordering::Relaxed);
+        DIAG_AIMBOT_LAST_HEAD_Z_BITS.store(head_pos[2].to_bits(), Ordering::Relaxed);
+        DIAG_AIMBOT_LOCK_TICKS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Synthesizes one clean real left-mouse weapon-fire tap strictly when our game window is foreground
+/// (zero explosions — fires the player's actual equipped gun with real bullets, audio & recoil!).
+fn triggerbot_tap_left_mouse() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut fg_pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        if fg_pid != GetCurrentProcessId() {
+            return false;
+        }
+        let inputs = [
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dwFlags: MOUSEEVENTF_LEFTDOWN,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dwFlags: MOUSEEVENTF_LEFTUP,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == 2
     }
 }
 
@@ -23128,7 +23638,7 @@ fn apply_weather_intensity(base: u64, rvas: &RvaTable, val: f32) {
 
 /// Reversible live Sky / Atmosphere RGB tint (`CTimeCycle` `tcKeyframe` post-apply hook).
 /// When `enabled == false`, hook does nothing (`0.000 ms`) and vanilla sky restores next frame!
-fn apply_sky_color(enabled: bool, rgb: [f32; 3]) {
+fn apply_sky_color(base: u64, rvas: &RvaTable, enabled: bool, rgb: [f32; 3]) {
     if enabled {
         let r = if rgb[0].is_finite() { rgb[0].clamp(0.0, 1.5) } else { 0.5 };
         let g = if rgb[1].is_finite() { rgb[1].clamp(0.0, 1.5) } else { 0.5 };
@@ -23136,10 +23646,13 @@ fn apply_sky_color(enabled: bool, rgb: [f32; 3]) {
         SKY_COLOR_R_BITS.store(r.to_bits(), Ordering::Relaxed);
         SKY_COLOR_G_BITS.store(g.to_bits(), Ordering::Relaxed);
         SKY_COLOR_B_BITS.store(b.to_bits(), Ordering::Relaxed);
+        if !SKY_TC_INSTALLED.load(Ordering::Acquire) && base > 0x10000 {
+            install_sky_tc_hook(base, rvas);
+        }
         SKY_COLOR_ACTIVE.store(true, Ordering::Release);
         apply_sky_tc_color_overlay();
     } else {
-        SKY_COLOR_ACTIVE.store(false, Ordering::Release);
+        uninstall_sky_tc_hook();
     }
 }
 
@@ -23626,9 +24139,10 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         }
     }
 
-    // 7. Infinite Eagle Eye / Focus Lock: keeps GTA Special Ability bar & cores topped at 100%!
+    // 7. Infinite Focus / Eagle Eye Lock: strictly refills Focus/Special bar & core ONLY
+    //    via `fn_ped_replenish_special_cores` — ZERO writes to Health, Stamina, Armor, or Survival Core!
     if (ex & LOOP_EX_EAGLE_EYE) != 0 && tick % 10 == 0 {
-        apply_ped_replenish_all_cores(base, rvas);
+        apply_ped_replenish_focus_only(base, rvas);
     }
 
     // 8. Body Carrying Ped Loop: carries grabbed ped cleanly on player's right shoulder (pool-validated)!
@@ -23720,8 +24234,41 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         }
     }
 
-    // 13. Triggerbot (Auto-Strike when aiming RMB / LT at any hostile ped under crosshair!)
-    if (ex & LOOP_EX_TRIGGERBOT) != 0 && !menu_open && input_aim_held() && tick % 4 == 0
+    // 13. Zero-Explosion Real-Shot Triggerbot: while aiming over an alive non-bodyguard ped
+    //     within 2.2° of the reticle, taps real weapon fire (zero explosions, real bullets!).
+    let tb_cd = TRIGGERBOT_COOLDOWN.load(Ordering::Relaxed);
+    if tb_cd > 0 {
+        TRIGGERBOT_COOLDOWN.store(tb_cd - 1, Ordering::Relaxed);
+    } else if (ex & LOOP_EX_TRIGGERBOT) != 0
+        && !menu_open
+        && !input_fire_held()
+        && read_current_vehicle(base, rvas).is_none()
+        && let Some(ped) = read_local_ped(base, rvas)
+        && is_player_aiming_live(base, rvas, ped)
+        && let Some((_, ray_dir, _, ray_origin)) = trainer::read_camera_mat34(base, rvas)
+    {
+        const MIN_DOT_2_2_DEG: f32 = 0.99926; // cos(2.2°)
+        if find_best_alive_ped_in_cone(
+            base,
+            rvas,
+            ped,
+            ray_origin,
+            ray_dir,
+            85.0,
+            MIN_DOT_2_2_DEG,
+            0,
+            true,
+        )
+        .is_some()
+            && triggerbot_tap_left_mouse()
+        {
+            DIAG_TRIGGERBOT_SHOTS.fetch_add(1, Ordering::Relaxed);
+            TRIGGERBOT_COOLDOWN.store(8, Ordering::Relaxed);
+        }
+    }
+
+    // 14. Tranquilizer / Non-Lethal Knockout Rounds (LMB / RT knocks down aimed alive non-bodyguard ped!)
+    if (ex & LOOP_EX_TRANQ_ROUNDS) != 0 && !menu_open && input_fire_held() && tick % 6 == 0
         && read_current_vehicle(base, rvas).is_none()
         && let Some(ped) = read_local_ped(base, rvas)
         && let Some((_, ray_dir, _, ray_origin)) = trainer::read_camera_mat34(base, rvas)
@@ -23731,22 +24278,9 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
             ex_list.extend(bgs.iter().copied());
         }
         if let Some((_, target)) = trainer::find_entity_along_ray(
-            base, rvas, rvas.ped_pool, ray_origin, ray_dir, 85.0, 1.4, &ex_list,
-        ) && let Some((_, _, _, tpos)) = trainer::read_entity_basis_and_pos(target, rvas)
+            base, rvas, rvas.ped_pool, ray_origin, ray_dir, 85.0, 1.8, &ex_list,
+        ) && is_ped_alive_for_combat(base, rvas, target)
         {
-            spawn_explosion_at(base, rvas, 12, [tpos[0], tpos[1], tpos[2] + 0.55]);
-        }
-    }
-
-    // 14. Tranquilizer / Non-Lethal Knockout Rounds (LMB / RT knocks out & freezes aimed ped!)
-    if (ex & LOOP_EX_TRANQ_ROUNDS) != 0 && !menu_open && input_fire_held() && tick % 6 == 0
-        && read_current_vehicle(base, rvas).is_none()
-        && let Some(ped) = read_local_ped(base, rvas)
-        && let Some((_, ray_dir, _, ray_origin)) = trainer::read_camera_mat34(base, rvas)
-    {
-        if let Some((_, target)) = trainer::find_entity_along_ray(
-            base, rvas, rvas.ped_pool, ray_origin, ray_dir, 85.0, 1.8, &[ped],
-        ) {
             let _ = issue_task_hands_up(base, rvas, target, ped, 20_000);
             set_entity_velocity_native(base, rvas, target, [ray_dir[0] * 4.0, ray_dir[1] * 4.0, -3.0]);
         }
@@ -35481,7 +36015,7 @@ fn step_rainbomizer_tick(base: u64, rvas: &RvaTable, tick: u64) {
     if RAINBO_SKY_ON.load(Ordering::Relaxed) && tick % 240 == 42 {
         let hue = ((rainbo_next_rand() >> 16) % 360) as f32;
         let rgb = trainer::hsv_to_rgb_f32(hue, 0.90, 0.96);
-        apply_sky_color(true, rgb);
+        apply_sky_color(base, rvas, true, rgb);
     }
 
     // Budgeted ambient street NPC outfit randomizer (`tick % 36 == 18`, 24-slot cursor, <= 1 NPC/pass).
@@ -37264,9 +37798,37 @@ pub(crate) fn map_gym_level_to_morph(fat_lvl: i32, muscle_lvl: i32) -> (f32, f32
     (FAT_WEIGHT[f_idx], FAT_BELLY[f_idx], MUSCLE_EXPR[m_idx], metab_norm)
 }
 
-/// Feature #4: Dual-syncs true Gym Fat/Muscle/Cardio/Focus Levels (`1..=5`) across BOTH the Phone
-/// Fitness App (`CStatId` + linked Max Attribute Bars `Points`/`Rank` = `level * 20`) AND the live
-/// 3D protagonist mesh (`gcweight*`/`gcweightbelly`/`gcmuscle*` + `ped_set_metabolism_full`)!
+/// Maps Gym Fitness level (`1..=5`) onto an RPG attribute's exact `[0..=max_rank]` scale
+/// (`Lv. 1 -> 0`, `Lv. 5 -> max_rank`) with nearest rounding.
+#[inline]
+pub(crate) fn map_gym_level_to_attr_rank(lvl: i32, max_rank: i32) -> i32 {
+    let l = lvl.clamp(1, 5);
+    let mr = max_rank.max(1);
+    ((l - 1) * mr + 2) / 4
+}
+
+/// Reads live `(cur_rank, max_rank)` from `ped_get_attr_obj(ped, attr_id)` (`[+0x18]`, `[+0x28]`).
+fn read_ped_attr_rank_and_max(base: u64, rvas: &RvaTable, ped: u64, attr_id: i32) -> Option<(i32, i32)> {
+    if ped <= 0x10000 || rvas.fn_ped_get_attr_obj == 0 {
+        return None;
+    }
+    let get_attr: extern "system" fn(u64, i32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_ped_get_attr_obj) as usize) };
+    let obj = get_attr(ped, attr_id);
+    if obj <= 0x10000 {
+        return None;
+    }
+    let cur = trainer::safe_read::<i32>((obj + 0x18) as usize)?;
+    let max_r = trainer::safe_read::<i32>((obj + 0x28) as usize)?;
+    if !(1..=100).contains(&max_r) {
+        return None;
+    }
+    Some((cur.clamp(0, max_r), max_r))
+}
+
+/// Dual-syncs true Gym Fat/Muscle/Cardio/Focus Levels (`1..=5`) across BOTH the persistent native
+/// protagonist RPG attribute rank pipeline (`protag_set_attr_rank` -> live ped + save record +
+/// `ProtagStats` observer + UI event) AND the live 3D protagonist mesh (`gcweight*`/`gcmuscle*`)!
 fn apply_gym_fitness_levels(
     base: u64,
     rvas: &RvaTable,
@@ -37284,27 +37846,73 @@ fn apply_gym_fitness_levels(
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
-    let prefix = if rvas.fn_is_ped_protag_male != 0 && {
+    let (prefix, char_key) = if rvas.fn_is_ped_protag_male != 0 && {
         let is_a: extern "system" fn(u64) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_is_ped_protag_male) as usize) };
         is_a(ped) != 0
     } {
-        rvas.stat_prefix_protag_a
+        (rvas.stat_prefix_protag_a, rvas.rel_temp_char_key_p0)
     } else if rvas.fn_is_ped_protag_female != 0 && {
         let is_b: extern "system" fn(u64) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_is_ped_protag_female) as usize) };
         is_b(ped) != 0
     } {
-        rvas.stat_prefix_protag_b
+        (rvas.stat_prefix_protag_b, rvas.rel_temp_char_key_p1)
     } else {
         match read_ped_metaped_type(base, rvas, ped) {
-            0 => rvas.stat_prefix_protag_a,
-            1 => rvas.stat_prefix_protag_b,
-            _ => 0,
+            0 => (rvas.stat_prefix_protag_a, rvas.rel_temp_char_key_p0),
+            1 => (rvas.stat_prefix_protag_b, rvas.rel_temp_char_key_p1),
+            _ => (0, 0),
         }
     };
 
+    // 1. Write REAL persistent + live RPG attribute ranks via Schema v38 `protag_set_attr_rank`
+    //    (writes protagonist save record, applies live `CPedAttributeComponent`, populates exact
+    //    `points_table[rank]`, and fires UI/save observers — fallback to `ped_set_attr_rank`).
+    //    IDs: 29 & 30 = Muscle/Strength Max, 31 = Cardio/Stamina Max, 32 & 33 = Focus/Special Max!
+    let apply_attr = |attr_id: i32, lvl: i32| -> Option<(i32, i32)> {
+        let max_r = read_ped_attr_rank_and_max(base, rvas, ped, attr_id)
+            .map(|(_, mr)| mr)
+            .unwrap_or(8);
+        let rank = map_gym_level_to_attr_rank(lvl, max_r);
+        if char_key != 0 && rvas.fn_protag_set_attr_rank != 0 {
+            let set_p: extern "system" fn(u32, i32, i32) =
+                unsafe { std::mem::transmute((base + rvas.fn_protag_set_attr_rank) as usize) };
+            set_p(char_key, attr_id, rank);
+        } else if rvas.fn_ped_set_attr_rank != 0 {
+            let set_ped: extern "system" fn(u64, i32, i32) -> u8 =
+                unsafe { std::mem::transmute((base + rvas.fn_ped_set_attr_rank) as usize) };
+            let _ = set_ped(ped, attr_id, rank);
+        }
+        read_ped_attr_rank_and_max(base, rvas, ped, attr_id).or(Some((rank, max_r)))
+    };
+
+    let _ = apply_attr(29, m_lvl);
+    if let Some((cur, mr)) = apply_attr(30, m_lvl) {
+        DIAG_ATTR_STRENGTH_RANK.store(cur, Ordering::Relaxed);
+        DIAG_ATTR_STRENGTH_MAX.store(mr, Ordering::Relaxed);
+    }
+    if let Some((cur, mr)) = apply_attr(31, c_lvl) {
+        DIAG_ATTR_CARDIO_RANK.store(cur, Ordering::Relaxed);
+        DIAG_ATTR_CARDIO_MAX.store(mr, Ordering::Relaxed);
+    }
+    if let Some((cur, mr)) = apply_attr(32, fo_lvl) {
+        DIAG_ATTR_FOCUS_RANK.store(cur, Ordering::Relaxed);
+        DIAG_ATTR_FOCUS_MAX.store(mr, Ordering::Relaxed);
+    }
+    let _ = apply_attr(33, fo_lvl);
+
+    // 2. Sync Phone Fitness `CurrentLevel` (1..=5) — temporarily enable `stat_write_guard_flag`
+    //    only if currently 0 (and immediately restore it!) so writes are never silently dropped.
     if prefix != 0 && rvas.stat_base_current_level != 0 {
+        let guard_addr = if rvas.stat_write_guard_flag != 0 {
+            (base + rvas.stat_write_guard_flag) as usize
+        } else {
+            0
+        };
+        let flipped_guard = guard_addr > 0x10000
+            && trainer::safe_read::<u8>(guard_addr) == Some(0)
+            && trainer::safe_write::<u8>(guard_addr, 1);
         let write_lvl = |perm: u32, lvl: i32| {
             if perm != 0 {
                 let id = trainer::CStatId {
@@ -37319,26 +37927,9 @@ fn apply_gym_fitness_levels(
         write_lvl(rvas.stat_perm_muscle, m_lvl);
         write_lvl(rvas.stat_perm_cardio, c_lvl);
         write_lvl(rvas.stat_perm_focus, fo_lvl);
-
-        let write_attr = |perm: u32, pct: i32| {
-            if perm == 0 {
-                return;
-            }
-            for base_h in [rvas.stat_base_attr_points, rvas.stat_base_attr_rank] {
-                if base_h != 0 {
-                    let id = trainer::CStatId {
-                        base_hash: base_h,
-                        perm_hash: perm,
-                        prefix_hash: prefix,
-                    };
-                    let _ = apply_stat_set_int(base, rvas, id, pct);
-                }
-            }
-        };
-        write_attr(rvas.stat_perm_health_max, m_lvl * 20);
-        write_attr(rvas.stat_perm_stamina_max, c_lvl * 20);
-        write_attr(rvas.stat_perm_focus_max, fo_lvl * 20);
-        write_attr(rvas.stat_perm_special_max, fo_lvl * 20);
+        if flipped_guard {
+            let _ = trainer::safe_write::<u8>(guard_addr, 0);
+        }
     }
 
     if sync_body && !IS_ANIMAL_PLAYER.load(Ordering::Relaxed) {
@@ -41952,5 +42543,188 @@ mod tests {
         assert_eq!(tok, 0x2345);
         release_str_request(base, &rvas, &mut tok);
         assert_eq!(tok, 0);
+    }
+
+    #[test]
+    fn v318_aimbot_math_head_bone_alive_filter_rpg_attrs_and_fun_guns() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 1. `compute_aimbot_heading_pitch_step` angle math & ±PI wrap-around + cone rejection.
+        // Looking due North (+Y: heading=0, pitch=0) at a target slightly East (+X) and up (+Z):
+        // heading = (-dx).atan2(dy) < 0; pitch = asin(dz) > 0.
+        let (h1, p1) = compute_aimbot_heading_pitch_step(
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 10.0, 0.5],
+            1.0,
+            0.978,
+            95.0,
+        )
+        .expect("in-cone target");
+        let exp_len = (1.0f32 + 100.0 + 0.25).sqrt();
+        let exp_h = (-1.0f32 / exp_len).atan2(10.0 / exp_len);
+        let exp_p = (0.5f32 / exp_len).asin();
+        assert!((h1 - exp_h).abs() < 1e-4, "heading mismatch: {h1} vs {exp_h}");
+        assert!((p1 - exp_p).abs() < 1e-4, "pitch mismatch: {p1} vs {exp_p}");
+
+        // Shortest-arc wrap across ±PI boundary (looking slightly West of South vs target slightly East of South).
+        let (h_wrap, _) = compute_aimbot_heading_pitch_step(
+            [0.0, 0.0, 0.0],
+            [0.05, -1.0, 0.0],
+            [-0.5, -10.0, 0.0],
+            0.5,
+            0.978,
+            95.0,
+        )
+        .expect("wrap target");
+        assert!(h_wrap.abs() > 3.0, "must stay near ±PI without spinning through 0: {h_wrap}");
+
+        // Target > 12° off-axis or behind camera strictly rejected.
+        assert!(compute_aimbot_heading_pitch_step([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [5.0, 5.0, 0.0], 0.5, 0.978, 95.0).is_none());
+        assert!(compute_aimbot_heading_pitch_step([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -10.0, 0.0], 0.5, 0.978, 95.0).is_none());
+
+        // 2. `resolve_ped_head_world_pos` transforms local `SKEL_Head` bone into world space + alive filter!
+        static MOCK_DEAD_FLAG: AtomicU8 = AtomicU8::new(0);
+        static MOCK_SKEL_PTR: AtomicU64 = AtomicU64::new(0);
+        extern "system" fn mock_is_dead(_ent_id: u32) -> u8 {
+            MOCK_DEAD_FLAG.load(Ordering::Relaxed)
+        }
+        extern "system" fn mock_get_skel(_ped: u64) -> u64 {
+            MOCK_SKEL_PTR.load(Ordering::Relaxed)
+        }
+        extern "system" fn mock_bone_lookup(_skel: u64, h: u32, out_idx: *mut i32) -> bool {
+            if h == joaat_lower_const(b"SKEL_Head") {
+                unsafe { *out_idx = 7; }
+                true
+            } else {
+                false
+            }
+        }
+        extern "system" fn mock_bone_mtx(_skel: u64, idx: i32, out_m: *mut [f32; 16]) {
+            assert_eq!(idx, 7);
+            assert_eq!((out_m as usize) % 16, 0, "bone out_mtx must be 16B aligned");
+            unsafe {
+                (*out_m)[12] = 0.05;
+                (*out_m)[13] = 0.10;
+                (*out_m)[14] = 0.68;
+            }
+        }
+        let mut mock_ped = vec![0u8; 0x100];
+        mock_ped[0x28..0x2c].copy_from_slice(&99u32.to_le_bytes());
+        // Identity basis at world pos (10.0, 20.0, 5.0)
+        let write_f32 = |buf: &mut [u8], off: usize, v: f32| buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        write_f32(&mut mock_ped, 0x40, 1.0); // right.x
+        write_f32(&mut mock_ped, 0x54, 1.0); // fwd.y
+        write_f32(&mut mock_ped, 0x68, 1.0); // up.z
+        let packed = trainer::pack_sector_pos([10.0, 20.0, 5.0]);
+        for (i, &w) in packed.iter().enumerate() {
+            mock_ped[0x70 + i * 4..0x74 + i * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let ped_ptr = mock_ped.as_ptr() as u64;
+        let fake_skel = [0u8; 64];
+        MOCK_SKEL_PTR.store(fake_skel.as_ptr() as u64, Ordering::Relaxed);
+
+        let f0 = mock_is_dead as *const () as u64;
+        let f1 = mock_get_skel as *const () as u64;
+        let f2 = mock_bone_lookup as *const () as u64;
+        let f3 = mock_bone_mtx as *const () as u64;
+        let base = [f0, f1, f2, f3].into_iter().min().unwrap_or(0x20000).saturating_sub(0x1000);
+        let mut rvas = RvaTable::default();
+        rvas.ped_entity_id = 0x28;
+        rvas.ped_right_vec = 0x40;
+        rvas.ped_forward_vec = 0x50;
+        rvas.ped_up_vec = 0x60;
+        rvas.ped_pos_packed = 0x70;
+        rvas.fn_is_ped_dead = f0 - base;
+        rvas.fn_ped_get_skeleton = f1 - base;
+        rvas.fn_skel_bone_id_to_idx = f2 - base;
+        rvas.fn_skel_get_bone_obj_mtx = f3 - base;
+
+        MOCK_DEAD_FLAG.store(0, Ordering::Relaxed);
+        assert!(is_ped_alive_for_combat(base, &rvas, ped_ptr));
+        MOCK_DEAD_FLAG.store(1, Ordering::Relaxed);
+        assert!(!is_ped_alive_for_combat(base, &rvas, ped_ptr));
+        MOCK_DEAD_FLAG.store(0, Ordering::Relaxed);
+
+        let head = resolve_ped_head_world_pos(base, &rvas, ped_ptr).expect("head world pos");
+        assert!((head[0] - 10.05).abs() < 1e-2);
+        assert!((head[1] - 20.10).abs() < 1e-2);
+        assert!((head[2] - 5.68).abs() < 1e-2);
+
+        // 3. Persistent RPG attribute rank mapping (`Lv.1..=5 -> 0..=max_rank`).
+        assert_eq!(map_gym_level_to_attr_rank(1, 8), 0);
+        assert_eq!(map_gym_level_to_attr_rank(3, 8), 4);
+        assert_eq!(map_gym_level_to_attr_rank(5, 8), 8);
+        assert_eq!(map_gym_level_to_attr_rank(1, 10), 0);
+        assert_eq!(map_gym_level_to_attr_rank(5, 10), 10);
+
+        // 4. Fun Guns #18-#21 are no longer clamped at 17!
+        for m in 18..=21u32 {
+            set_fun_gun_mode(m);
+            assert_eq!(FUN_GUN_MODE.load(Ordering::Relaxed), m);
+        }
+        set_fun_gun_mode(99);
+        assert_eq!(FUN_GUN_MODE.load(Ordering::Relaxed), 21);
+        set_fun_gun_mode(0);
+
+        // 5. Lazy render hooks stay uninstalled by default!
+        assert_eq!(lazy_render_hooks_installed(), (false, false));
+
+        // 6. `apply_aimbot_orbit_angles` deduplicates `[dir+0x238, dir+0x910]`, strictly guards
+        // `cam_get_orbit` with `cam_has_orbit(cam+0x198) != 0`, and passes 16B-aligned `Align16Vec4`.
+        static MOCK_ORBIT_PTR: AtomicU64 = AtomicU64::new(0);
+        static MOCK_VALID_COMPS: AtomicU64 = AtomicU64::new(0);
+        static MOCK_ORBIT_CALLS: AtomicU32 = AtomicU32::new(0);
+        static MOCK_LAST_H_BITS: AtomicU32 = AtomicU32::new(0);
+        static MOCK_LAST_P_BITS: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn mock_has_orbit(comps: u64) -> u8 {
+            if comps == MOCK_VALID_COMPS.load(Ordering::Relaxed) { 1 } else { 0 }
+        }
+        extern "system" fn mock_get_orbit(comps: u64) -> u64 {
+            assert_eq!(
+                comps,
+                MOCK_VALID_COMPS.load(Ordering::Relaxed),
+                "cam_get_orbit must NEVER be called when cam_has_orbit == 0"
+            );
+            MOCK_ORBIT_PTR.load(Ordering::Relaxed)
+        }
+        extern "system" fn mock_set_angles(orbit: u64, hp: *const Align16Vec4) {
+            assert_eq!(orbit, MOCK_ORBIT_PTR.load(Ordering::Relaxed));
+            assert_eq!((hp as usize) % 16, 0, "hp_vec4 must be 16B aligned for vmovaps");
+            let v = unsafe { (*hp).0 };
+            MOCK_LAST_H_BITS.store(v[0].to_bits(), Ordering::Relaxed);
+            MOCK_LAST_P_BITS.store(v[1].to_bits(), Ordering::Relaxed);
+            MOCK_ORBIT_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        let cam_no_orbit = vec![0u8; 0x200];
+        let cam_with_orbit = vec![0u8; 0x200];
+        let fake_orbit = [0u8; 64];
+        let mut fake_dir = vec![0u8; 0x920];
+        fake_dir[0x238..0x240].copy_from_slice(&(cam_no_orbit.as_ptr() as u64).to_le_bytes());
+        fake_dir[0x910..0x918].copy_from_slice(&(cam_with_orbit.as_ptr() as u64).to_le_bytes());
+        let dir_slot: u64 = fake_dir.as_ptr() as u64;
+        let dir_slot_ptr = (&dir_slot as *const u64) as u64;
+        MOCK_VALID_COMPS.store((cam_with_orbit.as_ptr() as u64) + 0x198, Ordering::Relaxed);
+        MOCK_ORBIT_PTR.store(fake_orbit.as_ptr() as u64, Ordering::Relaxed);
+        MOCK_ORBIT_CALLS.store(0, Ordering::Relaxed);
+
+        let oh = mock_has_orbit as *const () as u64;
+        let og = mock_get_orbit as *const () as u64;
+        let os = mock_set_angles as *const () as u64;
+        let obase = [dir_slot_ptr, oh, og, os].into_iter().min().unwrap_or(0x20000).saturating_sub(0x1000);
+        let mut orvas = RvaTable::default();
+        orvas.cam_director_ptr = dir_slot_ptr - obase;
+        orvas.fn_cam_has_orbit = oh - obase;
+        orvas.fn_cam_get_orbit = og - obase;
+        orvas.fn_cam_orbit_set_angles = os - obase;
+        assert!(apply_aimbot_orbit_angles(obase, &orvas, 0.75, -0.15));
+        assert_eq!(MOCK_ORBIT_CALLS.load(Ordering::Relaxed), 1);
+        assert!((f32::from_bits(MOCK_LAST_H_BITS.load(Ordering::Relaxed)) - 0.75).abs() < 1e-6);
+        assert!((f32::from_bits(MOCK_LAST_P_BITS.load(Ordering::Relaxed)) + 0.15).abs() < 1e-6);
+        // Duplicate cam pointers (`cam_a == cam_b`) must invoke `set_angles` only once.
+        fake_dir[0x238..0x240].copy_from_slice(&(cam_with_orbit.as_ptr() as u64).to_le_bytes());
+        MOCK_ORBIT_CALLS.store(0, Ordering::Relaxed);
+        assert!(apply_aimbot_orbit_angles(obase, &orvas, -0.25, 0.10));
+        assert_eq!(MOCK_ORBIT_CALLS.load(Ordering::Relaxed), 1);
     }
 }

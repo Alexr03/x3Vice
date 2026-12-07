@@ -2,6 +2,31 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v3.1.8 — True Zero-Explosion Crosshair-Lock Aimbot & Real-Shot Triggerbot, Focus-Only Focus, Save-Persisted Cardio/Strength/Focus, Critical DX12 GPU & Upscaler Chaining Fixes & Full-Codebase Bug Sweep
+
+### Full-Stack Bug Crusher Wave (Schema v38 — `1,050` Active RVAs, `211` Curated LSC Categories, `15,969` Catalog Entries)
+- **True Zero-Explosion Crosshair-Lock Aimbot & Real-Shot Triggerbot (Schema v38 — `src/trainer.rs`, `src/hook.rs`, `src/menu.rs`):**
+  - Replaced the legacy explosion-based Aimbot & Triggerbot completely with native **`camOrbitController` camera lock** (`cam_has_orbit`, `cam_get_orbit`, `cam_orbit_set_angles` — works unconditionally in 3P hipfire, 3P ADS, and 1P) smoothly tracking target **`SKEL_Head`** world bone coordinates (`ped_get_skeleton`, `skel_bone_id_to_idx`, `skel_get_bone_obj_mtx`, fallback `ped_pos + 0.62*up`) with strict alive + non-bodyguard filtering (`is_ped_dead == 0 && health > 0.0`, `0` explosions, `0.000°` live 4K lock).
+  - Rebuilt **`Triggerbot`** around foreground-guarded `SendInput` real weapon shots (`2.2°` alive non-bodyguard cone, `8`-tick cooldown, `0` explosions) and added alive + non-bodyguard filtering to **`Tranquilizer Rounds`**.
+- **Focus-Only Infinite Focus & Stamina-Only Infinite Stamina / Scuba (`src/hook.rs`, `src/menu.rs`):**
+  - Fixed **`Infinite Focus`** (`LOOP_EX_EAGLE_EYE`) so it refills **strictly** Special/Focus (`fn_ped_replenish_special_cores`) without refilling Health, Stamina, Armor, or Survival cores.
+  - Fixed **`Infinite Stamina`** and **`Scuba Dive`** so they no longer secretly refill Health (`apply_ped_replenish_stamina_only`), and fixed `Scuba Dive` / `Super Swim` OFF-restores (`PCF 206/211/213`).
+- **Save-Persisted Live Cardio / Strength / Focus Modifiers (Schema v38 — `src/trainer.rs`, `src/hook.rs`, `src/menu.rs`):**
+  - Switched Gym Fitness levels to native **`protag_set_attr_rank` / `ped_set_attr_rank` / `ped_get_attr_obj`** across RPG attributes `29/30` (Strength), `31` (Cardio), and `32/33` (Focus) so changes visibly expand live HUD bars, fire real engine stat observers/events, display crisp `Lv.5 (100/100)` live readback without ellipsis clipping, and persist cleanly across saves and character swaps.
+- **Critical DX12 GPU Stability, Zero Boot Render Hooks & Upscaler/Proxy Chaining Fixes (`src/d3d12_quad.rs`, `src/gpu.rs`, `proxy/src/lib.rs`, `src/hook.rs`, `scripts/install.ps1`):**
+  - **Eliminated Stale-SRV Pointer ABA Hazard:** Replaced raw COM pointer SRV caching with unconditional `CreateShaderResourceView` (~40 ns CPU write) and `DXGI_FORMAT_B8G8R8A8_TYPELESS` overlay textures so idle `GpuSurface` VRAM reclamation and `ResizeBuffers` can never sample freed/reused VRAM.
+  - **Eliminated `<= 31 FPS` Upload-Ring Overwrite Race:** Restored `UPLOAD_RING = 4` (matching proxy `NUM_ALLOCS = 4` 1:1 while keeping `0.0 MB` closed-menu idle VRAM reclamation).
+  - **Zero Boot-Time Render/Skin Hooks:** Made `sky_tc_apply` and `skin_mtx*` strictly lazy-installed on demand and race-free unpatched when OFF (`0` render/timecycle/skinning `.text` bytes patched at boot).
+  - **Upscaler / Third-Party Proxy Chaining (`dxgi_orig.dll` + Direct `System32` Factory):** Added **`dxgi_orig.dll`** chaining (`["dxgi_chain.dll", "dxgi_orig.dll", "dxgi.dll.bak"]`), routed VRAM budget queries directly through `System32\dxgi.dll` (`SYS_CREATE_FACTORY1`) instead of third-party upscaler interposers, upgraded overlay SRV/Post-FX handling for `_SRGB` and linear scRGB HDR (`R16G16B16A16_FLOAT`) swapchains without clipping HDR peaks `> 1.0`, and fixed `scripts/install.ps1` to recognize `dxgi_orig.dll`, refresh `dxgi_chain.dll` cleanly when upgrading a third-party `dxgi.dll`, avoid overwriting third-party `dxgi_chain.dll` on ultrawide conflict resolution, upgrade language packs by string-key count, and display exact active RVA counts.
+- **Full-Codebase Bug Sweep (`src/hook.rs`, `src/menu.rs`, `src/scripts.rs`, `src/plugins.rs`, `src/render.rs`, `src/lib.rs`, `src/sound.rs`, `config/languages/*.json`):**
+  - Unblocked **Fun Guns #18–#21** (`mode.min(17 -> 21)`: World Fire Impact, Lightning Strike, Water Hydrant Blast, Firework Bullet) and fixed **Fun Guns #3/#4/#12/#13** (safe vehicle delete excluding current car, real Vehicle Launcher forward impulse, toggleable Freeze Gun, reliable Vehicle Hijack warp).
+  - Fixed **`Reset All To Vanilla`**: restores **`9.8` Earth vehicle gravity** (`veh_gravity_idx = 3`, fixing accidental Moon/Zero-G reset), resets `PED/VEH_DENSITY = 1.0`, turns Infinite Ammo OFF, unlocks Relationship/Temperament/CCTV, restores `PCF 206/211/213/216/424`, and clears `player_proofs_mask = 0`.
+  - Fixed standalone **Sea Level**, **Native Height**, and **Body Morph** idle short-circuit (`need_ex_teardown`); stopped **`Auto-Clean`** from secretly repairing vehicle damage; fixed **Telekinesis** menu-open release and **Rainbomizer Player & Outfit** settling while menu is open.
+  - Fixed **`.ms` Script Runner** inline `#` / `//` comments and added `scripts::drain_ui_sync()` so script toggles (`god_mode`, `never_wanted`, `rainbomizer_*`, `set_time_scale`) stay synced with `MenyooState` instead of being clobbered by `sync_loop_mask()`.
+  - Fixed **SDK v2 Plugin 2D HUD >60 FPS strobe flicker** (double-buffered `snapshot_plugin_draw_cmds()` + `draw_volatile` text + clamped `host_set_weather` + `plugin_token` submenu counts); fixed `Ctrl+F7` hot-reload spurious menu-open latch and `Alt+H/B/V/T` quick-hotkey game-key leak; closed `HWAVEOUT` immediately on audio mute/disable; synced `pt-BR`/`fr-FR`/`es-ES` packs to **`635` strings each** (`100%` parity, `0` row labels `> 42` chars); **`177/177` full parallel release tests PASS (`0` warnings, `0` flakes)**.
+
+---
+
 ## v3.1.7 — Pure Non-Blocking Async Vehicle/Ped/Prop Streaming Fix, Fatal-Crash RVA Breadcrumbs, Native Seamless Player Height Scaling (`Mat34V`), Instant Rainbomizer Cold-Start, Balanced Header/Footer UI Polish & Lazy Click-Free Audio
 
 ### Non-Blocking Async Model Streaming, Native Zero-Artifact Height Scaling, Instant Rainbomizer & Audio/VRAM Refinement (Schema v37 — `1,041` Active RVAs, `211` Curated LSC Categories, `15,969` Catalog Entries)

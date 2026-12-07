@@ -40,6 +40,17 @@ pub enum ScriptStep {
     RainbomizerPeds(bool),
 }
 
+/// UI state sync events emitted by `.ms` scripts so `MenyooState` mirrors script-driven
+/// toggles cleanly (preventing `sync_loop_mask()` from clobbering active script cheats).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScriptUiSync {
+    GodMode(bool),
+    NeverWanted(bool),
+    RainboTraffic(bool),
+    RainboPeds(bool),
+    TimeScale(f32),
+}
+
 /// Discovered script file metadata shown in `Main Menu -> Scripts & Macros`.
 #[derive(Clone, Debug)]
 pub struct ScriptEntry {
@@ -66,10 +77,12 @@ struct RunningScript {
 
 static ACTIVE_SCRIPT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static HAS_SCRIPT_TOASTS: AtomicBool = AtomicBool::new(false);
+static HAS_SCRIPT_UI_SYNC: AtomicBool = AtomicBool::new(false);
 static SCRIPT_STUFF_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static SCRIPT_CATALOG: Mutex<Vec<ScriptEntry>> = Mutex::new(Vec::new());
 static RUNNING_SCRIPTS: Mutex<Vec<RunningScript>> = Mutex::new(Vec::new());
 static SCRIPT_TOASTS: Mutex<VecDeque<(String, String, String)>> = Mutex::new(VecDeque::new());
+static SCRIPT_UI_SYNC: Mutex<VecDeque<ScriptUiSync>> = Mutex::new(VecDeque::new());
 
 /// Lock-free `0.00 ms` idle check for the main simulation tick.
 #[inline]
@@ -271,6 +284,31 @@ fn push_script_toast(title: String, body: String) {
     }
 }
 
+/// Drains UI state sync events emitted by running `.ms` scripts (`0.00 ms` idle check).
+pub fn drain_ui_sync() -> Vec<ScriptUiSync> {
+    if !HAS_SCRIPT_UI_SYNC.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Ok(mut q) = SCRIPT_UI_SYNC.try_lock() {
+        while let Some(ev) = q.pop_front() {
+            out.push(ev);
+        }
+        HAS_SCRIPT_UI_SYNC.store(!q.is_empty(), Ordering::Release);
+    }
+    out
+}
+
+fn push_ui_sync(ev: ScriptUiSync) {
+    if let Ok(mut q) = SCRIPT_UI_SYNC.lock() {
+        if q.len() >= 64 {
+            q.pop_front();
+        }
+        q.push_back(ev);
+        HAS_SCRIPT_UI_SYNC.store(true, Ordering::Release);
+    }
+}
+
 /// Advances all active scripts non-blockingly on the main simulation tick.
 /// **0.00 ms** when 0 scripts are running!
 pub fn tick_scripts() {
@@ -377,25 +415,30 @@ fn dispatch_script_step(step: ScriptStep) {
             });
         }
         ScriptStep::SetTimeScale(scale) => {
+            push_ui_sync(ScriptUiSync::TimeScale(scale));
             let _ = hook::enqueue(MainThreadCmd::SetTimeScale(scale));
         }
         ScriptStep::GodMode(on) => {
             hook::set_loop_bit(hook::LOOP_PLAYER_GOD, on);
+            push_ui_sync(ScriptUiSync::GodMode(on));
             let _ = hook::enqueue(MainThreadCmd::SetPlayerGodMode(on));
         }
         ScriptStep::NeverWanted(on) => {
             hook::set_loop_bit(hook::LOOP_NEVER_WANTED, on);
+            push_ui_sync(ScriptUiSync::NeverWanted(on));
             if on {
                 let _ = hook::enqueue(MainThreadCmd::ClearWantedIfActive);
             }
         }
         ScriptStep::RainbomizerTraffic(on) => {
+            push_ui_sync(ScriptUiSync::RainboTraffic(on));
             let _ = hook::enqueue(MainThreadCmd::SetRainbomizerTraffic {
                 enabled: on,
                 include_all: false,
             });
         }
         ScriptStep::RainbomizerPeds(on) => {
+            push_ui_sync(ScriptUiSync::RainboPeds(on));
             let _ = hook::enqueue(MainThreadCmd::SetRainbomizerPeds {
                 enabled: on,
                 include_animals: false,
@@ -420,6 +463,24 @@ fn parse_bool_token(tok: &str) -> bool {
     )
 }
 
+fn strip_inline_comment(s: &str) -> &str {
+    let mut end = s.len();
+    if let Some(i) = s.find('#') {
+        end = end.min(i);
+    }
+    if let Some(i) = s.find("//") {
+        end = end.min(i);
+    }
+    s[..end].trim()
+}
+
+fn parse_first_bool_token(rest: &str) -> bool {
+    strip_inline_comment(rest)
+        .split_whitespace()
+        .next()
+        .is_some_and(parse_bool_token)
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
@@ -437,7 +498,12 @@ pub fn parse_script_source(src: &str) -> Vec<ScriptStep> {
         }
         let mut parts = trimmed.splitn(2, char::is_whitespace);
         let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
-        let rest = parts.next().unwrap_or("").trim();
+        let rest_raw = parts.next().unwrap_or("").trim();
+        let rest = if cmd == "notify" {
+            rest_raw
+        } else {
+            strip_inline_comment(rest_raw)
+        };
 
         if cmd == "repeat" {
             let count = match rest.split_whitespace().next() {
@@ -617,10 +683,12 @@ pub fn parse_script_source(src: &str) -> Vec<ScriptStep> {
                 .and_then(|t| t.parse::<f32>().ok())
                 .filter(|v| v.is_finite())
                 .map(|s| ScriptStep::SetTimeScale(s.clamp(0.10, 2.00))),
-            "god_mode" => Some(ScriptStep::GodMode(parse_bool_token(rest))),
-            "never_wanted" => Some(ScriptStep::NeverWanted(parse_bool_token(rest))),
-            "rainbomizer_traffic" => Some(ScriptStep::RainbomizerTraffic(parse_bool_token(rest))),
-            "rainbomizer_peds" => Some(ScriptStep::RainbomizerPeds(parse_bool_token(rest))),
+            "god_mode" => Some(ScriptStep::GodMode(parse_first_bool_token(rest))),
+            "never_wanted" => Some(ScriptStep::NeverWanted(parse_first_bool_token(rest))),
+            "rainbomizer_traffic" => {
+                Some(ScriptStep::RainbomizerTraffic(parse_first_bool_token(rest)))
+            }
+            "rainbomizer_peds" => Some(ScriptStep::RainbomizerPeds(parse_first_bool_token(rest))),
             _ => None,
         };
 
@@ -780,5 +848,58 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].filename, "small.ms");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v318_script_inline_comments_and_ui_sync_queue() {
+        let _guard = crate::TEST_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = drain_ui_sync();
+
+        let src = r#"
+            god_mode on # enable invincibility
+            never_wanted true // clear wanted level
+            rainbomizer_traffic 1 # randomize cars
+            rainbomizer_peds off // disable ped rainbo
+            set_time_scale 0.50 # half speed
+            set_time 18 30 # golden hour
+            teleport 10.0 20.0 30.0 # target coords
+        "#;
+        let steps = parse_script_source(src);
+        assert_eq!(
+            steps,
+            vec![
+                ScriptStep::GodMode(true),
+                ScriptStep::NeverWanted(true),
+                ScriptStep::RainbomizerTraffic(true),
+                ScriptStep::RainbomizerPeds(false),
+                ScriptStep::SetTimeScale(0.50),
+                ScriptStep::SetTime {
+                    hour: 18,
+                    minute: 30,
+                    second: 0,
+                },
+                ScriptStep::Teleport([10.0, 20.0, 30.0]),
+            ]
+        );
+
+        for s in steps {
+            dispatch_script_step(s);
+        }
+        let synced = drain_ui_sync();
+        assert_eq!(
+            synced,
+            vec![
+                ScriptUiSync::GodMode(true),
+                ScriptUiSync::NeverWanted(true),
+                ScriptUiSync::RainboTraffic(true),
+                ScriptUiSync::RainboPeds(false),
+                ScriptUiSync::TimeScale(0.50),
+            ]
+        );
+        // Subsequent drain must be empty (`0.00 ms` idle check).
+        assert!(drain_ui_sync().is_empty());
+        hook::set_loop_mask(0);
     }
 }

@@ -89,6 +89,15 @@ pub fn is_device_open() -> bool {
 
 pub fn set_enabled(on: bool) {
     SOUND_ENABLED.store(on, Ordering::Relaxed);
+    if !on
+        && AUDIO_DEVICE_OPEN.load(Ordering::Relaxed)
+        && let Some(engine) = ENGINE.get()
+    {
+        // Lock `queue` briefly before notifying so `mixer_thread` cannot miss the wake between
+        // reading `SOUND_ENABLED` and entering `wait_timeout(IDLE_CLOSE_TIMEOUT)`.
+        let _guard = engine.queue.lock().unwrap_or_else(|e| e.into_inner());
+        engine.wake.notify_one();
+    }
 }
 
 pub fn is_enabled() -> bool {
@@ -96,7 +105,15 @@ pub fn is_enabled() -> bool {
 }
 
 pub fn set_volume(percent: u32) {
-    SOUND_VOLUME.store(percent.min(100), Ordering::Relaxed);
+    let clamped = percent.min(100);
+    SOUND_VOLUME.store(clamped, Ordering::Relaxed);
+    if clamped == 0
+        && AUDIO_DEVICE_OPEN.load(Ordering::Relaxed)
+        && let Some(engine) = ENGINE.get()
+    {
+        let _guard = engine.queue.lock().unwrap_or_else(|e| e.into_inner());
+        engine.wake.notify_one();
+    }
 }
 
 pub fn volume() -> u32 {
@@ -682,13 +699,24 @@ fn mixer_thread(engine: &'static AudioEngine) {
             while q.voices.is_empty() && tail_silence == 0 {
                 if handle.is_null() {
                     q = engine.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                } else if !SOUND_ENABLED.load(Ordering::Relaxed)
+                    || SOUND_VOLUME.load(Ordering::Relaxed) == 0
+                {
+                    // Sound disabled or muted: close `HWAVEOUT` immediately instead of waiting 20s!
+                    drop(q);
+                    close_wave_out_clean(&mut handle, &mut headers, &mut prepared);
+                    next_slot = 0;
+                    fresh_open = false;
+                    q = engine.queue.lock().unwrap_or_else(|e| e.into_inner());
                 } else {
                     let (next_q, wait_res) = engine
                         .wake
                         .wait_timeout(q, IDLE_CLOSE_TIMEOUT)
                         .unwrap_or_else(|e| e.into_inner());
                     q = next_q;
-                    if wait_res.timed_out() && q.voices.is_empty() && tail_silence == 0 {
+                    let muted = !SOUND_ENABLED.load(Ordering::Relaxed)
+                        || SOUND_VOLUME.load(Ordering::Relaxed) == 0;
+                    if (wait_res.timed_out() || muted) && q.voices.is_empty() && tail_silence == 0 {
                         drop(q);
                         close_wave_out_clean(&mut handle, &mut headers, &mut prepared);
                         next_slot = 0;

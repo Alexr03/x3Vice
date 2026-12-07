@@ -211,6 +211,7 @@ pub struct PluginMenuItemSnapshot {
 }
 
 struct LoadedPlugin {
+    plugin_token: u32,
     hmodule: usize,
     filename: String,
     name: String,
@@ -295,6 +296,7 @@ impl PluginRegistry {
 static PLUGIN_COUNT: AtomicUsize = AtomicUsize::new(0);
 static HAS_PLUGIN_TOASTS: AtomicBool = AtomicBool::new(false);
 static HAS_PLUGIN_DRAW_CMDS: AtomicBool = AtomicBool::new(false);
+static IN_PLUGIN_TICK: AtomicBool = AtomicBool::new(false);
 static PLUGINS_ENABLED: AtomicBool = AtomicBool::new(true);
 
 static CACHED_PED: AtomicU64 = AtomicU64::new(0);
@@ -309,20 +311,37 @@ static PLUGIN_REGISTRY: Mutex<PluginRegistry> = Mutex::new(PluginRegistry::new()
 static PLUGIN_STUFF_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static PLUGIN_RVAS: Mutex<Option<Arc<RvaTable>>> = Mutex::new(None);
 static PLUGIN_TOASTS: Mutex<VecDeque<(String, String, String)>> = Mutex::new(VecDeque::new());
-static PLUGIN_DRAW_QUEUE: Mutex<Vec<PluginDrawCmd>> = Mutex::new(Vec::new());
+static PLUGIN_DRAW_STAGE: Mutex<Vec<PluginDrawCmd>> = Mutex::new(Vec::new());
+static PLUGIN_DRAW_FRONT: Mutex<Vec<PluginDrawCmd>> = Mutex::new(Vec::new());
 
-/// Fast lock-free check (`0.00 ms`) for whether SDK v2 plugins queued any 2D overlay draw commands.
+/// Fast lock-free check (`0.00 ms`) for whether SDK v2 plugins have active 2D overlay draw commands.
 #[inline]
 pub fn has_plugin_draw_cmds() -> bool {
     HAS_PLUGIN_DRAW_CMDS.load(Ordering::Acquire)
 }
 
-/// Drains all queued SDK v2 2D overlay draw primitives once per rendered frame.
+/// Non-destructively snapshots the latest double-buffered SDK v2 2D overlay draw primitives.
+///
+/// Safe for render rates higher than the simulation tick rate (e.g. 120–240 FPS rendering vs
+/// 60 Hz `tick_plugins()`): never clears the front buffer mid-tick, eliminating 30–60 Hz HUD
+/// strobe flicker. `tick_plugins()` swaps in the next frame's commands atomically.
+pub fn snapshot_plugin_draw_cmds() -> Vec<PluginDrawCmd> {
+    if !HAS_PLUGIN_DRAW_CMDS.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    if let Ok(q) = PLUGIN_DRAW_FRONT.try_lock() {
+        q.clone()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Destructively drains all queued SDK v2 2D overlay draw primitives (retained for tests / callers).
 pub fn take_plugin_draw_cmds() -> Vec<PluginDrawCmd> {
     if !HAS_PLUGIN_DRAW_CMDS.load(Ordering::Acquire) {
         return Vec::new();
     }
-    if let Ok(mut q) = PLUGIN_DRAW_QUEUE.try_lock() {
+    if let Ok(mut q) = PLUGIN_DRAW_FRONT.try_lock() {
         HAS_PLUGIN_DRAW_CMDS.store(false, Ordering::Release);
         std::mem::take(&mut *q)
     } else {
@@ -479,8 +498,12 @@ pub fn unload_all_plugins() {
 
 fn unload_all_plugins_locked() {
     PLUGIN_COUNT.store(0, Ordering::Release);
+    IN_PLUGIN_TICK.store(false, Ordering::Release);
     HAS_PLUGIN_DRAW_CMDS.store(false, Ordering::Release);
-    if let Ok(mut dq) = PLUGIN_DRAW_QUEUE.lock() {
+    if let Ok(mut dq) = PLUGIN_DRAW_STAGE.lock() {
+        dq.clear();
+    }
+    if let Ok(mut dq) = PLUGIN_DRAW_FRONT.lock() {
         dq.clear();
     }
     let drained: Vec<LoadedPlugin> = {
@@ -615,6 +638,7 @@ fn load_single_plugin_locked(path: &Path) -> Result<String, String> {
         }
     }
     reg.plugins.push(LoadedPlugin {
+        plugin_token: token,
         hmodule: hmod as usize,
         filename: filename.clone(),
         name: name.clone(),
@@ -649,20 +673,30 @@ pub fn tick_plugins() {
     if PLUGIN_COUNT.load(Ordering::Relaxed) == 0 {
         return;
     }
-    // Clear any unconsumed previous-tick 2D HUD commands so multiple simulation ticks within one
-    // render interval never double-stack translucent plugin HUD overlays on top of each other!
-    if HAS_PLUGIN_DRAW_CMDS.load(Ordering::Relaxed)
-        && let Ok(mut dq) = PLUGIN_DRAW_QUEUE.try_lock()
-    {
-        dq.clear();
-        HAS_PLUGIN_DRAW_CMDS.store(false, Ordering::Release);
-    }
     let ticks: Vec<PluginTickFn> = match PLUGIN_REGISTRY.try_lock() {
         Ok(reg) => reg.plugins.iter().filter_map(|p| p.tick_fn).collect(),
         Err(_) => return,
     };
+    if let Ok(mut stage) = PLUGIN_DRAW_STAGE.lock() {
+        stage.clear();
+    }
+    IN_PLUGIN_TICK.store(true, Ordering::Release);
     for tick in ticks {
         let _ = catch_unwind(AssertUnwindSafe(|| tick()));
+    }
+    IN_PLUGIN_TICK.store(false, Ordering::Release);
+
+    // Atomically swap staged 2D HUD commands into the render front buffer so renderers
+    // faster than the simulation tick rate read a consistent frame with zero strobe flicker.
+    let staged = if let Ok(mut stage) = PLUGIN_DRAW_STAGE.lock() {
+        std::mem::take(&mut *stage)
+    } else {
+        Vec::new()
+    };
+    let has_any = !staged.is_empty();
+    if let Ok(mut front) = PLUGIN_DRAW_FRONT.lock() {
+        *front = staged;
+        HAS_PLUGIN_DRAW_CMDS.store(has_any, Ordering::Release);
     }
 }
 
@@ -691,7 +725,7 @@ pub fn loaded_plugins_summary() -> Vec<LoadedPluginSummary> {
             let submenu_count = reg
                 .submenus
                 .iter()
-                .filter(|s| s.plugin_name == p.name)
+                .filter(|s| s.plugin_token == p.plugin_token)
                 .count();
             LoadedPluginSummary {
                 name: p.name.clone(),
@@ -1212,9 +1246,10 @@ extern "C" fn host_equip_wardrobe_item(item_hash32: u32, var_hash32: u32) -> boo
 }
 
 extern "C" fn host_set_weather(weather_id: i32, lock: bool) -> bool {
+    let clamped = weather_id.clamp(-1, 64);
     hook::enqueue(MainThreadCmd::ForceWeather {
-        prev: weather_id,
-        next: weather_id,
+        prev: clamped,
+        next: clamped,
         interp: 1.0,
         lock,
     })
@@ -1235,33 +1270,38 @@ extern "C" fn host_set_time_scale(scale: f32) -> bool {
     hook::enqueue(MainThreadCmd::SetTimeScale(scale.clamp(0.10, 2.00)))
 }
 
+fn push_plugin_draw_cmd(cmd: PluginDrawCmd) {
+    if IN_PLUGIN_TICK.load(Ordering::Acquire) {
+        if let Ok(mut stage) = PLUGIN_DRAW_STAGE.try_lock()
+            && stage.len() < 256
+        {
+            stage.push(cmd);
+        }
+    } else if let Ok(mut front) = PLUGIN_DRAW_FRONT.try_lock()
+        && front.len() < 256
+    {
+        front.push(cmd);
+        HAS_PLUGIN_DRAW_CMDS.store(true, Ordering::Release);
+    }
+}
+
 extern "C" fn host_draw_overlay_rect(x: i32, y: i32, w: i32, h: i32, rgba: u32) {
     if w <= 0 || h <= 0 {
         return;
     }
-    if let Ok(mut q) = PLUGIN_DRAW_QUEUE.try_lock()
-        && q.len() < 256
-    {
-        q.push(PluginDrawCmd::Rect { x, y, w, h, rgba });
-        HAS_PLUGIN_DRAW_CMDS.store(true, Ordering::Release);
-    }
+    push_plugin_draw_cmd(PluginDrawCmd::Rect { x, y, w, h, rgba });
 }
 
 extern "C" fn host_draw_overlay_text(x: i32, y: i32, text: *const c_char, rgba: u32) {
     let Some(s) = read_cstr_opt(text) else {
         return;
     };
-    if let Ok(mut q) = PLUGIN_DRAW_QUEUE.try_lock()
-        && q.len() < 256
-    {
-        q.push(PluginDrawCmd::Text {
-            x,
-            y,
-            text: s,
-            rgba,
-        });
-        HAS_PLUGIN_DRAW_CMDS.store(true, Ordering::Release);
-    }
+    push_plugin_draw_cmd(PluginDrawCmd::Text {
+        x,
+        y,
+        text: s,
+        rgba,
+    });
 }
 
 extern "C" fn host_add_action(
@@ -1540,6 +1580,52 @@ mod tests {
             }
             other => panic!("expected slider, got {other:?}"),
         }
+
+        unload_all_plugins();
+    }
+
+    #[test]
+    fn v318_plugin_draw_double_buffer_no_strobe_and_weather_clamp() {
+        let _guard = crate::TEST_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unload_all_plugins();
+
+        // Direct overlay draw populates front buffer; consecutive snapshots must NOT strobe/empty!
+        let txt = CString::new("HUD Counter 42").unwrap();
+        host_draw_overlay_rect(10, 20, 120, 28, 0x1020_30CC);
+        host_draw_overlay_text(16, 24, txt.as_ptr(), 0xFFFF_FFFF);
+        assert!(has_plugin_draw_cmds());
+
+        let snap1 = snapshot_plugin_draw_cmds();
+        let snap2 = snapshot_plugin_draw_cmds();
+        assert_eq!(snap1.len(), 2);
+        assert_eq!(snap1, snap2, "non-destructive snapshots must never strobe at >60 FPS");
+        assert!(has_plugin_draw_cmds());
+
+        // Simulated empty plugin tick swaps front buffer to empty cleanly (`0.00 ms` idle).
+        {
+            let mut reg = PLUGIN_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            reg.plugins.push(LoadedPlugin {
+                plugin_token: 999,
+                hmodule: 0,
+                filename: "mock.dll".into(),
+                name: "Mock".into(),
+                version: "1.0".into(),
+                author: "Test".into(),
+                description: String::new(),
+                tick_fn: None,
+                shutdown_fn: None,
+            });
+            PLUGIN_COUNT.store(1, Ordering::Release);
+        }
+        tick_plugins();
+        assert!(!has_plugin_draw_cmds());
+        assert!(snapshot_plugin_draw_cmds().is_empty());
+
+        // Out-of-bounds weather IDs are accepted safely after clamping to `-1..=64`.
+        let _ = host_set_weather(-999, false);
+        let _ = host_set_weather(999, true);
 
         unload_all_plugins();
     }

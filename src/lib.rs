@@ -75,6 +75,7 @@ static PAD_TIMER_NEEDS_SYNC: AtomicBool = AtomicBool::new(true);
 static LAST_POLL_OPEN_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_WNDPROC_OPEN_MS: AtomicU64 = AtomicU64::new(0);
 static PREV_RELOAD: AtomicBool = AtomicBool::new(false);
+static RELOAD_WAIT_OPEN_RELEASE: AtomicBool = AtomicBool::new(false);
 static PREV_OPEN_KEY: AtomicBool = AtomicBool::new(false);
 static PREV_F6: AtomicBool = AtomicBool::new(false);
 static PREV_FC_TOG: AtomicBool = AtomicBool::new(false);
@@ -486,6 +487,7 @@ pub fn notify_focus_lost() {
 
 fn reset_focus_input_state(clear_latches: bool) {
     PREV_RELOAD.store(false, Ordering::Relaxed);
+    RELOAD_WAIT_OPEN_RELEASE.store(false, Ordering::Relaxed);
     PREV_OPEN_KEY.store(false, Ordering::Relaxed);
     PREV_F6.store(false, Ordering::Relaxed);
     PREV_FC_TOG.store(false, Ordering::Relaxed);
@@ -2666,8 +2668,14 @@ fn poll_keyboard_now() {
     let reload_chord = ctrl && open_raw;
     let trigger_reload =
         (reload_chord && !PREV_RELOAD.swap(reload_chord, Ordering::Relaxed)) || wnd_reload;
+    if !open_raw {
+        RELOAD_WAIT_OPEN_RELEASE.store(false, Ordering::Relaxed);
+    } else if reload_chord || wnd_reload {
+        // Prevent releasing `Ctrl` a few ms before releasing `F7` from spuriously opening the menu!
+        RELOAD_WAIT_OPEN_RELEASE.store(true, Ordering::Relaxed);
+    }
 
-    let open = open_raw && !ctrl;
+    let open = open_raw && !ctrl && !RELOAD_WAIT_OPEN_RELEASE.load(Ordering::Relaxed);
     let was_open_key = PREV_OPEN_KEY.swap(open, Ordering::Relaxed);
     let open_rising = open && !was_open_key;
     let last_wnd = LAST_WNDPROC_OPEN_MS.load(Ordering::Relaxed);
@@ -3371,7 +3379,7 @@ pub fn wants_memory_telemetry() -> bool {
 }
 
 #[inline]
-fn blocks_game_vk_with_ctrl(vk: u32, ctrl_held: bool) -> bool {
+fn blocks_game_vk_with_mods(vk: u32, ctrl_held: bool, alt_held: bool) -> bool {
     if !enabled() {
         return false;
     }
@@ -3386,7 +3394,12 @@ fn blocks_game_vk_with_ctrl(vk: u32, ctrl_held: bool) -> bool {
         return true;
     }
     if !BRIDGE.menu_open.load(Ordering::Relaxed) {
-        return false;
+        // Block `H/B/V/T` strictly while `Alt` is held and Quick Hotkeys are active so
+        // `Alt+H/B/V/T` never leaks camera/horn/headlight inputs into the game!
+        return alt_held
+            && !ctrl_held
+            && QUICK_HOTKEYS_ACTIVE.load(Ordering::Relaxed)
+            && matches!(vk, 0x48 | 0x42 | 0x56 | 0x54);
     }
     if config::block_all_game_input_while_open() {
         return is_keyboard_vk(vk) || matches!(vk, 0x01..=0x06);
@@ -3398,6 +3411,12 @@ fn blocks_game_vk_with_ctrl(vk: u32, ctrl_held: bool) -> bool {
     matches!(vk, 0x25..=0x28)
 }
 
+#[cfg(test)]
+#[inline]
+fn blocks_game_vk_with_ctrl(vk: u32, ctrl_held: bool) -> bool {
+    blocks_game_vk_with_mods(vk, ctrl_held, false)
+}
+
 /// Returns whether Win32 virtual key `vk` should be blocked from reaching the host game.
 ///
 /// - While a Menyoo `text_prompt` (e.g. Search / Custom Coords) or keybind rebind is active
@@ -3406,14 +3425,18 @@ fn blocks_game_vk_with_ctrl(vk: u32, ctrl_held: bool) -> bool {
 /// - During normal menu navigation: blocks ONLY the configured open toggle key (`open_vk`,
 ///   default `F7`), the 4 keyboard Arrow Keys (`VK_LEFT 0x25`, `VK_UP 0x26`, `VK_RIGHT 0x27`,
 ///   `VK_DOWN 0x28`), and `F` (`0x46`) strictly while `Ctrl` is held (`Ctrl+F` Global Menu Search).
-/// - Leaves `WASD`, plain `F`, `Enter`, `Backspace`, `Space`, `Esc`, Numpad, mouse buttons, and
-///   all other keys completely untouched for the game during normal menu navigation.
+/// - While closed with Quick Hotkeys enabled: blocks `H/B/V/T` strictly while `Alt` is held
+///   (`Alt+H/B/V/T`), leaving plain `H/B/V/T`, `WASD`, `Enter`, `Backspace`, `Space`, `Esc`,
+///   Numpad, mouse buttons, and all other keys completely untouched.
 pub fn blocks_game_vk(vk: u32) -> bool {
-    let ctrl_f_guard = vk == 0x46
-        && BRIDGE.menu_open.load(Ordering::Relaxed)
-        && key_down(0x11)
-        && !key_down(0x12);
-    blocks_game_vk_with_ctrl(vk, ctrl_f_guard)
+    let menu_open = BRIDGE.menu_open.load(Ordering::Relaxed);
+    let ctrl_f_guard = vk == 0x46 && menu_open && key_down(0x11) && !key_down(0x12);
+    let alt_quick_guard = !menu_open
+        && QUICK_HOTKEYS_ACTIVE.load(Ordering::Relaxed)
+        && matches!(vk, 0x48 | 0x42 | 0x56 | 0x54)
+        && key_down(0x12)
+        && !key_down(0x11);
+    blocks_game_vk_with_mods(vk, ctrl_f_guard, alt_quick_guard)
 }
 
 /// Returns whether a Win32 virtual key belongs to Menyoo and should be blocked from the game.
@@ -5601,5 +5624,31 @@ mod tests {
         assert_eq!(input_poll_sleep_ms(false, true), 8);
         assert_eq!(winmm_idle_rescan_ms(false), 1000);
         assert_eq!(winmm_idle_rescan_ms(true), 250);
+    }
+
+    #[test]
+    fn v318_alt_quick_hotkeys_block_only_with_alt_and_reload_release_latch_resets() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_en = PREVIEW_FORCED.swap(true, Ordering::SeqCst);
+        let prev_q = QUICK_HOTKEYS_ACTIVE.swap(true, Ordering::SeqCst);
+        with_state_mut(|s| s.close_menu());
+
+        // Plain H/B/V/T without Alt NEVER blocked while menu closed; with Alt ONLY H/B/V/T blocked!
+        for vk in [0x48u32, 0x42, 0x56, 0x54] {
+            assert!(!blocks_game_vk_with_mods(vk, false, false), "plain vk {vk:#x} must pass");
+            assert!(blocks_game_vk_with_mods(vk, false, true), "Alt+vk {vk:#x} must block");
+            assert!(!blocks_game_vk_with_mods(vk, true, true), "Ctrl+Alt+vk {vk:#x} must pass");
+        }
+        assert!(!blocks_game_vk_with_mods(0x57, false, true), "Alt+W is not a quick hotkey");
+        QUICK_HOTKEYS_ACTIVE.store(false, Ordering::SeqCst);
+        assert!(!blocks_game_vk_with_mods(0x56, false, true), "disabled quick_hotkeys never blocks Alt+V");
+
+        // Reload-release latch resets cleanly on focus loss
+        RELOAD_WAIT_OPEN_RELEASE.store(true, Ordering::SeqCst);
+        reset_focus_input_state(false);
+        assert!(!RELOAD_WAIT_OPEN_RELEASE.load(Ordering::SeqCst));
+
+        QUICK_HOTKEYS_ACTIVE.store(prev_q, Ordering::SeqCst);
+        PREVIEW_FORCED.store(prev_en, Ordering::SeqCst);
     }
 }
