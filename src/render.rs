@@ -2185,13 +2185,13 @@ fn derive_modern_palette(cfg: &super::config::X3ViceConfig) -> ModernPalette {
 
     // Pick signature glow color for outer border & subtle glass tint.
     let sig = if tb_is_dark || tb_is_white { ac } else { tb };
-    let border = Rgba::new(sig.r, sig.g, sig.b, 185);
+    let border = if tb_is_dark { Rgba::new(255, 255, 255, 30) } else { Rgba::new(sig.r, sig.g, sig.b, 185) };
 
     // Header diagonal gradient (`hero.svg`: bright top-left -> slightly richer bottom-right).
     let (head_top, head_bot) = if tb_is_dark {
         (
-            mix_rgba(Rgba::new(14, 20, 32, 248), ac, 0.14, 248),
-            mix_rgba(Rgba::new(7, 11, 19, 248), ac, 0.06, 248),
+            Rgba::new(tb.r, tb.g, tb.b, 248),
+            Rgba::new(tb.r, tb.g, tb.b, 248),
         )
     } else if tb_is_white {
         (
@@ -2402,7 +2402,7 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
         return None;
     }
     match item.action {
-        Action::OpenSub(target) => Some(match target {
+        Action::OpenSub(target) => Some(match crate::menu::icon_page(target) {
             SubmenuId::Players
             | SubmenuId::PedSpawner
             | SubmenuId::PlayAsAnimals
@@ -2476,10 +2476,11 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
             | SubmenuId::SettingsMenuPos
             | SubmenuId::SettingsSound
             | SubmenuId::SettingsFreeCamBinds => MenuIcon::Settings,
-            SubmenuId::MainMenu => MenuIcon::Misc,
+            SubmenuId::MainMenu | SubmenuId::Page(_) => MenuIcon::Misc,
         }),
         Action::OpenTextPrompt(
-            TextPromptKind::VehicleSearch
+            TextPromptKind::GlobalMenuSearch
+            | TextPromptKind::VehicleSearch
             | TextPromptKind::WeaponSearch
             | TextPromptKind::PropSearch
             | TextPromptKind::PedSearch
@@ -3930,7 +3931,9 @@ impl X3ViceRenderer {
         let title_shift_y = if shop_sub_badge.is_some() { -6 } else { 2 };
         let ty = header_y + (banner_h - title_lay.th) / 2 + title_shift_y;
         let head_luma = 0.5 * (color_luma(pal.head_top) + color_luma(pal.head_bot));
-        let title_outline = if color_luma(cfg.titletext) > 160.0 {
+        let title_outline = if head_luma < 40.0 {
+            None // light type on a flat dark header needs no outline
+        } else if color_luma(cfg.titletext) > 160.0 {
             Some((Rgba::new(4, 14, 26, 235), if title_lay.px >= 34 { 2 } else { 1 }))
         } else if head_luma < 80.0 {
             Some((Rgba::new(0, 0, 0, 200), 1))
@@ -6412,7 +6415,7 @@ fn compute_modern_footer_layout(
         super::config::vk_name(open_key_vk).to_uppercase()
     };
     let toggle_word = crate::i18n::tr("TOGGLE");
-    let full_badge = format!("{key_lbl} {toggle_word}  •  DX12");
+    let full_badge = format!("{key_lbl} {toggle_word}");
     let badge_text = if text_rast.measure(&full_badge, MenuFont::Arial, 13, true).0 <= max_badge_w {
         full_badge
     } else {
@@ -6584,6 +6587,9 @@ fn layout_header_title(
     } else {
         23
     };
+    if is_modern && !centre {
+        title_px = (title_px * 7 / 10).max(20); // left-aligned titles read as a heading, not a banner
+    }
     let (mut tw, mut th) = text_rast.measure(title, font, title_px, true);
     while tw > max_title_w && title_px > 16 {
         title_px -= 2;

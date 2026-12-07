@@ -412,6 +412,26 @@ pub const THEMES: &[X3ViceTheme] = &[
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
     },
+    // x3Vice: flat black surface, plain sans type, the brand's blue as the one accent.
+    X3ViceTheme {
+        name: "x3Vice",
+        gradients: false,
+        rainbow: false,
+        thin_line_over_footer: false,
+        titlebox: Rgba::new(8, 9, 12, 250),
+        bg: Rgba::new(8, 9, 12, 240),
+        titletext: Rgba::new(244, 245, 247, 255),
+        optiontext: Rgba::new(255, 255, 255, 255),
+        selectedtext: Rgba::new(255, 255, 255, 255),
+        optionbreaks: Rgba::new(138, 146, 160, 255),
+        optioncount: Rgba::new(138, 146, 160, 255),
+        selectionhi: Rgba::new(36, 116, 255, 255),
+        accent: Rgba::new(36, 116, 255, 255),
+        font_title: MenuFont::Arial,
+        font_options: MenuFont::Arial,
+        font_selection: MenuFont::Arial,
+        font_breaks: MenuFont::Arial,
+    },
 ];
 
 /// Classic x3Vice neon/color presets (`_vNeonColours` in `ModelNames.h`).
@@ -737,16 +757,16 @@ pub fn parse_vk_any(v: &str) -> Option<u8> {
 
 impl Default for X3ViceConfig {
     fn default() -> Self {
-        let t = &THEMES[0];
+        let t = &THEMES[THEMES.len() - 1]; // x3Vice
         Self {
             sync_with_config: true,
             open_key_vk: 0x76, // VK_F7
             menu_pos_x: 0.0,
             menu_pos_y: 0.0,
-            titlebox_globe: true,
-            centre_title: true,
+            titlebox_globe: false,
+            centre_title: false,
             centre_options: false,
-            centre_breaks: true,
+            centre_breaks: false,
             gradients: t.gradients,
             rainbow_mode: t.rainbow,
             thin_line_over_footer: t.thin_line_over_footer,
@@ -790,7 +810,7 @@ impl Default for X3ViceConfig {
             vision_contrast: 1.0,
             vision_saturation: 1.0,
             mouse_support: true,
-            category_banners: true,
+            category_banners: false,
             show_previews: false,
             fps_cap_idx: 0,
             freecam_fwd_vk: 0x57,    // W
