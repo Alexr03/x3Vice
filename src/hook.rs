@@ -34,6 +34,7 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use super::menu::BRIDGE;
+use super::natives::{self, Arg};
 use super::trainer::{self, RvaTable};
 
 /// Bitmask flags for continuous per-frame / periodic main-thread trainer loops.
@@ -12262,7 +12263,11 @@ fn apply_player_invisible(base: u64, rvas: &RvaTable, invisible: bool) {
         return;
     };
     if invisible {
-        if rvas.fn_set_entity_alpha != 0 {
+        if let Some(native) = natives::prefer("set_entity_alpha", rvas.fn_set_entity_alpha) {
+            if let Some(h) = get_entity_script_handle(base, rvas, ped) {
+                let _ = natives::call(native, &[Arg::H(h.0), Arg::I(0), Arg::B(false)]);
+            }
+        } else if rvas.fn_set_entity_alpha != 0 {
             let f: extern "system" fn(u64, u32, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
             f(ped, 0, 0);
@@ -12384,18 +12389,27 @@ fn apply_ignored_by_all(base: u64, rvas: &RvaTable, ignore: bool) {
     let np = resolve_local_net_player(base, rvas);
     if np > 0x10000 {
         DIAG_NET_PLAYER.store(np, Ordering::Relaxed);
-        if rvas.fn_set_police_ignore_player != 0 {
-            let f: extern "system" fn(u64, u8) = unsafe {
-                std::mem::transmute((base + rvas.fn_set_police_ignore_player) as usize)
-            };
-            f(np, u8::from(ignore));
+    }
+    let ped_h = read_local_ped(base, rvas).and_then(|p| get_entity_script_handle(base, rvas, p));
+    if let Some(native) = natives::prefer("set_police_ignore_player", rvas.fn_set_police_ignore_player) {
+        if let Some(h) = ped_h {
+            let _ = natives::call(native, &[Arg::H(h.0), Arg::B(ignore)]);
         }
-        if rvas.fn_set_everyone_ignore_player != 0 {
-            let f: extern "system" fn(u64, u8) = unsafe {
-                std::mem::transmute((base + rvas.fn_set_everyone_ignore_player) as usize)
-            };
-            f(np, u8::from(ignore));
+    } else if np > 0x10000 && rvas.fn_set_police_ignore_player != 0 {
+        let f: extern "system" fn(u64, u8) = unsafe {
+            std::mem::transmute((base + rvas.fn_set_police_ignore_player) as usize)
+        };
+        f(np, u8::from(ignore));
+    }
+    if let Some(native) = natives::prefer("set_everyone_ignore_player", rvas.fn_set_everyone_ignore_player) {
+        if let Some(h) = ped_h {
+            let _ = natives::call(native, &[Arg::H(h.0), Arg::B(ignore)]);
         }
+    } else if np > 0x10000 && rvas.fn_set_everyone_ignore_player != 0 {
+        let f: extern "system" fn(u64, u8) = unsafe {
+            std::mem::transmute((base + rvas.fn_set_everyone_ignore_player) as usize)
+        };
+        f(np, u8::from(ignore));
     }
     if let Some(ped) = read_local_ped(base, rvas) {
         // Verified `ePedScriptConfigFlags` (Story Mode equivalent of MP CNetGamePlayer ignore flags):
@@ -13132,7 +13146,11 @@ fn read_weapon_clip_counts(cur: u64, rvas: &RvaTable) -> (i32, i32) {
 /// Native ped-wide `SET_PED_INFINITE_AMMO` on `CPedInventory` ammo storage.
 /// Leaves per-weapon chamber/cocked state untouched so bolt/charging-handle rifles fire cleanly!
 fn apply_weapon_inf_ammo(base: u64, rvas: &RvaTable, enable: bool) {
-    if rvas.fn_set_ped_inf_ammo != 0
+    if let Some(native) = natives::prefer("set_ped_inf_ammo", rvas.fn_set_ped_inf_ammo) {
+        if let Some(h) = read_local_ped(base, rvas).and_then(|p| get_entity_script_handle(base, rvas, p)) {
+            let _ = natives::call(native, &[Arg::H(h.0), Arg::B(enable)]);
+        }
+    } else if rvas.fn_set_ped_inf_ammo != 0
         && let Some((_ped, _ent_id, inv)) = read_local_ped_inventory_alt(base, rvas)
     {
         let set_ped_inf: extern "system" fn(u64, u8) =
@@ -13149,8 +13167,13 @@ fn apply_weapon_inf_ammo(base: u64, rvas: &RvaTable, enable: bool) {
 /// Native `SET_PED_INFINITE_AMMO_CLIP` + ped ammo-comp bit 11 + real `CWeapon::SetAmmoInClip`.
 /// Never alters weapon ammo type, so normal reloading remains 100% intact when turned OFF!
 fn apply_weapon_no_reload(base: u64, rvas: &RvaTable, enable: bool) {
+    if let Some(native) = natives::prefer("set_ped_inf_clip", rvas.fn_set_ped_inf_clip)
+        && let Some(h) = read_local_ped(base, rvas).and_then(|p| get_entity_script_handle(base, rvas, p))
+    {
+        let _ = natives::call(native, &[Arg::H(h.0), Arg::B(enable)]);
+    }
     if let Some((_ped, ent_id, inv)) = read_local_ped_inventory_alt(base, rvas) {
-        if rvas.fn_set_ped_inf_clip != 0 {
+        if rvas.fn_set_ped_inf_clip != 0 && natives::prefer("set_ped_inf_clip", rvas.fn_set_ped_inf_clip).is_none() {
             let set_inf_clip: extern "system" fn(u64, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_set_ped_inf_clip) as usize) };
             set_inf_clip(inv + 0x190, u8::from(enable));
@@ -19886,7 +19909,11 @@ fn apply_vehicle_invisible(base: u64, rvas: &RvaTable, invisible: bool) {
         return;
     };
     if invisible {
-        if rvas.fn_set_entity_alpha != 0 {
+        if let Some(native) = natives::prefer("set_entity_alpha", rvas.fn_set_entity_alpha) {
+            if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+                let _ = natives::call(native, &[Arg::H(h.0), Arg::I(0), Arg::B(false)]);
+            }
+        } else if rvas.fn_set_entity_alpha != 0 {
             let f: extern "system" fn(u64, u32, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
             f(veh, 0, 0);
@@ -21937,7 +21964,9 @@ fn apply_set_wanted_level_6star(base: u64, rvas: &RvaTable, stars: i32) {
     let clamped = stars.clamp(0, 6);
     let cap = if clamped >= 6 { 6u32 } else { 5u32 };
     if clamped >= 6 {
-        if rvas.fn_set_max_wanted_level != 0 {
+        if let Some(native) = natives::prefer("set_max_wanted_level", rvas.fn_set_max_wanted_level) {
+            let _ = natives::call(native, &[Arg::I(6)]);
+        } else if rvas.fn_set_max_wanted_level != 0 {
             // SAFETY: verified 1-arg `set_max_wanted_level(u32 max_stars)` updating max stars + max points!
             let set_max: extern "system" fn(u32) =
                 unsafe { std::mem::transmute((base + rvas.fn_set_max_wanted_level) as usize) };
@@ -21962,7 +21991,9 @@ fn apply_set_wanted_level_6star(base: u64, rvas: &RvaTable, stars: i32) {
         };
         DIAG_MAX_WANTED_CAP.store(rb, Ordering::Relaxed);
     } else if clamped == 0 {
-        if rvas.fn_set_max_wanted_level != 0 {
+        if let Some(native) = natives::prefer("set_max_wanted_level", rvas.fn_set_max_wanted_level) {
+            let _ = natives::call(native, &[Arg::I(5)]);
+        } else if rvas.fn_set_max_wanted_level != 0 {
             let set_max: extern "system" fn(u32) =
                 unsafe { std::mem::transmute((base + rvas.fn_set_max_wanted_level) as usize) };
             set_max(5);
@@ -25661,7 +25692,11 @@ fn convert_ped_to_zombie(
     set_ped_config_flag(base, rvas, npc, 233, true); // PCF_TreatNonFriendlyAsHateWhenInCombat
     set_ped_config_flag(base, rvas, npc, 33, true); // PCF_CanAttackFriendly
     set_ped_config_flag(base, rvas, npc, 347, true); // PCF_AllowDoorBargingUnderCombat
-    if rvas.fn_set_ped_combat_attributes != 0 {
+    if let Some(native) = natives::prefer("set_ped_combat_attributes", rvas.fn_set_ped_combat_attributes) {
+        if let Some(h) = get_entity_script_handle(base, rvas, npc) {
+            let _ = natives::call(native, &[Arg::H(h.0), Arg::I(23), Arg::B(true)]);
+        }
+    } else if rvas.fn_set_ped_combat_attributes != 0 {
         // Attr 23 = `CanFightArmedPedsWhenNotArmed` so unarmed zombies charge armed players!
         let set_attr: extern "system" fn(u64, u32, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_set_ped_combat_attributes) as usize) };
@@ -25674,7 +25709,9 @@ fn convert_ped_to_zombie(
             rvas.rel_group_hates_player
         };
         if zombie_grp != 0 {
-            if rvas.fn_set_ped_rel_group_hash != 0 {
+            if let Some(native) = natives::prefer("set_ped_rel_group_hash", rvas.fn_set_ped_rel_group_hash) {
+                let _ = natives::call(native, &[Arg::H(h.0), Arg::I(i64::from(zombie_grp))]);
+            } else if rvas.fn_set_ped_rel_group_hash != 0 {
                 let set_rel: extern "system" fn(*const trainer::ScriptHandle, u32) = unsafe {
                     std::mem::transmute((base + rvas.fn_set_ped_rel_group_hash) as usize)
                 };
