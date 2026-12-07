@@ -6689,6 +6689,13 @@ fn feature_test_tick(tick: u64) {
         ("time scale 1.0", C::SetTimeScale(1.0)),
         ("wanted level 2", C::SetWantedLevel(2)),
         ("wanted level 0", C::SetWantedLevel(0)),
+        ("wanted up", C::WantedUp),
+        ("wanted down", C::WantedDown),
+        ("clear bounty and heat", C::ClearBountyAndHeat),
+        ("refill all ammo", C::RefillAllAmmo),
+        ("extinguish fire", C::ExtinguishPlayerAndNearbyFire),
+        ("seatbelt on", C::SetSeatbelt(true)),
+        ("seatbelt off", C::SetSeatbelt(false)),
         ("god mode on", C::SetPlayerGodMode(true)),
         ("no ragdoll on", C::SetPedNoRagdoll(true)),
         ("no ragdoll off", C::SetPedNoRagdoll(false)),
@@ -6708,6 +6715,18 @@ fn feature_test_tick(tick: u64) {
         ("thermal off", C::SetNativeVisionFx { kind: 1, enable: false }),
         ("clock 5000 ms per minute", C::SetClockMsPerMinute(5000)),
         ("into nearest vehicle", C::TeleportIntoNearestVehicle),
+        ("vehicle frozen on", C::SetVehicleFrozen(true)),
+        ("vehicle frozen off", C::SetVehicleFrozen(false)),
+        ("vehicle invisible on", C::SetVehicleInvisible(true)),
+        ("vehicle invisible off", C::SetVehicleInvisible(false)),
+        ("engine toggle", C::ToggleVehicleEngine),
+        ("engine toggle back", C::ToggleVehicleEngine),
+        ("engine power on", C::SetVehicleEnginePower(true)),
+        ("engine power off", C::SetVehicleEnginePower(false)),
+        ("high beams on", C::SetVehicleHighBeams(true)),
+        ("high beams off", C::SetVehicleHighBeams(false)),
+        ("vehicle hop", C::VehicleHopNow),
+        ("vehicle stop dead", C::VehicleInstantStop),
         ("vehicle god on", C::SetVehicleGodMode(true)),
         ("vehicle god off", C::SetVehicleGodMode(false)),
         ("door 0 open", C::VehicleDoors { mode: 0, door_idx: 0 }),
@@ -19883,10 +19902,20 @@ fn step_wanted_native(base: u64, rvas: &RvaTable, delta: i32) -> bool {
     else {
         return false;
     };
-    let next = (cur + delta).clamp(0, 6);
+    let level = || {
+        natives::call(0xF6740262543ACD06 /* PLAYER::GET_PLAYER_WANTED_LEVEL */, &[Arg::H(h.0)]).map(|r| r[0] as i32)
+    };
+    let next = (cur + delta).clamp(0, 5);
     if next == cur {
         return true;
     }
+    if delta > 0 {
+        // Raising needs no clear. ScriptHook VI saw this native do nothing during the intro:
+        // if the level did not move, nothing was lost and the caller uses the cheat function.
+        let _ = natives::call(raise, &[Arg::H(h.0), Arg::I(i64::from(next))]);
+        return level() == Some(next);
+    }
+    // Lowering: the native only raises, so clear and raise again to the lower level.
     let _ = natives::call(0x6D738559B1B46693 /* PLAYER::CLEAR_PLAYER_WANTED_LEVEL */, &[Arg::H(h.0)]);
     if next > 0 {
         let _ = natives::call(raise, &[Arg::H(h.0), Arg::I(i64::from(next))]);
