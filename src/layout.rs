@@ -128,6 +128,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Take(S::SurvivalCores, &["ToggleInfCoresSpecial", "ToggleNeverDrown", "ToggleEagleEye", "ToggleBulletproofInVeh"]),
             Take(S::PlayerOptions, &["ToggleNoRagdoll", "ToggleNoHitReactions", "ToggleSeatbelt", "ToggleAutoClean"]),
             Extra(&[1]),
+            Extra(&[27]),
         ] },
         // 2 PL_WANTED
         Page { title: "Wanted & Heat", like: S::SurvivalCores, rows: &[
@@ -208,6 +209,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Head("Presets"),
             Take(S::PlayerBodyPhysique, &["ApplyPhysiqueQuickPreset"]),
             Take(S::BodyProfiles, &["CycleOfficialBodyShape", "ApplyOfficialBodyShape"]),
+            Extra(&[28]),
         ] },
         // 10 VEHICLE
         Page { title: "Vehicle", like: S::VehicleOptions, rows: &[

@@ -54,6 +54,8 @@ pub const EXTRAS: &[Extra] = &[
     /* 24 */ Extra { label: "Minimap Blips", desc: "Puts peds and vehicles within 60 m on the game's own minimap.", kind: Kind::Hold(60) },
     /* 25 */ Extra { label: "Go To Second Character", desc: "Teleports you to the story's other lead, when they are in the world.", kind: Kind::Action },
     /* 26 */ Extra { label: "Bring Second Character", desc: "Moves the story's other lead to just in front of you.", kind: Kind::Action },
+    /* 27 */ Extra { label: "Fast Health Recharge", desc: "Your health comes back five times faster.", kind: Kind::Hold(60) },
+    /* 28 */ Extra { label: "Sweaty", desc: "Covers your character in sweat. Turn it off to dry.", kind: Kind::Toggle },
 ];
 
 /// The game's blips made by Minimap Blips: entity pointer and blip id.
@@ -347,6 +349,19 @@ pub(super) fn apply(base: u64, rvas: &RvaTable, id: u16, on: bool) {
             }
         }
         24 => sync_blips(base, rvas, on),
+        27 => {
+            if let Some(index) = natives::call(0x26A8372BB81C7A4F /* PLAYER::GET_PLAYER_INDEX */, &[]) {
+                natives::call(
+                    0x14308F2177663DBB, /* PLAYER::SET_PLAYER_HEALTH_RECHARGE_MULTIPLIER */
+                    &[Arg::I(index[0] as i32 as i64), Arg::F(if on { 5.0 } else { 1.0 })],
+                );
+            }
+        }
+        28 => {
+            if let Some((_, me)) = player(base, rvas) {
+                natives::call(0xA69C82E0D84FBFA0 /* PED::SET_PED_SWEAT */, &[Arg::H(me), Arg::F(if on { 100.0 } else { 0.0 })]);
+            }
+        }
         25 | 26 => {
             // The other lead exists as a ped in free roam (ScriptHook VI, TRAINER.md).
             let Some(other) = natives::call(0xDA47D31E9BE29968 /* PLAYER::VI_GET_SECONDARY_PLAYER_PED */, &[])

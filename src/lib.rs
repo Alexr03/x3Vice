@@ -4614,6 +4614,9 @@ mod tests {
             s.current_sub = menu::SubmenuId::MainMenu;
             s.current_op = 0;
         });
+        // Opening the menu syncs the bridge from whatever config the first test to run loaded,
+        // which can switch block-all back on: run alone, this test then saw every button masked.
+        set_block_all_game_input_while_open(false);
         assert!(!blocks_game_pad_capture());
         assert!(blocks_game_dpad());
         // Normal open-menu mode masks D-Pad + A + B (0x300F), leaving X/Y/LB/RB/Start/Back untouched!
