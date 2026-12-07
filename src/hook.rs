@@ -6783,6 +6783,7 @@ extern "system" fn x3vice_main_tick_trampoline() {
     IN_MAIN_TICK.with(|c| c.set(true));
     let _reentrancy_guard = MainTickReentrancyGuard;
     let tick = MAIN_TICKS_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::natives::selftest_tick(tick);
     if tick % 1800 == 0 {
         trainer::bump_safe_mem_epoch();
     }

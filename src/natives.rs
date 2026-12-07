@@ -108,23 +108,32 @@ pub fn scan_image(img: &[u8]) -> HashMap<u64, u32> {
 
 static TABLE: OnceLock<(usize, HashMap<u64, u32>)> = OnceLock::new();
 
-/// Whether `[base, base + len)` is committed, readable memory.
+/// A private copy of the running image, `copy[rva]`. A host can leave pages of the title
+/// unmapped or unreadable, so the readable regions are copied one by one and the rest stays zero.
 #[cfg(windows)]
-fn readable(base: usize, len: usize) -> bool {
+fn copy_image(base: usize, size: usize) -> Vec<u8> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
+    let mut copy = vec![0u8; size];
     let mut at = base;
-    while at < base + len {
+    while at < base + size {
         let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: plain query of our own address space.
-        let got = unsafe { VirtualQuery(at as *const _, &mut mbi, std::mem::size_of_val(&mbi)) };
-        if got == 0 || mbi.State != MEM_COMMIT || mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
-            return false;
+        if unsafe { VirtualQuery(at as *const _, &mut mbi, std::mem::size_of_val(&mbi)) } == 0 {
+            break;
         }
-        at = mbi.BaseAddress as usize + mbi.RegionSize;
+        let end = (mbi.BaseAddress as usize + mbi.RegionSize).min(base + size);
+        if mbi.State == MEM_COMMIT && mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0 && mbi.Protect != 0 {
+            // SAFETY: the region was just reported committed and readable; code and `.pdata`
+            // are never unmapped while the title runs.
+            unsafe {
+                std::ptr::copy_nonoverlapping(at as *const u8, copy.as_mut_ptr().add(at - base), end - at);
+            }
+        }
+        at = end.max(at + 0x1000);
     }
-    true
+    copy
 }
 
 /// Scans the running title once; returns how many natives were found.
@@ -136,20 +145,14 @@ pub fn init(base: usize) -> usize {
             let size = header(0x3C)
                 .and_then(|nt| header(nt as usize + 24 + 56))
                 .map_or(0, |s| s as usize);
-            // shortcut: an image with unreadable pages in it is not scanned (it would need a
-            // read per function through VirtualQuery); scan section by section if a host maps
-            // the title that way.
-            if base == 0 || size == 0 || !readable(base, size) {
+            if base == 0 || size == 0 {
                 return (base, HashMap::new());
             }
-            // SAFETY: the whole range was just checked committed and readable.
-            let img = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
-            (base, scan_image(img))
+            (base, scan_image(&copy_image(base, size)))
         })
         .1
         .len()
 }
-
 /// How many natives the scan found (0 before [`init`]).
 pub fn count() -> usize {
     TABLE.get().map_or(0, |t| t.1.len())
@@ -187,6 +190,54 @@ pub unsafe fn invoke(hash: u64, args: &[u64]) -> Option<[u64; 4]> {
         call(&mut ctx);
     }
     Some([result.0[0], result.0[1], result.0[2], result.0[3]])
+}
+
+/// `X3VICE_NATIVE_SELFTEST=1`: once the player exists, calls four read-only natives on the game
+/// tick and writes what came back to `x3viceStuff/natives_selftest.log`, each call announced
+/// before it is made so a crash names the native. Proves the call frame in the running game.
+#[cfg(windows)]
+pub fn selftest_tick(tick: u64) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ON: OnceLock<bool> = OnceLock::new();
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if !*ON.get_or_init(|| std::env::var("X3VICE_NATIVE_SELFTEST").is_ok_and(|v| v == "1"))
+        || DONE.load(Ordering::Relaxed)
+        || tick % 300 != 0
+        || count() == 0
+    {
+        return;
+    }
+    let log = |line: String| {
+        let path = crate::config::resolve_stuff_dir().join("natives_selftest.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{line}");
+        }
+    };
+    let call = |name: &str, hash: u64, args: &[u64]| {
+        log(format!("tick {tick}: calling {name} {args:x?}"));
+        // SAFETY: read-only natives with the cells VISE documents, on the game tick.
+        let r = unsafe { invoke(hash, args) };
+        log(format!("  -> {r:x?}"));
+        r
+    };
+    log(format!("tick {tick}: {} natives, thread {:?}", count(), std::thread::current().id()));
+    call("MISC::GET_GAME_TIMER", 0x582C_0998_B098_1713, &[]);
+    call("CLOCK::GET_CLOCK_HOURS", 0x3D4E_6E66_37D3_0DF7, &[]);
+    let Some(ped) = call("PLAYER::PLAYER_PED_ID", 0x6471_F11F_F69D_8A77, &[]) else { return };
+    if ped[0] == 0 && ped[1] == 0 {
+        log("  no player yet, trying again later".into());
+        return;
+    }
+    if let Some(r) = call("ENTITY::GET_ENTITY_COORDS", 0x6C66_0BB2_5792_A0F9, &[ped[0], ped[1], 1]) {
+        let f = |cell: u64, hi: bool| f32::from_bits(if hi { (cell >> 32) as u32 } else { cell as u32 });
+        log(format!(
+            "  as packed floats: {:.2} {:.2} {:.2}; as one float per cell: {:.2} {:.2} {:.2}",
+            f(r[0], false), f(r[0], true), f(r[1], false), f(r[0], false), f(r[1], false), f(r[2], false)
+        ));
+    }
+    DONE.store(true, Ordering::Relaxed);
+    log("selftest done".into());
 }
 
 #[cfg(test)]
