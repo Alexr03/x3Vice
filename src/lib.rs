@@ -26,6 +26,7 @@ pub mod host_bridge;
 pub mod i18n;
 pub mod menu;
 pub mod names;
+pub mod natives;
 pub mod plugins;
 pub mod postfx;
 pub mod previews;

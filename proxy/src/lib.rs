@@ -1450,6 +1450,12 @@ fn boot_x3vice_proxy_once() {
                                 "[x3Vice DX12] Matched target PE base=0x{base:X} hook_installed={}",
                                 x3vice_dx12::hook::is_installed()
                             ));
+                            let started = std::time::Instant::now();
+                            let natives = x3vice_dx12::natives::init(base);
+                            proxy_log(&format!(
+                                "[x3Vice DX12] Natives found by scan: {natives} in {} ms",
+                                started.elapsed().as_millis()
+                            ));
                             maybe_run_proxy_verify(base);
                             return;
                         }
