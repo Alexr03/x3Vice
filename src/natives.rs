@@ -223,6 +223,9 @@ pub enum Arg {
     H([u64; 2]),
     /// `v3`: two cells, x and y packed into the first, z in the second.
     V([f32; 3]),
+    /// A pointer the native reads or writes through (`Any*`, `int*`, a handle by reference):
+    /// one cell. Point it at a local that outlives the call, e.g. `Arg::P(&mut out as *mut _ as usize)`.
+    P(usize),
 }
 
 /// The argument cells for `args`, in order.
@@ -233,6 +236,7 @@ pub fn cells(args: &[Arg]) -> Vec<u64> {
             Arg::I(v) => out.push(v as u64),
             Arg::F(v) => out.push(u64::from(v.to_bits())),
             Arg::B(v) => out.push(u64::from(v)),
+            Arg::P(p) => out.push(p as u64),
             Arg::H(h) => out.extend(h),
             Arg::V([x, y, z]) => {
                 out.push(u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32);
@@ -286,17 +290,17 @@ fn parse_routes(text: &str) -> HashMap<String, (u64, bool)> {
 }
 
 /// The native to use for the feature behind `rvas.json` key `key`, whose address in this
-/// build is `rva` (0 = not found). A native marked `on` (seen working in the game) is used
-/// first; one marked `try` is used when the address is missing, so a feature survives a new
-/// build, or always with `X3VICE_NATIVES=all`. `X3VICE_NATIVES=off` uses none.
+/// build is `rva` (0 = not found). Natives come first: any routed native this build has is
+/// used. `X3VICE_NATIVES=verified` uses only those marked `on` (seen working in the game)
+/// unless the address is missing, and `X3VICE_NATIVES=off` uses none.
 pub fn prefer(key: &str, rva: u64) -> Option<u64> {
     static MODE: OnceLock<String> = OnceLock::new();
     let mode = MODE.get_or_init(|| std::env::var("X3VICE_NATIVES").unwrap_or_default());
     let &(hash, on) = routes().get(key)?;
     let wanted = match mode.as_str() {
         "off" => false,
-        "all" => true,
-        _ => on || rva == 0,
+        "verified" => on || rva == 0,
+        _ => true,
     };
     (wanted && handler(hash).is_some()).then_some(hash)
 }
