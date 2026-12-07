@@ -9626,7 +9626,28 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             }
         }
         MainThreadCmd::ForceWeather { prev, next, interp, lock } => {
-            if rvas.fn_force_weather != 0 {
+            // Native path only for a plain locked weather (prev == next); blends and unlock use the engine call.
+            let native_hash = if lock && prev == next && next >= 0 && rvas.weather_struct != 0 {
+                natives::prefer("force_weather", rvas.fn_force_weather)
+                    .and_then(|_| weather_name_hash(base, rvas, next))
+            } else {
+                None
+            };
+            if let Some(hash) = native_hash {
+                // MISC::SET_WEATHER_TYPE(hash, persist, false, true, 0.0, false, false), as Kerosene applies it
+                let _ = natives::call(
+                    0x01F6A4A5A6E8B0E5, /* MISC::SET_WEATHER_TYPE */
+                    &[
+                        Arg::I(i64::from(hash)),
+                        Arg::B(true),
+                        Arg::B(false),
+                        Arg::B(true),
+                        Arg::F(0.0),
+                        Arg::B(false),
+                        Arg::B(false),
+                    ],
+                );
+            } else if rvas.fn_force_weather != 0 {
                 let f: extern "system" fn(i32, i32, f32, u8) =
                     unsafe { std::mem::transmute((base + rvas.fn_force_weather) as usize) };
                 f(prev, next, interp, u8::from(lock));
@@ -24395,6 +24416,17 @@ fn apply_weapon_wear_channels(base: u64, rvas: &RvaTable, soot: f32, dirt: f32, 
     if applied {
         DIAG_WEP_WEAR_APPLIED.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Name hash of engine weather slot `id` (`g_Weather` array, stride 0x38, `+0` = u32 hash), the value SET_WEATHER_TYPE takes.
+fn weather_name_hash(base: u64, rvas: &RvaTable, id: i32) -> Option<u32> {
+    let wb = base + rvas.weather_struct;
+    let count = trainer::safe_read::<u32>(wb as usize)?;
+    let arr = trainer::safe_read::<u64>((wb + rvas.weather_types_ptr_off) as usize)?;
+    if arr < 0x10000 || id < 0 || id as u32 >= count || count > 512 {
+        return None;
+    }
+    trainer::safe_read::<u32>((arr + id as u64 * 0x38) as usize).filter(|&h| h != 0)
 }
 
 /// Native Engine Weather / Rain Intensity (`weather_set_intensity`).
