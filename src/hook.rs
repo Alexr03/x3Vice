@@ -7948,6 +7948,18 @@ fn set_entity_velocity_native(base: u64, rvas: &RvaTable, ent: u64, vel: [f32; 3
     DIAG_VEL_WRITES.fetch_add(1, Ordering::Relaxed);
 }
 
+/// `ENTITY::SET_ENTITY_VELOCITY` on a vehicle when the native route is on, else `set_entity_velocity_native`.
+fn set_vehicle_velocity(base: u64, rvas: &RvaTable, veh: u64, vel: [f32; 3]) {
+    if let Some(native) = natives::prefer("feat_veh_velocity", rvas.fn_set_entity_velocity)
+        && vel.iter().all(|c| c.is_finite())
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+        && natives::call(native, &[Arg::H(h.0), Arg::V(vel)]).is_some()
+    {
+        return;
+    }
+    set_entity_velocity_native(base, rvas, veh, vel);
+}
+
 /// Teleports any `CEntity*` (`CPed*`, `CVehicle*`, `CObject*`) cleanly via the engine's own
 /// virtual `CEntity::SetMatrix(ent, &Mat34V, bUpdatePhysics=1, bWarp=1, 0)`
 /// + `CEntity::UpdateWorldPosition` so physics & portals stay 100% synced (no snap-back!).
@@ -8315,7 +8327,7 @@ fn step_veh_horn_boost(base: u64, rvas: &RvaTable) {
         pos[1] += ny * 0.9;
         pos[2] += nz * 0.9;
         let _ = teleport_entity_native(base, rvas, veh, pos, None, false);
-        set_entity_velocity_native(base, rvas, veh, [nx * 55.0, ny * 55.0, nz * 25.0]);
+        set_vehicle_velocity(base, rvas, veh, [nx * 55.0, ny * 55.0, nz * 25.0]);
     }
 }
 
@@ -8955,7 +8967,7 @@ fn apply_looked_at_vehicle_action(base: u64, rvas: &RvaTable, explode: bool) {
             vpos[2] += 0.35;
             let _ = teleport_entity_native(base, rvas, veh, vpos, None, false);
         }
-        set_entity_velocity_native(base, rvas, veh, [cf[0] * 14.0, cf[1] * 14.0, 24.0]);
+        set_vehicle_velocity(base, rvas, veh, [cf[0] * 14.0, cf[1] * 14.0, 24.0]);
     }
 }
 
@@ -15357,7 +15369,7 @@ fn apply_flip_vehicle_upright(base: u64, rvas: &RvaTable) {
             unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
         unfreeze(veh);
     }
-    set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -0.5]);
+    set_vehicle_velocity(base, rvas, veh, [0.0, 0.0, -0.5]);
 }
 
 fn apply_delete_current_vehicle(base: u64, rvas: &RvaTable) {
@@ -15579,13 +15591,48 @@ fn apply_vehicle_mod_kit(base: u64, rvas: &RvaTable, kit_id: u32) {
     apply_vehicle_driving_style_id(base, rvas, kit_id);
 }
 
+/// `VEHICLE::SET_VEHICLE_ENGINE_ON(veh, on, instantly, false)` when the native route is on. True if sent.
+fn set_vehicle_engine_native(base: u64, rvas: &RvaTable, veh: u64, on: bool) -> bool {
+    let Some(native) = natives::prefer("feat_veh_engine", rvas.fn_veh_set_engine_bit_220) else {
+        return false;
+    };
+    let Some(h) = get_entity_script_handle(base, rvas, veh) else {
+        return false;
+    };
+    natives::call(native, &[Arg::H(h.0), Arg::B(on), Arg::B(true), Arg::B(false)]).is_some()
+}
+
 fn apply_toggle_vehicle_engine(base: u64, rvas: &RvaTable) {
-    if rvas.fn_get_veh_engine_comp == 0 {
+    let native_route = natives::prefer("feat_veh_engine", rvas.fn_veh_set_engine_bit_220).is_some();
+    if rvas.fn_get_veh_engine_comp == 0 && !native_route {
         return;
     }
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    if native_route {
+        // Running state from bit 29 of the engine component when it can be read, else the last toggle.
+        static ENGINE_TOGGLED_OFF: AtomicBool = AtomicBool::new(false);
+        let read_on = (rvas.fn_get_veh_engine_comp != 0)
+            .then(|| trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize))
+            .flatten()
+            .and_then(|ent_id| {
+                // SAFETY: verified 1-arg `GetVehEngineComp(u32 ent_id) -> comp*`.
+                let get_comp: extern "system" fn(u32) -> u64 =
+                    unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
+                let comp = get_comp(ent_id);
+                (comp > 0x10000).then(|| trainer::safe_read::<u32>((comp + 0x220) as usize)).flatten()
+            })
+            .map(|flags| flags & (1 << 29) != 0);
+        let next_on = !read_on.unwrap_or(!ENGINE_TOGGLED_OFF.load(Ordering::Relaxed));
+        if set_vehicle_engine_native(base, rvas, veh, next_on) {
+            ENGINE_TOGGLED_OFF.store(!next_on, Ordering::Relaxed);
+            return;
+        }
+        if rvas.fn_get_veh_engine_comp == 0 {
+            return;
+        }
+    }
     let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
         return;
     };
@@ -15726,7 +15773,7 @@ fn step_veh_power_boost(base: u64, rvas: &RvaTable) {
         let max_spd = f32::from_bits(VEH_MAX_SPEED_BITS.load(Ordering::Relaxed)).clamp(20.0, 220.0);
         let extra = (mult - 1.0).clamp(0.0, 9.0);
         let speed = (18.0 + extra * 14.0).min(max_spd);
-        set_entity_velocity_native(base, rvas, veh, [nx * speed, ny * speed, 0.0]);
+        set_vehicle_velocity(base, rvas, veh, [nx * speed, ny * speed, 0.0]);
     }
 }
 
@@ -20016,6 +20063,13 @@ fn apply_vehicle_light_channel(base: u64, rvas: &RvaTable, byte_idx: usize, enab
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    if byte_idx == 1
+        && let Some(native) = natives::prefer("feat_veh_fullbeam", rvas.fn_veh_set_highbeams_native)
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+        && natives::call(native, &[Arg::H(h.0), Arg::B(enable)]).is_some()
+    {
+        return;
+    }
     if let Some(h) = get_entity_script_handle(base, rvas, veh) {
         let native_rva = match byte_idx {
             0 => rvas.fn_veh_set_headlights_native,
@@ -20204,7 +20258,7 @@ fn apply_vehicle_hop_now(base: u64, rvas: &RvaTable) {
     };
     if let Some((_r, fwd, _u, _pos)) = trainer::read_entity_basis_and_pos(veh, rvas) {
         let len = fwd[0].hypot(fwd[1]).max(0.001);
-        set_entity_velocity_native(
+        set_vehicle_velocity(
             base,
             rvas,
             veh,
@@ -20217,7 +20271,7 @@ fn apply_vehicle_instant_stop(base: u64, rvas: &RvaTable) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
-    set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -0.3]);
+    set_vehicle_velocity(base, rvas, veh, [0.0, 0.0, -0.3]);
 }
 
 /// Classic x3Vice Car Jump: press Spacebar / Xbox RB (`0x0800`) while driving to bunny-hop!
@@ -20235,7 +20289,7 @@ fn step_veh_car_jump(base: u64, rvas: &RvaTable) {
     };
     if let Some((_r, fwd, _u, _pos)) = trainer::read_entity_basis_and_pos(veh, rvas) {
         let len = fwd[0].hypot(fwd[1]).max(0.001);
-        set_entity_velocity_native(
+        set_vehicle_velocity(
             base,
             rvas,
             veh,
@@ -20252,7 +20306,7 @@ fn step_veh_super_brake(base: u64, rvas: &RvaTable) {
     let Some(veh) = read_current_vehicle(base, rvas) else {
         return;
     };
-    set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -0.35]);
+    set_vehicle_velocity(base, rvas, veh, [0.0, 0.0, -0.35]);
 }
 
 /// Classic x3Vice Sticky Tires / Downforce Grip: applies gentle downward grip while holding W / RT!
@@ -20606,6 +20660,10 @@ fn apply_vehicle_invisible(base: u64, rvas: &RvaTable, invisible: bool) {
                 unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
             f(veh, 0, 0);
         }
+    } else if let Some(native) = natives::prefer("reset_entity_alpha", rvas.fn_reset_entity_alpha)
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+    {
+        let _ = natives::call(native, &[Arg::H(h.0)]);
     } else if rvas.fn_reset_entity_alpha != 0 {
         let f: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
@@ -20617,12 +20675,16 @@ fn apply_vehicle_frozen(base: u64, rvas: &RvaTable, freeze: bool) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
-    let fn_rva = if freeze {
-        rvas.fn_phys_freeze
+    let (key, fn_rva) = if freeze {
+        ("phys_freeze", rvas.fn_phys_freeze)
     } else {
-        rvas.fn_phys_unfreeze
+        ("phys_unfreeze", rvas.fn_phys_unfreeze)
     };
-    if fn_rva != 0 {
+    if let Some(native) = natives::prefer(key, fn_rva)
+        && get_entity_script_handle(base, rvas, veh).is_some()
+    {
+        freeze_entity_native(native, base, rvas, veh, freeze);
+    } else if fn_rva != 0 {
         let f: extern "system" fn(u64) = unsafe { std::mem::transmute((base + fn_rva) as usize) };
         f(veh);
     }
@@ -20782,7 +20844,7 @@ fn apply_vehicle_stunt(base: u64, rvas: &RvaTable, kind: u8) {
         2 => [fx * 10.0, fy * 10.0, 22.0], // Sky Launch
         _ => [right[0] * 18.0 + fx * 10.0, right[1] * 18.0 + fy * 10.0, 12.0], // Side/Barrel Kick
     };
-    set_entity_velocity_native(base, rvas, veh, vel);
+    set_vehicle_velocity(base, rvas, veh, vel);
 }
 
 fn step_veh_auto_flip(base: u64, rvas: &RvaTable) {
@@ -23949,6 +24011,9 @@ fn apply_vehicle_engine_power(base: u64, rvas: &RvaTable, on: bool) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    if set_vehicle_engine_native(base, rvas, veh, on) {
+        return;
+    }
     if rvas.fn_get_veh_engine_comp != 0
         && let Some(eid) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
     {
@@ -35283,12 +35348,33 @@ fn apply_instant_refill_weapon_ammo(base: u64, rvas: &RvaTable) {
 /// W9C: Extinguishes fire on player ped, current vehicle, and nearby peds/vehicles within 16m
 /// via verified `stop_entity_fire(entity_ptr)` (main-thread safe).
 fn apply_extinguish_nearby_fire(base: u64, rvas: &RvaTable) {
-    if rvas.fn_stop_entity_fire == 0 {
+    let native = natives::prefer("feat_stop_entity_fire", rvas.fn_stop_entity_fire);
+    if rvas.fn_stop_entity_fire == 0 && native.is_none() {
         return;
     }
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
+    if let Some(native) = native {
+        // FIRE::STOP_ENTITY_FIRE(entity, false, true) as ScriptHook VI's trainer calls it.
+        let stop = |ent: u64| {
+            if let Some(h) = get_entity_script_handle(base, rvas, ent) {
+                let _ = natives::call(native, &[Arg::H(h.0), Arg::B(false), Arg::B(true)]);
+            }
+        };
+        stop(ped);
+        if let Some(veh) = read_current_vehicle(base, rvas) {
+            stop(veh);
+        }
+        if let Some((_r, _f, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) {
+            for pool in [rvas.ped_pool, rvas.vehicle_pool] {
+                for (_d, ent) in trainer::find_nearby_entities_in_pool(base, rvas, pool, pos, 16.0, &[ped], 24) {
+                    stop(ent);
+                }
+            }
+        }
+        return;
+    }
     // SAFETY: verified 1-arg `stop_entity_fire(entity_ptr: *mut u8)` (main-thread safe).
     let stop_fire: extern "system" fn(*mut u8) =
         unsafe { std::mem::transmute((base + rvas.fn_stop_entity_fire) as usize) };
