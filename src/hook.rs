@@ -23828,10 +23828,16 @@ fn apply_native_vision_fx(base: u64, rvas: &RvaTable, kind: u8, enable: bool) {
         0 => rvas.fn_gfx_set_nightvision_fx,
         _ => rvas.fn_gfx_set_thermal_fx,
     };
-    if fn_rva != 0 {
-        let f: extern "system" fn(u8) =
-            unsafe { std::mem::transmute((base + fn_rva) as usize) };
-        f(u8::from(enable));
+    let key = if kind == 0 { "gfx_set_nightvision_fx" } else { "gfx_set_thermal_fx" };
+    let native = crate::natives::prefer(key, fn_rva);
+    if native.is_some() || fn_rva != 0 {
+        if let Some(native) = native {
+            let _ = crate::natives::call(native, &[crate::natives::Arg::B(enable)]);
+        } else {
+            let f: extern "system" fn(u8) =
+                unsafe { std::mem::transmute((base + fn_rva) as usize) };
+            f(u8::from(enable));
+        }
         if kind == 0
             && rvas.nightvision_fx_flag != 0
             && let Some(v) = trainer::safe_read::<u32>((base + rvas.nightvision_fx_flag) as usize)
@@ -24687,7 +24693,11 @@ fn wake_entity_physics(base: u64, rvas: &RvaTable, ent: u64) {
     if ent <= 0x10000 {
         return;
     }
-    if rvas.fn_activate_physics != 0
+    if let Some(native) = crate::natives::prefer("activate_physics", rvas.fn_activate_physics) {
+        if let Some(h) = get_entity_script_handle(base, rvas, ent) {
+            let _ = crate::natives::call(native, &[crate::natives::Arg::H(h.0)]);
+        }
+    } else if rvas.fn_activate_physics != 0
         && let Some(h) = get_entity_script_handle(base, rvas, ent)
     {
         // SAFETY: verified 1-arg `ACTIVATE_PHYSICS(*const ScriptHandle)` with internal static guard.
