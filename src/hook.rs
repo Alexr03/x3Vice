@@ -34,7 +34,6 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use super::menu::BRIDGE;
-use super::natives::{self, Arg};
 use super::trainer::{self, RvaTable};
 use crate::natives::{self, Arg};
 
@@ -8697,10 +8696,8 @@ fn apply_grapple_pull_step(base: u64, rvas: &RvaTable) {
     };
     let cur_veh = read_current_vehicle(base, rvas);
     let target = cur_veh.unwrap_or(ped);
-    if cur_veh.is_none() && rvas.fn_clear_ped_tasks != 0 {
-        let clr: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
-        clr(ped);
+    if cur_veh.is_none() {
+        clear_ped_tasks_any(base, rvas, ped);
     }
     if let Some((_r, _f, _u, mut pos)) = trainer::read_entity_basis_and_pos(target, rvas) {
         let step = if cur_veh.is_some() { 1.15f32 } else { 0.85f32 };
@@ -9410,7 +9407,17 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             start_vehicle_spawn(base, rvas, hash64, keep_prev, warp_inside);
         }
         MainThreadCmd::SetClockTime { hour, minute, second } => {
-            if rvas.fn_clock_set_time != 0 {
+            if let Some(native) = natives::prefer("clock_set_time", rvas.fn_clock_set_time) {
+                let _ = natives::call(
+                    native,
+                    &[
+                        Arg::I(i64::from(hour.rem_euclid(24))),
+                        Arg::I(i64::from(minute.rem_euclid(60))),
+                        Arg::I(i64::from(second.rem_euclid(60))),
+                        Arg::B(false),
+                    ],
+                );
+            } else if rvas.fn_clock_set_time != 0 {
                 let f: extern "system" fn(i32, i32, i32) =
                     unsafe { std::mem::transmute((base + rvas.fn_clock_set_time) as usize) };
                 f(hour.rem_euclid(24), minute.rem_euclid(60), second.rem_euclid(60));
@@ -9422,7 +9429,11 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             let _ = trainer::direct_set_clock_paused(base, rvas, paused);
         }
         MainThreadCmd::SetClockMsPerMinute(ms) => {
-            if rvas.fn_clock_set_ms_per_minute != 0 && ms > 0 {
+            if let Some(native) = natives::prefer("clock_set_ms_per_minute", rvas.fn_clock_set_ms_per_minute)
+                && ms > 0
+            {
+                let _ = natives::call(native, &[Arg::I(i64::from(ms))]);
+            } else if rvas.fn_clock_set_ms_per_minute != 0 && ms > 0 {
                 let f: extern "system" fn(u32) =
                     unsafe { std::mem::transmute((base + rvas.fn_clock_set_ms_per_minute) as usize) };
                 f(ms);
@@ -11005,11 +11016,7 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
         set_ped_config_flag(base, rvas, ped, 310, true);  // CanLosePropsOnDamage (vanilla=true)
         set_ped_config_flag(base, rvas, ped, 424, false); // DisableReloadMultiplier
         set_ped_config_flag(base, rvas, ped, 477, false); // RagdollFloatsIndefinitely
-        if rvas.fn_clear_ped_tasks != 0 {
-            let clr: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
-            clr(ped);
-        }
+        clear_ped_tasks_any(base, rvas, ped);
         if rvas.fn_reset_entity_alpha != 0 {
             let reset_a: extern "system" fn(u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
@@ -13238,6 +13245,14 @@ fn apply_weapon_damage_mult(base: u64, rvas: &RvaTable, mult: f32) {
 }
 
 fn spawn_explosion_at(base: u64, rvas: &RvaTable, tag: i32, pos: [f32; 3]) {
+    if let Some(native) = natives::prefer("add_explosion_native", rvas.fn_add_explosion_native) {
+        let _ = natives::call(
+            native,
+            &[Arg::V(pos), Arg::I(i64::from(tag)), Arg::I(0), Arg::F(1.0), Arg::B(true), Arg::B(false), Arg::F(0.5)],
+        );
+        METEORS_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     if rvas.fn_add_explosion_native != 0 {
         #[repr(C, align(16))]
         struct AlignedVec4([f32; 4]);
@@ -13246,6 +13261,15 @@ fn spawn_explosion_at(base: u64, rvas: &RvaTable, tag: i32, pos: [f32; 3]) {
         let f: extern "system" fn(*const [f32; 4], i32, u32, f32, u8, u8, f32) =
             unsafe { std::mem::transmute((base + rvas.fn_add_explosion_native) as usize) };
         f(&p.0, tag, 0, 1.0, 1, 0, 0.5);
+        METEORS_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if let Some(native) = natives::prefer("add_explosion", rvas.fn_add_explosion) {
+        // Same damage, shake and flags as `build_explosion_args`.
+        let _ = natives::call(
+            native,
+            &[Arg::V(pos), Arg::I(i64::from(tag)), Arg::F(1.0), Arg::B(true), Arg::B(false), Arg::F(0.75)],
+        );
         METEORS_DROPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -13270,7 +13294,10 @@ fn next_rand_u64() -> u64 {
 }
 
 fn step_meteor_shower(base: u64, rvas: &RvaTable, tick: u64) {
-    if rvas.fn_add_explosion == 0 {
+    if rvas.fn_add_explosion == 0
+        && natives::prefer("add_explosion", 0).is_none()
+        && natives::prefer("add_explosion_native", 0).is_none()
+    {
         return;
     }
     let Some(ped) = read_local_ped(base, rvas) else {
@@ -14555,11 +14582,7 @@ fn detach_ped_from_vehicle(base: u64, rvas: &RvaTable, ped: u64) {
             detach(comp, 0x0000_0004_0000_0000u64);
         }
     }
-    if rvas.fn_clear_ped_tasks != 0 {
-        let clr: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
-        clr(ped);
-    }
+    clear_ped_tasks_any(base, rvas, ped);
 }
 
 /// Resolves the universal internal driver seat index for any vehicle (`cars`, `bikes`, `boats`,
@@ -14729,11 +14752,7 @@ fn apply_teleport_into_nearest_vehicle(base: u64, rvas: &RvaTable) {
     let Some((_r, _f, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
         return;
     };
-    if rvas.fn_clear_ped_tasks != 0 {
-        let clr: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
-        clr(ped);
-    }
+    clear_ped_tasks_any(base, rvas, ped);
     let mut excl = Vec::new();
     if let Some(cur) = read_current_vehicle(base, rvas) {
         excl.push(cur);
@@ -14761,11 +14780,7 @@ fn apply_teleport_into_nearest_vehicle(base: u64, rvas: &RvaTable) {
                 4,
             );
             for (_pd, npc) in seat_peds {
-                if rvas.fn_clear_ped_tasks != 0 {
-                    let clr: extern "system" fn(u64) =
-                        unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
-                    clr(npc);
-                }
+                clear_ped_tasks_any(base, rvas, npc);
                 let eject = [vpos[0] + vr[0] * 2.8, vpos[1] + vr[1] * 2.8, vpos[2] + 0.6];
                 let _ = teleport_entity_native(base, rvas, npc, eject, None, true);
             }
@@ -16882,6 +16897,32 @@ fn get_entity_script_handle(base: u64, rvas: &RvaTable, ent: u64) -> Option<trai
     handle.is_valid().then_some(handle)
 }
 
+/// `TASK::CLEAR_PED_TASKS` by native when the route is on, else the address-table function.
+fn clear_ped_tasks_any(base: u64, rvas: &RvaTable, ped: u64) {
+    if let Some(native) = natives::prefer("clear_ped_tasks", rvas.fn_clear_ped_tasks) {
+        if let Some(h) = get_entity_script_handle(base, rvas, ped) {
+            let _ = natives::call(native, &[Arg::H(h.0), Arg::B(false), Arg::B(false)]);
+        }
+    } else if rvas.fn_clear_ped_tasks != 0 {
+        let clr: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+        clr(ped);
+    }
+}
+
+/// Primary and secondary tasks by native (`CLEAR_PED_TASKS` + `CLEAR_PED_SECONDARY_TASK`) when the
+/// route is on. False means not handled, so the caller runs the address-table code.
+fn clear_ped_tasks_both_native(base: u64, rvas: &RvaTable, ped: u64) -> bool {
+    let Some(native) = natives::prefer("clear_ped_tasks_both", rvas.fn_clear_ped_tasks_both) else {
+        return false;
+    };
+    if let Some(h) = get_entity_script_handle(base, rvas, ped) {
+        let _ = natives::call(native, &[Arg::H(h.0), Arg::B(false), Arg::B(false)]);
+        let _ = natives::call(0x06DF28F8E8931309, &[Arg::H(h.0)]); // TASK::CLEAR_PED_SECONDARY_TASK
+    }
+    true
+}
+
 /// Arms ANY `CPed*` (bodyguard, attacker, or riot NPC) with a firearm + ammo & equips it in hand!
 fn arm_ped_with_weapon(base: u64, rvas: &RvaTable, npc: u64, weapon_hash32: u32) -> bool {
     if npc < 0x10000 {
@@ -17665,11 +17706,7 @@ fn finish_ped_spawn_now(
         {
             snapshot_player_weapons_before_swap(base, rvas);
         }
-        if rvas.fn_clear_ped_tasks != 0 {
-            let clr: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
-            clr(ped);
-        }
+        clear_ped_tasks_any(base, rvas, ped);
         if rvas.fn_ped_set_mission_owner != 0 {
             let set_own: extern "system" fn(u64, u32) =
                 unsafe { std::mem::transmute((base + rvas.fn_ped_set_mission_owner) as usize) };
@@ -18164,11 +18201,7 @@ fn apply_command_defenders(base: u64, rvas: &RvaTable, mode: u8) {
         if bg < 0x10000 || trainer::safe_read::<u64>(bg as usize).is_none_or(|vt| vt < 0x10000) {
             continue;
         }
-        if rvas.fn_clear_ped_tasks != 0 {
-            let clr: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
-            clr(bg);
-        }
+        clear_ped_tasks_any(base, rvas, bg);
         match mode {
             0 => {
                 if let Some(t) = threat {
@@ -18412,6 +18445,9 @@ fn apply_clear_player_tasks(base: u64, rvas: &RvaTable) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
+    if clear_ped_tasks_both_native(base, rvas, ped) {
+        return;
+    }
     if rvas.fn_clear_ped_tasks_both != 0 {
         // Clears ALL 6 Primary task slots AND Secondary task slots cleanly (stops looping anims!).
         let clr_both: extern "system" fn(u64, u8, u8) =
@@ -18426,11 +18462,7 @@ fn apply_clear_player_tasks(base: u64, rvas: &RvaTable) {
             unsafe { std::mem::transmute((base + rvas.fn_clear_ped_secondary_task) as usize) };
         clr_sec(&ped_h);
     }
-    if rvas.fn_clear_ped_tasks != 0 {
-        let clr: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
-        clr(ped);
-    }
+    clear_ped_tasks_any(base, rvas, ped);
 }
 
 fn spooner_rotate_3d(
@@ -18746,11 +18778,7 @@ fn spooner_task_selected_ped(base: u64, rvas: &RvaTable, role: u8, weapon_hash32
             }
         }
         4 => {
-            if rvas.fn_clear_ped_tasks != 0 {
-                let clr: extern "system" fn(u64) =
-                    unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
-                clr(ent.ptr);
-            }
+            clear_ped_tasks_any(base, rvas, ent.ptr);
         }
         5 => {
             let _ = issue_task_use_nearest_scenario(base, rvas, ent.ptr, 35.0);
@@ -27800,11 +27828,7 @@ fn apply_stop_scripted_anim(base: u64, rvas: &RvaTable, nearest_npc: bool, _imme
                 unsafe { std::mem::transmute((base + rvas.fn_clear_ped_secondary_task) as usize) };
             clr_sec(&ped_h);
         }
-        if rvas.fn_clear_ped_tasks != 0 {
-            let clr: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
-            clr(ped);
-        }
+        clear_ped_tasks_any(base, rvas, ped);
     }
     LAST_PLAYED_ANIM_DICT.store(0, Ordering::Relaxed);
     LAST_PLAYED_ANIM_CLIP.store(0, Ordering::Relaxed);
@@ -37005,11 +37029,7 @@ fn spawn_coop_peer_ped(
             unsafe { std::mem::transmute((base + rvas.fn_ped_set_mission_owner) as usize) };
         set_own(new_ped, 6);
     }
-    if rvas.fn_clear_ped_tasks != 0 {
-        let clr: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
-        clr(new_ped);
-    }
+    clear_ped_tasks_any(base, rvas, new_ped);
     COOP_DIAG_PED_SPAWNED.fetch_add(1, Ordering::Relaxed);
     new_ped
 }
@@ -37196,7 +37216,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     if let Some((h, m)) = actions.sync_clock
         && (h.rem_euclid(24) != i32::from(hour) || m.rem_euclid(60) != i32::from(minute))
     {
-        if rvas.fn_clock_set_time != 0 {
+        if let Some(native) = natives::prefer("clock_set_time", rvas.fn_clock_set_time) {
+            let _ = natives::call(
+                native,
+                &[Arg::I(i64::from(h.rem_euclid(24))), Arg::I(i64::from(m.rem_euclid(60))), Arg::I(0), Arg::B(false)],
+            );
+        } else if rvas.fn_clock_set_time != 0 {
             let f: extern "system" fn(i32, i32, i32) =
                 unsafe { std::mem::transmute((base + rvas.fn_clock_set_time) as usize) };
             f(h.rem_euclid(24), m.rem_euclid(60), 0);
@@ -37335,11 +37360,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             // Peer is on foot: check & detach at 4 Hz if still seated from an earlier vehicle, then move ped!
             if tick % 15 == 0 && read_ped_vehicle_ptr(base, rvas, p_ptr).is_some() {
                 detach_ped_from_vehicle(base, rvas, p_ptr);
-                if rvas.fn_clear_ped_tasks != 0 {
-                    let clr: extern "system" fn(u64) =
-                        unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
-                    clr(p_ptr);
-                }
+                clear_ped_tasks_any(base, rvas, p_ptr);
             }
             if tick % 6 == 0 {
                 let _ = move_coop_entity_smooth(
@@ -37958,7 +37979,13 @@ fn apply_ped_vocalize(base: u64, rvas: &RvaTable, style_idx: u8, pain_type: u32)
         let _ = play_ped_pain_real(base, rvas, ped, pain_type.min(13));
         return;
     }
-    if rvas.fn_audio_is_ambient_speech_playing != 0 {
+    if let Some(native) = natives::prefer("audio_is_ambient_speech_playing", rvas.fn_audio_is_ambient_speech_playing) {
+        if let Some(h) = get_entity_script_handle(base, rvas, ped)
+            && natives::call(native, &[Arg::H(h.0)]).is_some_and(natives::ret_bool)
+        {
+            return;
+        }
+    } else if rvas.fn_audio_is_ambient_speech_playing != 0 {
         let is_playing: extern "system" fn(u64) -> u8 = unsafe {
             std::mem::transmute((base + rvas.fn_audio_is_ambient_speech_playing) as usize)
         };
