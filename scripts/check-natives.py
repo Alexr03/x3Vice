@@ -47,9 +47,9 @@ for line in (ROOT / "config" / "natives.txt").read_text(encoding="utf-8").splitl
     if not line.startswith("#") and len(f) >= 2:
         routes[f[0]] = int(f[1], 16)
 
-text = (ROOT / "src" / "hook.rs").read_text(encoding="utf-8")
-lines = text.split("\n")
 CELLS = {"I": 1, "F": 1, "B": 1, "P": 1, "H": 2, "V": 2}
+problems, checked, unknown = [], 0, 0
+text, lines = "", []
 
 
 def key_of(var, line):
@@ -69,36 +69,38 @@ def key_of(var, line):
     return None
 
 
-problems, checked, unknown = [], 0, 0
-for m in re.finditer(r"natives::call\(", text):
-    a = text.find("&[", m.end())
-    end, depth = a + 1, 0
-    while True:
-        end += 1
-        if text[end] == "[":
-            depth += 1
-        elif text[end] == "]":
-            if depth == 0:
-                break
-            depth -= 1
-    line = text.count("\n", 0, m.start()) + 1
-    first = text[m.end():a].split(",")[0].strip()
-    lit = re.match(r"0x[0-9A-Fa-f_]+", first)
-    if lit:
-        h = int(lit.group(0).replace("_", ""), 16)
-    else:
-        key = key_of(first, line)
-        if key not in routes:
-            unknown += 1  # a helper that takes the hash as a parameter, or a key with no route
-            continue
-        h = routes[key]
-    got = sum(CELLS[k] for k in re.findall(r"Arg::([IFBHVP])\(", text[a:end]))
-    checked += 1
-    if h not in db:
-        problems.append(f"src/hook.rs:{line}: {h:#018x} is not a native of this build")
-    elif db[h][2] and got != int(db[h][2]):
-        problems.append(f"src/hook.rs:{line}: {db[h][1]} is passed {got} cells; it reads {db[h][2]} "
-                        f"({db[h][4]}; cells {db[h][3]}; {db[h][6]})")
+for name in ("src/hook.rs", "src/hook/extras.rs"):
+    text = (ROOT / name).read_text(encoding="utf-8")
+    lines = text.split("\n")
+    for m in re.finditer(r"natives::call\(", text):
+        a = text.find("&[", m.end())
+        end, depth = a + 1, 0
+        while True:
+            end += 1
+            if text[end] == "[":
+                depth += 1
+            elif text[end] == "]":
+                if depth == 0:
+                    break
+                depth -= 1
+        line = text.count("\n", 0, m.start()) + 1
+        first = text[m.end():a].split(",")[0].strip()
+        lit = re.match(r"0x[0-9A-Fa-f_]+", first)
+        if lit:
+            h = int(lit.group(0).replace("_", ""), 16)
+        else:
+            key = key_of(first, line)
+            if key not in routes:
+                unknown += 1  # a helper that takes the hash as a parameter, or a key with no route
+                continue
+            h = routes[key]
+        got = sum(CELLS[k] for k in re.findall(r"Arg::([IFBHVP])\(", text[a:end]))
+        checked += 1
+        if h not in db:
+            problems.append(f"{name}:{line}: {h:#018x} is not a native of this build")
+        elif db[h][2] and got != int(db[h][2]):
+            problems.append(f"{name}:{line}: {db[h][1]} is passed {got} cells; it reads {db[h][2]} "
+                            f"({db[h][4]}; cells {db[h][3]}; {db[h][6]})")
 for key, h in routes.items():
     if h not in db:
         problems.append(f"config/natives.txt: {key} routes to {h:#018x}, not a native of this build")

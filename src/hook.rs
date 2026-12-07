@@ -37,6 +37,8 @@ use super::menu::BRIDGE;
 use super::trainer::{self, RvaTable};
 use crate::natives::{self, Arg};
 
+pub mod extras;
+
 /// Bitmask flags for continuous per-frame / periodic main-thread trainer loops.
 pub const LOOP_PLAYER_GOD: u64 = 1 << 0;
 pub const LOOP_NEVER_WANTED: u64 = 1 << 1;
@@ -436,6 +438,8 @@ pub enum MainThreadCmd {
     TeleportSafe([f32; 3]),
     /// Back to where the last teleport of more than 20 m started (run again to return).
     UndoTeleport,
+    /// A native-only feature from `extras::EXTRAS`, by id; `on` is a toggle's new state.
+    Extra { id: u16, on: bool },
     /// Start a scenario animation (by scenario name hash) on the player or the nearest ped.
     StartScenario { hash: u32, nearest_npc: bool },
     TeleportToWaypointSafe,
@@ -6696,6 +6700,23 @@ fn feature_test_tick(tick: u64) {
         ("extinguish fire", C::ExtinguishPlayerAndNearbyFire),
         ("seatbelt on", C::SetSeatbelt(true)),
         ("seatbelt off", C::SetSeatbelt(false)),
+        ("extra 1 on", C::Extra { id: 1, on: true }),
+        ("extra 1 off", C::Extra { id: 1, on: false }),
+        ("extra 2 on", C::Extra { id: 2, on: true }),
+        ("extra 2 off", C::Extra { id: 2, on: false }),
+        ("extra 9 on", C::Extra { id: 9, on: true }),
+        ("extra 9 off", C::Extra { id: 9, on: false }),
+        ("extra 12 on", C::Extra { id: 12, on: true }),
+        ("extra 12 off", C::Extra { id: 12, on: false }),
+        ("extra 13 on", C::Extra { id: 13, on: true }),
+        ("extra 13 off", C::Extra { id: 13, on: false }),
+        ("extra 14 on", C::Extra { id: 14, on: true }),
+        ("extra 14 off", C::Extra { id: 14, on: false }),
+        ("extra 15 on", C::Extra { id: 15, on: true }),
+        ("extra 15 off", C::Extra { id: 15, on: false }),
+        ("extra 3", C::Extra { id: 3, on: true }),
+        ("extra 16", C::Extra { id: 16, on: true }),
+        ("extra 17", C::Extra { id: 17, on: true }),
         ("god mode on", C::SetPlayerGodMode(true)),
         ("no ragdoll on", C::SetPedNoRagdoll(true)),
         ("no ragdoll off", C::SetPedNoRagdoll(false)),
@@ -6727,6 +6748,14 @@ fn feature_test_tick(tick: u64) {
         ("high beams off", C::SetVehicleHighBeams(false)),
         ("vehicle hop", C::VehicleHopNow),
         ("vehicle stop dead", C::VehicleInstantStop),
+        ("extra 4 on", C::Extra { id: 4, on: true }),
+        ("extra 4 off", C::Extra { id: 4, on: false }),
+        ("extra 5 on", C::Extra { id: 5, on: true }),
+        ("extra 5 off", C::Extra { id: 5, on: false }),
+        ("extra 6", C::Extra { id: 6, on: true }),
+        ("extra 7", C::Extra { id: 7, on: true }),
+        ("extra 8", C::Extra { id: 8, on: true }),
+        ("extra 11", C::Extra { id: 11, on: true }),
         ("vehicle god on", C::SetVehicleGodMode(true)),
         ("vehicle god off", C::SetVehicleGodMode(false)),
         ("door 0 open", C::VehicleDoors { mode: 0, door_idx: 0 }),
@@ -6944,6 +6973,7 @@ extern "system" fn x3vice_main_tick_trampoline() {
     let tick = MAIN_TICKS_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     crate::natives::selftest_tick(tick);
     feature_test_tick(tick);
+    extras::tick(tick);
     if tick % 1800 == 0 {
         trainer::bump_safe_mem_epoch();
     }
@@ -9793,6 +9823,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             remember_teleport_origin(base, rvas, pos);
             write_entity_pos(base, rvas, pos, true)
         }
+        MainThreadCmd::Extra { id, on } => extras::apply(base, rvas, id, on),
         MainThreadCmd::StartScenario { hash, nearest_npc } => apply_start_scenario(base, rvas, hash, nearest_npc),
         MainThreadCmd::UndoTeleport => {
             let back = UNDO_TELEPORT.lock().ok().and_then(|g| *g);
@@ -11248,6 +11279,7 @@ fn apply_saved_custom_vehicle_now(
 /// Clears every active loop/override and cleanly restores world, player, camera, vehicle,
 /// weapon, weather, sea level, gravity, density, and original story character state!
 fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
+    extras::reset(base, rvas);
     LOOP_MASK.store(0, Ordering::Release);
     LOOP_MASK_EX.store(0, Ordering::Release);
     ACTIVE_MELEE_BURST_TICKS.store(0, Ordering::Release);

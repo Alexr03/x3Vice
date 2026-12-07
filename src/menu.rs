@@ -709,6 +709,8 @@ pub enum Action {
     // Teleport
     TeleportForward,
     UndoLastTeleport,
+    /// A native-only feature, by its index in `hook::extras::EXTRAS`.
+    Extra(u16),
     TeleportWaypoint,
     TeleportNearestVehicle,
     TeleportPreset(usize),
@@ -13831,6 +13833,16 @@ impl X3ViceState {
             }
 
             // --- Teleport (Real Main-Thread `CEntity::SetMatrix` + `UpdateWorldPosition` — Zero Snap-Back!) ---
+            Action::Extra(id) => {
+                if let Some(extra) = hook::extras::EXTRAS.get(id as usize) {
+                    let text = match hook::extras::choose(id) {
+                        None => "Needs the game hook.".to_owned(),
+                        Some(_) if extra.kind == hook::extras::Kind::Action => format!("{}: done.", extra.label),
+                        Some(on) => format!("{} {}.", extra.label, if on { "on" } else { "off" }),
+                    };
+                    self.push_toast("", "", &text, Duration::from_secs(3), false);
+                }
+            }
             Action::UndoLastTeleport => {
                 if !hook::has_undo_teleport() {
                     self.push_toast("x3Vice Teleport", "Undo", "No teleport to undo yet.", Duration::from_secs(3), false);

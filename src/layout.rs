@@ -17,8 +17,10 @@ pub(super) enum Row {
     /// (`ToggleSuperRun`, every row with that action), its full debug text when it has
     /// arguments (`ClonePlayerPed(1)`), or `=` and the start of a label for status rows.
     Take(SubmenuId, &'static [&'static str]),
+    /// Native-only features, by their index in `hook::extras::EXTRAS`.
+    Extra(&'static [u16]),
 }
-use Row::{Head, Open, Take};
+use Row::{Extra, Head, Open, Take};
 
 pub(super) struct Page {
     pub title: &'static str,
@@ -122,6 +124,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Take(S::PlayerOptions, &["TogglePlayerInvincible", "OpenSub(PlayerProofs)", "ToggleInfStamina"]),
             Take(S::SurvivalCores, &["ToggleInfCoresSpecial", "ToggleNeverDrown", "ToggleEagleEye", "ToggleBulletproofInVeh"]),
             Take(S::PlayerOptions, &["ToggleNoRagdoll", "ToggleNoHitReactions", "ToggleSeatbelt", "ToggleAutoClean"]),
+            Extra(&[1]),
         ] },
         // 2 PL_WANTED
         Page { title: "Wanted & Heat", like: S::SurvivalCores, rows: &[
@@ -136,6 +139,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Take(S::PlayerOptions, &["ToggleParachuteGlide", "ToggleScubaDive", "SkyLaunchParachute", "ToggleDrunkMode"]),
             Head("Visibility & Size"),
             Take(S::PlayerOptions, &["TogglePlayerInvisible", "AdjustPlayerAlpha", "AdjustPlayerScale"]),
+            Extra(&[2]),
         ] },
         // 4 PL_POWERS
         Page { title: "Powers", like: S::PlayerOptions, rows: &[
@@ -159,6 +163,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Take(S::PlayerAnimations, &["RestrainNearestPed", "UnrestrainNearestPed", "ToggleCarryNearestPed"]),
             Head("Fixes"),
             Take(S::PlayerOptions, &["FixWorldPrompts"]),
+            Extra(&[0]),
         ] },
         // 6 PL_STATS
         Page { title: "Stats & Profile", like: S::BodyProfiles, rows: &[
@@ -220,6 +225,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
                 "FlipVehicleUpright", "ToggleVehEnginePower", "ToggleVehRadioMute", "OpenSub(VehicleDoors)",
                 "WarpIntoLastVehicle", "StealNearestVehicle", "DeleteCurrentVehicle",
             ]),
+            Extra(&[4, 6, 7, 17]),
         ] },
         // 12 V_PROTECT
         Page { title: "Protection & Security", like: S::VehicleOptions, rows: &[
@@ -235,6 +241,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             ]),
             Head("Trackers"),
             Take(S::VehicleOptions, &["ToggleDisableVehTracker", "DisableCurrentVehTracker", "=Vehicle Tracker"]),
+            Extra(&[8]),
         ] },
         // 13 V_HANDLING
         Page { title: "Handling", like: S::VehicleOptions, rows: &[
@@ -246,6 +253,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Head("Driving Aids"),
             Take(S::VehicleTechSystems, &["ToggleVehSuperBrake", "VehicleInstantStop", "ToggleVehCarJump", "VehicleHopNow"]),
             Take(S::VehicleOptions, &["ToggleVehSlipstream"]),
+            Extra(&[5]),
         ] },
         // 14 V_ABILITIES
         Page { title: "Abilities & Stunts", like: S::VehicleOptions, rows: &[
@@ -361,6 +369,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
         // 26 W_AIM
         Page { title: "Aim", like: S::WeaponOptions, rows: &[
             Take(S::WeaponOptions, &["ToggleAimbot", "ToggleTriggerbot", "CycleCrosshair", "ToggleWeaponFlashlight"]),
+            Extra(&[3]),
         ] },
         // 27 W_SPECIAL
         Page { title: "Special Guns", like: S::WeaponFunMods, rows: &[
@@ -393,6 +402,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Take(S::MiscOptions, &["AdjustVehDensity", "ToggleDisableAllTraffic", "ToggleMayhemTraffic"]),
             Head("Clothing"),
             Take(S::MiscOptions, &["StripNearbyNpcsClothes", "ToggleStripWorldNpcs"]),
+            Extra(&[9, 12, 13, 14]),
         ] },
         // 31 WO_PHYSICS
         Page { title: "Gravity & Water", like: S::WaterSeaLevel, rows: &[
@@ -409,6 +419,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
                 "ExplodeLookedAtVehicle", "LaunchLookedAtVehicle", "ExplodeNearbyVehicles", "LaunchNearbyVehicles",
                 "LaunchNearbyPeds", "ForcePushShockwave", "ToggleBlackHole", "TriggerExplosionAhead",
             ]),
+            Extra(&[10, 11]),
         ] },
         // 33 WO_MODES
         Page { title: "Modes & Missions", like: S::MissionLauncher, rows: &[
@@ -534,6 +545,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
                 "=Dolly Path", "DollyAddKeyframe", "ToggleDollyPlay", "AdjustDollySegSecs", "ToggleDollyLoop",
                 "DollyClearKeyframes",
             ]),
+            Extra(&[15]),
         ] },
         // 46 HUD
         Page { title: "HUD", like: S::HudOptions, rows: &[
@@ -545,6 +557,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Take(S::HudOptions, &["ToggleDisplaySpeedo", "ToggleSpeedoKph", "ToggleCompass", "ToggleDisplayXyzh"]),
             Head("Messages"),
             Take(S::HudOptions, &["ToggleShowNotifications", "ToggleStartupToast", "ToggleShowInstructional"]),
+            Extra(&[16]),
         ] },
         // 47 SYSTEM
         Page { title: "System", like: S::Settings, rows: &[
@@ -886,6 +899,16 @@ pub(super) fn build(state: &X3ViceState, sub: SubmenuId) -> Vec<MenuItem> {
                 let rows = &cache.iter().find(|(s, _)| s == src).expect("just cached").1;
                 for want in *keys {
                     out.extend(rows.iter().filter(|it| wanted(it, want)).cloned().map(finish));
+                }
+            }
+            Extra(ids) => {
+                use crate::hook::extras::{EXTRAS, Kind, is_on};
+                for &id in *ids {
+                    let Some(e) = EXTRAS.get(id as usize) else { continue };
+                    out.push(match e.kind {
+                        Kind::Action => MenuItem::option(e.label, Action::Extra(id), e.desc, true),
+                        _ => MenuItem::toggle(e.label, is_on(id), Action::Extra(id), e.desc, true),
+                    });
                 }
             }
         }
