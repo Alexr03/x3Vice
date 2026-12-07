@@ -18202,6 +18202,14 @@ fn finish_ped_spawn_now(
             set_own(new_ped, 6);
         }
         let mut ok = 0u8;
+        // PLAYER::_CHANGE_PLAYER_TO_PED (player 0, ped handle, p2 true as Kerosene, p3 false, p4 false as VISE).
+        let native_swap = natives::prefer("change_player_ped", rvas.fn_change_player_ped).and_then(|native| {
+            let h = get_entity_script_handle(base, rvas, new_ped)?;
+            natives::call(native, &[Arg::I(0), Arg::H(h.0), Arg::B(true), Arg::B(false), Arg::B(false)])
+        });
+        if let Some(r) = native_swap {
+            ok = natives::ret_bool(r) as u8;
+        } else {
         if role == 7
             && rvas.fn_get_player_swap_mgr != 0
             && rvas.fn_change_player_ped_mgr != 0
@@ -18222,6 +18230,7 @@ fn finish_ped_spawn_now(
             let change_fn: extern "system" fn(u64, u64, u8, u8) -> u8 =
                 unsafe { std::mem::transmute((base + rvas.fn_change_player_ped) as usize) };
             ok = change_fn(ped, new_ped, 0, 1);
+        }
         }
         if rvas.fn_post_swap_flag != 0 {
             let flag_fn: extern "system" fn() =
