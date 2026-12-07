@@ -93,7 +93,7 @@ Hot-reload / unload anytime without restarting:
 Diagnostics log to: x3viceStuff\plugins.log  (0.00 ms overhead when empty!)
 
 B1. Build the Rust Template (Recommended -- Safe SDK v2):
-  1. Clone https://github.com/joeplenty/menyoo-dx12 and install Rust (https://rustup.rs/).
+  1. Clone https://github.com/Alexr03/x3Vice and install Rust (https://rustup.rs/).
   2. Edit `examples/hello-plugin/src/lib.rs` (uses `crates/x3vice-plugin-sdk` v2:
      nested submenus, actions/toggles/sliders, world/spawn APIs, 2D HUD overlays).
   3. Build & drop in:
@@ -252,7 +252,6 @@ if ($NamesPath) {
 Copy-TreeLiteral "$RepoRoot\assets\Previews"           "$stage\x3viceStuff\Previews"
 Copy-Item -LiteralPath "$RepoRoot\LICENSE"             -Destination "$stage\LICENSE" -Force
 Copy-Item -LiteralPath "$RepoRoot\README.md"           -Destination "$stage\README.md" -Force
-Copy-Item -LiteralPath "$RepoRoot\CHANGELOG.md"        -Destination "$stage\CHANGELOG.md" -Force
 
 @"
 x3Vice DX12 ($Version) - All-In-One Quick Start (No Rust Needed!)

@@ -663,7 +663,7 @@ OPTION B: NATIVE 64-BIT .dll PLUGINS (Rust or C/C++, SDK v2)
   or Unload All Plugins to unload them cleanly. Diagnostics go to x3viceStuff\plugins.log.
 - When this folder contains zero *.dll files, the plugin runtime adds 0.00 ms overhead.
 - Build the Rust SDK v2 template (`crates/x3vice-plugin-sdk` + `examples/hello-plugin`
-  in https://github.com/joeplenty/menyoo-dx12):
+  in https://github.com/Alexr03/x3Vice):
     cargo build --release -p hello-plugin
   Then copy `target\release\hello_plugin.dll` into `x3viceStuff\plugins\`.
 - Only load plugin DLLs from authors you trust -- native DLLs run in-process.
