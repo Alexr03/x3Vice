@@ -7034,11 +7034,22 @@ extern "system" fn x3vice_main_tick_trampoline() {
         if veh_dens_bits != one_bits {
             let _ = trainer::direct_set_veh_density(base, &rvas, f32::from_bits(veh_dens_bits));
         }
-        if lod_scale_bits != one_bits && rvas.fn_override_lodscale_this_frame != 0 {
+        if lod_scale_bits != one_bits
+            && (rvas.fn_override_lodscale_this_frame != 0
+                || natives::prefer("override_lodscale_this_frame", 0).is_some())
+        {
             let scale = f32::from_bits(lod_scale_bits).clamp(0.10, 3.00);
-            let override_lod: extern "system" fn(f32) =
-                unsafe { std::mem::transmute((base + rvas.fn_override_lodscale_this_frame) as usize) };
-            override_lod(scale);
+            if let Some(native) = natives::prefer(
+                "override_lodscale_this_frame",
+                rvas.fn_override_lodscale_this_frame,
+            ) {
+                let _ = natives::call(native, &[Arg::F(scale)]);
+            } else {
+                let override_lod: extern "system" fn(f32) = unsafe {
+                    std::mem::transmute((base + rvas.fn_override_lodscale_this_frame) as usize)
+                };
+                override_lod(scale);
+            }
         }
         if let Some(t0) = pt0 {
             record_loop_profile_us(PROF_DENSITY_LOD, t0.elapsed().as_micros() as u64);
@@ -7694,12 +7705,28 @@ fn apply_ped_no_ragdoll(base: u64, rvas: &RvaTable, no_ragdoll: bool) {
     }
 }
 
+/// FREEZE_ENTITY_POSITION on a raw entity pointer; does nothing if no script handle can be made.
+fn freeze_entity_native(native: u64, base: u64, rvas: &RvaTable, ent: u64, freeze: bool) {
+    if let Some(h) = get_entity_script_handle(base, rvas, ent) {
+        let _ = natives::call(native, &[Arg::H(h.0), Arg::B(freeze)]);
+    }
+}
+
 fn apply_entity_freeze(base: u64, rvas: &RvaTable, freeze: bool) {
-    let fn_rva = if freeze {
-        rvas.fn_phys_freeze
+    let (key, fn_rva) = if freeze {
+        ("phys_freeze", rvas.fn_phys_freeze)
     } else {
-        rvas.fn_phys_unfreeze
+        ("phys_unfreeze", rvas.fn_phys_unfreeze)
     };
+    if let Some(native) = natives::prefer(key, fn_rva) {
+        if let Some(veh) = read_current_vehicle(base, rvas) {
+            freeze_entity_native(native, base, rvas, veh, freeze);
+        }
+        if let Some(ped) = read_local_ped(base, rvas) {
+            freeze_entity_native(native, base, rvas, ped, freeze);
+        }
+        return;
+    }
     if fn_rva == 0 {
         return;
     }
@@ -10021,7 +10048,12 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::SetLodScale(scale) => {
             let v = scale.clamp(0.10, 3.00);
             LOD_SCALE_BITS.store(v.to_bits(), Ordering::Relaxed);
-            if rvas.fn_override_lodscale_this_frame != 0 {
+            if let Some(native) = natives::prefer(
+                "override_lodscale_this_frame",
+                rvas.fn_override_lodscale_this_frame,
+            ) {
+                let _ = natives::call(native, &[Arg::F(v)]);
+            } else if rvas.fn_override_lodscale_this_frame != 0 {
                 let override_lod: extern "system" fn(f32) = unsafe {
                     std::mem::transmute((base + rvas.fn_override_lodscale_this_frame) as usize)
                 };
@@ -10964,7 +10996,12 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     VEH_DENSITY_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
     let _ = trainer::direct_set_ped_density(base, rvas, 1.0);
     let _ = trainer::direct_set_veh_density(base, rvas, 1.0);
-    if rvas.fn_override_lodscale_this_frame != 0 {
+    if let Some(native) = natives::prefer(
+        "override_lodscale_this_frame",
+        rvas.fn_override_lodscale_this_frame,
+    ) {
+        let _ = natives::call(native, &[Arg::F(1.0)]);
+    } else if rvas.fn_override_lodscale_this_frame != 0 {
         let override_lod: extern "system" fn(f32) =
             unsafe { std::mem::transmute((base + rvas.fn_override_lodscale_this_frame) as usize) };
         override_lod(1.0);
@@ -14063,12 +14100,14 @@ fn spooner_toggle_freeze(base: u64, rvas: &RvaTable) {
         return;
     };
     ent.frozen = !ent.frozen;
-    let fn_rva = if ent.frozen {
-        rvas.fn_phys_freeze
+    let (key, fn_rva) = if ent.frozen {
+        ("phys_freeze", rvas.fn_phys_freeze)
     } else {
-        rvas.fn_phys_unfreeze
+        ("phys_unfreeze", rvas.fn_phys_unfreeze)
     };
-    if fn_rva != 0 {
+    if let Some(native) = natives::prefer(key, fn_rva) {
+        freeze_entity_native(native, base, rvas, ent.ptr, ent.frozen);
+    } else if fn_rva != 0 {
         let f: extern "system" fn(u64) = unsafe { std::mem::transmute((base + fn_rva) as usize) };
         f(ent.ptr);
     }
@@ -14969,7 +15008,9 @@ fn apply_flip_vehicle_upright(base: u64, rvas: &RvaTable) {
         Some(([rx, ry, 0.0], [fx, fy, 0.0])),
         true,
     );
-    if rvas.fn_phys_unfreeze != 0 {
+    if let Some(native) = natives::prefer("phys_unfreeze", rvas.fn_phys_unfreeze) {
+        freeze_entity_native(native, base, rvas, veh, false);
+    } else if rvas.fn_phys_unfreeze != 0 {
         let unfreeze: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
         unfreeze(veh);
@@ -15655,12 +15696,17 @@ fn step_fun_gun(base: u64, rvas: &RvaTable) {
                         false
                     };
                     if was_frozen {
-                        if rvas.fn_phys_unfreeze != 0 {
+                        if let Some(native) = natives::prefer("phys_unfreeze", rvas.fn_phys_unfreeze) {
+                            freeze_entity_native(native, base, rvas, ent, false);
+                        } else if rvas.fn_phys_unfreeze != 0 {
                             let unfreeze: extern "system" fn(u64) = unsafe {
                                 std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize)
                             };
                             unfreeze(ent);
                         }
+                    } else if let Some(native) = natives::prefer("phys_freeze", rvas.fn_phys_freeze) {
+                        freeze_entity_native(native, base, rvas, ent, true);
+                        set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
                     } else if rvas.fn_phys_freeze != 0 {
                         let freeze: extern "system" fn(u64) =
                             unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
@@ -18934,13 +18980,17 @@ fn apply_photobooth_stage(
         false,
     );
     if freeze {
-        if rvas.fn_phys_freeze != 0 {
+        if let Some(native) = natives::prefer("phys_freeze", rvas.fn_phys_freeze) {
+            freeze_entity_native(native, base, rvas, target_ent, true);
+        } else if rvas.fn_phys_freeze != 0 {
             let f: extern "system" fn(u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
             f(target_ent);
         }
     } else {
-        if rvas.fn_phys_unfreeze != 0 {
+        if let Some(native) = natives::prefer("phys_unfreeze", rvas.fn_phys_unfreeze) {
+            freeze_entity_native(native, base, rvas, target_ent, false);
+        } else if rvas.fn_phys_unfreeze != 0 {
             let u: extern "system" fn(u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
             u(target_ent);
