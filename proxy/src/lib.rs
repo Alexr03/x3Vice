@@ -2863,6 +2863,7 @@ static ORIG_READ_FILE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_OVERLAPPED_RESULT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_OVERLAPPED_RESULT_EX: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CLOSE_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_DXGI_FACTORY: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 static ORIG_SDL3_GET_GAMEPAD_BUTTON: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL2_GET_GAMEPAD_BUTTON: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL3_GET_GAMEPAD_AXIS: AtomicUsize = AtomicUsize::new(0);
@@ -5393,9 +5394,14 @@ enum IatHookTarget {
     GetOverlappedResult = 29,
     GetOverlappedResultEx = 30,
     CloseHandle = 31,
+    // Mods-folder load (the host imports System32's dxgi.dll, not us): route its factory
+    // imports through our exports. As a dxgi.dll proxy the slots already point here.
+    CreateDxgiFactory = 32,
+    CreateDxgiFactory1 = 33,
+    CreateDxgiFactory2 = 34,
 }
 
-const ALL_IAT_TARGETS: [IatHookTarget; 32] = [
+const ALL_IAT_TARGETS: [IatHookTarget; 35] = [
     IatHookTarget::GetAsyncKeyState,
     IatHookTarget::GetKeyState,
     IatHookTarget::GetKeyboardState,
@@ -5428,6 +5434,9 @@ const ALL_IAT_TARGETS: [IatHookTarget; 32] = [
     IatHookTarget::GetOverlappedResult,
     IatHookTarget::GetOverlappedResultEx,
     IatHookTarget::CloseHandle,
+    IatHookTarget::CreateDxgiFactory,
+    IatHookTarget::CreateDxgiFactory1,
+    IatHookTarget::CreateDxgiFactory2,
 ];
 
 impl IatHookTarget {
@@ -5598,6 +5607,22 @@ impl IatHookTarget {
                 hook_close_handle as *const () as usize,
                 "kernel32.dll!CloseHandle",
             ),
+            // The originals are unused: the exports call System32 through `init_real_dxgi_exports`.
+            Self::CreateDxgiFactory => (
+                &ORIG_DXGI_FACTORY[0],
+                CreateDXGIFactory as *const () as usize,
+                "dxgi.dll!CreateDXGIFactory",
+            ),
+            Self::CreateDxgiFactory1 => (
+                &ORIG_DXGI_FACTORY[1],
+                CreateDXGIFactory1 as *const () as usize,
+                "dxgi.dll!CreateDXGIFactory1",
+            ),
+            Self::CreateDxgiFactory2 => (
+                &ORIG_DXGI_FACTORY[2],
+                CreateDXGIFactory2 as *const () as usize,
+                "dxgi.dll!CreateDXGIFactory2",
+            ),
         }
     }
 }
@@ -5618,6 +5643,14 @@ fn format_hook_bits(bits: u64) -> String {
 
 fn match_iat_by_name(dll_lower: &str, fn_name: &str) -> Option<IatHookTarget> {
     match dll_lower {
+        // shortcut: matched by import name only, a host importing dxgi by ordinal is not hooked
+        // from a mods folder; add ordinals if such a host turns up.
+        "dxgi.dll" => match fn_name {
+            "CreateDXGIFactory" => Some(IatHookTarget::CreateDxgiFactory),
+            "CreateDXGIFactory1" => Some(IatHookTarget::CreateDxgiFactory1),
+            "CreateDXGIFactory2" => Some(IatHookTarget::CreateDxgiFactory2),
+            _ => None,
+        },
         "user32.dll" => match fn_name {
             "GetAsyncKeyState" => Some(IatHookTarget::GetAsyncKeyState),
             "GetKeyState" => Some(IatHookTarget::GetKeyState),
@@ -6026,6 +6059,7 @@ fn hook_module_input_iat(base: usize) -> u64 {
                 | "hid.dll"
                 | "sdl3.dll"
                 | "sdl2.dll"
+                | "dxgi.dll"
         ) {
             continue;
         }
@@ -6118,6 +6152,12 @@ mod tests {
 
     #[test]
     fn iat_matcher_maps_exact_dll_names_and_ordinals() {
+        assert!(matches!(
+            match_iat_by_name("dxgi.dll", "CreateDXGIFactory2"),
+            Some(IatHookTarget::CreateDxgiFactory2)
+        ));
+        assert!(match_iat_by_name("dxgi.dll", "DXGIGetDebugInterface1").is_none());
+        assert_eq!(ALL_IAT_TARGETS.len(), IatHookTarget::CreateDxgiFactory2 as usize + 1);
         assert!(matches!(
             match_iat_by_name("user32.dll", "GetAsyncKeyState"),
             Some(IatHookTarget::GetAsyncKeyState)

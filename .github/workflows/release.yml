@@ -24,7 +24,7 @@ jobs:
           }
           "VER=$ver" >> $env:GITHUB_ENV
       - run: cargo test --release --lib
-      - run: ./scripts/package-release.ps1 -Version "v$env:VER" -RvasPath config/rvas.json -NamesPath config/names.json
+      - run: ./scripts/package-release.ps1 -Version "v$env:VER"
       - name: Publish
         run: |
           $zip = (Get-Item dist/*.zip).FullName

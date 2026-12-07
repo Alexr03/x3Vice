@@ -1,6 +1,7 @@
 # x3Vice
 
-A DirectX 12 in-game mod menu and trainer, shipped as a drop-in `dxgi.dll`. Open source, MIT.
+A DirectX 12 in-game mod menu and trainer: one DLL and one folder, dropped into a mods folder.
+Open source, MIT.
 
 ![The x3Vice main menu and the Handling page](docs/x3vice-menu.png)
 
@@ -27,12 +28,16 @@ captured. Turn "Block ALL Game Input While Menu Open" on in System > Settings to
 ## Install
 
 1. Download the zip from [Releases](https://github.com/Alexr03/x3Vice/releases) and unzip it.
-2. Drag `dxgi.dll` and the `x3viceStuff` folder beside the game's executable.
+2. Drag `x3Vice.dll` and the `x3viceStuff` folder into larp's mods folder,
+   `%LOCALAPPDATA%\larp\mods` (make it if it is not there).
 3. Start the game and press F7. The key is `open_key` in `x3viceStuff/x3viceConfig.ini`, and can
    be changed in System > Settings.
 
-The zip holds everything, including the game-address tables (`rvas.json`, `names.json`).
-`Install-x3Vice.cmd` in the zip does the same copy for you; it is untested.
+That is the whole install, and updating is the same drag: your settings and saved data are not
+in the zip, so they are kept. To remove x3Vice, delete the two.
+
+Without a mod loader, rename `x3Vice.dll` to `dxgi.dll` and put it, with `x3viceStuff`, beside
+the program that renders the game.
 
 Releases are built by GitHub Actions (`.github/workflows/release.yml`): pushing a branch named
 `release/<version>` publishes that version, tagged `v<version>`. The version in `Cargo.toml` must
@@ -47,7 +52,7 @@ cargo build --release      # target\release\dxgi.dll
 cargo test --release
 ```
 
-`cargo run --release` opens the menu in a desktop preview window, without a game.
+`scripts/package-release.ps1` builds the release zip into `dist`.
 
 Three test switches help when working on the menu. Each is an environment variable for
 `cargo test --release --lib`:

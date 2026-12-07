@@ -17,10 +17,6 @@ categories = ["graphics", "rendering", "gui"]
 name = "x3vice_dx12"
 path = "src/lib.rs"
 
-[[bin]]
-name = "x3vice-preview"
-path = "src/main.rs"
-
 [dependencies]
 anyhow = "1.0"
 tracing = "0.1"
