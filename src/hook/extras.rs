@@ -45,7 +45,17 @@ pub const EXTRAS: &[Extra] = &[
     /* 15 */ Extra { label: "Camera Shake", desc: "A steady shake on the gameplay camera.", kind: Kind::Toggle },
     /* 16 */ Extra { label: "Clear Screen Effects", desc: "Removes screen filters and effects left on.", kind: Kind::Action },
     /* 17 */ Extra { label: "Next Radio Station", desc: "Skips the radio forward one station.", kind: Kind::Action },
+    /* 18 */ Extra { label: "Hands Up", desc: "The nearest ped within 25 m puts their hands up.", kind: Kind::Action },
+    /* 19 */ Extra { label: "Attack Me", desc: "The nearest ped within 25 m fights you.", kind: Kind::Action },
+    /* 20 */ Extra { label: "Freeze", desc: "Holds the nearest ped within 25 m in place.", kind: Kind::Action },
+    /* 21 */ Extra { label: "Unfreeze", desc: "Lets the nearest ped within 25 m move again.", kind: Kind::Action },
+    /* 22 */ Extra { label: "Kill", desc: "Kills the nearest ped within 25 m.", kind: Kind::Action },
+    /* 23 */ Extra { label: "Delete", desc: "Removes the nearest ped within 25 m from the world.", kind: Kind::Action },
+    /* 24 */ Extra { label: "Minimap Blips", desc: "Puts peds and vehicles within 60 m on the game's own minimap.", kind: Kind::Hold(60) },
 ];
+
+/// The game's blips made by Minimap Blips: entity pointer and blip id.
+static BLIPS: Mutex<Vec<(u64, i32)>> = Mutex::new(Vec::new());
 
 /// Which toggles are on, one bit per id.
 static ON: AtomicU64 = AtomicU64::new(0);
@@ -101,6 +111,79 @@ fn player(base: u64, rvas: &RvaTable) -> Option<(u64, [u64; 2])> {
 
 fn vehicle(base: u64, rvas: &RvaTable) -> Option<[u64; 2]> {
     Some(get_entity_script_handle(base, rvas, read_current_vehicle(base, rvas)?)?.0)
+}
+
+/// The ped closest to the player within 25 m, as a raw pointer.
+fn nearest_ped(base: u64, rvas: &RvaTable) -> Option<u64> {
+    let me = read_local_ped(base, rvas)?;
+    let (_, _, _, pos) = trainer::read_entity_basis_and_pos(me, rvas)?;
+    trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, 25.0, &[me], 16)
+        .into_iter()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, ped)| ped)
+}
+
+/// Removes one of the game's blips. The native takes it by pointer and zeroes it.
+fn remove_blip(blip: i32) {
+    #[repr(align(16))]
+    struct Cell(#[allow(dead_code)] [u64; 2]);
+    let mut cell = Cell([u64::from(blip as u32), 0]);
+    natives::call(0xB8555AB50D3C3625 /* HUD::REMOVE_BLIP */, &[Arg::P(&mut cell as *mut Cell as usize)]);
+}
+
+/// Minimap Blips: a blip for each ped and vehicle near the player, pinned to it so the game
+/// moves it; blips of what has gone are removed. As Kerosene does it (a blip at the entity's
+/// position, then attached), inside the story script's context because blips belong to a script.
+fn sync_blips(base: u64, rvas: &RvaTable, on: bool) {
+    let Ok(mut blips) = BLIPS.try_lock() else { return };
+    let mut near: Vec<(u64, bool)> = Vec::new();
+    if on
+        && let Some(me) = read_local_ped(base, rvas)
+        && let Some((_, _, _, pos)) = trainer::read_entity_basis_and_pos(me, rvas)
+    {
+        let own = read_current_vehicle(base, rvas).unwrap_or(0);
+        for (pool, vehicle, limit) in [(rvas.ped_pool, false, 20), (rvas.vehicle_pool, true, 12)] {
+            for (_, ent) in trainer::find_nearby_entities_in_pool(base, rvas, pool, pos, 60.0, &[me, own], limit) {
+                near.push((ent, vehicle));
+            }
+        }
+    }
+    let gone: Vec<i32> = blips.iter().filter(|(e, _)| !near.iter().any(|(n, _)| n == e)).map(|&(_, b)| b).collect();
+    let fresh: Vec<(u64, bool)> = near.iter().copied().filter(|(n, _)| !blips.iter().any(|(e, _)| e == n)).collect();
+    if gone.is_empty() && fresh.is_empty() {
+        return;
+    }
+    let Some(_scope) = story_script_scope(base, rvas) else { return };
+    for blip in gone {
+        remove_blip(blip);
+    }
+    blips.retain(|(e, _)| near.iter().any(|(n, _)| n == e));
+    for (ent, vehicle) in fresh {
+        let (Some(h), Some((_, _, _, pos))) =
+            (get_entity_script_handle(base, rvas, ent), trainer::read_entity_basis_and_pos(ent, rvas))
+        else {
+            continue;
+        };
+        let style = trainer::joaat32_lower(if vehicle { "blip_style_companion" } else { "blip_style_friendly" });
+        let Some(made) = natives::call(0x09692FFDAAB262AC /* MAP::BLIP_ADD_FOR_COORDS */, &[Arg::I(i64::from(style)), Arg::V(pos)])
+        else {
+            continue;
+        };
+        let mut blip = made[0] as i32;
+        if blip == 0 {
+            continue;
+        }
+        // Pin it to the entity; the hash is the one the game's own scripts pass.
+        if let Some(got) = natives::call(
+            0x62918CED7CBC0752, /* _UNNAMED::_0x62918CED7CBC0752 */
+            &[Arg::I(i64::from(blip)), Arg::H(h.0), Arg::I(0x48C7_6438), Arg::I(0), Arg::B(true)],
+        ) && got[0] as i32 != 0
+            && got[0] as i32 != -1
+        {
+            blip = got[0] as i32;
+        }
+        blips.push((ent, blip));
+    }
 }
 
 /// Handles of the entities of `pool` within 30 m of the player, the player excluded.
@@ -231,6 +314,37 @@ pub(super) fn apply(base: u64, rvas: &RvaTable, id: u16, on: bool) {
         17 => {
             natives::call(0x71D163DA92244226 /* AUDIO::SKIP_RADIO_FORWARD */, &[]);
         }
+        18..=23 => {
+            let (Some(ped), Some(me)) = (nearest_ped(base, rvas), read_local_ped(base, rvas)) else { return };
+            match id {
+                18 => {
+                    issue_task_hands_up(base, rvas, ped, me, 15_000);
+                }
+                19 => {
+                    issue_task_combat_ped(base, rvas, ped, me);
+                }
+                20 | 21 => {
+                    if let Some(h) = get_entity_script_handle(base, rvas, ped) {
+                        natives::call(
+                            0x294E68AB82610485, /* ENTITY::FREEZE_ENTITY_POSITION */
+                            &[Arg::H(h.0), Arg::B(id == 20)],
+                        );
+                    }
+                }
+                22 => {
+                    if let Some(h) = get_entity_script_handle(base, rvas, ped) {
+                        natives::call(
+                            0x742054EA53D89812, /* ENTITY::SET_ENTITY_HEALTH */
+                            &[Arg::H(h.0), Arg::I(0), Arg::H(NONE), Arg::B(false), Arg::B(false)],
+                        );
+                    }
+                }
+                _ => {
+                    delete_entity_native(base, rvas, 0x42E65B68B32C7387 /* ENTITY::DELETE_ENTITY */, ped, 1);
+                }
+            }
+        }
+        24 => sync_blips(base, rvas, on),
         _ => {}
     }
 }

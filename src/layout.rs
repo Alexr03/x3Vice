@@ -437,6 +437,8 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Open("Wave Survival", PED_WAVES),
             Open("NPC Weapons", S::NpcWeaponAssign),
             Take(S::PedSpawner, &["ToggleRideNearestPed", "WarpToNearestTrain"]),
+            Head("Nearest Ped"),
+            Extra(&[18, 19, 20, 21, 22, 23]),
         ] },
         // 35 PED_SPAWN
         Page { title: "Spawn Ped", like: S::PedSpawner, rows: &[
@@ -564,6 +566,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Extra(&[16]),
             Own("Recording Mode", Action::ToggleCleanRecording, "Hides everything x3Vice draws, for clean footage. Press the menu key to bring it back.", None),
             Own("ESP", Action::ToggleEsp, "Marks peds and vehicles within 120 metres, with their distance.", Some(|_| crate::hook::esp::is_on())),
+            Extra(&[24]),
         ] },
         // 47 SYSTEM
         Page { title: "System", like: S::Settings, rows: &[
