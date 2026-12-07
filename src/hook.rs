@@ -15177,8 +15177,10 @@ fn apply_vehicle_doors(base: u64, rvas: &RvaTable, mode: u8, door_idx: i32) {
     } else {
         door_idx..=door_idx
     };
+    let open_native = crate::natives::prefer("veh_door_open", rvas.fn_veh_door_open);
+    let shut_native = crate::natives::prefer("veh_door_shut", rvas.fn_veh_door_shut);
     match mode {
-        0 if rvas.fn_veh_door_open != 0 => {
+        0 if open_native.is_some() || rvas.fn_veh_door_open != 0 => {
             // Wake vehicle door latch & skeleton physics first so freshly spawned vehicles
             // swing their doors open immediately, then call `veh_door_open(veh, door,
             // openInstantly=1, loose=0)` (verified arg order: `r8d=openInstantly`, `r9d=bLoose`).
@@ -15189,13 +15191,30 @@ fn apply_vehicle_doors(base: u64, rvas: &RvaTable, mode: u8, door_idx: i32) {
                     unsafe { std::mem::transmute((base + rvas.fn_veh_set_door_control) as usize) };
                 ctrl(&h, door_idx, 1);
             }
-            let f: extern "system" fn(u64, i32, u8, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_veh_door_open) as usize) };
-            for d in range {
-                f(veh, d, 1, 0);
+            if let Some(native) = open_native {
+                // SET_VEHICLE_DOOR_OPEN(Vehicle, doorIdx, openInstantly, loose)
+                if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+                    for d in range {
+                        let _ = crate::natives::call(
+                            native,
+                            &[
+                                crate::natives::Arg::H(h.0),
+                                crate::natives::Arg::I(i64::from(d)),
+                                crate::natives::Arg::B(true),
+                                crate::natives::Arg::B(false),
+                            ],
+                        );
+                    }
+                }
+            } else {
+                let f: extern "system" fn(u64, i32, u8, u8) =
+                    unsafe { std::mem::transmute((base + rvas.fn_veh_door_open) as usize) };
+                for d in range {
+                    f(veh, d, 1, 0);
+                }
             }
         }
-        1 if rvas.fn_veh_door_shut != 0 => {
+        1 if shut_native.is_some() || rvas.fn_veh_door_shut != 0 => {
             if rvas.fn_veh_set_door_control != 0
                 && let Some(h) = get_entity_script_handle(base, rvas, veh)
             {
@@ -15203,10 +15222,26 @@ fn apply_vehicle_doors(base: u64, rvas: &RvaTable, mode: u8, door_idx: i32) {
                     unsafe { std::mem::transmute((base + rvas.fn_veh_set_door_control) as usize) };
                 ctrl(&h, door_idx, 0);
             }
-            let f: extern "system" fn(u64, i32, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_veh_door_shut) as usize) };
-            for d in range {
-                f(veh, d, 1);
+            if let Some(native) = shut_native {
+                // SET_VEHICLE_DOOR_SHUT(Vehicle, doorIdx, closeInstantly)
+                if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+                    for d in range {
+                        let _ = crate::natives::call(
+                            native,
+                            &[
+                                crate::natives::Arg::H(h.0),
+                                crate::natives::Arg::I(i64::from(d)),
+                                crate::natives::Arg::B(true),
+                            ],
+                        );
+                    }
+                }
+            } else {
+                let f: extern "system" fn(u64, i32, u8) =
+                    unsafe { std::mem::transmute((base + rvas.fn_veh_door_shut) as usize) };
+                for d in range {
+                    f(veh, d, 1);
+                }
             }
         }
         2 if rvas.fn_veh_door_break != 0 => {
