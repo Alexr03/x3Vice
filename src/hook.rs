@@ -7660,9 +7660,17 @@ fn apply_vehicle_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
-    let comp = call_damage_proof(base, rvas, veh, enable);
-    if comp > 0x10000 {
-        DIAG_VEH_PROOF_COMP.store(comp, Ordering::Relaxed);
+    if natives::prefer("feat_veh_god", 0).is_some()
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+    {
+        // Kerosene's "Indestructible" (checked in game): invincible and not damageable.
+        let _ = natives::call(0x3BD903475A3C78C9 /* ENTITY::SET_ENTITY_INVINCIBLE */, &[Arg::H(h.0), Arg::B(enable)]);
+        let _ = natives::call(0x46F179E0F2F92ADD /* ENTITY::SET_ENTITY_CAN_BE_DAMAGED */, &[Arg::H(h.0), Arg::B(!enable)]);
+    } else {
+        let comp = call_damage_proof(base, rvas, veh, enable);
+        if comp > 0x10000 {
+            DIAG_VEH_PROOF_COMP.store(comp, Ordering::Relaxed);
+        }
     }
     if enable && !repair_vehicle_native(base, rvas, veh) && rvas.fn_vehicle_repair_silent != 0 {
         let f: extern "system" fn(u64) =
@@ -15116,12 +15124,20 @@ fn apply_delete_current_vehicle(base: u64, rvas: &RvaTable) {
 }
 
 fn apply_vehicle_dirt_level(base: u64, rvas: &RvaTable, dirt: f32) {
-    if rvas.fn_get_veh_dirt_comp == 0 || rvas.fn_set_veh_dirt_level == 0 {
+    let dirt_native = natives::prefer("set_veh_dirt_level", rvas.fn_set_veh_dirt_level);
+    if dirt_native.is_none() && (rvas.fn_get_veh_dirt_comp == 0 || rvas.fn_set_veh_dirt_level == 0) {
         return;
     }
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    if let Some(native) = dirt_native {
+        // VEHICLE::SET_VEHICLE_DIRT_LEVEL (h, f32): normalized 0..1, other values are discarded.
+        if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+            let _ = natives::call(native, &[Arg::H(h.0), Arg::F(dirt.clamp(0.0, 1.0))]);
+        }
+        return;
+    }
     let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
         return;
     };
