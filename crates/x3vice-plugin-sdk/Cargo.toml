@@ -1,10 +1,10 @@
 [package]
-name = "menyoo-plugin-sdk"
+name = "x3vice-plugin-sdk"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Cleanroom C-ABI and safe Rust SDK for authoring native DLL plugins for menyoo-dx12."
+description = "Cleanroom C-ABI and safe Rust SDK for authoring native DLL plugins for x3vice-dx12."
 keywords = ["directx12", "overlay", "plugin-sdk", "ffi", "mod-menu"]
 categories = ["api-bindings", "development-tools::ffi"]
 

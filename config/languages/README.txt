@@ -1,11 +1,11 @@
-MENYOO DX12 - Language Packs Folder (menyooStuff\languages\)
+x3Vice DX12 - Language Packs Folder (x3viceStuff\languages\)
 ============================================================
 
 HOW TO SWITCH LANGUAGES:
-- Open Menyoo DX12 in-game (F7 or RB/R1 + D-Pad Left).
+- Open x3Vice DX12 in-game (F7 or RB/R1 + D-Pad Left).
 - Go to Settings -> Menu Language and press Left/Right to cycle live between
   English (built-in, 0.00 ms bypass) and any *.json pack installed in this folder.
-- Your choice is saved automatically in menyooStuff\menyooConfig.ini (`[ui] language`).
+- Your choice is saved automatically in x3viceStuff\x3viceConfig.ini (`[ui] language`).
 - Press Ctrl + F7 at any time to hot-reload edited or newly added language packs.
 
 INCLUDED STARTER PACKS:

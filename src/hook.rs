@@ -1,11 +1,11 @@
-//! Cleanroom, self-validating 5-byte `CALL rel32` main-thread tick dispatcher for Menyoo PC.
+//! Cleanroom, self-validating 5-byte `CALL rel32` main-thread tick dispatcher for x3Vice PC.
 //!
 //! Why a call-site hook instead of a 14-byte prologue detour?
 //! - ZERO stolen instructions & ZERO RIP-relative instruction relocation bugs!
 //! - Verifies the exact `0xE8` opcode + original `rel32` target before patching.
 //! - Allocates a tiny 33-byte Win64-aligned executable stub within ±1.8 GB of the call site:
 //!     `sub rsp, 0x28; mov rax, orig; call rax; mov rax, rust_tick; call rax; add rsp, 0x28; ret`
-//! - Drains Menyoo's thread-safe command queue directly on the title's own main simulation
+//! - Drains x3Vice's thread-safe command queue directly on the title's own main simulation
 //!   thread (with valid engine TLS), handles async model-streaming vehicle spawn retries,
 //!   and runs all active trainer loops with ~10 ns idle overhead.
 
@@ -65,7 +65,7 @@ pub const LOOP_VEH_POWER: u64 = 1 << 27;
 pub const LOOP_FUN_GUN: u64 = 1 << 28;
 pub const LOOP_BODYGUARD_FOLLOW: u64 = 1 << 29;
 pub const LOOP_SPOONER_ATTACH: u64 = 1 << 30;
-// Schema v8.0 GTA & Classic Menyoo loops
+// Schema v8.0 GTA & Classic x3Vice loops
 pub const LOOP_INF_CORES_SPECIAL: u64 = 1 << 31;
 pub const LOOP_VEH_INF_FUEL: u64 = 1 << 32;
 pub const LOOP_NO_WITNESSES: u64 = 1 << 33;
@@ -76,7 +76,7 @@ pub const LOOP_BULLETPROOF_IN_VEH: u64 = 1 << 37;
 pub const LOOP_VEH_CAR_JUMP: u64 = 1 << 38;
 pub const LOOP_VEH_SUPER_BRAKE: u64 = 1 << 39;
 pub const LOOP_VEH_STICKY_TIRES: u64 = 1 << 40;
-// Schema v9.0 Full Menyoo Remake loops
+// Schema v9.0 Full x3Vice Remake loops
 pub const LOOP_VEH_RAINBOW_NEON: u64 = 1 << 41;
 pub const LOOP_VEH_AUTO_FLIP: u64 = 1 << 42;
 pub const LOOP_VEH_INVISIBLE: u64 = 1 << 43;
@@ -171,7 +171,7 @@ pub(crate) const NO_HIT_REACTIONS_FLAGS: &[(u32, bool)] = &[
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
 
-/// Engine action queued from Menyoo UI/Hotkeys and executed safely on the main simulation thread.
+/// Engine action queued from x3Vice UI/Hotkeys and executed safely on the main simulation thread.
 #[derive(Clone, Copy, Debug)]
 pub enum MainThreadCmd {
     ReplenishAndRepair,
@@ -282,7 +282,7 @@ pub enum MainThreadCmd {
     VehicleInstantStop,
     CleanActiveWeapon,
     CycleWeaponAmmoType,
-    // Schema v9.0 Full Menyoo Remake: Armed Defending/Attacking Peds, Gang Wars, Vehicle Wheel/Stunt, World Chaos & Spooner DB
+    // Schema v9.0 Full x3Vice Remake: Armed Defending/Attacking Peds, Gang Wars, Vehicle Wheel/Stunt, World Chaos & Spooner DB
     SpawnPedEx {
         hash64: u64,
         /// 0 = Neutral, 1 = Armed Defending Bodyguard, 2 = Armed Hostile Attacker
@@ -1783,18 +1783,18 @@ pub fn enqueue_metaped_item_batch(parts: &[trainer::SavedMetaPedPart], nearest_n
 }
 
 // ---------------------------------------------------------------------------
-// Zero-Idle-Overhead Per-Setting Microsecond Profiler (`MENYOO_LOOP_PROFILE=1`)
+// Zero-Idle-Overhead Per-Setting Microsecond Profiler (`X3VICE_LOOP_PROFILE=1`)
 // & Bounded Per-Loop Entity Caches (v3.1.1 Stutter Elimination)
 // ---------------------------------------------------------------------------
 
 static LOOP_PROFILE_ENABLED: OnceLock<bool> = OnceLock::new();
 
-/// Returns `true` ONLY when `MENYOO_LOOP_PROFILE=1` is set in the process environment.
+/// Returns `true` ONLY when `X3VICE_LOOP_PROFILE=1` is set in the process environment.
 /// Cached in `OnceLock<bool>` so idle overhead is ~1 ns (`0.00 ms`) when unset!
 #[inline]
 pub fn loop_profile_enabled() -> bool {
     *LOOP_PROFILE_ENABLED
-        .get_or_init(|| std::env::var("MENYOO_LOOP_PROFILE").ok().as_deref() == Some("1"))
+        .get_or_init(|| std::env::var("X3VICE_LOOP_PROFILE").ok().as_deref() == Some("1"))
 }
 
 pub const PROF_MAIN_TICK_TOTAL: usize = 0;
@@ -1921,10 +1921,10 @@ fn drain_loop_profile_report_inner() -> String {
 }
 
 /// Atomically drains & resets all per-subsystem loop profile counters, returning a crisp
-/// report sorted by `max_us` descending (`"disabled"` when `MENYOO_LOOP_PROFILE != 1`).
+/// report sorted by `max_us` descending (`"disabled"` when `X3VICE_LOOP_PROFILE != 1`).
 pub fn drain_loop_profile_report() -> String {
     if !loop_profile_enabled() {
-        return "loop_profile: disabled (set MENYOO_LOOP_PROFILE=1)".to_owned();
+        return "loop_profile: disabled (set X3VICE_LOOP_PROFILE=1)".to_owned();
     }
     drain_loop_profile_report_inner()
 }
@@ -1932,7 +1932,7 @@ pub fn drain_loop_profile_report() -> String {
 /// Non-destructive snapshot of the current per-subsystem loop profile counters.
 pub fn snapshot_loop_profile_report() -> String {
     if !loop_profile_enabled() {
-        return "loop_profile: disabled (set MENYOO_LOOP_PROFILE=1)".to_owned();
+        return "loop_profile: disabled (set X3VICE_LOOP_PROFILE=1)".to_owned();
     }
     let mut rows = Vec::with_capacity(PROF_SLOT_COUNT);
     for (i, slot) in LOOP_PROF_SLOTS.iter().enumerate() {
@@ -3881,7 +3881,7 @@ static PERM_SKIN_OVERRIDE_MODEL_ID: AtomicU32 = AtomicU32::new(0x3F_FFFF);
 static PERM_SKIN_TARGET_PROTAG: AtomicU64 = AtomicU64::new(0);
 static PERM_SKIN_PIN_TOKEN: AtomicU32 = AtomicU32::new(0);
 static PERM_SKIN_CUTSCENE_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
-static PERM_SKIN_IN_MENYOO_RESTORE: AtomicBool = AtomicBool::new(false);
+static PERM_SKIN_IN_X3VICE_RESTORE: AtomicBool = AtomicBool::new(false);
 static PED_FACTORY_HOOK: Mutex<Option<ActiveInlineHook14>> = Mutex::new(None);
 static PED_FACTORY_TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static PED_FACTORY_BASE: AtomicU64 = AtomicU64::new(0);
@@ -3989,7 +3989,7 @@ static FUN_GUN_MODE: AtomicU32 = AtomicU32::new(0);
 static PED_DENSITY_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static VEH_DENSITY_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 
-/// Seeds initial population density multipliers (`0.0..=3.0`) from `menyooConfig.ini`
+/// Seeds initial population density multipliers (`0.0..=3.0`) from `x3viceConfig.ini`
 /// so persisted population settings take effect on the very first main-thread tick.
 pub fn set_initial_population(ped_density: f32, veh_density: f32) {
     let pd = if ped_density.is_finite() {
@@ -4434,9 +4434,9 @@ pub fn set_probe_input_bits(bits: u32) {
     PROBE_INPUT_BITS.store(bits, Ordering::Release);
 }
 
-/// Opt-in auto-install flag: `MENYOO_DX12_LIVE_HOOKS=1` (also installable live from Menyoo UI).
+/// Opt-in auto-install flag: `X3VICE_DX12_LIVE_HOOKS=1` (also installable live from x3Vice UI).
 pub fn auto_install_env() -> bool {
-    std::env::var("MENYOO_DX12_LIVE_HOOKS")
+    std::env::var("X3VICE_DX12_LIVE_HOOKS")
         .ok()
         .is_some_and(|v| {
             let t = v.trim();
@@ -4886,7 +4886,7 @@ pub fn install(base: u64, rvas: &RvaTable) -> Result<(), &'static str> {
         expected_target,
         base,
         rvas.clone(),
-        menyoo_main_tick_trampoline as *const () as usize,
+        x3vice_main_tick_trampoline as *const () as usize,
         &mut guard,
     )?;
 
@@ -4915,7 +4915,7 @@ pub fn install(base: u64, rvas: &RvaTable) -> Result<(), &'static str> {
 /// Lock-free post-camera-update callback: runs EVERY frame right after the engine camera system
 /// updates `g_RenderedCamFrame` (`cam_mat_base`) and right before `grcViewport` renders 3D!
 /// Drives True First-Person Mode (On-Foot + Vehicle POV), Detached Photo/Drone Cam, and Live FOV!
-extern "system" fn menyoo_cam_fov_post_update() {
+extern "system" fn x3vice_cam_fov_post_update() {
     let mask = LOOP_MASK_EX.load(Ordering::Relaxed);
     let want_fov = (mask & LOOP_EX_CAM_FOV_LOCK) != 0;
     let want_fp = (mask & LOOP_EX_FIRST_PERSON) != 0;
@@ -5199,7 +5199,7 @@ extern "system" fn menyoo_cam_fov_post_update() {
 
 /// Runs unconditionally on the title's main thread EVERY frame — even while the Pause Menu or
 /// Progress UIApp has `g_is_game_paused == 1`! Executes right AFTER the original tick target returns.
-extern "system" fn menyoo_pause_safe_tick_trampoline() {
+extern "system" fn x3vice_pause_safe_tick_trampoline() {
     thread_local! {
         static IN_PAUSE_SAFE_TICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -5311,7 +5311,7 @@ fn install_pause_safe_hook(base: u64, rvas: &RvaTable) {
     write_stub(
         stub_mem,
         expected_target,
-        menyoo_pause_safe_tick_trampoline as *const () as usize,
+        x3vice_pause_safe_tick_trampoline as *const () as usize,
     );
     let new_rel = (stub_mem as isize) - ((callsite + 5) as isize);
     let Ok(new_rel32) = i32::try_from(new_rel) else {
@@ -5372,7 +5372,7 @@ fn install_cam_fov_hook(base: u64, rvas: &RvaTable) {
     write_stub(
         stub_mem,
         expected_target,
-        menyoo_cam_fov_post_update as *const () as usize,
+        x3vice_cam_fov_post_update as *const () as usize,
     );
     let new_rel = (stub_mem as isize) - ((callsite + 5) as isize);
     let Ok(new_rel32) = i32::try_from(new_rel) else {
@@ -5567,7 +5567,7 @@ fn apply_sky_tc_color_overlay() {
     DIAG_SKY_TC_HITS.fetch_add(1, Ordering::Relaxed);
 }
 
-extern "system" fn menyoo_sky_tc_apply_wrapper(a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
+extern "system" fn x3vice_sky_tc_apply_wrapper(a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
     let orig_addr = SKY_TC_ORIG_TARGET.load(Ordering::Acquire) as usize;
     if orig_addr == 0 {
         return 0;
@@ -5618,7 +5618,7 @@ fn install_sky_tc_hook(base: u64, rvas: &RvaTable) {
     if let Some(h) = patch_tail_jump_callsite(
         (base + rvas.sky_tc_apply_callsite) as usize,
         tgt,
-        menyoo_sky_tc_apply_wrapper as *const () as usize,
+        x3vice_sky_tc_apply_wrapper as *const () as usize,
     ) {
         *guard = Some(h);
     } else {
@@ -5914,7 +5914,7 @@ fn with_scaled_player_skeleton<F: FnOnce()>(skel: u64, is_lod: bool, parent_rel:
 }
 
 /// Thread-safe GPU skinning-matrix wrapper for base `grmMatrixSet::Update(SkinJob*)`.
-extern "system" fn menyoo_skin_mtx_wrapper(job: *mut u8) {
+extern "system" fn x3vice_skin_mtx_wrapper(job: *mut u8) {
     let orig_addr = SKIN_MTX_ORIG_TARGET.load(Ordering::Acquire) as usize;
     if orig_addr == 0 {
         return;
@@ -5935,7 +5935,7 @@ extern "system" fn menyoo_skin_mtx_wrapper(job: *mut u8) {
 }
 
 /// Thread-safe GPU skinning-matrix wrapper for MetaPed remapped LOD matrix upload `(skel, out, count, remap)`.
-extern "system" fn menyoo_skin_mtx_lod_wrapper(skel: u64, out_buf: u64, count: u32, remap: u64) {
+extern "system" fn x3vice_skin_mtx_lod_wrapper(skel: u64, out_buf: u64, count: u32, remap: u64) {
     let orig_addr = SKIN_MTX_LOD_ORIG_TARGET.load(Ordering::Acquire) as usize;
     if orig_addr == 0 {
         return;
@@ -5946,7 +5946,7 @@ extern "system" fn menyoo_skin_mtx_lod_wrapper(skel: u64, out_buf: u64, count: u
 
 /// Thread-safe GPU skinning-matrix wrapper for MetaPed drawable upload `(out_mset, skel, remap, count, is_dq)`.
 /// Covers BOTH standard 3x4 matrix meshes (`is_dq == 0`) AND Dual-Quaternion+Scale meshes (`is_dq == 1`).
-extern "system" fn menyoo_skin_mtx_mp_wrapper(
+extern "system" fn x3vice_skin_mtx_mp_wrapper(
     out_mset: u64,
     skel: u64,
     remap: u64,
@@ -5964,7 +5964,7 @@ extern "system" fn menyoo_skin_mtx_mp_wrapper(
 /// Thread-safe wrapper around the per-ped skinning upload routine `(draw_buf, ped, mode, frame, flag)`
 /// so BOTH the base skeleton (`part0`) AND all attached sub-skeleton clothing parts (`part1..N`)
 /// receive identical sculpted bone scales in one atomic pass.
-extern "system" fn menyoo_skin_mtx_ped_wrapper(
+extern "system" fn x3vice_skin_mtx_ped_wrapper(
     draw_buf: u64,
     ped: u64,
     mode: u32,
@@ -6051,7 +6051,7 @@ fn install_skin_mtx_hook(base: u64, rvas: &RvaTable) {
         if let Some(h) = patch_tail_jump_callsite(
             (base + rvas.skin_mtx_callsite) as usize,
             tgt,
-            menyoo_skin_mtx_wrapper as *const () as usize,
+            x3vice_skin_mtx_wrapper as *const () as usize,
         ) {
             guard.push(h);
         } else {
@@ -6067,7 +6067,7 @@ fn install_skin_mtx_hook(base: u64, rvas: &RvaTable) {
                 && let Some(h) = patch_tail_jump_callsite(
                     (base + cs_rva) as usize,
                     tgt,
-                    menyoo_skin_mtx_lod_wrapper as *const () as usize,
+                    x3vice_skin_mtx_lod_wrapper as *const () as usize,
                 )
             {
                 guard.push(h);
@@ -6093,7 +6093,7 @@ fn install_skin_mtx_hook(base: u64, rvas: &RvaTable) {
                 && let Some(h) = patch_tail_jump_callsite(
                     (base + cs_rva) as usize,
                     tgt,
-                    menyoo_skin_mtx_mp_wrapper as *const () as usize,
+                    x3vice_skin_mtx_mp_wrapper as *const () as usize,
                 )
             {
                 guard.push(h);
@@ -6110,7 +6110,7 @@ fn install_skin_mtx_hook(base: u64, rvas: &RvaTable) {
         if let Some(h) = patch_tail_jump_callsite(
             (base + rvas.skin_mtx_ped_callsite) as usize,
             tgt,
-            menyoo_skin_mtx_ped_wrapper as *const () as usize,
+            x3vice_skin_mtx_ped_wrapper as *const () as usize,
         ) {
             guard.push(h);
         } else {
@@ -6663,7 +6663,7 @@ fn input_moving_on_foot() -> bool {
 }
 
 /// Executes directly on the title's main simulation thread once per unpaused gameplay frame!
-extern "system" fn menyoo_main_tick_trampoline() {
+extern "system" fn x3vice_main_tick_trampoline() {
     IN_MAIN_TICK.with(|c| c.set(true));
     let _reentrancy_guard = MainTickReentrancyGuard;
     let tick = MAIN_TICKS_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
@@ -7393,7 +7393,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
                 batch_len,
                 loops,
                 loops_ex,
-                "[MENYOO-PROF] TICK_SPIKE_GT_4MS"
+                "[x3Vice-PROF] TICK_SPIKE_GT_4MS"
             );
         }
     }
@@ -7405,7 +7405,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
             text_ms,
             cmd_ms,
             wep_q_ms,
-            "[MENYOO-HOOK] SLOW_TICK"
+            "[x3Vice-HOOK] SLOW_TICK"
         );
     }
     MAIN_TICKS.store(tick, Ordering::Release);
@@ -8335,7 +8335,7 @@ fn step_extra_powers_and_photo_freeze(
         apply_no_hit_reactions(base, rvas, true, LOOP_MASK.load(Ordering::Relaxed));
     }
     // Disable Cinematic Slow-Mo Cams: keep live engine time scale at 1.0x during unwanted
-    // death/arrest/crash/killcam slow-motion whenever Menyoo's own Slow-Mo slider isn't active!
+    // death/arrest/crash/killcam slow-motion whenever x3Vice's own Slow-Mo slider isn't active!
     if (loops_ex & LOOP_EX_NO_CINEMATIC_SLOWMO) != 0
         && tick % 6 == 0
         && rvas.fw_timer_time_scale != 0
@@ -8793,7 +8793,7 @@ fn is_manual_veh_spawn(post: Option<VehPostSpawn>) -> bool {
     matches!(post, None | Some(VehPostSpawn::SavedCustom))
 }
 
-/// Appends one concise crash-diagnostic breadcrumb line to `menyooStuff/menyoo_proxy.log`
+/// Appends one concise crash-diagnostic breadcrumb line to `x3viceStuff/x3vice_proxy.log`
 /// when `proxy_log_enabled` is ON (`0.00 ms` atomic fast-exit when OFF).
 fn log_veh_spawn_breadcrumb(msg: &str) {
     if !crate::proxy_log_enabled() {
@@ -8801,14 +8801,14 @@ fn log_veh_spawn_breadcrumb(msg: &str) {
     }
     let stuff = crate::config::resolve_stuff_dir();
     let _ = std::fs::create_dir_all(&stuff);
-    let path = stuff.join("menyoo_proxy.log");
+    let path = stuff.join("x3vice_proxy.log");
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
     {
-        let _ = writeln!(f, "[Menyoo VehSpawn] {msg}");
+        let _ = writeln!(f, "[x3Vice VehSpawn] {msg}");
         let _ = f.flush();
     }
 }
@@ -17305,13 +17305,13 @@ fn finish_ped_spawn_now(
 
     let restore_guard = role == 5 && hash64 == ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed);
     if restore_guard {
-        PERM_SKIN_IN_MENYOO_RESTORE.store(true, Ordering::Release);
+        PERM_SKIN_IN_X3VICE_RESTORE.store(true, Ordering::Release);
     }
     let create: extern "system" fn(*mut trainer::PedCreationParams) -> u64 =
         unsafe { std::mem::transmute((base + rvas.fn_create_ped_direct) as usize) };
     let new_ped = create(&mut params);
     if restore_guard {
-        PERM_SKIN_IN_MENYOO_RESTORE.store(false, Ordering::Release);
+        PERM_SKIN_IN_X3VICE_RESTORE.store(false, Ordering::Release);
     }
     if new_ped < 0x10000 {
         return;
@@ -17359,7 +17359,7 @@ fn finish_ped_spawn_now(
         mp_comp = format_args!("{mp_comp:#x}"),
         applied_oh = format_args!("{applied_oh:#x}"),
         spawn_pos = ?spawn_pos,
-        "[MENYOO-PED-SPAWN] dressed & verified visible"
+        "[x3Vice-PED-SPAWN] dressed & verified visible"
     );
 
     DIAG_LAST_SPAWNED_PED.store(new_ped, Ordering::Relaxed);
@@ -17735,7 +17735,7 @@ fn step_ped_squad_ai(base: u64, rvas: &RvaTable, follow_player: bool) {
     }
 }
 
-/// Classic Menyoo Ped Riot Mode: nearby NPCs turn hostile to everyone, get armed & brawl each other!
+/// Classic x3Vice Ped Riot Mode: nearby NPCs turn hostile to everyone, get armed & brawl each other!
 /// Caches already-flagged NPCs and budgets newly agitated peds to 4 per pass (zero 60-call spikes!).
 fn step_ped_riot(base: u64, rvas: &RvaTable) {
     let Some(player) = read_local_ped(base, rvas) else {
@@ -18714,7 +18714,7 @@ fn spawn_placed_prop_with_spec(
 }
 
 // ---------------------------------------------------------------------------
-// Schema v8.0 GTA Exclusive Systems & Classic Menyoo Live Helpers
+// Schema v8.0 GTA Exclusive Systems & Classic x3Vice Live Helpers
 // ---------------------------------------------------------------------------
 
 /// Replenishes player stamina & health silently (uses real `CPedStaminaComp` when mapped).
@@ -19254,7 +19254,7 @@ fn apply_vehicle_instant_stop(base: u64, rvas: &RvaTable) {
     set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -0.3]);
 }
 
-/// Classic Menyoo Car Jump: press Spacebar / Xbox RB (`0x0800`) while driving to bunny-hop!
+/// Classic x3Vice Car Jump: press Spacebar / Xbox RB (`0x0800`) while driving to bunny-hop!
 fn step_veh_car_jump(base: u64, rvas: &RvaTable) {
     let pressed = input_car_jump_held(); // Space or RB (0x0800)
     if !pressed {
@@ -19278,7 +19278,7 @@ fn step_veh_car_jump(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Classic Menyoo Instant Super Brake: press `X` or Xbox `LT + A` while driving to freeze momentum instantly!
+/// Classic x3Vice Instant Super Brake: press `X` or Xbox `LT + A` while driving to freeze momentum instantly!
 fn step_veh_super_brake(base: u64, rvas: &RvaTable) {
     if !input_super_brake_held() {
         return;
@@ -19289,7 +19289,7 @@ fn step_veh_super_brake(base: u64, rvas: &RvaTable) {
     set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -0.35]);
 }
 
-/// Classic Menyoo Sticky Tires / Downforce Grip: applies gentle downward grip while holding W / RT!
+/// Classic x3Vice Sticky Tires / Downforce Grip: applies gentle downward grip while holding W / RT!
 fn step_veh_sticky_tires(base: u64, rvas: &RvaTable) {
     if !input_accel_held() {
         return;
@@ -19623,7 +19623,7 @@ fn apply_cycle_weapon_ammo_type(base: u64, rvas: &RvaTable) {
 }
 
 // ---------------------------------------------------------------------------
-// Schema v9.0 Classic Menyoo Vehicle Extras & World Chaos Helpers
+// Schema v9.0 Classic x3Vice Vehicle Extras & World Chaos Helpers
 // ---------------------------------------------------------------------------
 
 fn apply_vehicle_invisible(base: u64, rvas: &RvaTable, invisible: bool) {
@@ -19816,7 +19816,7 @@ fn step_veh_auto_flip(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Classic Menyoo Force Push Shockwave: blasts all nearby vehicles & NPCs radially outward + skyward!
+/// Classic x3Vice Force Push Shockwave: blasts all nearby vehicles & NPCs radially outward + skyward!
 fn apply_force_push_shockwave(base: u64, rvas: &RvaTable, radius: f32, strength: f32) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
@@ -19846,7 +19846,7 @@ fn apply_force_push_shockwave(base: u64, rvas: &RvaTable, radius: f32, strength:
     }
 }
 
-/// Classic Menyoo Black Hole Vortex: pulls nearby vehicles & NPCs smoothly into a swirling vortex 18m ahead!
+/// Classic x3Vice Black Hole Vortex: pulls nearby vehicles & NPCs smoothly into a swirling vortex 18m ahead!
 fn step_black_hole_vortex(base: u64, rvas: &RvaTable, tick: u64) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
@@ -20815,7 +20815,7 @@ fn apply_vehicle_fuel_rate(base: u64, rvas: &RvaTable, rate: f32) {
     DIAG_VEH_FUEL_RATE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
 }
 
-/// Classic Menyoo One-Click Max Upgrade:
+/// Classic x3Vice One-Click Max Upgrade:
 /// - Safe on EVERY vehicle class (cars, bikes, quads, watercraft/boats, aircraft, trains, bicycles):
 ///   full silent repair + super-wash + full fuel + 0x fuel burn + showroom gloss + saved custom RGB.
 /// - Automotive road mods (Mod Kit 0 + Nitrous/Turbo/Subwoofer/TyreSmoke/Hydraulics/Xenon/FireRetardent +
@@ -20943,7 +20943,7 @@ fn apply_weapon_never_degrade(base: u64, rvas: &RvaTable, never_degrade: bool) {
     }
 }
 
-/// Classic Menyoo Drive On Water / Invisible Sky Highway: clamps vehicle Z >= `WATER_PLANE_Z`
+/// Classic x3Vice Drive On Water / Invisible Sky Highway: clamps vehicle Z >= `WATER_PLANE_Z`
 /// so you glide smoothly over ocean, rivers, and canals without sinking!
 fn step_veh_drive_on_water(base: u64, rvas: &RvaTable) {
     let Some(veh) = read_current_vehicle(base, rvas) else {
@@ -20974,7 +20974,7 @@ fn step_veh_drive_on_water(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Classic Menyoo Drive On Walls / Super Downforce: pushes vehicle gently along `-up` vector while accelerating!
+/// Classic x3Vice Drive On Walls / Super Downforce: pushes vehicle gently along `-up` vector while accelerating!
 fn step_veh_super_downforce(base: u64, rvas: &RvaTable) {
     if !input_accel_held() {
         return;
@@ -20994,7 +20994,7 @@ fn step_veh_super_downforce(base: u64, rvas: &RvaTable) {
     );
 }
 
-/// Classic Menyoo Phantom Wedge / Ramp Plow: blasts oncoming vehicles in a 10m forward cone skyward & out of your lane!
+/// Classic x3Vice Phantom Wedge / Ramp Plow: blasts oncoming vehicles in a 10m forward cone skyward & out of your lane!
 fn step_veh_ramp_plow(base: u64, rvas: &RvaTable) {
     let Some(veh) = read_current_vehicle(base, rvas) else {
         return;
@@ -21033,7 +21033,7 @@ fn step_veh_ramp_plow(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Classic Menyoo Soft-Lock Aimbot / Lethal Crosshair Assist: while aiming (RMB / LT) + firing (LMB / RT),
+/// Classic x3Vice Soft-Lock Aimbot / Lethal Crosshair Assist: while aiming (RMB / LT) + firing (LMB / RT),
 /// automatically locks a lethal pinpoint strike onto the closest ped within 9° of your camera crosshair!
 fn step_soft_aimbot(base: u64, rvas: &RvaTable) {
     if !input_fire_held() || !input_aim_held() || read_current_vehicle(base, rvas).is_some() {
@@ -21072,7 +21072,7 @@ fn step_soft_aimbot(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Classic Menyoo Drunk Mode: gentle staggered lateral sway while walking on foot!
+/// Classic x3Vice Drunk Mode: gentle staggered lateral sway while walking on foot!
 fn step_drunk_mode(base: u64, rvas: &RvaTable, tick: u64) {
     if read_current_vehicle(base, rvas).is_some() {
         return;
@@ -21098,7 +21098,7 @@ fn step_drunk_mode(base: u64, rvas: &RvaTable, tick: u64) {
     }
 }
 
-/// Classic Menyoo Super Swim: turbo forward velocity when holding Shift+W or Stick+A near/below water level!
+/// Classic x3Vice Super Swim: turbo forward velocity when holding Shift+W or Stick+A near/below water level!
 fn step_super_swim(base: u64, rvas: &RvaTable) {
     if !input_forward_on_foot() || !input_sprint_held() || read_current_vehicle(base, rvas).is_some() {
         return;
@@ -23519,7 +23519,7 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         }
     }
 
-    // 2. Breathe Fire (classic Menyoo): breathes flame jets ahead while holding F or Xbox RB!
+    // 2. Breathe Fire (classic x3Vice): breathes flame jets ahead while holding F or Xbox RB!
     if (ex & LOOP_EX_BREATHE_FIRE) != 0 && !menu_open && tick % 6 == 0 && input_breathe_fire_held()
         && let Some(ped) = read_local_ped(base, rvas)
         && let Some((_, pfwd, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
@@ -23650,7 +23650,7 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         }
     }
 
-    // 9. Classic Menyoo Animal / Ped Riding Loop: seats player atop mount and steers via WASD/Stick + Space/X!
+    // 9. Classic x3Vice Animal / Ped Riding Loop: seats player atop mount and steers via WASD/Stick + Space/X!
     if (ex & LOOP_EX_ANIMAL_RIDE) != 0 {
         let mount = RIDDEN_PED_PTR.load(Ordering::Relaxed);
         if !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, mount) {
@@ -26157,7 +26157,7 @@ extern "system" fn ped_factory_create_ped_detour(
         unsafe { std::mem::transmute(tramp) };
 
     if !PERM_SKIN_CUTSCENE_HOOK_ACTIVE.load(Ordering::Acquire)
-        || PERM_SKIN_IN_MENYOO_RESTORE.load(Ordering::Acquire)
+        || PERM_SKIN_IN_X3VICE_RESTORE.load(Ordering::Acquire)
     {
         return orig(model_id, outfit_12b, player_info, create_params, flag);
     }
@@ -29130,7 +29130,7 @@ fn dump_script_store_diag(base: u64, rvas: &RvaTable, custom_path: Option<&str>)
         && !p.trim().is_empty()
     {
         std::path::PathBuf::from(p)
-    } else if let Ok(env_p) = std::env::var("MENYOO_SCRIPT_STORE_DUMP_PATH")
+    } else if let Ok(env_p) = std::env::var("X3VICE_SCRIPT_STORE_DUMP_PATH")
         && !env_p.trim().is_empty()
     {
         std::path::PathBuf::from(env_p)
@@ -29285,8 +29285,8 @@ fn finish_loaded_mission_script(base: u64, rvas: &RvaTable, job: &mut PendingMis
         };
         enqueue_mission_ui_replay(replay_hash, cands, cand_cnt, ch_cat, ch_gate);
         if DIAG_W5_SCRIPT_DUMP_WRITTEN.load(Ordering::Relaxed) == 0
-            && (std::env::var_os("MENYOO_W5_DUMP_STORE").is_some()
-                || std::env::var_os("MENYOO_SCRIPT_STORE_DUMP_PATH").is_some())
+            && (std::env::var_os("X3VICE_W5_DUMP_STORE").is_some()
+                || std::env::var_os("X3VICE_SCRIPT_STORE_DUMP_PATH").is_some())
         {
             dump_script_store_diag(base, rvas, None);
         }
@@ -29439,8 +29439,8 @@ fn start_async_mission_launch(
     );
     let _ = poll_mission_active_status(base, rvas);
     if DIAG_W5_SCRIPT_DUMP_WRITTEN.load(Ordering::Relaxed) == 0
-        && (std::env::var_os("MENYOO_W5_DUMP_STORE").is_some()
-            || std::env::var_os("MENYOO_SCRIPT_STORE_DUMP_PATH").is_some())
+        && (std::env::var_os("X3VICE_W5_DUMP_STORE").is_some()
+            || std::env::var_os("X3VICE_SCRIPT_STORE_DUMP_PATH").is_some())
     {
         dump_script_store_diag(base, rvas, None);
     }
@@ -40096,7 +40096,7 @@ mod tests {
         assert!(lines[2].starts_with("poll_world_telemetry: calls=1 avg=120us max=120us"));
         // Second drain immediately after must report no samples (reset confirmed).
         assert_eq!(drain_loop_profile_report_inner(), "loop_profile: no samples");
-        // Verify disabled-by-default path when MENYOO_LOOP_PROFILE != 1.
+        // Verify disabled-by-default path when X3VICE_LOOP_PROFILE != 1.
         if !loop_profile_enabled() {
             assert!(drain_loop_profile_report().contains("disabled"));
             assert!(snapshot_loop_profile_report().contains("disabled"));
@@ -40862,14 +40862,14 @@ mod tests {
         CALL_RANDOMIZE_CNT.store(0, Ordering::SeqCst);
 
         // Pass A: Live immediate apply (removes preset override, writes plate8, rebuilds & syncs all CSEs, clears dirty bit 0 while preserving bit 2!).
-        assert!(apply_vehicle_plate_text_on(fake_base, &pr, veh_buf.as_ptr() as u64, "menyoo!"));
+        assert!(apply_vehicle_plate_text_on(fake_base, &pr, veh_buf.as_ptr() as u64, "x3vice!"));
         assert_eq!(CALL_REMOVED_HASH.load(Ordering::SeqCst), OVERRIDE_HASH);
-        assert_eq!(&mod_comp[0x120..0x128], b"MENYOO\0\0");
+        assert_eq!(&mod_comp[0x120..0x128], b"X3VICE\0\0");
         assert_eq!(CALL_SET_STR_LEN_BYTE.load(Ordering::SeqCst), 0x88);
         assert_eq!(CALL_REBUILD_CNT.load(Ordering::SeqCst), 1);
         assert_eq!(CALL_SYNC_CSE_CNT.load(Ordering::SeqCst), 1);
         assert_eq!(mod_comp[0x128], 0x04);
-        assert_eq!(last_vehicle_plate_diag().0, "MENYOO");
+        assert_eq!(last_vehicle_plate_diag().0, "X3VICE");
 
         // Pass B: Low-tag-only vis_owner (0x05 -> masked 0!) MUST skip get_veh_plate_data AND set dirty bit 0!
         let pd_calls_before = CALL_GET_PD_CNT.load(Ordering::SeqCst);
@@ -41079,7 +41079,7 @@ mod tests {
         assert!(lsc_slot_is_actionable(&[0x1111, 0x2222], 0x1111)); // customizable multi-option -> KEEP!
 
         // 3. Schema v32 parses `set_ped_can_be_knocked_off_vehicle` cleanly!
-        let dir = std::env::temp_dir().join(format!("menyoo_schema_v32_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("x3vice_schema_v32_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create v32 dir");
         std::fs::write(
@@ -41102,7 +41102,7 @@ mod tests {
 
         // 1. Schema v33 parses all 4 new RVAs cleanly!
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_schema_v33_test_{}",
+            "x3vice_schema_v33_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

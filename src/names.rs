@@ -1,8 +1,8 @@
-//! Cleanroom external catalog name database (`<menyooStuff>/names.json`).
+//! Cleanroom external catalog name database (`<x3viceStuff>/names.json`).
 //!
 //! Zero game-specific names or hashes are embedded in source: all human-readable
 //! labels for peds, vehicles, weapons, and outfits are loaded dynamically (and
-//! hot-reloaded on `Ctrl+F7`) from `<menyooStuff>/names.json`.
+//! hot-reloaded on `Ctrl+F7`) from `<x3viceStuff>/names.json`.
 //!
 //! Uses a small self-contained std-only JSON parser so compile times stay fast
 //! and zero extra crate dependencies are required.
@@ -225,7 +225,7 @@ fn global_table() -> &'static RwLock<NameTable> {
 /// Loads (or hot-reloads) `<dir>/names.json` into the global lookup cache.
 ///
 /// Mirrors `RvaTable::load` search fallbacks (`<dir>/names.json`, sibling
-/// `config/names.json`, and executable-relative `menyooStuff/names.json`),
+/// `config/names.json`, and executable-relative `x3viceStuff/names.json`),
 /// preferring the first candidate containing at least one non-zero entry.
 /// Returns the total number of loaded entries (`peds + vehicles + weapons + outfits`).
 pub fn reload(dir: &Path) -> usize {
@@ -239,7 +239,7 @@ pub fn reload(dir: &Path) -> usize {
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
-        candidates.push(exe_dir.join("menyooStuff").join("names.json"));
+        candidates.push(exe_dir.join("x3viceStuff").join("names.json"));
         candidates.push(exe_dir.join("config").join("names.json"));
         candidates.push(exe_dir.join("names.json"));
     }
@@ -2293,7 +2293,7 @@ fn acquire_names_lock_if_not_held() -> NamesTestGuard {
 }
 
 /// Serializes unit tests that reload the process-global `NAME_TABLE` (including indirect
-/// `MenyooState::new()` calls on other test threads) so parallel `cargo test` never races.
+/// `X3ViceState::new()` calls on other test threads) so parallel `cargo test` never races.
 #[cfg(test)]
 pub(crate) fn test_lock() -> NamesTestGuard {
     acquire_names_lock_if_not_held()
@@ -2435,7 +2435,7 @@ mod tests {
     fn global_reload_and_lookup_roundtrip() {
         let _lock = global_lock();
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_names_test_{}_{}",
+            "x3vice_names_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2493,7 +2493,7 @@ mod tests {
     fn animations_and_wardrobe_items_roundtrip_and_zero_filter() {
         let _lock = global_lock();
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_names_ext_test_{}_{}",
+            "x3vice_names_ext_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2553,7 +2553,7 @@ mod tests {
     fn missions_section_roundtrip_and_zero_filter() {
         let _lock = global_lock();
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_names_missions_test_{}_{}",
+            "x3vice_names_missions_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2602,7 +2602,7 @@ mod tests {
     fn stats_section_roundtrip_and_zero_filter() {
         let _lock = global_lock();
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_names_stats_test_{}_{}",
+            "x3vice_names_stats_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2649,7 +2649,7 @@ mod tests {
     fn body_morphs_and_tattoos_schema_v4_roundtrip_and_zero_filter() {
         let _lock = global_lock();
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_names_v4_test_{}_{}",
+            "x3vice_names_v4_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2719,7 +2719,7 @@ mod tests {
     fn schema_v5_gender_grooming_outfits_and_inventory_items_roundtrip() {
         let _lock = global_lock();
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_names_v5_test_{}_{}",
+            "x3vice_names_v5_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2798,7 +2798,7 @@ mod tests {
     fn schema_v6_locations_atlas_roundtrip_and_zero_filter() {
         let _lock = global_lock();
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_names_v6_test_{}_{}",
+            "x3vice_names_v6_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2881,7 +2881,7 @@ mod tests {
     fn v316_vehicle_mod_items_roundtrip_and_zero_filter() {
         let _lock = global_lock();
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_names_mod_items_test_{}_{}",
+            "x3vice_names_mod_items_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

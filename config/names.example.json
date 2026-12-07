@@ -1,6 +1,6 @@
 {
   "schema_version": 6,
-  "notes": "Cleanroom external catalog names template (Schema v6, backwards-compatible with v1-v5). All hashes and coordinates are intentionally 0 — populate with your own target catalog entries in <MENYOO_DIR>/names.json and press Ctrl+F7 to hot-reload live without restarting.",
+  "notes": "Cleanroom external catalog names template (Schema v6, backwards-compatible with v1-v5). All hashes and coordinates are intentionally 0 — populate with your own target catalog entries in <X3VICE_DIR>/names.json and press Ctrl+F7 to hot-reload live without restarting.",
   "peds": {
     "0x0": {
       "model": "example_ped_model",

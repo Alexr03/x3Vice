@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
-    Universal Windows installer for Menyoo DX12 (`dxgi.dll` drop-in proxy + standalone preview).
+    Universal Windows installer for x3Vice DX12 (`dxgi.dll` drop-in proxy + standalone preview).
 .DESCRIPTION
-    Builds `dxgi.dll` and `menyoo-preview.exe`, stages `menyooStuff/` (config, 32 studio preview
+    Builds `dxgi.dll` and `x3vice-preview.exe`, stages `x3viceStuff/` (config, 32 studio preview
     PNGs, Fonts, Sounds, saves, and `rvas.example.json`), and installs drop-in `dxgi.dll` into
     any DirectX 12 game or runner folder -- or launches the standalone desktop preview window.
 .EXAMPLE
@@ -49,7 +49,7 @@ function Copy-TreeLiteral([string]$SrcDir, [string]$DstDir) {
     }
 }
 
-function Unblock-MenyooFiles([string]$RootDir) {
+function Unblock-X3ViceFiles([string]$RootDir) {
     if (-not $RootDir -or (-not (Test-Path -LiteralPath $RootDir -PathType Container))) { return }
     try {
         foreach ($f in @(Get-ChildItem -LiteralPath $RootDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
@@ -87,14 +87,14 @@ function Copy-ProxyDllSafe([string]$SrcDll, [string]$DstDll, [string]$TargetDir)
         if ($lockers.Count -gt 0) {
             Write-Host ("      Running process locking this folder: {0}" -f ($lockers -join ", ")) -ForegroundColor Yellow
         }
-        Write-Host "      Close your running game/runner completely (check Task Manager) and re-run Install-Menyoo.cmd." -ForegroundColor Yellow
-        Write-Host "      (If installed under Program Files, right-click Install-Menyoo.cmd -> Run as Administrator.)" -ForegroundColor Yellow
+        Write-Host "      Close your running game/runner completely (check Task Manager) and re-run Install-x3Vice.cmd." -ForegroundColor Yellow
+        Write-Host "      (If installed under Program Files, right-click Install-x3Vice.cmd -> Run as Administrator.)" -ForegroundColor Yellow
         Write-Host ""
         throw "Could not copy dxgi.dll to '$DstDll': $($_.Exception.Message)"
     }
 }
 
-$COOP_FW_RULE_NAME = "Menyoo DX12 P2P Co-Op (UDP 7788/27016)"
+$COOP_FW_RULE_NAME = "x3Vice DX12 P2P Co-Op (UDP 7788/27016)"
 
 function Test-IsAdministrator {
     try {
@@ -164,7 +164,7 @@ function Invoke-CoopFirewallRule([switch]$Remove) {
 function Show-Banner {
     Write-Host ""
     Write-Host "  ================================================" -ForegroundColor Cyan
-    Write-Host "    MENYOO DX12 - Universal DirectX 12 Installer" -ForegroundColor Cyan
+    Write-Host "    x3Vice DX12 - Universal DirectX 12 Installer" -ForegroundColor Cyan
     Write-Host "  ================================================" -ForegroundColor Cyan
     Write-Host ""
 }
@@ -188,8 +188,8 @@ function Resolve-Binaries {
         "$RepoRoot\target\release\dxgi.dll"
     ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     $exe = @(
-        "$RepoRoot\menyoo-preview.exe",
-        "$RepoRoot\target\release\menyoo-preview.exe"
+        "$RepoRoot\x3vice-preview.exe",
+        "$RepoRoot\target\release\x3vice-preview.exe"
     ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     return @{ Dll = $dll; Exe = $exe }
 }
@@ -203,8 +203,8 @@ function Ensure-Built {
             return $bins
         }
     } else {
-        if ($bins.Exe -and ($bins.Exe -eq "$RepoRoot\menyoo-preview.exe")) {
-            Write-Host "[Ready] Using prebuilt menyoo-preview.exe (no Rust required)." -ForegroundColor Green
+        if ($bins.Exe -and ($bins.Exe -eq "$RepoRoot\x3vice-preview.exe")) {
+            Write-Host "[Ready] Using prebuilt x3vice-preview.exe (no Rust required)." -ForegroundColor Green
             return $bins
         }
     }
@@ -215,15 +215,15 @@ function Ensure-Built {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         if ($RequirePreview) {
             if ($bins.Exe) {
-                Write-Host "[Ready] Using existing menyoo-preview.exe (no Rust required)." -ForegroundColor Green
+                Write-Host "[Ready] Using existing x3vice-preview.exe (no Rust required)." -ForegroundColor Green
                 return $bins
             }
             Write-Host ""
-            Write-Host "  [Info] Standalone Desktop Preview (menyoo-preview.exe) is not present in this folder" -ForegroundColor Yellow
+            Write-Host "  [Info] Standalone Desktop Preview (x3vice-preview.exe) is not present in this folder" -ForegroundColor Yellow
             Write-Host "         (developer-only tool not required to play) and Rust/Cargo is not installed." -ForegroundColor Yellow
             if ($bins.Dll) {
-                Write-Host "         Your prebuilt dxgi.dll IS ready right here! Re-run Install-Menyoo.cmd and press [1]" -ForegroundColor Green
-                Write-Host "         to install Menyoo DX12 into your DirectX 12 game or runner folder." -ForegroundColor Green
+                Write-Host "         Your prebuilt dxgi.dll IS ready right here! Re-run Install-x3Vice.cmd and press [1]" -ForegroundColor Green
+                Write-Host "         to install x3Vice DX12 into your DirectX 12 game or runner folder." -ForegroundColor Green
             } else {
                 Write-Host "         Download the prebuilt Release .zip from GitHub Releases and press [1] to install." -ForegroundColor Cyan
             }
@@ -234,9 +234,9 @@ function Ensure-Built {
             Write-Host "[Ready] Using existing dxgi.dll (no Rust required)." -ForegroundColor Green
             return $bins
         }
-        throw "Could not find prebuilt dxgi.dll in '$RepoRoot' and Rust/Cargo is not installed. Did Windows Defender quarantine dxgi.dll, or did you download the GitHub Source Code zip instead of the prebuilt Release .zip (Menyoo-DX12-v3.1.7-Windows-x64.zip)? You can also install Rust 1.88+ from https://rustup.rs/."
+        throw "Could not find prebuilt dxgi.dll in '$RepoRoot' and Rust/Cargo is not installed. Did Windows Defender quarantine dxgi.dll, or did you download the GitHub Source Code zip instead of the prebuilt Release .zip (x3Vice-DX12-v3.1.7-Windows-x64.zip)? You can also install Rust 1.88+ from https://rustup.rs/."
     }
-    Write-Host "[Build] Building dxgi.dll + menyoo-preview.exe (cargo build --release)..." -ForegroundColor Green
+    Write-Host "[Build] Building dxgi.dll + x3vice-preview.exe (cargo build --release)..." -ForegroundColor Green
     Push-Location $RepoRoot
     try {
         & cargo build --release
@@ -246,7 +246,7 @@ function Ensure-Built {
     }
     $bins = Resolve-Binaries
     if (-not $bins.Dll) { throw "Expected dxgi.dll after build." }
-    if ($RequirePreview -and (-not $bins.Exe)) { throw "Expected menyoo-preview.exe after build." }
+    if ($RequirePreview -and (-not $bins.Exe)) { throw "Expected x3vice-preview.exe after build." }
     return $bins
 }
 
@@ -476,7 +476,7 @@ function Find-CompanionDx12EngineDirs([string]$PickedDir) {
         if ($norm.Equals($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) { return }
         if ($seen.Contains($norm)) { return }
         $dxExes = @(Get-ChildItem -LiteralPath $norm -Filter "*.exe" -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -notmatch '^(menyoo-preview|unins|setup|vc_redist|dxsetup|crashpad|updater|elevat|helper)' } |
+            Where-Object { $_.Name -notmatch '^(x3vice-preview|unins|setup|vc_redist|dxsetup|crashpad|updater|elevat|helper)' } |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 8 |
             Where-Object { Test-ExeImportsDx12 $_.FullName })
@@ -516,7 +516,7 @@ function Find-CompanionDx12EngineDirs([string]$PickedDir) {
     #     subfolders + their \bin and \engine directories (sorted newest-first so newly unpacked runners match fast!).
     if ($found.Count -eq 0) {
         $childDirs = @(Get-ChildItem -LiteralPath $PickedDir -Directory -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -notmatch '^(\.|menyooStuff|cache|logs|data|saves|screenshots|__pycache__|node_modules|Windows|Program Files)' } |
+            Where-Object { $_.Name -notmatch '^(\.|x3viceStuff|cache|logs|data|saves|screenshots|__pycache__|node_modules|Windows|Program Files)' } |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 35)
         foreach ($cd in $childDirs) {
@@ -529,7 +529,7 @@ function Find-CompanionDx12EngineDirs([string]$PickedDir) {
 
     # 2. Check .bat/.cmd launcher scripts in the picked directory for relative/absolute .exe targets.
     foreach ($bat in @(Get-ChildItem -LiteralPath $PickedDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -ieq ".bat" -or $_.Extension -ieq ".cmd" })) {
-        if ($bat.Name -match '^(Install|Uninstall)-Menyoo\.cmd$') { continue }
+        if ($bat.Name -match '^(Install|Uninstall)-x3Vice\.cmd$') { continue }
         $txt = Get-Content -LiteralPath $bat.FullName -Raw -ErrorAction SilentlyContinue
         if (-not $txt) { continue }
         $matches = [regex]::Matches($txt, '(?i)([A-Za-z]:\\[^"''\r\n<>|]+\.exe|[A-Za-z0-9_.\-\\]+\\[^"''\r\n<>|\s]+\.exe)')
@@ -547,7 +547,7 @@ function Find-CompanionDx12EngineDirs([string]$PickedDir) {
     $stems = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($exe in @(Get-ChildItem -LiteralPath $PickedDir -Filter "*.exe" -File -ErrorAction SilentlyContinue)) {
         $stem = [System.IO.Path]::GetFileNameWithoutExtension($exe.Name)
-        if ($stem -and $stem -notmatch '^menyoo') { [void]$stems.Add($stem) }
+        if ($stem -and $stem -notmatch '^x3vice') { [void]$stems.Add($stem) }
     }
     $lnks = @(Get-ChildItem -LiteralPath $PickedDir -Filter "*.lnk" -File -ErrorAction SilentlyContinue)
     if ($lnks.Count -gt 0) {
@@ -594,15 +594,15 @@ function Find-CompanionDx12EngineDirs([string]$PickedDir) {
     return @($found)
 }
 
-function Test-IsMenyooProxyDll([string]$DllPath) {
+function Test-IsX3ViceProxyDll([string]$DllPath) {
     if (-not $DllPath -or (-not (Test-Path -LiteralPath $DllPath -PathType Leaf))) { return $false }
     try {
         $fi = Get-Item -LiteralPath $DllPath -ErrorAction Stop
         if ($fi.Length -gt 20MB -or $fi.Length -lt 4KB) { return $false }
         $bytes = [System.IO.File]::ReadAllBytes($DllPath)
         $txt = [System.Text.Encoding]::ASCII.GetString($bytes)
-        return ($txt.IndexOf("MenyooDX12ProxyMarker", [System.StringComparison]::Ordinal) -ge 0) -or
-               ($txt.IndexOf("menyoo_proxy.log", [System.StringComparison]::Ordinal) -ge 0)
+        return ($txt.IndexOf("X3ViceDX12ProxyMarker", [System.StringComparison]::Ordinal) -ge 0) -or
+               ($txt.IndexOf("x3vice_proxy.log", [System.StringComparison]::Ordinal) -ge 0)
     } catch {
         return $false
     }
@@ -629,36 +629,36 @@ function Stage-StuffDir([string]$TargetStuff) {
         }
     }
 
-    $pluginsReadmeSrc = "$RepoRoot\menyooStuff\plugins\README.txt"
+    $pluginsReadmeSrc = "$RepoRoot\x3viceStuff\plugins\README.txt"
     $pluginsReadmeDst = "$TargetStuff\plugins\README.txt"
     if (Test-Path -LiteralPath $pluginsReadmeSrc -PathType Leaf) {
         Copy-Item -LiteralPath $pluginsReadmeSrc -Destination $pluginsReadmeDst -Force
     } elseif (-not (Test-Path -LiteralPath $pluginsReadmeDst -PathType Leaf)) {
         @'
-MENYOO DX12 - Plugins & Scripts Quick-Start Guide (menyooStuff\plugins\)
+x3Vice DX12 - Plugins & Scripts Quick-Start Guide (x3viceStuff\plugins\)
 ========================================================================
 
 OPTION A: ZERO-COMPILE .ms SCRIPTS (30 Seconds -- Notepad Only!)
-- Create `menyooStuff\scripts\my_script.ms` in Notepad (see `demo_stunt_boost.ms`),
+- Create `x3viceStuff\scripts\my_script.ms` in Notepad (see `demo_stunt_boost.ms`),
   press Ctrl + F7 in-game to hot-reload, and run from Main Menu -> Scripts & Macros.
 
 OPTION B: NATIVE 64-BIT .dll PLUGINS (Rust or C/C++, SDK v2)
 - Drop compiled 64-bit Windows plugin DLLs (*.dll) directly into this folder.
-- Menyoo DX12 loads every *.dll here on startup (when [plugins] enabled = true
-  in menyooStuff\menyooConfig.ini) and exposes their submenus under Main Menu -> Plugins.
+- x3Vice DX12 loads every *.dll here on startup (when [plugins] enabled = true
+  in x3viceStuff\x3viceConfig.ini) and exposes their submenus under Main Menu -> Plugins.
 - Use Main Menu -> Plugins -> Reload Plugins to hot-reload updated DLLs live,
-  or Unload All Plugins to unload them cleanly. Diagnostics go to menyooStuff\plugins.log.
+  or Unload All Plugins to unload them cleanly. Diagnostics go to x3viceStuff\plugins.log.
 - When this folder contains zero *.dll files, the plugin runtime adds 0.00 ms overhead.
-- Build the Rust SDK v2 template (`crates/menyoo-plugin-sdk` + `examples/hello-plugin`
+- Build the Rust SDK v2 template (`crates/x3vice-plugin-sdk` + `examples/hello-plugin`
   in https://github.com/joeplenty/menyoo-dx12):
     cargo build --release -p hello-plugin
-  Then copy `target\release\hello_plugin.dll` into `menyooStuff\plugins\`.
+  Then copy `target\release\hello_plugin.dll` into `x3viceStuff\plugins\`.
 - Only load plugin DLLs from authors you trust -- native DLLs run in-process.
 '@ | Set-Content -LiteralPath $pluginsReadmeDst -Encoding ASCII
     }
 
     $srcLanguages = @(
-        "$RepoRoot\menyooStuff\languages",
+        "$RepoRoot\x3viceStuff\languages",
         "$RepoRoot\config\languages"
     ) | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
     if ($srcLanguages) {
@@ -683,7 +683,7 @@ OPTION B: NATIVE 64-BIT .dll PLUGINS (Rust or C/C++, SDK v2)
     }
 
     $srcScripts = @(
-        "$RepoRoot\menyooStuff\scripts",
+        "$RepoRoot\x3viceStuff\scripts",
         "$RepoRoot\config\scripts"
     ) | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
     if ($srcScripts) {
@@ -696,7 +696,7 @@ OPTION B: NATIVE 64-BIT .dll PLUGINS (Rust or C/C++, SDK v2)
     }
 
     $srcPreviews = @(
-        "$RepoRoot\menyooStuff\Previews",
+        "$RepoRoot\x3viceStuff\Previews",
         "$RepoRoot\assets\Previews"
     ) | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
     if ($srcPreviews) {
@@ -704,10 +704,10 @@ OPTION B: NATIVE 64-BIT .dll PLUGINS (Rust or C/C++, SDK v2)
     }
 
     $srcCfg = @(
-        "$RepoRoot\config\menyooConfig.example.ini",
-        "$RepoRoot\menyooStuff\menyooConfig.ini"
+        "$RepoRoot\config\x3viceConfig.example.ini",
+        "$RepoRoot\x3viceStuff\x3viceConfig.ini"
     ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-    $cfgDst = "$TargetStuff\menyooConfig.ini"
+    $cfgDst = "$TargetStuff\x3viceConfig.ini"
     if ($srcCfg -and (-not (Test-Path -LiteralPath $cfgDst))) {
         Copy-Item -LiteralPath $srcCfg -Destination $cfgDst -Force
         Write-Host "[Config] Created default config: $cfgDst" -ForegroundColor Green
@@ -722,7 +722,7 @@ OPTION B: NATIVE 64-BIT .dll PLUGINS (Rust or C/C++, SDK v2)
         $expectedSchema = Get-RvaSchemaVersion $exampleRvasPath
     }
     $bundledRvas = @(
-        "$RepoRoot\menyooStuff\rvas.json",
+        "$RepoRoot\x3viceStuff\rvas.json",
         "$RepoRoot\config\rvas.json"
     ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     $rvasDst = "$TargetStuff\rvas.json"
@@ -769,7 +769,7 @@ OPTION B: NATIVE 64-BIT .dll PLUGINS (Rust or C/C++, SDK v2)
         Copy-Item -LiteralPath "$RepoRoot\config\names.example.json" -Destination "$TargetStuff\names.example.json" -Force
     }
     $bundledNames = @(
-        "$RepoRoot\menyooStuff\names.json",
+        "$RepoRoot\x3viceStuff\names.json",
         "$RepoRoot\config\names.json"
     ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     $namesDst = "$TargetStuff\names.json"
@@ -818,7 +818,7 @@ function Find-ConflictingDxgiManager([string]$TargetDir) {
     foreach ($sd in $scanDirs) {
         foreach ($f in @(Get-ChildItem -LiteralPath $sd -File -ErrorAction SilentlyContinue | Where-Object {
             ($_.Extension -ieq ".ps1" -or $_.Extension -ieq ".cmd" -or $_.Extension -ieq ".bat") -and
-            ($_.Name -notmatch '^(Install|Uninstall)-Menyoo\.(cmd|ps1)$')
+            ($_.Name -notmatch '^(Install|Uninstall)-x3Vice\.(cmd|ps1)$')
         } | Select-Object -First 20)) {
             try {
                 if ($f.Length -gt 512KB) { continue }
@@ -847,7 +847,7 @@ function Resolve-ConflictingUltrawideDxgi([string]$TargetDir, [string]$StuffDir,
     $uwDll      = $info.UltrawideDll
     $uwDisabled = "$uwDll.disabled"
     $chainDst   = Join-Path $TargetDir "dxgi_chain.dll"
-    $chainMark  = Join-Path $StuffDir ".menyoo_chained_from_ultrawide"
+    $chainMark  = Join-Path $StuffDir ".x3vice_chained_from_ultrawide"
 
     Write-Host ""
     Write-Host "  [!] CONFLICTING companion 'ultrawide\dxgi.dll' DETECTED!" -ForegroundColor Yellow
@@ -857,25 +857,25 @@ function Resolve-ConflictingUltrawideDxgi([string]$TargetDir, [string]$StuffDir,
     } else {
         Write-Host "      Many launcher scripts delete or overwrite dxgi.dll on every launch" -ForegroundColor Yellow
     }
-    Write-Host "      whenever 'ultrawide\dxgi.dll' is present -- which silently prevents Menyoo from loading!" -ForegroundColor Yellow
+    Write-Host "      whenever 'ultrawide\dxgi.dll' is present -- which silently prevents x3Vice from loading!" -ForegroundColor Yellow
     Write-Host ""
 
     if ($AllowPrompt) {
         Write-Host "      Choose how to resolve this conflict:" -ForegroundColor Cyan
         Write-Host "        [1] Chain both mods (Recommended -- moves ultrawide\dxgi.dll -> dxgi_chain.dll" -ForegroundColor Green
-        Write-Host "            so Menyoo chains it AND the launcher stops deleting dxgi.dll)" -ForegroundColor Green
+        Write-Host "            so x3Vice chains it AND the launcher stops deleting dxgi.dll)" -ForegroundColor Green
         Write-Host "        [2] Disable ultrawide\dxgi.dll (renames to ultrawide\dxgi.dll.disabled" -ForegroundColor White
-        Write-Host "            so the launcher stops deleting Menyoo's dxgi.dll)" -ForegroundColor White
+        Write-Host "            so the launcher stops deleting x3Vice's dxgi.dll)" -ForegroundColor White
         Write-Host "        [3] Skip (keep as-is -- launcher may delete/overwrite dxgi.dll on launch)" -ForegroundColor DarkGray
         Write-Host ""
         $ans = (Read-Host "  Press Enter for [1], or enter 1, 2, or 3").Trim()
         if (-not $ans -or $ans -eq "1") {
-            if ((Test-Path -LiteralPath $chainDst -PathType Leaf) -and (-not (Test-IsMenyooProxyDll $chainDst))) {
+            if ((Test-Path -LiteralPath $chainDst -PathType Leaf) -and (-not (Test-IsX3ViceProxyDll $chainDst))) {
                 Copy-Item -LiteralPath $chainDst -Destination "$chainDst.bak" -Force
             }
             Move-Item -LiteralPath $uwDll -Destination $chainDst -Force
             Set-Content -LiteralPath $chainMark -Value "ultrawide\dxgi.dll" -Encoding ASCII
-            Write-Host "  [Chain] Moved ultrawide\dxgi.dll -> $chainDst (Menyoo will auto-chain it; restored on uninstall)." -ForegroundColor Green
+            Write-Host "  [Chain] Moved ultrawide\dxgi.dll -> $chainDst (x3Vice will auto-chain it; restored on uninstall)." -ForegroundColor Green
         } elseif ($ans -eq "2") {
             Move-Item -LiteralPath $uwDll -Destination $uwDisabled -Force
             Write-Host "  [Disabled] Renamed ultrawide\dxgi.dll -> ultrawide\dxgi.dll.disabled (restored on uninstall)." -ForegroundColor Green
@@ -884,7 +884,7 @@ function Resolve-ConflictingUltrawideDxgi([string]$TargetDir, [string]$StuffDir,
         }
     } else {
         Write-Host "      Unattended mode (-GameDir): left 'ultrawide\dxgi.dll' untouched." -ForegroundColor Yellow
-        Write-Host "      To prevent the launcher from deleting Menyoo's dxgi.dll on launch, pick one:" -ForegroundColor White
+        Write-Host "      To prevent the launcher from deleting x3Vice's dxgi.dll on launch, pick one:" -ForegroundColor White
         Write-Host "        Option 1 (Chain both): Move-Item `"$uwDll`" `"$chainDst`"" -ForegroundColor Cyan
         Write-Host "        Option 2 (Disable UW): Rename-Item `"$uwDll`" `"dxgi.dll.disabled`"" -ForegroundColor Cyan
     }
@@ -900,7 +900,7 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
     $Dir = (Resolve-Path -LiteralPath $Dir).Path
 
     # Clear Windows Mark-of-the-Web (Zone.Identifier) on downloaded Release binaries so SmartScreen/LoadLibrary never blocks dxgi.dll.
-    Unblock-MenyooFiles $RepoRoot
+    Unblock-X3ViceFiles $RepoRoot
 
     # Detect whether the picked folder actually contains a DirectX 12 executable vs a GUI launcher/data folder!
     $hasMsGameCfg = Test-Path -LiteralPath (Join-Path $Dir "MicrosoftGame.Config")
@@ -984,7 +984,7 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
         Write-Host ""
         Write-Host "  [!] NOTE: None of the .exe files in '$Dir' statically import d3d12.dll / dxgi.dll." -ForegroundColor Yellow
         Write-Host "      If this is a desktop GUI launcher that spawns a separate engine .exe elsewhere," -ForegroundColor Yellow
-        Write-Host "      install dxgi.dll into that engine .exe folder instead. (Check menyooStuff\menyoo_proxy.log after launch!)" -ForegroundColor Yellow
+        Write-Host "      install dxgi.dll into that engine .exe folder instead. (Check x3viceStuff\x3vice_proxy.log after launch!)" -ForegroundColor Yellow
         Write-Host ""
     }
 
@@ -996,26 +996,26 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
     }
     $dstDll = Join-Path $Dir "dxgi.dll"
     $chainDll = Join-Path $Dir "dxgi_chain.dll"
-    $stuff = Join-Path $Dir "menyooStuff"
-    $marker = Join-Path $stuff ".menyoo_dxgi_installed"
-    $thirdPartyChainMark = Join-Path $stuff ".menyoo_chained_from_thirdparty_dxgi"
+    $stuff = Join-Path $Dir "x3viceStuff"
+    $marker = Join-Path $stuff ".x3vice_dxgi_installed"
+    $thirdPartyChainMark = Join-Path $stuff ".x3vice_chained_from_thirdparty_dxgi"
 
-    # Clean up any accidental self-backup of an older Menyoo dxgi.dll from a prior manual install.
+    # Clean up any accidental self-backup of an older x3Vice dxgi.dll from a prior manual install.
     $bak = "$dstDll.bak"
-    if ((Test-Path -LiteralPath $bak) -and (Test-IsMenyooProxyDll $bak)) {
+    if ((Test-Path -LiteralPath $bak) -and (Test-IsX3ViceProxyDll $bak)) {
         Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
-        Write-Host "[Upgrade] Removed stale Menyoo self-backup: $bak" -ForegroundColor Yellow
+        Write-Host "[Upgrade] Removed stale x3Vice self-backup: $bak" -ForegroundColor Yellow
     }
-    if ((Test-Path -LiteralPath $chainDll) -and (Test-IsMenyooProxyDll $chainDll)) {
+    if ((Test-Path -LiteralPath $chainDll) -and (Test-IsX3ViceProxyDll $chainDll)) {
         Remove-Item -LiteralPath $chainDll -Force -ErrorAction SilentlyContinue
-        Write-Host "[Upgrade] Removed stale Menyoo self-chain DLL: $chainDll" -ForegroundColor Yellow
+        Write-Host "[Upgrade] Removed stale x3Vice self-chain DLL: $chainDll" -ForegroundColor Yellow
     }
 
-    # Preserve ANY non-Menyoo dxgi.dll (camera mod, ultrawide mod, ReShade, OptiScaler, Special K)
+    # Preserve ANY non-x3Vice dxgi.dll (camera mod, ultrawide mod, ReShade, OptiScaler, Special K)
     # as `dxgi_chain.dll` (or `dxgi.dll.bak` if a different third-party `dxgi_chain.dll` already exists)
     # so users NEVER lose another mod's dxgi.dll -- even when reinstalling over a previous install!
     $preservedThirdPartyTarget = ""
-    if ((Test-Path -LiteralPath $dstDll -PathType Leaf) -and (-not (Test-IsMenyooProxyDll $dstDll))) {
+    if ((Test-Path -LiteralPath $dstDll -PathType Leaf) -and (-not (Test-IsX3ViceProxyDll $dstDll))) {
         $modDesc = ""
         $modKb = 0
         try {
@@ -1052,7 +1052,7 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
         Write-Host ""
         Write-Host "  [!] EXISTING THIRD-PARTY 'dxgi.dll' DETECTED ($modTag)!" -ForegroundColor Yellow
         Write-Host "      Preserved safely as: $(Split-Path -Leaf $preservedThirdPartyTarget) (NOT deleted or overwritten!)" -ForegroundColor Green
-        Write-Host "      Menyoo DX12 will automatically chain-load it on startup so BOTH mods work together" -ForegroundColor Green
+        Write-Host "      x3Vice DX12 will automatically chain-load it on startup so BOTH mods work together" -ForegroundColor Green
         Write-Host "      (e.g. camera / ultrawide / ReShade / OptiScaler), and Uninstall restores your original dxgi.dll." -ForegroundColor Cyan
         Write-Host ""
     }
@@ -1060,27 +1060,27 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
     Copy-ProxyDllSafe $srcDll $dstDll $Dir
     try { Unblock-File -LiteralPath $dstDll -ErrorAction SilentlyContinue } catch {}
     Stage-StuffDir $stuff
-    Set-Content -LiteralPath $marker -Value "menyoo-dx12-proxy" -Encoding ASCII
+    Set-Content -LiteralPath $marker -Value "x3vice-dx12-proxy" -Encoding ASCII
     if ($preservedThirdPartyTarget -and ($preservedThirdPartyTarget -ieq $chainDll)) {
         Set-Content -LiteralPath $thirdPartyChainMark -Value "dxgi.dll" -Encoding ASCII
     }
-    Register-InstalledMenyooDir $Dir
+    Register-InstalledX3ViceDir $Dir
     Resolve-ConflictingUltrawideDxgi $Dir $stuff $AllowRedirect
     try {
         if (Test-Path -LiteralPath $chainDll -PathType Leaf) {
             Unblock-File -LiteralPath $chainDll -ErrorAction SilentlyContinue
         }
-        Unblock-MenyooFiles $stuff
+        Unblock-X3ViceFiles $stuff
     } catch {}
 
     # Drop a 1-click uninstaller right into the target folder.
-    $uninst = Join-Path $Dir "Uninstall-Menyoo.cmd"
+    $uninst = Join-Path $Dir "Uninstall-x3Vice.cmd"
     @"
 @echo off
-title Menyoo DX12 - Uninstaller
-echo Removing Menyoo DX12 (dxgi.dll, menyooStuff, Uninstall-Menyoo.cmd)...
+title x3Vice DX12 - Uninstaller
+echo Removing x3Vice DX12 (dxgi.dll, x3viceStuff, Uninstall-x3Vice.cmd)...
 if exist "%~dp0dxgi.dll" del /f /q "%~dp0dxgi.dll"
-if exist "%~dp0menyooStuff\.menyoo_chained_from_thirdparty_dxgi" (
+if exist "%~dp0x3viceStuff\.x3vice_chained_from_thirdparty_dxgi" (
     if exist "%~dp0dxgi_chain.dll" if not exist "%~dp0dxgi.dll" (
         ren "%~dp0dxgi_chain.dll" "dxgi.dll"
         echo Restored previous third-party dxgi.dll from dxgi_chain.dll.
@@ -1090,7 +1090,7 @@ if exist "%~dp0dxgi.dll.bak" if not exist "%~dp0dxgi.dll" (
     ren "%~dp0dxgi.dll.bak" "dxgi.dll"
     echo Restored previous dxgi.dll from backup.
 )
-if exist "%~dp0menyooStuff\.menyoo_chained_from_ultrawide" (
+if exist "%~dp0x3viceStuff\.x3vice_chained_from_ultrawide" (
     if exist "%~dp0dxgi_chain.dll" if not exist "%~dp0ultrawide\dxgi.dll" (
         if not exist "%~dp0ultrawide" mkdir "%~dp0ultrawide"
         move /y "%~dp0dxgi_chain.dll" "%~dp0ultrawide\dxgi.dll" >nul
@@ -1101,18 +1101,18 @@ if exist "%~dp0ultrawide\dxgi.dll.disabled" if not exist "%~dp0ultrawide\dxgi.dl
     ren "%~dp0ultrawide\dxgi.dll.disabled" "dxgi.dll"
     echo Restored ultrawide\dxgi.dll from disabled state.
 )
-if exist "%~dp0menyooStuff" rmdir /s /q "%~dp0menyooStuff"
-echo Done! Menyoo DX12 removed cleanly (your game files and saves were not touched).
+if exist "%~dp0x3viceStuff" rmdir /s /q "%~dp0x3viceStuff"
+echo Done! x3Vice DX12 removed cleanly (your game files and saves were not touched).
 pause
 del /f /q "%~f0" >nul 2>&1
 "@ | Set-Content -LiteralPath $uninst -Encoding ASCII
 
     Write-Host ""
-    Write-Host "  Installed Menyoo DX12 successfully!" -ForegroundColor Cyan
+    Write-Host "  Installed x3Vice DX12 successfully!" -ForegroundColor Cyan
     Write-Host "  Game / Runner folder : $Dir" -ForegroundColor White
     Write-Host "  Proxy DLL            : $dstDll" -ForegroundColor White
     Write-Host "  Config & Previews    : $stuff" -ForegroundColor White
-    Write-Host "  Log (after launch)   : $stuff\menyoo_proxy.log" -ForegroundColor White
+    Write-Host "  Log (after launch)   : $stuff\x3vice_proxy.log" -ForegroundColor White
     if (Test-Path -LiteralPath (Join-Path $Dir "dxgi_chain.dll") -PathType Leaf) {
         Write-Host "  Chained DXGI Mod     : $(Join-Path $Dir 'dxgi_chain.dll') (auto-chained)" -ForegroundColor Green
     }
@@ -1132,8 +1132,8 @@ del /f /q "%~f0" >nul 2>&1
     if ($instRvas -eq 0) {
         Write-Host "  [!] WARNING: '$installedRvasPath' is missing or has 0 active RVAs!" -ForegroundColor Yellow
         Write-Host "      The F7 overlay UI will still open, but live trainer cheats cannot attach without a populated rvas.json." -ForegroundColor Yellow
-        Write-Host "      FIX: Download the prebuilt 'Menyoo-DX12-v*-Windows-x64.zip' from GitHub Releases" -ForegroundColor Cyan
-        Write-Host "           (NOT GitHub's 'Source code (zip)'!) and unzip the FULL folder before running Install-Menyoo.cmd." -ForegroundColor Cyan
+        Write-Host "      FIX: Download the prebuilt 'x3Vice-DX12-v*-Windows-x64.zip' from GitHub Releases" -ForegroundColor Cyan
+        Write-Host "           (NOT GitHub's 'Source code (zip)'!) and unzip the FULL folder before running Install-x3Vice.cmd." -ForegroundColor Cyan
         Write-Host ""
     }
     Write-Host "  NEXT STEPS:" -ForegroundColor Green
@@ -1151,10 +1151,10 @@ del /f /q "%~f0" >nul 2>&1
 
 function Get-InstallRegistryPath {
     if (-not $env:LOCALAPPDATA) { return "" }
-    return Join-Path $env:LOCALAPPDATA "MenyooDX12\installed_dirs.txt"
+    return Join-Path $env:LOCALAPPDATA "X3ViceDX12\installed_dirs.txt"
 }
 
-function Register-InstalledMenyooDir([string]$Dir) {
+function Register-InstalledX3ViceDir([string]$Dir) {
     $reg = Get-InstallRegistryPath
     if (-not $reg -or -not $Dir) { return }
     try {
@@ -1178,7 +1178,7 @@ function Register-InstalledMenyooDir([string]$Dir) {
     } catch {}
 }
 
-function Unregister-InstalledMenyooDir([string]$Dir) {
+function Unregister-InstalledX3ViceDir([string]$Dir) {
     $reg = Get-InstallRegistryPath
     if (-not $reg -or (-not (Test-Path -LiteralPath $reg -PathType Leaf))) { return }
     try {
@@ -1196,21 +1196,21 @@ function Unregister-InstalledMenyooDir([string]$Dir) {
     } catch {}
 }
 
-function Test-HasMenyooInstall([string]$Dir) {
+function Test-HasX3ViceInstall([string]$Dir) {
     if (-not $Dir -or (-not (Test-Path -LiteralPath $Dir -PathType Container))) { return $false }
     try {
         $norm = (Resolve-Path -LiteralPath $Dir).Path
         # Never treat the Release ZIP extraction folder itself as an installed game folder!
         if ($norm.Equals($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
     } catch { return $false }
-    $marker = Join-Path $Dir "menyooStuff\.menyoo_dxgi_installed"
+    $marker = Join-Path $Dir "x3viceStuff\.x3vice_dxgi_installed"
     if (Test-Path -LiteralPath $marker -PathType Leaf) { return $true }
     $dll = Join-Path $Dir "dxgi.dll"
-    if ((Test-Path -LiteralPath $dll -PathType Leaf) -and (Test-IsMenyooProxyDll $dll)) { return $true }
+    if ((Test-Path -LiteralPath $dll -PathType Leaf) -and (Test-IsX3ViceProxyDll $dll)) { return $true }
     return $false
 }
 
-function Find-InstalledMenyooDirs {
+function Find-InstalledX3ViceDirs {
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $found = New-Object System.Collections.ArrayList
 
@@ -1219,7 +1219,7 @@ function Find-InstalledMenyooDirs {
         if (-not $CandDir -or (-not (Test-Path -LiteralPath $CandDir -PathType Container))) { return }
         try { $norm = (Resolve-Path -LiteralPath $CandDir).Path } catch { return }
         if ($seen.Contains($norm)) { return }
-        if (Test-HasMenyooInstall $norm) {
+        if (Test-HasX3ViceInstall $norm) {
             [void]$seen.Add($norm)
             [void]$found.Add($norm)
         }
@@ -1243,7 +1243,7 @@ function Find-InstalledMenyooDirs {
         }
     }
 
-    # 1. Previously recorded installs from Install-Menyoo.cmd.
+    # 1. Previously recorded installs from Install-x3Vice.cmd.
     $reg = Get-InstallRegistryPath
     if ($reg -and (Test-Path -LiteralPath $reg -PathType Leaf)) {
         foreach ($line in @(Get-Content -LiteralPath $reg -ErrorAction SilentlyContinue)) {
@@ -1293,33 +1293,33 @@ function Uninstall-FromGameFolder([string]$Dir) {
         throw "Refusing to uninstall from the Release ZIP staging folder '$Dir'. Pick your game or engine .exe folder instead."
     }
 
-    # If user picked a GUI launcher folder, check whether Menyoo is actually installed in its companion engine folder.
-    if (-not (Test-HasMenyooInstall $Dir)) {
-        $companions = @(Find-CompanionDx12EngineDirs $Dir | Where-Object { Test-HasMenyooInstall $_.Dir })
+    # If user picked a GUI launcher folder, check whether x3Vice is actually installed in its companion engine folder.
+    if (-not (Test-HasX3ViceInstall $Dir)) {
+        $companions = @(Find-CompanionDx12EngineDirs $Dir | Where-Object { Test-HasX3ViceInstall $_.Dir })
         if ($companions.Count -gt 0) {
-            Write-Host "[Uninstall] Detected Menyoo installation in companion DX12 engine folder: $($companions[0].Dir)" -ForegroundColor Yellow
+            Write-Host "[Uninstall] Detected x3Vice installation in companion DX12 engine folder: $($companions[0].Dir)" -ForegroundColor Yellow
             $Dir = $companions[0].Dir
         }
     }
 
     $dstDll  = Join-Path $Dir "dxgi.dll"
     $bak     = "$dstDll.bak"
-    $stuff   = Join-Path $Dir "menyooStuff"
-    $marker  = Join-Path $stuff ".menyoo_dxgi_installed"
-    $uninst  = Join-Path $Dir "Uninstall-Menyoo.cmd"
+    $stuff   = Join-Path $Dir "x3viceStuff"
+    $marker  = Join-Path $stuff ".x3vice_dxgi_installed"
+    $uninst  = Join-Path $Dir "Uninstall-x3Vice.cmd"
 
     $removedAny = $false
     if (Test-Path -LiteralPath $dstDll -PathType Leaf) {
-        if ((Test-Path -LiteralPath $marker -PathType Leaf) -or (Test-IsMenyooProxyDll $dstDll)) {
+        if ((Test-Path -LiteralPath $marker -PathType Leaf) -or (Test-IsX3ViceProxyDll $dstDll)) {
             Remove-Item -LiteralPath $dstDll -Force
             Write-Host "[Uninstall] Removed $dstDll" -ForegroundColor Green
             $removedAny = $true
         } else {
-            Write-Host "[Uninstall] Skipped $dstDll (does not look like Menyoo DX12 proxy -- left untouched)" -ForegroundColor Yellow
+            Write-Host "[Uninstall] Skipped $dstDll (does not look like x3Vice DX12 proxy -- left untouched)" -ForegroundColor Yellow
         }
     }
-    $chainMark  = Join-Path $stuff ".menyoo_chained_from_ultrawide"
-    $thirdPartyChainMark = Join-Path $stuff ".menyoo_chained_from_thirdparty_dxgi"
+    $chainMark  = Join-Path $stuff ".x3vice_chained_from_ultrawide"
+    $thirdPartyChainMark = Join-Path $stuff ".x3vice_chained_from_thirdparty_dxgi"
     $chainDll   = Join-Path $Dir "dxgi_chain.dll"
     $uwDir      = Join-Path $Dir "ultrawide"
     $uwDll      = Join-Path $uwDir "dxgi.dll"
@@ -1354,23 +1354,23 @@ function Uninstall-FromGameFolder([string]$Dir) {
         Write-Host "[Uninstall] Removed $uninst" -ForegroundColor Green
         $removedAny = $true
     }
-    Unregister-InstalledMenyooDir $Dir
+    Unregister-InstalledX3ViceDir $Dir
     if (Test-CoopFirewallRuleExists) {
         Invoke-CoopFirewallRule -Remove
     }
     if ($removedAny) {
-        Write-Host "[Uninstall] Cleanly removed Menyoo DX12 from $Dir (game files and saves untouched)." -ForegroundColor Cyan
+        Write-Host "[Uninstall] Cleanly removed x3Vice DX12 from $Dir (game files and saves untouched)." -ForegroundColor Cyan
     } else {
-        Write-Host "[Uninstall] No Menyoo DX12 files found in $Dir." -ForegroundColor Yellow
+        Write-Host "[Uninstall] No x3Vice DX12 files found in $Dir." -ForegroundColor Yellow
     }
 }
 
 function Invoke-InteractiveUninstall {
-    Write-Host "  Scanning for installed Menyoo DX12 folders..." -ForegroundColor Cyan
-    $detected = @(Find-InstalledMenyooDirs)
+    Write-Host "  Scanning for installed x3Vice DX12 folders..." -ForegroundColor Cyan
+    $detected = @(Find-InstalledX3ViceDirs)
     if ($detected.Count -gt 0) {
         Write-Host ""
-        Write-Host "  Found Menyoo DX12 installed in:" -ForegroundColor Green
+        Write-Host "  Found x3Vice DX12 installed in:" -ForegroundColor Green
         for ($i = 0; $i -lt $detected.Count; $i++) {
             Write-Host ("   [{0}] {1}" -f ($i + 1), $detected[$i]) -ForegroundColor White
         }
@@ -1394,7 +1394,7 @@ function Invoke-InteractiveUninstall {
     } else {
         Write-Host "  No auto-detected installations found; please pick your game/engine folder." -ForegroundColor Yellow
     }
-    $picked = Pick-FolderDialog "Pick the folder to uninstall Menyoo DX12 from"
+    $picked = Pick-FolderDialog "Pick the folder to uninstall x3Vice DX12 from"
     if (-not $picked) { $picked = Read-Host "Paste the game/runner folder path" }
     Uninstall-FromGameFolder $picked
 }
@@ -1411,13 +1411,13 @@ function Find-AutoDetectedDx12Targets {
         if ($norm.StartsWith("$RepoRoot\", [System.StringComparison]::OrdinalIgnoreCase)) { return }
         if ($seen.Contains($norm)) { return }
         $dxExes = @(Get-ChildItem -LiteralPath $norm -Filter "*.exe" -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -notmatch '^(menyoo-preview|unins|setup|vc_redist|dxsetup|crashpad|updater|elevat|helper)' } |
+            Where-Object { $_.Name -notmatch '^(x3vice-preview|unins|setup|vc_redist|dxsetup|crashpad|updater|elevat|helper)' } |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 6 |
             Where-Object { Test-ExeImportsDx12 $_.FullName })
         if ($dxExes.Count -gt 0) {
             [void]$seen.Add($norm)
-            $installed = $IsUpgradeHint -or (Test-HasMenyooInstall $norm)
+            $installed = $IsUpgradeHint -or (Test-HasX3ViceInstall $norm)
             $shown = @($dxExes | Select-Object -First 3 | ForEach-Object { $_.Name })
             if ($dxExes.Count -gt 3) { $shown += "+$($dxExes.Count - 3) more" }
             [void]$results.Add([PSCustomObject]@{
@@ -1436,7 +1436,7 @@ function Find-AutoDetectedDx12Targets {
             & $tryCandidate (Join-Path $Root $sub) $false
         }
         $kids = @(Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -notmatch '^(\.|Menyoo-DX12|menyoo-dx12|menyooStuff|Microsoft|Packages|Temp|Programs|Google|Mozilla|NVIDIA|AMD|Intel|Steam|EpicGamesLauncher|CrashDumps|D3DSCache|NuGet|pip|uv|cache|npm|Yarn|node_modules|probes|scratch|target|dist)' } |
+            Where-Object { $_.Name -notmatch '^(\.|x3Vice-DX12|x3vice-dx12|x3viceStuff|Microsoft|Packages|Temp|Programs|Google|Mozilla|NVIDIA|AMD|Intel|Steam|EpicGamesLauncher|CrashDumps|D3DSCache|NuGet|pip|uv|cache|npm|Yarn|node_modules|probes|scratch|target|dist)' } |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 25)
         foreach ($k in $kids) {
@@ -1447,8 +1447,8 @@ function Find-AutoDetectedDx12Targets {
         }
     }
 
-    # 1. Previously installed Menyoo DX12 folders first (instant 1-key upgrade!).
-    foreach ($prev in @(Find-InstalledMenyooDirs)) {
+    # 1. Previously installed x3Vice DX12 folders first (instant 1-key upgrade!).
+    foreach ($prev in @(Find-InstalledX3ViceDirs)) {
         & $tryCandidate $prev $true
     }
 
@@ -1471,7 +1471,7 @@ function Find-AutoDetectedDx12Targets {
     # 4. Companion engine folders configured under %LOCALAPPDATA% / %APPDATA%.
     if ($env:LOCALAPPDATA -and (Test-Path -LiteralPath $env:LOCALAPPDATA -PathType Container)) {
         foreach ($appDir in @(Get-ChildItem -LiteralPath $env:LOCALAPPDATA -Directory -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -notmatch '^(Microsoft|Packages|Temp|Programs|Google|Mozilla|NVIDIA|AMD|Intel|Steam|EpicGamesLauncher|CrashDumps|D3DSCache|NuGet|pip|uv|cache|npm|Yarn|MenyooDX12)' } |
+            Where-Object { $_.Name -notmatch '^(Microsoft|Packages|Temp|Programs|Google|Mozilla|NVIDIA|AMD|Intel|Steam|EpicGamesLauncher|CrashDumps|D3DSCache|NuGet|pip|uv|cache|npm|Yarn|X3ViceDX12)' } |
             Select-Object -First 40)) {
             foreach ($sub in @("", "bin", "engine", "app")) {
                 $d = if ($sub) { Join-Path $appDir.FullName $sub } else { $appDir.FullName }
@@ -1545,7 +1545,7 @@ if ($Interactive -and (-not $GameDir) -and (-not $InstallDir) -and (-not $Launch
     Write-Host "  Choose an option:" -ForegroundColor White
     Write-Host "   [1] Install into ANY DirectX 12 game or runner (drop-in dxgi.dll)" -ForegroundColor Green
     Write-Host "   [2] Launch Standalone Desktop Preview (test UI without a game)" -ForegroundColor Cyan
-    Write-Host "   [3] Uninstall Menyoo DX12 (auto-detect or pick folder)" -ForegroundColor Yellow
+    Write-Host "   [3] Uninstall x3Vice DX12 (auto-detect or pick folder)" -ForegroundColor Yellow
     Write-Host "   [4] Allow Co-Op UDP Ports (7788 & 27016) in Windows Firewall [Optional]" -ForegroundColor Magenta
     Write-Host ""
     $choice = Read-Host "  Enter 1, 2, 3, or 4"
@@ -1578,7 +1578,7 @@ if ($GameDir) {
 }
 
 # Default / Legacy preview staging mode
-$TargetDir = if ($InstallDir) { [System.IO.Path]::GetFullPath($InstallDir) } else { [System.IO.Path]::GetFullPath("$RepoRoot\menyooStuff") }
+$TargetDir = if ($InstallDir) { [System.IO.Path]::GetFullPath($InstallDir) } else { [System.IO.Path]::GetFullPath("$RepoRoot\x3viceStuff") }
 Stage-StuffDir $TargetDir
 $bins = Ensure-Built -RequirePreview:$LaunchPreview
 
@@ -1596,6 +1596,6 @@ Write-Host "  Config directory : $TargetDir" -ForegroundColor White
 Write-Host ""
 
 if ($LaunchPreview) {
-    $env:MENYOO_DX12_DIR = $TargetDir
+    $env:X3VICE_DX12_DIR = $TargetDir
     Start-Process -FilePath $bins.Exe
 }

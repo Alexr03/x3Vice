@@ -1,4 +1,4 @@
-//! Menyoo PC themes, typography presets, RGBA colors, and `menyooStuff/menyooConfig.ini`
+//! x3Vice PC themes, typography presets, RGBA colors, and `x3viceStuff/x3viceConfig.ini`
 //! persistence (matching MAFINS's original MenyooSP `Settings.cpp` & `MenuConfig.cpp`).
 //!
 //! Includes all 12 official MAFINS themes plus 4 GTA / DirectX 12 revamp themes.
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Lock-free atomic flag read by `lib.rs` / `proxy/src/lib.rs` input hooks to block ALL game
-/// keyboard, mouse & controller input while Menyoo is open (`default = false`, persisted in `menyooConfig.ini`).
+/// keyboard, mouse & controller input while x3Vice is open (`default = false`, persisted in `x3viceConfig.ini`).
 pub static BLOCK_ALL_GAME_INPUT_WHILE_OPEN: AtomicBool = AtomicBool::new(true);
 
 #[inline]
@@ -34,7 +34,7 @@ impl Rgba {
     }
 }
 
-/// GTA V / Menyoo font identifiers (`GTAfont` in `MenyooSP/Scripting/enums.h`).
+/// GTA V / x3Vice font identifiers (`GTAfont` in `MenyooSP/Scripting/enums.h`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum MenuFont {
@@ -81,7 +81,7 @@ impl MenuFont {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct MenyooTheme {
+pub struct X3ViceTheme {
     pub name: &'static str,
     pub gradients: bool,
     pub rainbow: bool,
@@ -101,11 +101,11 @@ pub struct MenyooTheme {
     pub font_breaks: MenuFont,
 }
 
-/// Full catalog: 1:1 Classic Menyoo Cyan default + GTA Neon themes + all 12 exact `Settings.cpp` MAFINS themes!
-pub const THEMES: &[MenyooTheme] = &[
-    // 0: Exact MAFINS Menu.cpp lines 150-158 1:1 original Menyoo PC default!
-    MenyooTheme {
-        name: "Menyoo Classic Cyan",
+/// Full catalog: 1:1 Classic x3Vice Cyan default + GTA Neon themes + all 12 exact `Settings.cpp` MAFINS themes!
+pub const THEMES: &[X3ViceTheme] = &[
+    // 0: Exact MAFINS Menu.cpp lines 150-158 1:1 original x3Vice PC default!
+    X3ViceTheme {
+        name: "x3Vice Classic Cyan",
         gradients: true,
         rainbow: false,
         thin_line_over_footer: true,
@@ -124,7 +124,7 @@ pub const THEMES: &[MenyooTheme] = &[
         font_breaks: MenuFont::Italic,
     },
     // 1: GTA Neon Revamp (Cyan + Neon magenta accent)
-    MenyooTheme {
+    X3ViceTheme {
         name: "GTA Neon Revamp",
         gradients: true,
         rainbow: false,
@@ -144,7 +144,7 @@ pub const THEMES: &[MenyooTheme] = &[
         font_breaks: MenuFont::Italic,
     },
     // 2: Coastal City Sunset
-    MenyooTheme {
+    X3ViceTheme {
         name: "Coastal City Sunset",
         gradients: true,
         rainbow: false,
@@ -164,7 +164,7 @@ pub const THEMES: &[MenyooTheme] = &[
         font_breaks: MenuFont::Italic,
     },
     // 3: Midnight Neon
-    MenyooTheme {
+    X3ViceTheme {
         name: "Midnight Neon",
         gradients: true,
         rainbow: false,
@@ -184,7 +184,7 @@ pub const THEMES: &[MenyooTheme] = &[
         font_breaks: MenuFont::Italic,
     },
     // --- Official MAFINS MenyooSP Settings.cpp lines 442-455 themes ---
-    MenyooTheme {
+    X3ViceTheme {
         name: "Black & Green",
         gradients: true,
         rainbow: false,
@@ -203,7 +203,7 @@ pub const THEMES: &[MenyooTheme] = &[
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
     },
-    MenyooTheme {
+    X3ViceTheme {
         name: "Black & Teal",
         gradients: true,
         rainbow: false,
@@ -222,7 +222,7 @@ pub const THEMES: &[MenyooTheme] = &[
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
     },
-    MenyooTheme {
+    X3ViceTheme {
         name: "Black & Red",
         gradients: true,
         rainbow: false,
@@ -241,7 +241,7 @@ pub const THEMES: &[MenyooTheme] = &[
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
     },
-    MenyooTheme {
+    X3ViceTheme {
         name: "Black & White",
         gradients: true,
         rainbow: false,
@@ -260,7 +260,7 @@ pub const THEMES: &[MenyooTheme] = &[
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
     },
-    MenyooTheme {
+    X3ViceTheme {
         name: "Black & Yellow",
         gradients: true,
         rainbow: false,
@@ -279,7 +279,7 @@ pub const THEMES: &[MenyooTheme] = &[
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
     },
-    MenyooTheme {
+    X3ViceTheme {
         name: "White & Green",
         gradients: true,
         rainbow: false,
@@ -298,7 +298,7 @@ pub const THEMES: &[MenyooTheme] = &[
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
     },
-    MenyooTheme {
+    X3ViceTheme {
         name: "White & Teal",
         gradients: true,
         rainbow: false,
@@ -317,7 +317,7 @@ pub const THEMES: &[MenyooTheme] = &[
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
     },
-    MenyooTheme {
+    X3ViceTheme {
         name: "White & Red",
         gradients: true,
         rainbow: false,
@@ -336,7 +336,7 @@ pub const THEMES: &[MenyooTheme] = &[
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
     },
-    MenyooTheme {
+    X3ViceTheme {
         name: "White & Black",
         gradients: true,
         rainbow: false,
@@ -355,7 +355,7 @@ pub const THEMES: &[MenyooTheme] = &[
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
     },
-    MenyooTheme {
+    X3ViceTheme {
         name: "White & Yellow",
         gradients: true,
         rainbow: false,
@@ -374,7 +374,7 @@ pub const THEMES: &[MenyooTheme] = &[
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
     },
-    MenyooTheme {
+    X3ViceTheme {
         name: "Halloween",
         gradients: true,
         rainbow: false,
@@ -393,7 +393,7 @@ pub const THEMES: &[MenyooTheme] = &[
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
     },
-    MenyooTheme {
+    X3ViceTheme {
         name: "Elegant Purple",
         gradients: true,
         rainbow: false,
@@ -414,7 +414,7 @@ pub const THEMES: &[MenyooTheme] = &[
     },
 ];
 
-/// Classic Menyoo neon/color presets (`_vNeonColours` in `ModelNames.h`).
+/// Classic x3Vice neon/color presets (`_vNeonColours` in `ModelNames.h`).
 pub const PRESET_COLOURS: &[(&str, [u8; 3])] = &[
     ("Electric Cyan", [0, 255, 255]),
     ("Vice Hot Pink", [255, 42, 148]),
@@ -434,7 +434,7 @@ pub const PRESET_COLOURS: &[(&str, [u8; 3])] = &[
 /// Available open/close hotkeys (default: F7 = 0x76, keeping F8 free for Host shader capture).
 pub const OPEN_KEYS: &[(&str, u8)] = &[
     ("F7 (Default)", 0x76),
-    ("F8 (Classic Menyoo)", 0x77),
+    ("F8 (Classic x3Vice)", 0x77),
     ("F4", 0x73),
     ("F5", 0x74),
     ("F6", 0x75),
@@ -446,9 +446,9 @@ pub const OPEN_KEYS: &[(&str, u8)] = &[
     ("Numpad *", 0x6A),
 ];
 
-/// Persistent Menyoo configuration saved to `menyooStuff/menyooConfig.ini`.
+/// Persistent x3Vice configuration saved to `x3viceStuff/x3viceConfig.ini`.
 #[derive(Clone, Debug)]
-pub struct MenyooConfig {
+pub struct X3ViceConfig {
     pub sync_with_config: bool,
     pub open_key_vk: u8,
     pub menu_pos_x: f32,
@@ -548,7 +548,7 @@ pub struct MenyooConfig {
     /// Controller prompt glyph style (`0` = Auto, `1` = Xbox, `2` = PlayStation PS5).
     pub controller_glyphs: u8,
 
-    /// Auto-apply `menyooStuff/startup_preset.ini` once live player ped loads on boot.
+    /// Auto-apply `x3viceStuff/startup_preset.ini` once live player ped loads on boot.
     pub startup_preset_auto_apply: bool,
 
     /// Active menu language code (`[ui] language = en`, Wave 10C external JSON language packs).
@@ -565,7 +565,7 @@ pub struct MenyooConfig {
     pub r3_random_voice: bool,
     /// Unflinchable / No Hit Reactions toggle under `[gameplay]`.
     pub no_hit_reactions: bool,
-    /// Block ALL game keyboard, mouse & controller input while Menyoo is open (`[settings]`, default `false`).
+    /// Block ALL game keyboard, mouse & controller input while x3Vice is open (`[settings]`, default `false`).
     pub block_all_game_input_while_open: bool,
     /// Keep world time scale at `1.0x` during unwanted death/arrest/crash/killcam slow-motion (`[gameplay]`).
     pub disable_cinematic_slowmo: bool,
@@ -735,7 +735,7 @@ pub fn parse_vk_any(v: &str) -> Option<u8> {
     }
 }
 
-impl Default for MenyooConfig {
+impl Default for X3ViceConfig {
     fn default() -> Self {
         let t = &THEMES[0];
         Self {
@@ -837,8 +837,8 @@ impl Default for MenyooConfig {
     }
 }
 
-impl MenyooConfig {
-    pub fn apply_theme(&mut self, theme: &MenyooTheme) {
+impl X3ViceConfig {
+    pub fn apply_theme(&mut self, theme: &X3ViceTheme) {
         self.gradients = theme.gradients;
         self.rainbow_mode = theme.rainbow;
         self.thin_line_over_footer = theme.thin_line_over_footer;
@@ -857,7 +857,7 @@ impl MenyooConfig {
         self.font_breaks = theme.font_breaks;
     }
 
-    pub fn matches_theme(&self, theme: &MenyooTheme) -> bool {
+    pub fn matches_theme(&self, theme: &X3ViceTheme) -> bool {
         self.gradients == theme.gradients
             && self.rainbow_mode == theme.rainbow
             && self.thin_line_over_footer == theme.thin_line_over_footer
@@ -948,7 +948,7 @@ impl MenyooConfig {
     }
 
     pub fn load(dir: &Path) -> Self {
-        let path = dir.join("menyooConfig.ini");
+        let path = dir.join("x3viceConfig.ini");
         let Ok(text) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
@@ -1297,7 +1297,7 @@ impl MenyooConfig {
     pub fn format_ini(&self) -> String {
         let b = |v: bool| if v { "true" } else { "false" };
         format!(
-            "; Menyoo DX12 — Native DirectX 12 Overlay Configuration\n\
+            "; x3Vice DX12 — Native DirectX 12 Overlay Configuration\n\
              [settings]\n\
              sync_with_config_at_intervals = {}\n\
              open_key = {}\n\
@@ -1549,13 +1549,13 @@ impl MenyooConfig {
     pub fn save(&self, dir: &Path) -> std::io::Result<PathBuf> {
         std::fs::create_dir_all(dir)?;
         let _ = std::fs::create_dir_all(dir.join("Sounds"));
-        let path = dir.join("menyooConfig.ini");
+        let path = dir.join("x3viceConfig.ini");
         std::fs::write(&path, self.format_ini())?;
         Ok(path)
     }
 }
 
-/// Persisted startup preset (`menyooStuff/startup_preset.ini`) for one-click & automatic boot
+/// Persisted startup preset (`x3viceStuff/startup_preset.ini`) for one-click & automatic boot
 /// restoration of RAM/performance settings (LOD scale, population densities, weather/time locks,
 /// FOV/vision) and safe trainer cheats. Strictly excludes Chaos Randomizer, Zombie Mode, and FreeCam.
 #[derive(Clone, Debug, PartialEq)]
@@ -2068,7 +2068,7 @@ impl StartupPreset {
     pub fn format_ini(&self) -> String {
         let b = |v: bool| if v { "true" } else { "false" };
         format!(
-            "# Menyoo DX12 Startup Preset (auto-applied on boot when [startup_preset] auto_apply = true)\n\
+            "# x3Vice DX12 Startup Preset (auto-applied on boot when [startup_preset] auto_apply = true)\n\
              # Chaos Randomizer, Zombie Mode, and FreeCam are intentionally excluded for boot safety.\n\n\
              [performance]\n\
              lod_scale = {:.2}\n\
@@ -2292,27 +2292,27 @@ use std::sync::OnceLock;
 
 static DEFAULT_STUFF_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// Sets a fallback `menyooStuff` directory (e.g. beside a loaded proxy DLL) used when
-/// `MENYOO_DX12_DIR` / `MENYOO_DX12_DATA_DIR` are unset.
+/// Sets a fallback `x3viceStuff` directory (e.g. beside a loaded proxy DLL) used when
+/// `X3VICE_DX12_DIR` / `X3VICE_DX12_DATA_DIR` are unset.
 pub fn set_default_stuff_dir(dir: PathBuf) {
     let _ = DEFAULT_STUFF_DIR.set(dir);
 }
 
-/// Resolves the `menyooStuff` directory beside the configured data dir, proxy DLL, or exe.
+/// Resolves the `x3viceStuff` directory beside the configured data dir, proxy DLL, or exe.
 pub fn resolve_stuff_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("MENYOO_DX12_DIR").filter(|v| !v.is_empty()) {
+    if let Some(dir) = std::env::var_os("X3VICE_DX12_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
-    if let Some(data) = std::env::var_os("MENYOO_DX12_DATA_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(data).join("menyooStuff");
+    if let Some(data) = std::env::var_os("X3VICE_DX12_DATA_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(data).join("x3viceStuff");
     }
     if let Some(dir) = DEFAULT_STUFF_DIR.get() {
         return dir.clone();
     }
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("menyooStuff")))
-        .unwrap_or_else(|| PathBuf::from("menyooStuff"))
+        .and_then(|p| p.parent().map(|d| d.join("x3viceStuff")))
+        .unwrap_or_else(|| PathBuf::from("x3viceStuff"))
 }
 
 #[cfg(test)]
@@ -2321,7 +2321,7 @@ mod tests {
 
     #[test]
     fn population_and_proxy_log_round_trip() {
-        let mut cfg = MenyooConfig::default();
+        let mut cfg = X3ViceConfig::default();
         assert!(!cfg.disable_all_npcs);
         assert!(!cfg.disable_all_traffic);
         assert!((cfg.ped_density - 1.0).abs() < 1e-6);
@@ -2335,7 +2335,7 @@ mod tests {
         cfg.proxy_log_enabled = false;
 
         let ini = cfg.format_ini();
-        let parsed = MenyooConfig::parse_ini(&ini);
+        let parsed = X3ViceConfig::parse_ini(&ini);
         assert!(parsed.disable_all_npcs);
         assert!(parsed.disable_all_traffic);
         assert!((parsed.ped_density - 2.75).abs() < 1e-3);
@@ -2346,14 +2346,14 @@ mod tests {
     #[test]
     fn population_density_clamps_safely() {
         let ini = "[world]\nped_density = 99.5\nveh_density = -4.2\n";
-        let parsed = MenyooConfig::parse_ini(ini);
+        let parsed = X3ViceConfig::parse_ini(ini);
         assert!((parsed.ped_density - 3.0).abs() < 1e-6);
         assert!((parsed.veh_density - 0.0).abs() < 1e-6);
     }
 
     #[test]
     fn wave2_weapon_settings_round_trip_and_clamp() {
-        let mut cfg = MenyooConfig::default();
+        let mut cfg = X3ViceConfig::default();
         assert!(cfg.modern_ui);
         cfg.modern_ui = false;
         cfg.gravity_gun_dist = 14.0;
@@ -2362,7 +2362,7 @@ mod tests {
         cfg.car_launch_speed = 125.0;
         cfg.car_launch_random = false;
 
-        let parsed = MenyooConfig::parse_ini(&cfg.format_ini());
+        let parsed = X3ViceConfig::parse_ini(&cfg.format_ini());
         assert!(!parsed.modern_ui);
         assert!((parsed.gravity_gun_dist - 14.0).abs() < 1e-3);
         assert!((parsed.gravity_gun_force - 110.0).abs() < 1e-3);
@@ -2370,7 +2370,7 @@ mod tests {
         assert!((parsed.car_launch_speed - 125.0).abs() < 1e-3);
         assert!(!parsed.car_launch_random);
 
-        let clamped = MenyooConfig::parse_ini(
+        let clamped = X3ViceConfig::parse_ini(
             "[weapons]\ngravity_gun_dist = 999.0\ngravity_gun_force = 1.0\ncar_launch_speed = -50.0\n",
         );
         assert!((clamped.gravity_gun_dist - 25.0).abs() < 1e-6);
@@ -2380,7 +2380,7 @@ mod tests {
 
     #[test]
     fn permanent_skin_round_trip() {
-        let mut cfg = MenyooConfig::default();
+        let mut cfg = X3ViceConfig::default();
         assert!(!cfg.permanent_skin_enabled);
         assert_eq!(cfg.permanent_skin_hash64, 0);
 
@@ -2391,7 +2391,7 @@ mod tests {
         assert!(cfg.plugins_enabled);
         cfg.startup_toast = false;
         cfg.plugins_enabled = false;
-        let parsed = MenyooConfig::parse_ini(&cfg.format_ini());
+        let parsed = X3ViceConfig::parse_ini(&cfg.format_ini());
         assert!(parsed.permanent_skin_enabled);
         assert_eq!(parsed.permanent_skin_hash64, 0x1234_5678_9ABC_DEF0);
         assert!(parsed.disable_clone_key);
@@ -2401,7 +2401,7 @@ mod tests {
 
     #[test]
     fn startup_preset_and_controller_glyphs_round_trip() {
-        let mut cfg = MenyooConfig::default();
+        let mut cfg = X3ViceConfig::default();
         assert_eq!(cfg.controller_glyphs, 0);
         assert!(cfg.startup_preset_auto_apply);
         assert_eq!(cfg.language, "en");
@@ -2414,7 +2414,7 @@ mod tests {
         cfg.coop_player_name = "Buddy".to_owned();
         cfg.coop_last_peer = "[2001:db8::1]:7788".to_owned();
         cfg.coop_port = 8899;
-        let parsed = MenyooConfig::parse_ini(&cfg.format_ini());
+        let parsed = X3ViceConfig::parse_ini(&cfg.format_ini());
         assert_eq!(parsed.controller_glyphs, 2);
         assert!(!parsed.startup_preset_auto_apply);
         assert_eq!(parsed.language, "pt-BR");
@@ -2424,7 +2424,7 @@ mod tests {
         assert_eq!(parsed.coop_port, 8899);
 
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_startup_preset_test_{}",
+            "x3vice_startup_preset_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2486,30 +2486,30 @@ mod tests {
     #[test]
     fn cinematic_bars_never_persists_across_restarts() {
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_cfg_bars_{}",
+            "x3vice_cfg_bars_{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
         // Even if a user saved or manually wrote `cinematic_bars = true`, restart always starts clean!
-        let mut cfg = MenyooConfig::default();
+        let mut cfg = X3ViceConfig::default();
         cfg.cinematic_bars = true;
         cfg.save(&dir).expect("save config");
-        let loaded_saved = MenyooConfig::load(&dir);
+        let loaded_saved = X3ViceConfig::load(&dir);
         assert!(!loaded_saved.cinematic_bars);
 
         std::fs::write(
-            dir.join("menyooConfig.ini"),
+            dir.join("x3viceConfig.ini"),
             "[settings]\ncinematic_bars = true\n[hud]\ncinematic_bars = true\n",
         )
         .expect("write legacy ini");
-        let loaded_legacy = MenyooConfig::load(&dir);
+        let loaded_legacy = X3ViceConfig::load(&dir);
         assert!(!loaded_legacy.cinematic_bars);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn v310_animal_jump_and_freecam_mouse_look_round_trip_and_clamp() {
-        let mut cfg = MenyooConfig::default();
+        let mut cfg = X3ViceConfig::default();
         assert!(cfg.animal_jump);
         assert!(cfg.r3_random_voice);
         assert!(!cfg.no_hit_reactions);
@@ -2529,25 +2529,25 @@ mod tests {
         assert!(ini.contains("[camera]"));
         assert!(ini.contains("freecam_mouse_look = false"));
         assert!(ini.contains("freecam_mouse_sens = 2.3"));
-        let parsed = MenyooConfig::parse_ini(&ini);
+        let parsed = X3ViceConfig::parse_ini(&ini);
         assert!(!parsed.animal_jump);
         assert!(!parsed.r3_random_voice);
         assert!(parsed.no_hit_reactions);
         assert!(!parsed.freecam_mouse_look);
         assert!((parsed.freecam_mouse_sens - 2.3).abs() < 1e-5);
 
-        let hi = MenyooConfig::parse_ini("[camera]\nfreecam_mouse_sens = 99.0\n");
+        let hi = X3ViceConfig::parse_ini("[camera]\nfreecam_mouse_sens = 99.0\n");
         assert!((hi.freecam_mouse_sens - 3.0).abs() < 1e-6);
-        let lo = MenyooConfig::parse_ini("[camera]\nfreecam_mouse_sens = 0.01\n");
+        let lo = X3ViceConfig::parse_ini("[camera]\nfreecam_mouse_sens = 0.01\n");
         assert!((lo.freecam_mouse_sens - 0.2).abs() < 1e-6);
-        let nan = MenyooConfig::parse_ini("[camera]\nfreecam_mouse_sens = NaN\n");
+        let nan = X3ViceConfig::parse_ini("[camera]\nfreecam_mouse_sens = NaN\n");
         assert!((nan.freecam_mouse_sens - 1.0).abs() < 1e-6);
     }
 
     #[test]
     fn v312_block_all_input_and_disable_cinematic_slowmo_round_trip() {
         let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cfg = MenyooConfig::default();
+        let mut cfg = X3ViceConfig::default();
         assert!(cfg.block_all_game_input_while_open);
         assert!(!cfg.disable_cinematic_slowmo);
 
@@ -2556,7 +2556,7 @@ mod tests {
         let ini = cfg.format_ini();
         assert!(ini.contains("block_all_game_input_while_open = false"));
         assert!(ini.contains("disable_cinematic_slowmo = true"));
-        let parsed = MenyooConfig::parse_ini(&ini);
+        let parsed = X3ViceConfig::parse_ini(&ini);
         assert!(!parsed.block_all_game_input_while_open);
         assert!(parsed.disable_cinematic_slowmo);
 
@@ -2576,13 +2576,13 @@ mod tests {
 
     #[test]
     fn v314_disable_veh_cam_autocenter_round_trip() {
-        let mut cfg = MenyooConfig::default();
+        let mut cfg = X3ViceConfig::default();
         assert!(!cfg.disable_veh_cam_autocenter);
         cfg.disable_veh_cam_autocenter = true;
         let ini = cfg.format_ini();
         assert!(ini.contains("[camera]"));
         assert!(ini.contains("disable_veh_cam_autocenter = true"));
-        let parsed = MenyooConfig::parse_ini(&ini);
+        let parsed = X3ViceConfig::parse_ini(&ini);
         assert!(parsed.disable_veh_cam_autocenter);
 
         let mut p = StartupPreset::default();

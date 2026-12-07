@@ -1,4 +1,4 @@
-//! Pixel-faithful Menyoo DX12 — Native DirectX 12 Overlay for GTA 1080p premultiplied-BGRA UI renderer.
+//! Pixel-faithful x3Vice DX12 — Native DirectX 12 Overlay for GTA 1080p premultiplied-BGRA UI renderer.
 //!
 //! Geometry, proportions, gradients, rank-globe toggle indicators, footer chevrons,
 //! color swatch previews, feed notifications, and instructional buttons follow
@@ -23,7 +23,7 @@ use windows::core::PCWSTR;
 
 use super::config::{MenuFont, Rgba};
 use super::menu::{
-    Action, ItemRight, MENU_BETOP, MENU_MAXOP, MENU_SCROLLOP, MenuItem, MenyooState, SubmenuId,
+    Action, ItemRight, MENU_BETOP, MENU_MAXOP, MENU_SCROLLOP, MenuItem, X3ViceState, SubmenuId,
     TextPromptKind,
 };
 use super::postfx::{PostFxParams, apply_cpu_postfx};
@@ -80,7 +80,7 @@ struct FaceChoice {
     scale: f32,
 }
 
-/// Candidate faces per GTA font slot, real Menyoo faces first. The last entry is a stock
+/// Candidate faces per GTA font slot, real x3Vice faces first. The last entry is a stock
 /// Windows 10/11 face and is always used when nothing earlier is installed.
 fn face_chain(style: MenuFont, bold: bool) -> Vec<FaceChoice> {
     let normal = FW_NORMAL.0 as i32;
@@ -88,20 +88,20 @@ fn face_chain(style: MenuFont, bold: bool) -> Vec<FaceChoice> {
     let body = if bold { semibold } else { normal };
     let fc = |face, weight, italic, scale| FaceChoice { face, weight, italic, scale };
     match style {
-        // GTA font 7: Pricedown (Menyoo titles). Pricedown's caps are shorter than Impact's.
+        // GTA font 7: Pricedown (x3Vice titles). Pricedown's caps are shorter than Impact's.
         MenuFont::Pricedown => vec![
             fc("Pricedown Bl", normal, 0, 1.16),
             fc("Pricedown", normal, 0, 1.16),
             fc("Impact", FW_HEAVY.0 as i32, 0, 1.0),
         ],
-        // GTA font 4: Chalet Comprime Cologne (Menyoo option rows).
+        // GTA font 4: Chalet Comprime Cologne (x3Vice option rows).
         MenuFont::Impact => vec![
             fc("Chalet Comprime Cologne", body, 0, 1.0),
             fc("Chalet Comprime", body, 0, 1.0),
             fc("ChaletComprime-CologneSixty", body, 0, 1.0),
             fc("Bahnschrift SemiCondensed", body, 0, 1.0),
         ],
-        // GTA font 1: HouseScript (Menyoo section breaks).
+        // GTA font 1: HouseScript (x3Vice section breaks).
         MenuFont::Italic => vec![
             fc("HouseScript", normal, 0, 1.0),
             fc("House Script", normal, 0, 1.0),
@@ -140,8 +140,8 @@ fn create_gdi_font(face: &str, px_h: i32, weight: i32, italic: u32) -> HFONT {
     }
 }
 
-/// Registers every `.ttf` / `.otf` in `menyooStuff/Fonts/` as a process-private GDI font,
-/// so dropping in Pricedown (or other GTA font files you own) gives the exact Menyoo look.
+/// Registers every `.ttf` / `.otf` in `x3viceStuff/Fonts/` as a process-private GDI font,
+/// so dropping in Pricedown (or other GTA font files you own) gives the exact x3Vice look.
 /// Runs once per process; returns how many font files were registered.
 pub fn register_private_fonts(stuff_dir: &std::path::Path) -> usize {
     static REGISTERED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -381,8 +381,8 @@ impl TextRasterizer {
         }
     }
 
-    /// Resolves a GTA font slot to a GDI font: the real Menyoo/GTA face when it is installed
-    /// (system-wide or dropped into `menyooStuff/Fonts/`), else the closest stock Windows face.
+    /// Resolves a GTA font slot to a GDI font: the real x3Vice/GTA face when it is installed
+    /// (system-wide or dropped into `x3viceStuff/Fonts/`), else the closest stock Windows face.
     /// `px_h` is in stand-in units; a real face applies its own `scale` so sizes stay matched.
     fn font(&mut self, style: MenuFont, px_h: i32, bold: bool) -> HFONT {
         let key = (style as u8, px_h, bold);
@@ -1130,7 +1130,7 @@ impl Canvas {
         for py in y0..y1 {
             let t = ((py as i32 - y) as f32 / hf).clamp(0.0, 1.0);
             // CommonMenu/Gradient_Bgd carries its own alpha: the world stays clearly visible
-            // through the list in real Menyoo (~70% at the top easing to ~60% at the bottom).
+            // through the list in real x3Vice (~70% at the top easing to ~60% at the bottom).
             let a = (f32::from(base.a) * (0.90 - 0.14 * t)).clamp(0.0, 255.0) as u8;
             let row = &mut self.pixels[py * CANVAS_W + x0..py * CANVAS_W + x1];
             for px in row {
@@ -1139,7 +1139,7 @@ impl Canvas {
         }
     }
 
-    /// Scaleform `MP_MENU_GLARE` as seen on Menyoo's titlebox: a large wireframe globe
+    /// Scaleform `MP_MENU_GLARE` as seen on x3Vice's titlebox: a large wireframe globe
     /// (rim, equator, two latitudes, curved meridians) in thick translucent darker strokes,
     /// sitting right of centre and clipped by the box, under a soft diagonal sheen.
     /// The meridians turn slowly (in-game they follow the camera heading).
@@ -1218,7 +1218,7 @@ impl Canvas {
         }
     }
 
-    /// Anti-aliased filled circle (for Menyoo's iconic green/red rank-globe toggle & Gamepad buttons).
+    /// Anti-aliased filled circle (for x3Vice's iconic green/red rank-globe toggle & Gamepad buttons).
     pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: Rgba) {
         let x0 = (cx - radius - 1.5).floor() as i32;
         let y0 = (cy - radius - 1.5).floor() as i32;
@@ -1312,9 +1312,9 @@ impl Canvas {
         }
     }
 
-    /// Menyoo's `mprankbadge / rankglobe_21x21_colour` ON (green) / OFF (red) toggle globe.
+    /// x3Vice's `mprankbadge / rankglobe_21x21_colour` ON (green) / OFF (red) toggle globe.
     /// Colours from `Menu.cpp` lines 1304 & 1314: ON=(102,255,102,250), OFF=(255,102,102,250).
-    /// The square 21x21 texture is stretched into Menyoo's 0.022 x 0.030 sprite box, so the
+    /// The square 21x21 texture is stretched into x3Vice's 0.022 x 0.030 sprite box, so the
     /// globe reads as a slightly wide oval: a solid tinted disc with darker grid lines.
     pub fn draw_rank_globe(&mut self, cx: f32, cy: f32, radius: f32, on: bool) {
         let (r, g, b): (u8, u8, u8) = if on { (102, 255, 102) } else { (255, 102, 102) };
@@ -2176,7 +2176,7 @@ struct ModernPalette {
     break_line: Rgba,
 }
 
-fn derive_modern_palette(cfg: &super::config::MenyooConfig) -> ModernPalette {
+fn derive_modern_palette(cfg: &super::config::X3ViceConfig) -> ModernPalette {
     let tb = cfg.titlebox;
     let ac = cfg.accent;
     let tb_luma = color_luma(tb);
@@ -2297,7 +2297,7 @@ pub(crate) enum PsGlyph {
 /// Resolves whether the overlay should render PlayStation (PS5/PS4) controller glyphs
 /// (`1` = forced Xbox, `2` = forced PlayStation, `0`/Auto = follow live `BRIDGE.pad_kind`).
 #[inline]
-fn state_use_playstation_glyphs(state: &MenyooState) -> bool {
+fn state_use_playstation_glyphs(state: &X3ViceState) -> bool {
     match state.cfg.controller_glyphs {
         1 => false,
         2 => true,
@@ -3048,7 +3048,7 @@ struct CachedModernCard {
     pixels: Vec<u32>,
 }
 
-pub struct MenyooRenderer {
+pub struct X3ViceRenderer {
     pub canvas: Canvas,
     text: TextRasterizer,
     previews: PreviewCache,
@@ -3060,7 +3060,7 @@ pub struct MenyooRenderer {
     suppress_external_hud_overlays: bool,
 }
 
-impl MenyooRenderer {
+impl X3ViceRenderer {
     pub fn new() -> Self {
         // Must run before the first font is created (fonts are cached per size).
         register_private_fonts(&super::config::resolve_stuff_dir());
@@ -3093,8 +3093,8 @@ impl MenyooRenderer {
         self.last_upload_rect
     }
 
-    /// Renders the complete Menyoo PC (Revamped for GTA) frame into `self.canvas`.
-    pub fn render(&mut self, state: &MenyooState) {
+    /// Renders the complete x3Vice PC (Revamped for GTA) frame into `self.canvas`.
+    pub fn render(&mut self, state: &X3ViceState) {
         if super::gpu::take_preview_cache_stale() {
             self.previews.clear();
             self.icons.clear();
@@ -3122,7 +3122,7 @@ impl MenyooRenderer {
             self.draw_crosshair(state.cfg.crosshair_style, state.cfg.accent);
         }
 
-        // 3. Live Top-Right HUD overlays (Menyoo FPS Counter, Telemetry Bar, Clock, Analogue Watch).
+        // 3. Live Top-Right HUD overlays (x3Vice FPS Counter, Telemetry Bar, Clock, Analogue Watch).
         self.draw_top_right_hud(state);
 
         // 3b. Live Top-Center Compass Heading Strip.
@@ -3130,12 +3130,12 @@ impl MenyooRenderer {
             self.draw_compass(state);
         }
 
-        // 3c. Live Bottom-Right Classic Menyoo Digital Speedometer (MPH / KPH).
+        // 3c. Live Bottom-Right Classic x3Vice Digital Speedometer (MPH / KPH).
         if state.cfg.display_speedo {
             self.draw_speedometer(state);
         }
 
-        // 4. Main Menyoo Menu panel (exact MAFINS `Menu.cpp` geometry!).
+        // 4. Main x3Vice Menu panel (exact MAFINS `Menu.cpp` geometry!).
         // Build the submenu item list ONCE per frame and share it with `draw_instructional_buttons`
         // (cuts open-menu `Vec<MenuItem>` + `String` heap allocations in half!).
         if state.is_open {
@@ -3186,7 +3186,7 @@ impl MenyooRenderer {
         self.prev_dirty_rect = curr_rect;
     }
 
-    fn draw_menu_panel(&mut self, state: &MenyooState, items: &[MenuItem], phase: f32, now: Instant) {
+    fn draw_menu_panel(&mut self, state: &X3ViceState, items: &[MenuItem], phase: f32, now: Instant) {
         if state.cfg.modern_ui {
             self.draw_menu_panel_modern(state, items, phase, now);
             return;
@@ -3213,7 +3213,7 @@ impl MenyooRenderer {
             .clamp(banner_h + lower_stripe_h + 12, max_list_y);
 
         // Exact `Menu.cpp` lines 374-425 shop-banner rule (`titletext_ALPHA_DIS_TEMP`):
-        // ONLY shop submenus (Weapon Options, Vehicle Spawner, Menyoo Customs) draw a
+        // ONLY shop submenus (Weapon Options, Vehicle Spawner, x3Vice Customs) draw a
         // graphic banner ABOVE a 22px `titlebox`-colored lower stripe; ALL other menus
         // draw one clean 90px `Gradient_Nav` titlebox flush against the options list!
         let shop_banner = if cfg.category_banners && !cfg.rainbow_mode {
@@ -3226,7 +3226,7 @@ impl MenyooRenderer {
                 | SubmenuId::SavedVehicles
                 | SubmenuId::VehicleTechSystems => {
                     Some(2u8)
-                } // shopui_title_carmod (MENYOO CUSTOMS)
+                } // shopui_title_carmod (x3Vice CUSTOMS)
                 SubmenuId::VehicleSpawner => Some(3u8),        // shopui_title_carmod2 (GARAGE)
                 _ => None,
             }
@@ -3250,7 +3250,7 @@ impl MenyooRenderer {
                 cfg.titlebox,
                 cfg.gradients,
             );
-            // `Menu.cpp` line 1136: small centered title in the lower stripe. Menyoo calls
+            // `Menu.cpp` line 1136: small centered title in the lower stripe. x3Vice calls
             // `setupdraw(font_title, 0.26, centred, !right, outline = false, ...)`, so no outline here.
             let stripe_title = fit_text_ellipsis(
                 &mut self.text,
@@ -3299,7 +3299,7 @@ impl MenyooRenderer {
                 search_bx,
                 false,
             );
-            // Menyoo anchors the title a little below the box's middle (`y = 0.1 + offset`).
+            // x3Vice anchors the title a little below the box's middle (`y = 0.1 + offset`).
             let ty = hy + (banner_h - title_lay.th) / 2 + 3;
             let outline = if cfg.titletext.r > 240 && cfg.titletext.g > 240 && cfg.titletext.b > 240 {
                 Some((Rgba::new(0, 0, 0, 235), if title_lay.px >= 34 { 2 } else { 1 }))
@@ -3338,7 +3338,7 @@ impl MenyooRenderer {
         self.canvas
             .fill_gradient_bg(menu_x, list_y, menu_w, list_h, cfg.bg, cfg.gradients);
 
-        // Exact Menyoo scroll window (`Menu.cpp` lines 1181-1201):
+        // Exact x3Vice scroll window (`Menu.cpp` lines 1181-1201):
         let cur_1 = state.current_op + 1;
         let start_idx = if total <= MENU_MAXOP || cur_1 < MENU_SCROLLOP {
             0
@@ -3419,7 +3419,7 @@ impl MenyooRenderer {
 
             let row_font = if is_sel { cfg.font_selection } else { cfg.font_options };
             let text_col = if is_sel { cfg.selectedtext } else { cfg.optiontext };
-            // Font 4 at scale 0.40 has a ~14px cap height at 1080p in real Menyoo; `Menu.cpp`
+            // Font 4 at scale 0.40 has a ~14px cap height at 1080p in real x3Vice; `Menu.cpp`
             // line 1210 drops Font 0 (`Arial`) to 0.33.
             let opt_px = if matches!(row_font, MenuFont::Arial) { 17 } else { 21 };
             let right_edge = menu_x + menu_w - 8;
@@ -3636,7 +3636,7 @@ impl MenyooRenderer {
             None,
         );
 
-        // --- OPTIONAL DESCRIPTION BAR (OFF by default for pure 1:1 Menyoo silhouette!) ---
+        // --- OPTIONAL DESCRIPTION BAR (OFF by default for pure 1:1 x3Vice silhouette!) ---
         if cfg.show_description_bar
             && let Some(sel) = selected_item
             && !sel.description.is_empty()
@@ -3699,7 +3699,7 @@ impl MenyooRenderer {
     /// toggles, and crisp theme-tinted outer border glow across all 16 built-in themes.
     fn draw_menu_panel_modern(
         &mut self,
-        state: &MenyooState,
+        state: &X3ViceState,
         items: &[MenuItem],
         phase: f32,
         now: Instant,
@@ -4477,7 +4477,7 @@ impl MenyooRenderer {
         }
     }
 
-    /// Renders the clickable animated Magnifying Glass Search Button inside the Menyoo header
+    /// Renders the clickable animated Magnifying Glass Search Button inside the x3Vice header
     /// (both Modern Revamp & Classic UI) using exact `state.header_search_button_rect()` coordinates:
     /// - Frosted circular glass pill (`r = 17 px`) with smooth hover brighten & accent rim glow.
     /// - Custom analytical SDF Magnifying Glass with hover scale (`1.0 -> 1.14x`), `-12°` tilt,
@@ -4486,7 +4486,7 @@ impl MenyooRenderer {
     /// - Subtle diagonal welcome glint shimmer (`0.85s` on menu open) + compact hover `"Ctrl+F"` pill.
     fn draw_header_search_button(
         &mut self,
-        state: &MenyooState,
+        state: &X3ViceState,
         visible_rows: usize,
         menu_x: i32,
         menu_w: i32,
@@ -4750,10 +4750,10 @@ impl MenyooRenderer {
     }
 
     /// Floating studio / live-snapshot PNG preview card beside the main menu panel
-    /// for Vehicles, Weapons, Peds, Props, and Weathers (`menyooStuff/Previews/*/*.png`).
+    /// for Vehicles, Weapons, Peds, Props, and Weathers (`x3viceStuff/Previews/*/*.png`).
     fn draw_preview_card(
         &mut self,
-        state: &MenyooState,
+        state: &X3ViceState,
         spec: &PreviewSpec,
         menu_x: i32,
         header_y: i32,
@@ -5053,9 +5053,9 @@ impl MenyooRenderer {
     }
 
     /// Classic GTA V `THEFEED` bottom-left feed notifications (`Game::Print::PrintBottomLeft`).
-    fn draw_toasts(&mut self, state: &MenyooState, now: Instant) {
+    fn draw_toasts(&mut self, state: &X3ViceState, now: Instant) {
         let card_w = 348i32;
-        // Keep toasts clear of the menu panel/footer while Menyoo is open; classic bottom-left when closed.
+        // Keep toasts clear of the menu panel/footer while x3Vice is open; classic bottom-left when closed.
         let (base_x, mut cur_y) = if state.is_open {
             (CANVAS_W as i32 - card_w - 34, CANVAS_H as i32 - 86)
         } else {
@@ -5202,7 +5202,7 @@ impl MenyooRenderer {
 
     /// Authentic GTA V bottom-right `instructional_buttons` bar (`Menu::set_opened_IB` & `draw_IB`),
     /// automatically rendering PlayStation (PS5 DualSense) analytical vector glyphs or Xbox / KB+M badges.
-    fn draw_instructional_buttons(&mut self, state: &MenyooState, items: &[MenuItem]) {
+    fn draw_instructional_buttons(&mut self, state: &X3ViceState, items: &[MenuItem]) {
         enum PromptBadge<'a> {
             Xbox(&'a str, Rgba),
             Ps(PsGlyph),
@@ -5384,9 +5384,9 @@ impl MenyooRenderer {
     }
 
     /// Cheeky Session Status Counter HUD badge (opt-in inside Misc -> Studio Presets!).
-    fn draw_uptime_badge(&mut self, state: &MenyooState, phase: f32) {
+    fn draw_uptime_badge(&mut self, state: &X3ViceState, phase: f32) {
         let messages = [
-            "MENYOO DX12 FOR GTA  |  PURE RUST OVERLAY",
+            "x3Vice DX12 FOR GTA  |  PURE RUST OVERLAY",
             "DIRECTX 12 SWAPCHAIN OVERLAY  |  PRESS F7 TO TOGGLE",
             "0.00ms GPU OVERHEAD WHEN CLOSED  |  16 BUILT-IN THEMES",
             "3D OBJECT SPOONER  •  18 FUN GUNS  •  SCHEMA v12.0",
@@ -5423,7 +5423,7 @@ impl MenyooRenderer {
         );
     }
 
-    fn draw_top_right_hud(&mut self, state: &MenyooState) {
+    fn draw_top_right_hud(&mut self, state: &X3ViceState) {
         // Start cleanly below GTA's native top-right Wanted Stars + Cash/Bank HUD stack (`y = 24..156`)!
         let mut y = 168i32;
         let right = CANVAS_W as i32 - 32;
@@ -5434,7 +5434,7 @@ impl MenyooRenderer {
             let text = if is_live {
                 format!("{:.1} FPS  ({:.1} ms)", snap.fps, snap.frame_ms)
             } else {
-                "MENYOO DX12  •  READY".to_owned()
+                "x3Vice DX12  •  READY".to_owned()
             };
             let (w, h) = if is_live {
                 self.text.measure_volatile(&text, MenuFont::Impact, 26, true)
@@ -5612,7 +5612,7 @@ impl MenyooRenderer {
             y += h + 16;
         }
 
-        // Classic Menyoo Circular Analogue Watch Face
+        // Classic x3Vice Circular Analogue Watch Face
         if state.cfg.display_analogue_clock {
             let secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -5658,8 +5658,8 @@ impl MenyooRenderer {
         }
     }
 
-    /// Classic Menyoo Bottom-Right Digital Speedometer (MPH / KPH + Cyan->Magenta Bar).
-    fn draw_speedometer(&mut self, state: &MenyooState) {
+    /// Classic x3Vice Bottom-Right Digital Speedometer (MPH / KPH + Cyan->Magenta Bar).
+    fn draw_speedometer(&mut self, state: &X3ViceState) {
         let speed = if state.cfg.speedo_kph {
             state.world.speed_kph()
         } else {
@@ -5740,7 +5740,7 @@ impl MenyooRenderer {
     }
 
     /// Top-Center Compass Heading Strip (`N / NE / E / SE / S / SW / W / NW` + degrees).
-    fn draw_compass(&mut self, state: &MenyooState) {
+    fn draw_compass(&mut self, state: &X3ViceState) {
         let w = 340i32;
         let h = 34i32;
         let x = (CANVAS_W as i32 - w) / 2;
@@ -5807,7 +5807,7 @@ impl MenyooRenderer {
     }
 
     /// Draws crisp floating 3D-projected nametag pills for synced IPv6/UDP P2P Co-Op peers.
-    fn draw_coop_nametags(&mut self, cfg: &super::config::MenyooConfig) {
+    fn draw_coop_nametags(&mut self, cfg: &super::config::X3ViceConfig) {
         let tags = super::coop::project_peer_nametags(CANVAS_W as f32, CANVAS_H as f32);
         self.draw_coop_nametag_list(&tags, cfg);
     }
@@ -5815,7 +5815,7 @@ impl MenyooRenderer {
     fn draw_coop_nametag_list(
         &mut self,
         tags: &[super::coop::CoopNametag],
-        cfg: &super::config::MenyooConfig,
+        cfg: &super::config::X3ViceConfig,
     ) {
         if tags.is_empty() {
             return;
@@ -5900,7 +5900,7 @@ impl MenyooRenderer {
     }
 
     /// Compact Object Spooner HUD card at top-center/below-compass when Spooner Mode is ON.
-    fn draw_spooner_hud(&mut self, state: &MenyooState) {
+    fn draw_spooner_hud(&mut self, state: &X3ViceState) {
         let hud = super::hook::spooner_hud_snapshot();
         let w = 520i32;
         let h = 64i32;
@@ -5973,7 +5973,7 @@ impl MenyooRenderer {
     fn draw_text_prompt(
         &mut self,
         prompt: &super::menu::TextPrompt,
-        cfg: &super::config::MenyooConfig,
+        cfg: &super::config::X3ViceConfig,
         stuff_dir: &Path,
         phase: f32,
     ) {
@@ -6222,7 +6222,7 @@ impl MenyooRenderer {
         }
     }
 
-    /// Authentic GTA shop-banner artwork rendered ONLY on Menyoo's shop submenus
+    /// Authentic GTA shop-banner artwork rendered ONLY on x3Vice's shop submenus
     /// (`shopui_title_gunclub`, `shopui_title_carmod`, `shopui_title_carmod2`, `Menu.cpp` lines 389-401).
     fn draw_category_banner_art(&mut self, x: i32, y: i32, w: i32, h: i32, kind: u8) {
         match kind {
@@ -6267,7 +6267,7 @@ impl MenyooRenderer {
                 );
             }
             2 => {
-                // `shopui_title_carmod`: Los Santos / Menyoo Customs metallic chrome garage emblem!
+                // `shopui_title_carmod`: Los Santos / x3Vice Customs metallic chrome garage emblem!
                 self.canvas.fill_gradient_nav(x, y, w, h, Rgba::new(28, 30, 38, 252), true);
                 for i in 0..3 {
                     let col = match i {
@@ -6284,7 +6284,7 @@ impl MenyooRenderer {
                         col,
                     );
                 }
-                let lbl = "MENYOO CUSTOMS";
+                let lbl = "x3Vice CUSTOMS";
                 let (tw, th) = self.text.measure(lbl, MenuFont::Pricedown, 40, true);
                 self.text.draw(
                     &mut self.canvas,
@@ -6297,7 +6297,7 @@ impl MenyooRenderer {
                     Rgba::new(245, 248, 255, 255),
                     Some((Rgba::new(0, 0, 0, 240), 2)),
                 );
-                let sub = "MENYOO MOTORSPORTS  •  CUSTOMS";
+                let sub = "x3Vice MOTORSPORTS  •  CUSTOMS";
                 let (sw, _) = self.text.measure(sub, MenuFont::Caps, 11, true);
                 self.text.draw(
                     &mut self.canvas,
@@ -6789,9 +6789,9 @@ mod tests {
     fn font_chain_detects_installed_faces_and_falls_back() {
         let mut text = TextRasterizer::new();
         let present = create_gdi_font("Segoe UI", 20, FW_NORMAL.0 as i32, 0);
-        let missing = create_gdi_font("Menyoo No Such Face 123", 20, FW_NORMAL.0 as i32, 0);
+        let missing = create_gdi_font("x3Vice No Such Face 123", 20, FW_NORMAL.0 as i32, 0);
         assert!(text.face_matches(present, "Segoe UI"));
-        assert!(!text.face_matches(missing, "Menyoo No Such Face 123"));
+        assert!(!text.face_matches(missing, "x3Vice No Such Face 123"));
         // SAFETY: deleting fonts created above that were never cached.
         unsafe {
             let _ = DeleteObject(present.into());
@@ -6800,7 +6800,7 @@ mod tests {
         // Every slot resolves to a usable font even with no GTA fonts installed.
         for style in [MenuFont::Arial, MenuFont::Italic, MenuFont::Caps, MenuFont::Impact, MenuFont::Pricedown] {
             assert!(!text.font(style, 20, false).is_invalid());
-            assert!(text.measure("Menyoo", style, 20, false).0 > 0);
+            assert!(text.measure("x3Vice", style, 20, false).0 > 0);
         }
     }
 
@@ -6842,7 +6842,7 @@ mod tests {
     #[test]
     fn modern_palette_maintains_legible_contrast_across_all_16_themes() {
         for theme in super::super::config::THEMES {
-            let mut cfg = super::super::config::MenyooConfig::default();
+            let mut cfg = super::super::config::X3ViceConfig::default();
             cfg.apply_theme(theme);
             let pal = derive_modern_palette(&cfg);
             let foot_bg_luma = 0.5 * (color_luma(pal.foot_top) + color_luma(pal.foot_bot));
@@ -6867,8 +6867,8 @@ mod tests {
         let _guard = crate::TEST_INPUT_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut renderer = MenyooRenderer::new();
-        let mut state = MenyooState::new();
+        let mut renderer = X3ViceRenderer::new();
+        let mut state = X3ViceState::new();
         state.is_open = true;
         state.cfg.modern_ui = true;
         renderer.render(&state);
@@ -7031,7 +7031,7 @@ mod tests {
                 base_x,
                 card_w,
                 pad,
-                "Menyoo Trainer",
+                "x3Vice Trainer",
                 "Extremely Long Notification Subtitle That Would Overflow The 348px Toast Card Right Edge",
             );
             let (sw, _) = text.measure(&hdr.sender_text, MenuFont::Arial, 16, true);
@@ -7054,10 +7054,10 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let _i18n_guard = crate::i18n::test_lock();
         let _ = crate::i18n::set_language("en");
-        let mut renderer = MenyooRenderer::new();
+        let mut renderer = X3ViceRenderer::new();
         // Isolate canvas dirty-rect purity from concurrent `coop::tests` / `plugins::tests` threads.
         renderer.suppress_external_hud_overlays = true;
-        let mut state = MenyooState::new();
+        let mut state = X3ViceState::new();
         state.toasts.clear();
         state.is_open = false;
         state.cfg.display_fps = true;
@@ -7218,8 +7218,8 @@ mod tests {
             crate::i18n::init_languages(&repo_cfg, "pt-BR");
             assert_eq!(crate::i18n::active_language(), "pt-BR");
             assert_eq!(crate::i18n::tr("Player Options").as_ref(), "Opções do Jogador");
-            let mut renderer = MenyooRenderer::new();
-            let mut state = MenyooState::new();
+            let mut renderer = X3ViceRenderer::new();
+            let mut state = X3ViceState::new();
             state.is_open = true;
             state.cfg.modern_ui = true;
             renderer.render(&state);
@@ -7291,8 +7291,8 @@ mod tests {
         let _guard = crate::TEST_INPUT_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut renderer = MenyooRenderer::new();
-        let mut state = MenyooState::new();
+        let mut renderer = X3ViceRenderer::new();
+        let mut state = X3ViceState::new();
 
         // 1. Measure cache hits on repeated measurements + draw() cross-populates measure_cache!
         let _ = renderer.text.draw(
@@ -7378,9 +7378,9 @@ mod tests {
         let _guard = crate::TEST_INPUT_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut renderer = MenyooRenderer::new();
+        let mut renderer = X3ViceRenderer::new();
         renderer.suppress_external_hud_overlays = true;
-        let mut state = MenyooState::new();
+        let mut state = X3ViceState::new();
         state.is_open = true;
         state.cfg.titlebox_globe = false;
 
@@ -7447,7 +7447,7 @@ mod tests {
             "Body, Fat & Muscle",
             "Body, Nutrition & Profiles",
             "Weather Options",
-            "Menyoo Customs",
+            "x3Vice Customs",
             "Cash & Bank",
         ];
         let long_descs = [

@@ -56,17 +56,17 @@ fn live_dxgi_proxy_loads_forwards_and_presents_dx12_swapchain() {
         return;
     };
 
-    // Point MENYOO_DX12_DIR to a temp folder with `display_fps = true` + `display_telemetry = true`
-    // + `vision_preset = 2` (Thermal FLIR) so BOTH Vision Hax Post-FX and the Menyoo DX12 overlay
+    // Point X3VICE_DX12_DIR to a temp folder with `display_fps = true` + `display_telemetry = true`
+    // + `vision_preset = 2` (Thermal FLIR) so BOTH Vision Hax Post-FX and the x3Vice DX12 overlay
     // execute on real GPU backbuffers across SDR, BGRA, HDR10, and scRGB FP16 swapchains!
-    let tmp = std::env::temp_dir().join(format!("menyoo_proxy_test_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("x3vice_proxy_test_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
     let _ = std::fs::write(
-        tmp.join("menyooConfig.ini"),
+        tmp.join("x3viceConfig.ini"),
         "display_fps = true\ndisplay_telemetry = true\nvision_preset = 2\n",
     );
     unsafe {
-        std::env::set_var("MENYOO_DX12_DIR", &tmp);
+        std::env::set_var("X3VICE_DX12_DIR", &tmp);
     }
 
     let wide: Vec<u16> = dll_path
@@ -113,7 +113,7 @@ fn live_dxgi_proxy_loads_forwards_and_presents_dx12_swapchain() {
     .expect("CreateCommandQueue");
 
     // 4. Create a hidden Win32 window & DX12 swapchain through our hooked factory.
-    let cls_name: Vec<u16> = "MenyooDxgiProxyTestWnd\0".encode_utf16().collect();
+    let cls_name: Vec<u16> = "X3ViceDxgiProxyTestWnd\0".encode_utf16().collect();
     let wc = WNDCLASSW {
         lpfnWndProc: Some(DefWindowProcW),
         lpszClassName: cls_name.as_ptr(),

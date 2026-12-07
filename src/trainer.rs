@@ -1,8 +1,8 @@
 //! Cleanroom hot-reloadable RVA trainer engine, `Favourites.ini` persistence,
-//! and bounded Live Memory Scanner for Menyoo DX12.
+//! and bounded Live Memory Scanner for x3Vice DX12.
 //!
 //! Zero game-specific RVAs or hashes are hardcoded in source: all addresses are
-//! dynamically loaded (and hot-reloaded on `Ctrl+F7`) from `<menyooStuff>/rvas.json`.
+//! dynamically loaded (and hot-reloaded on `Ctrl+F7`) from `<x3viceStuff>/rvas.json`.
 //! Every guest memory access is guarded by Win32 `VirtualQuery` protection checks.
 
 use std::path::Path;
@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use super::config::MenyooConfig;
+use super::config::X3ViceConfig;
 use super::menu::SavedCoord;
 
 /// Named vehicle entry loaded dynamically from `rvas.json` or live RAM (kept strictly outside git).
@@ -56,7 +56,7 @@ pub struct WeatherCatalogEntry {
     pub short_name: String,
 }
 
-/// Persistent custom vehicle preset saved to `menyooStuff/Vehicles/<name>.json`.
+/// Persistent custom vehicle preset saved to `x3viceStuff/Vehicles/<name>.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedCustomVehicle {
     pub name: String,
@@ -91,7 +91,7 @@ pub struct SavedCustomVehicle {
     pub disable_tracker: bool,
 }
 
-/// Persistent Spooner entity entry inside `menyooStuff/Spooner/<name>.json`.
+/// Persistent Spooner entity entry inside `x3viceStuff/Spooner/<name>.json`.
 /// Supports full 6-DOF Menya-Car parent-child attachment persistence, bone selection, alpha & scale.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedSpoonerEntity {
@@ -137,14 +137,14 @@ pub struct OutfitCatalogEntry {
     pub is_extended: bool,
 }
 
-/// Persistent Object Spooner scene saved to `menyooStuff/Spooner/<name>.json`.
+/// Persistent Object Spooner scene saved to `x3viceStuff/Spooner/<name>.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedSpoonerScene {
     pub name: String,
     pub entities: Vec<SavedSpoonerEntity>,
 }
 
-/// Persistent Wardrobe outfit saved to `menyooStuff/Outfits/<name>.json`.
+/// Persistent Wardrobe outfit saved to `x3viceStuff/Outfits/<name>.json`.
 /// Captures base outfit handle, active MetaPed type, stacked clothing/accessory `(item_hash, var_hash)` pairs,
 /// body physique parameters, and granular body morphs with full backward compatibility.
 #[derive(Clone, Debug, PartialEq)]
@@ -161,7 +161,7 @@ pub struct SavedOutfit {
     pub granular_morphs: Vec<(u32, f32)>,
 }
 
-/// Persistent custom teleport bookmark stored in `menyooStuff/teleports.json`.
+/// Persistent custom teleport bookmark stored in `x3viceStuff/teleports.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TeleportBookmark {
     pub name: String,
@@ -202,7 +202,7 @@ pub const WEAPON_CATEGORIES: &[&str] = &[
     "Melee",
 ];
 
-/// Classifies any discovered weapon cleanly into a Menyoo arsenal category using verified
+/// Classifies any discovered weapon cleanly into a x3Vice arsenal category using verified
 /// `CWeaponInfoData` engine metadata (`Group` hash -> `CWeaponInfoFlags` bitset -> `WeaponType`)
 /// with display-name fallback so zero firearms or melee weapons get misbucketed.
 pub fn classify_weapon_from_engine(
@@ -313,7 +313,7 @@ pub fn classify_weapon_from_engine(
     classify_weapon_category(name, is_firearm)
 }
 
-/// Classifies any discovered weapon cleanly into a Menyoo arsenal category.
+/// Classifies any discovered weapon cleanly into a x3Vice arsenal category.
 pub fn classify_weapon_category(name: &str, is_firearm: bool) -> &'static str {
     let lo = name.to_ascii_lowercase();
     if !is_firearm {
@@ -1068,7 +1068,7 @@ pub fn build_explosion_args(tag: i32, pos: [f32; 3], base: u64, rvas: &RvaTable)
     a
 }
 
-/// Runtime RVA table dynamically loaded from `<menyooStuff>/rvas.json`.
+/// Runtime RVA table dynamically loaded from `<x3viceStuff>/rvas.json`.
 #[derive(Clone, Debug, Default)]
 pub struct RvaTable {
     pub loaded: bool,
@@ -2170,7 +2170,7 @@ impl RvaTable {
         if let Ok(exe) = std::env::current_exe()
             && let Some(exe_dir) = exe.parent()
         {
-            candidates.push(exe_dir.join("menyooStuff").join("rvas.json"));
+            candidates.push(exe_dir.join("x3viceStuff").join("rvas.json"));
             candidates.push(exe_dir.join("config").join("rvas.json"));
             candidates.push(exe_dir.join("rvas.json"));
         }
@@ -4887,7 +4887,7 @@ fn extract_json_str(body: &str, key: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Persistent `menyooStuff/Favourites.ini`
+// Persistent `x3viceStuff/Favourites.ini`
 // ---------------------------------------------------------------------------
 
 pub fn load_favourites(stuff_dir: &Path) -> Vec<SavedCoord> {
@@ -4933,7 +4933,7 @@ pub fn load_favourites(stuff_dir: &Path) -> Vec<SavedCoord> {
 
 pub fn save_favourites(stuff_dir: &Path, favs: &[SavedCoord]) -> std::io::Result<()> {
     std::fs::create_dir_all(stuff_dir)?;
-    let mut text = String::from("; Menyoo PC — Saved Teleport Favourites\n[favourites]\n");
+    let mut text = String::from("; x3Vice PC — Saved Teleport Favourites\n[favourites]\n");
     for fav in favs {
         let mut clean_name = fav
             .name
@@ -4957,7 +4957,7 @@ pub fn save_favourites(stuff_dir: &Path, favs: &[SavedCoord]) -> std::io::Result
 }
 
 // ---------------------------------------------------------------------------
-// Custom Theme Presets (`menyooStuff/Themes/*.ini`)
+// Custom Theme Presets (`x3viceStuff/Themes/*.ini`)
 // ---------------------------------------------------------------------------
 
 pub fn list_custom_themes(stuff_dir: &Path) -> Vec<String> {
@@ -4980,7 +4980,7 @@ pub fn list_custom_themes(stuff_dir: &Path) -> Vec<String> {
     names
 }
 
-pub fn save_custom_theme(stuff_dir: &Path, name: &str, cfg: &MenyooConfig) -> std::io::Result<()> {
+pub fn save_custom_theme(stuff_dir: &Path, name: &str, cfg: &X3ViceConfig) -> std::io::Result<()> {
     let dir = stuff_dir.join("Themes");
     std::fs::create_dir_all(&dir)?;
     let safe: String = name
@@ -4994,7 +4994,7 @@ pub fn save_custom_theme(stuff_dir: &Path, name: &str, cfg: &MenyooConfig) -> st
             "empty theme name",
         ));
     }
-    // Reuse `MenyooConfig::save` format into `<Themes>/<name>.ini`!
+    // Reuse `X3ViceConfig::save` format into `<Themes>/<name>.ini`!
     let tmp = dir.join(format!("{stem}.ini"));
     let backup_dir = dir.join("_tmp_theme");
     let saved = cfg.save(&backup_dir)?;
@@ -5003,7 +5003,7 @@ pub fn save_custom_theme(stuff_dir: &Path, name: &str, cfg: &MenyooConfig) -> st
     std::fs::write(&tmp, content)
 }
 
-pub fn load_custom_theme(stuff_dir: &Path, name: &str, cfg: &mut MenyooConfig) -> bool {
+pub fn load_custom_theme(stuff_dir: &Path, name: &str, cfg: &mut X3ViceConfig) -> bool {
     let path = stuff_dir.join("Themes").join(format!("{name}.ini"));
     let Ok(text) = std::fs::read_to_string(&path) else {
         return false;
@@ -5012,11 +5012,11 @@ pub fn load_custom_theme(stuff_dir: &Path, name: &str, cfg: &mut MenyooConfig) -
     if std::fs::create_dir_all(&tmp_dir).is_err() {
         return false;
     }
-    if std::fs::write(tmp_dir.join("menyooConfig.ini"), text).is_err() {
+    if std::fs::write(tmp_dir.join("x3viceConfig.ini"), text).is_err() {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return false;
     }
-    let loaded = MenyooConfig::load(&tmp_dir);
+    let loaded = X3ViceConfig::load(&tmp_dir);
     let _ = std::fs::remove_dir_all(&tmp_dir);
     // Apply only visual appearance fields (preserving user's keybind & HUD toggles!)
     cfg.gradients = loaded.gradients;
@@ -6004,7 +6004,7 @@ pub fn hsv_to_rgb_f32(h: f32, s: f32, v: f32) -> [f32; 3] {
 }
 
 /// Maps verified `CVehicleModelInfo` `m_vehicleClass` (`0..=29`, 5-bit `eVehicleClass`) +
-/// `m_vehicleType` tie-breaker cleanly into Menyoo Vehicle Spawner category buckets.
+/// `m_vehicleType` tie-breaker cleanly into x3Vice Vehicle Spawner category buckets.
 pub fn classify_vehicle_class(veh_class: Option<u8>, veh_type: u8) -> &'static str {
     if let Some(raw_cls) = veh_class {
         let cls = raw_cls & 0x1f;
@@ -10493,12 +10493,12 @@ fn parse_json_u8_array4(body: &str, key: &str) -> Option<[u8; 4]> {
     (count == 4).then_some(vals)
 }
 
-/// Lists saved custom vehicle preset names in `menyooStuff/Vehicles/*.json`.
+/// Lists saved custom vehicle preset names in `x3viceStuff/Vehicles/*.json`.
 pub fn list_saved_vehicles(stuff_dir: &Path) -> Vec<String> {
     list_json_stems(&stuff_dir.join("Vehicles"))
 }
 
-/// Saves a custom vehicle preset cleanly to `menyooStuff/Vehicles/<name>.json`.
+/// Saves a custom vehicle preset cleanly to `x3viceStuff/Vehicles/<name>.json`.
 pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::io::Result<()> {
     let stem = sanitize_filename(&veh.name);
     if stem.is_empty() {
@@ -10569,7 +10569,7 @@ pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::i
     std::fs::write(dir.join(format!("{stem}.json")), json)
 }
 
-/// Deletes a saved custom vehicle preset from `menyooStuff/Vehicles/<name>.json`.
+/// Deletes a saved custom vehicle preset from `x3viceStuff/Vehicles/<name>.json`.
 pub fn delete_custom_vehicle(stuff_dir: &Path, name: &str) -> bool {
     let stem = sanitize_filename(name);
     if stem.is_empty() {
@@ -10633,7 +10633,7 @@ fn parse_u32_f32_pair_array(text: &str, key: &str, k1: &str, k2: &str) -> Vec<(u
     out
 }
 
-/// Loads a custom vehicle preset from `menyooStuff/Vehicles/<name>.json`.
+/// Loads a custom vehicle preset from `x3viceStuff/Vehicles/<name>.json`.
 pub fn load_custom_vehicle(stuff_dir: &Path, name: &str) -> Option<SavedCustomVehicle> {
     let text = std::fs::read_to_string(stuff_dir.join("Vehicles").join(format!("{name}.json"))).ok()?;
     let neon_channels = parse_json_hex(&text, "neon_channels").unwrap_or(0x0F) as u8;
@@ -10656,7 +10656,7 @@ pub fn load_custom_vehicle(stuff_dir: &Path, name: &str) -> Option<SavedCustomVe
         bulletproof_tires: parse_json_bool(&text, "bulletproof_tires").unwrap_or(false),
         drift_mode: parse_json_bool(&text, "drift_mode").unwrap_or(false),
         power_mult: parse_json_f32(&text, "power_mult").unwrap_or(1.0).clamp(0.5, 10.0),
-        plate_text: extract_json_str(&text, "plate_text").unwrap_or_else(|| "MENYOO".into()),
+        plate_text: extract_json_str(&text, "plate_text").unwrap_or_else(|| "x3Vice".into()),
         window_tint: parse_json_hex(&text, "window_tint").unwrap_or(0) as u8,
         neon_enabled: parse_json_bool(&text, "neon_enabled").unwrap_or(neon_channels != 0),
         neon_rgb: parse_json_rgb(&text, "neon_rgb").unwrap_or([0, 210, 255]),
@@ -10672,28 +10672,28 @@ pub fn load_custom_vehicle(stuff_dir: &Path, name: &str) -> Option<SavedCustomVe
     })
 }
 
-/// Lists saved Object Spooner scene names in `menyooStuff/Spooner/*.json`.
+/// Lists saved Object Spooner scene names in `x3viceStuff/Spooner/*.json`.
 pub fn list_spooner_scenes(stuff_dir: &Path) -> Vec<String> {
     list_json_stems(&stuff_dir.join("Spooner"))
 }
 
-/// W10A: Lists saved Stunt/Spooner Maps stored in `menyooStuff/Maps/*.json`.
+/// W10A: Lists saved Stunt/Spooner Maps stored in `x3viceStuff/Maps/*.json`.
 pub fn list_spooner_maps(stuff_dir: &Path) -> Vec<String> {
     list_json_stems(&stuff_dir.join("Maps"))
 }
 
 /// W10A: Saves a Spooner/Stunt Map (full 6-DOF transforms, freeze/god/alpha/scale/collision &
-/// attachments) into `menyooStuff/Maps/<name>.json`.
+/// attachments) into `x3viceStuff/Maps/<name>.json`.
 pub fn save_spooner_map(stuff_dir: &Path, map: &SavedSpoonerScene) -> std::io::Result<()> {
     save_spooner_scene_in_folder(stuff_dir, "Maps", map)
 }
 
-/// W10A: Loads a saved Spooner/Stunt Map from `menyooStuff/Maps/<name>.json`.
+/// W10A: Loads a saved Spooner/Stunt Map from `x3viceStuff/Maps/<name>.json`.
 pub fn load_spooner_map(stuff_dir: &Path, name: &str) -> Option<SavedSpoonerScene> {
     load_spooner_scene_in_folder(stuff_dir, "Maps", name)
 }
 
-/// W10A: Deletes a saved Spooner/Stunt Map from `menyooStuff/Maps/<name>.json`.
+/// W10A: Deletes a saved Spooner/Stunt Map from `x3viceStuff/Maps/<name>.json`.
 pub fn delete_spooner_map(stuff_dir: &Path, name: &str) -> bool {
     let stem = sanitize_filename(name);
     if stem.is_empty() {
@@ -10702,7 +10702,7 @@ pub fn delete_spooner_map(stuff_dir: &Path, name: &str) -> bool {
     std::fs::remove_file(stuff_dir.join("Maps").join(format!("{stem}.json"))).is_ok()
 }
 
-/// Saves an Object Spooner scene (including 6-DOF Menya-Car attachments, bones, alpha & scale) to `menyooStuff/Spooner/<name>.json`.
+/// Saves an Object Spooner scene (including 6-DOF Menya-Car attachments, bones, alpha & scale) to `x3viceStuff/Spooner/<name>.json`.
 pub fn save_spooner_scene(stuff_dir: &Path, scene: &SavedSpoonerScene) -> std::io::Result<()> {
     save_spooner_scene_in_folder(stuff_dir, "Spooner", scene)
 }
@@ -10748,7 +10748,7 @@ fn save_spooner_scene_in_folder(
     std::fs::write(dir.join(format!("{stem}.json")), json)
 }
 
-/// Loads an Object Spooner scene (including 6-DOF Menya-Car attachments) from `menyooStuff/Spooner/<name>.json`.
+/// Loads an Object Spooner scene (including 6-DOF Menya-Car attachments) from `x3viceStuff/Spooner/<name>.json`.
 pub fn load_spooner_scene(stuff_dir: &Path, name: &str) -> Option<SavedSpoonerScene> {
     load_spooner_scene_in_folder(stuff_dir, "Spooner", name)
 }
@@ -10803,13 +10803,13 @@ fn load_spooner_scene_in_folder(
     })
 }
 
-/// Lists saved deterministic Wardrobe outfit names in `menyooStuff/Outfits/*.json`.
+/// Lists saved deterministic Wardrobe outfit names in `x3viceStuff/Outfits/*.json`.
 pub fn list_saved_outfits(stuff_dir: &Path) -> Vec<String> {
     list_json_stems(&stuff_dir.join("Outfits"))
 }
 
 /// Saves a full Wardrobe outfit preset (base outfit handle, stacked MetaPed items, physique & morphs)
-/// cleanly to `menyooStuff/Outfits/<name>.json`.
+/// cleanly to `x3viceStuff/Outfits/<name>.json`.
 pub fn save_outfit(stuff_dir: &Path, outfit: &SavedOutfit) -> std::io::Result<()> {
     let stem = sanitize_filename(&outfit.name);
     if stem.is_empty() {
@@ -10861,7 +10861,7 @@ pub fn save_outfit(stuff_dir: &Path, outfit: &SavedOutfit) -> std::io::Result<()
     std::fs::write(dir.join(format!("{stem}.json")), json)
 }
 
-/// Deletes a saved Wardrobe outfit preset from `menyooStuff/Outfits/<name>.json`.
+/// Deletes a saved Wardrobe outfit preset from `x3viceStuff/Outfits/<name>.json`.
 pub fn delete_outfit(stuff_dir: &Path, name: &str) -> bool {
     let stem = sanitize_filename(name);
     if stem.is_empty() {
@@ -10871,7 +10871,7 @@ pub fn delete_outfit(stuff_dir: &Path, name: &str) -> bool {
     std::fs::remove_file(path).is_ok()
 }
 
-/// Loads a saved Wardrobe outfit preset from `menyooStuff/Outfits/<name>.json`.
+/// Loads a saved Wardrobe outfit preset from `x3viceStuff/Outfits/<name>.json`.
 pub fn load_outfit(stuff_dir: &Path, name: &str) -> Option<SavedOutfit> {
     let text = std::fs::read_to_string(stuff_dir.join("Outfits").join(format!("{name}.json"))).ok()?;
     let handle = parse_json_hex(&text, "base_outfit_hash")
@@ -10891,7 +10891,7 @@ pub fn load_outfit(stuff_dir: &Path, name: &str) -> Option<SavedOutfit> {
     })
 }
 
-/// Loads custom teleport bookmarks from `menyooStuff/teleports.json`.
+/// Loads custom teleport bookmarks from `x3viceStuff/teleports.json`.
 pub fn load_teleport_bookmarks(stuff_dir: &Path) -> Vec<TeleportBookmark> {
     let path = stuff_dir.join("teleports.json");
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -10937,7 +10937,7 @@ pub fn load_teleport_bookmarks(stuff_dir: &Path) -> Vec<TeleportBookmark> {
     out
 }
 
-/// Persists custom teleport bookmarks cleanly to `menyooStuff/teleports.json`.
+/// Persists custom teleport bookmarks cleanly to `x3viceStuff/teleports.json`.
 pub fn save_teleport_bookmarks(
     stuff_dir: &Path,
     bookmarks: &[TeleportBookmark],
@@ -10963,7 +10963,7 @@ pub fn save_teleport_bookmarks(
     std::fs::write(stuff_dir.join("teleports.json"), json)
 }
 
-/// Appends or updates a custom teleport bookmark in `menyooStuff/teleports.json`.
+/// Appends or updates a custom teleport bookmark in `x3viceStuff/teleports.json`.
 pub fn add_teleport_bookmark(
     stuff_dir: &Path,
     bm: TeleportBookmark,
@@ -10981,7 +10981,7 @@ pub fn add_teleport_bookmark(
     Ok(list)
 }
 
-/// Deletes a custom teleport bookmark by index from `menyooStuff/teleports.json`.
+/// Deletes a custom teleport bookmark by index from `x3viceStuff/teleports.json`.
 pub fn delete_teleport_bookmark(
     stuff_dir: &Path,
     idx: usize,
@@ -11204,7 +11204,7 @@ mod tests {
 
     #[test]
     fn custom_vehicle_and_spooner_scene_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("host_menyoo_v6_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("host_x3vice_v6_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
         let veh = SavedCustomVehicle {
@@ -11223,7 +11223,7 @@ mod tests {
             bulletproof_tires: true,
             drift_mode: true,
             power_mult: 2.25,
-            plate_text: "MENYOO9".into(),
+            plate_text: "X3VICE9".into(),
             window_tint: 2,
             neon_enabled: true,
             neon_rgb: [12, 220, 255],
@@ -11250,7 +11250,7 @@ mod tests {
         assert!((loaded_v.dirt_level - 0.125).abs() < 0.005);
         assert!(loaded_v.invincible);
         assert!((loaded_v.power_mult - 2.25).abs() < 0.01);
-        assert_eq!(loaded_v.plate_text, "MENYOO9");
+        assert_eq!(loaded_v.plate_text, "X3VICE9");
         assert_eq!(loaded_v.window_tint, 2);
         assert!(loaded_v.neon_enabled);
         assert_eq!(loaded_v.neon_rgb, [12, 220, 255]);
@@ -11400,7 +11400,7 @@ mod tests {
 
     #[test]
     fn saved_wardrobe_part_presets_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("menyoo_parts_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("x3vice_parts_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let p1 = SavedWardrobePartPreset {
             name: "Beach Floral Set".into(),
@@ -11437,7 +11437,7 @@ mod tests {
         assert_eq!(classify_live_stat_name("MISC_COUNTER_01"), LiveStatCategory::Other);
         assert_eq!(OFFICIAL_BODY_SHAPE_PRESETS.len(), 16);
 
-        let dir = std::env::temp_dir().join(format!("menyoo_stats_dump_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("x3vice_stats_dump_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let sample = vec![LiveStatEntry {
             name: "SP_STRENGTH_LEVEL".into(),
@@ -11537,7 +11537,7 @@ mod tests {
         assert!(!safe_write_bytes(0x100, &[1, 2, 3, 4]));
 
         // Schema v20 (Wave 8) RVA/offset/global parsing & populated_count coverage
-        let dir = std::env::temp_dir().join(format!("menyoo_rva_v20_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("x3vice_rva_v20_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let v20_json = r#"{
@@ -12062,7 +12062,7 @@ mod tests {
     #[test]
     fn v311_schema_v29_mission_replay_rvas_parse_test() {
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_schema_v29_test_{}",
+            "x3vice_schema_v29_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -12333,7 +12333,7 @@ mod tests {
         );
 
         // 3. SavedCustomVehicle v3.1.3 full-field roundtrip + legacy JSON backward compatibility!
-        let dir = std::env::temp_dir().join(format!("menyoo_v313_saved_veh_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("x3vice_v313_saved_veh_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let full = SavedCustomVehicle {
             name: "ApexGT_v313".into(),
@@ -12431,7 +12431,7 @@ mod tests {
 
         // 2. `save_favourites` sanitizes `\r`, `\n`, `=`, leading `;`/`#`/`[` and non-finite coords!
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_v314_ser_hardening_{}",
+            "x3vice_v314_ser_hardening_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -12538,7 +12538,7 @@ mod tests {
             }
         }"#;
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_v34_rva_test_{}_{}",
+            "x3vice_v34_rva_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -12623,7 +12623,7 @@ mod tests {
             }
         }"#;
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_v36_rva_test_{}_{}",
+            "x3vice_v36_rva_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -12664,7 +12664,7 @@ mod tests {
             }
         }"#;
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_v37_rva_test_{}_{}",
+            "x3vice_v37_rva_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

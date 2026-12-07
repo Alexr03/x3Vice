@@ -809,11 +809,11 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
     }
 }
 
-/// Writes both LAN IPv4 and Global IPv6 invite addresses cleanly to `menyooStuff/coop_invite.txt`.
+/// Writes both LAN IPv4 and Global IPv6 invite addresses cleanly to `x3viceStuff/coop_invite.txt`.
 pub fn write_invite_file(stuff_dir: &Path, lan_v4: &str, ipv6: &str) -> Option<PathBuf> {
     let _ = std::fs::create_dir_all(stuff_dir);
     let path = stuff_dir.join("coop_invite.txt");
-    let mut out = String::from("# Menyoo-DX12 P2P Co-Op [EXPERIMENTAL] Invite Addresses\n");
+    let mut out = String::from("# x3Vice-DX12 P2P Co-Op [EXPERIMENTAL] Invite Addresses\n");
     if !lan_v4.is_empty() {
         out.push_str(&format!("LAN_IPV4={lan_v4}\n"));
     }
@@ -1905,7 +1905,7 @@ mod tests {
 
         // 4. Write invite file round-trip.
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_v312_coop_invite_test_{}",
+            "x3vice_v312_coop_invite_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

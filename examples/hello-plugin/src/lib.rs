@@ -1,11 +1,11 @@
-//! Cleanroom example native plugin (`hello_plugin.dll`) demonstrating `menyoo-plugin-sdk` v2.
+//! Cleanroom example native plugin (`hello_plugin.dll`) demonstrating `x3vice-plugin-sdk` v2.
 //!
 //! Build with `cargo build --release -p hello-plugin` and copy
-//! `target/release/hello_plugin.dll` into `menyooStuff/plugins/`.
+//! `target/release/hello_plugin.dll` into `x3viceStuff/plugins/`.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use menyoo_plugin_sdk::{PluginContext, define_menyoo_plugin};
+use x3vice_plugin_sdk::{PluginContext, define_x3vice_plugin};
 
 static DEMO_TOGGLE: AtomicBool = AtomicBool::new(false);
 static HUD_BADGE_ON: AtomicBool = AtomicBool::new(false);
@@ -13,7 +13,7 @@ static DEMO_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static TICK_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 fn on_init(ctx: PluginContext) -> Result<(), String> {
-    ctx.log_info("Hello Plugin initializing (menyoo-plugin-sdk v2)...");
+    ctx.log_info("Hello Plugin initializing (x3vice-plugin-sdk v2)...");
 
     let menu = ctx
         .register_submenu(
@@ -78,7 +78,7 @@ fn on_init(ctx: PluginContext) -> Result<(), String> {
     // 3. Toggle with live ON/OFF state & toast feedback
     menu.on_toggle(
         "Demo Plugin Toggle",
-        "Demonstrates native ON/OFF toggle callbacks in menyoo-plugin-sdk!",
+        "Demonstrates native ON/OFF toggle callbacks in x3vice-plugin-sdk!",
         false,
         move |enabled| {
             DEMO_TOGGLE.store(enabled, Ordering::Relaxed);
@@ -178,10 +178,10 @@ fn on_shutdown(ctx: PluginContext) {
     ctx.log_info("Hello Plugin v2 shut down cleanly.");
 }
 
-define_menyoo_plugin! {
+define_x3vice_plugin! {
     name: "Hello Plugin",
     version: "2.0.0",
-    author: "Menyoo DX12",
+    author: "x3Vice DX12",
     description: "Cleanroom Rust SDK v2 demo plugin (nested submenus, 2D HUD overlay, time/weather & live memory).",
     init: on_init,
     tick: Some(on_tick),
