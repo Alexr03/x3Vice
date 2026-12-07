@@ -32611,13 +32611,22 @@ fn apply_set_temperament_lock(base: u64, rvas: &RvaTable, target: u8, locked: bo
 fn step_lock_temperament(base: u64, rvas: &RvaTable) {
     if rvas.fn_set_temperament_score == 0
         || rvas.fn_set_temperament_lock == 0
-        || rvas.fn_get_temperament_score == 0
+        || (rvas.fn_get_temperament_score == 0
+            && natives::prefer("get_temperament_score", 0).is_none())
         || rvas.fn_get_temperament_lock == 0
     {
         return;
     }
-    let get_s: extern "system" fn(u32) -> f32 =
+    let native_score = natives::prefer("get_temperament_score", rvas.fn_get_temperament_score);
+    let get_s_addr: extern "system" fn(u32) -> f32 =
         unsafe { std::mem::transmute((base + rvas.fn_get_temperament_score) as usize) };
+    let get_s = |key: u32| -> f32 {
+        if let Some(native) = native_score {
+            natives::call(native, &[Arg::I(key as i64)]).map_or(0.0, natives::ret_f32)
+        } else {
+            get_s_addr(key)
+        }
+    };
     let get_l: extern "system" fn(u32) -> i32 =
         unsafe { std::mem::transmute((base + rvas.fn_get_temperament_lock) as usize) };
     let set_s: extern "system" fn(u32, f32) =
