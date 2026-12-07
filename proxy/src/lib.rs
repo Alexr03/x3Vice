@@ -6359,11 +6359,12 @@ mod tests {
 
         // 1. Optional OFF mode (`block_all_game_input_while_open = false`): block ONLY arrows + open_vk.
         x3vice_dx12::set_block_all_game_input_while_open(false);
-        for vk in [0x25, 0x26, 0x27, 0x28, open_vk] {
+        // x3Vice also keeps the menu's own Enter, Backspace and numpad navigation from the game.
+        for vk in [0x25, 0x26, 0x27, 0x28, open_vk, 0x0D, 0x08, 0x68] {
             assert_eq!(unsafe { hook_get_async_key_state(vk) }, 0);
             assert_eq!(unsafe { hook_get_key_state(vk) }, 0);
         }
-        for vk in [0x57, 0x41, 0x53, 0x44, 0x0D, 0x08, 0x20, 0x1B, 0x68] {
+        for vk in [0x57, 0x41, 0x53, 0x44, 0x20, 0x1B] {
             assert_eq!(unsafe { hook_get_async_key_state(vk) }, -32768);
             assert_eq!(unsafe { hook_get_key_state(vk) }, -32768);
         }
@@ -6371,10 +6372,10 @@ mod tests {
         // 2. GetKeyboardState: zeroes ONLY arrows + open_vk.
         let mut ks = [0u8; 256];
         assert_eq!(unsafe { hook_get_keyboard_state(ks.as_mut_ptr()) }, 1);
-        for vk in [0x25usize, 0x26, 0x27, 0x28, open_vk as usize] {
+        for vk in [0x25usize, 0x26, 0x27, 0x28, open_vk as usize, 0x0D, 0x08] {
             assert_eq!(ks[vk], 0);
         }
-        for vk in [0x57usize, 0x41, 0x53, 0x44, 0x0D, 0x08, 0x20, 0x1B] {
+        for vk in [0x57usize, 0x41, 0x53, 0x44, 0x20, 0x1B] {
             assert_eq!(ks[vk], 0x80);
         }
 

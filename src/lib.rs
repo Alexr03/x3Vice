@@ -3416,6 +3416,12 @@ fn blocks_game_vk_with_mods(vk: u32, ctrl_held: bool, alt_held: bool) -> bool {
     if vk == 0x46 && ctrl_held {
         return true;
     }
+    // x3Vice: every key the menu itself acts on stays with the menu, as the SDL path below
+    // already does: Enter, Backspace and the numpad's 0 2 4 5 6 8. (Upstream lets these through
+    // on this path, and its tests check that.)
+    if menu::x3vice_style() && matches!(vk, 0x0D | 0x08 | 0x60 | 0x62 | 0x64 | 0x65 | 0x66 | 0x68) {
+        return true;
+    }
     matches!(vk, 0x25..=0x28)
 }
 
