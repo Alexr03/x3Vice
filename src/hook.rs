@@ -6734,6 +6734,28 @@ fn feature_test_tick(tick: u64) {
         log("fault probe: calling CLOCK::PAUSE_CLOCK".into());
         let r = natives::call(0x6D40C881B2E5A6F3 /* CLOCK::PAUSE_CLOCK */, &[Arg::B(true), Arg::B(false)]);
         log(format!("  returned {r:x?}, faults so far {}, last {:x?}", natives::fault_count(), natives::take_fault()));
+        // The same native inside the story script's context, where a script owns the call.
+        let state = HOOK_STATE.try_lock().ok().and_then(|g| g.as_ref().map(|h| (h.base, Arc::clone(&h.rvas))));
+        if let Some((base, rvas)) = state {
+            let flag = |when: &str| {
+                let v = trainer::safe_read::<u8>((base + rvas.clock_pause_flag) as usize);
+                log(format!("  clock pause flag {when}: {v:?}"));
+            };
+            flag("before");
+            match story_script_scope(base, &rvas) {
+                Some(_scope) => {
+                    log("owner probe: in the story script's context, PAUSE_CLOCK(true)".into());
+                    let on = natives::call(0x6D40C881B2E5A6F3 /* CLOCK::PAUSE_CLOCK */, &[Arg::B(true), Arg::B(false)]);
+                    log(format!("  returned {on:x?}, fault {:x?}", natives::take_fault()));
+                    flag("after on");
+                    let off = natives::call(0x6D40C881B2E5A6F3 /* CLOCK::PAUSE_CLOCK */, &[Arg::B(false), Arg::B(false)]);
+                    log(format!("  off returned {off:x?}, fault {:x?}", natives::take_fault()));
+                    flag("after off");
+                }
+                None => log("owner probe: no story script scope".into()),
+            }
+            log("owner probe: scope left".into());
+        }
     }
     if let Some((hash, code)) = natives::take_fault() {
         log(format!("  FAULT in native {hash:#018x}, exception {code:#x} (recovered)"));
@@ -17281,16 +17303,12 @@ fn get_entity_script_handle(base: u64, rvas: &RvaTable, ent: u64) -> Option<trai
 fn delete_entity_native(base: u64, rvas: &RvaTable, generic: u64, ent: u64, kind: u8) -> bool {
     #[repr(align(16))]
     struct Cell(#[allow(dead_code)] [u64; 2]); // read and zeroed by the native through the pointer
-    // VEHICLE::DELETE_VEHICLE faults on a vehicle with anyone in it, the player or a traffic
-    // driver (seen in game, twice, same address). Vehicles go by address whenever there is one.
-    if kind == 2 && rvas.fn_destroy_entity != 0 {
-        let destroy: extern "system" fn(u64, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-        destroy(ent, 0);
-        return true;
-    }
-    let Some(h) = get_entity_script_handle(base, rvas, ent) else {
-        // No handle for it: callers do not check the result, so delete by address as before.
+    // The delete natives and SET_ENTITY_AS_MISSION_ENTITY act for the script that calls them:
+    // outside a script's context they fault (seen in game). They run inside the story script's.
+    let scope = story_script_scope(base, rvas);
+    let handle = if scope.is_some() { get_entity_script_handle(base, rvas, ent) } else { None };
+    let Some(h) = handle else {
+        // No owning script or no handle: callers do not check the result, so delete by address.
         if rvas.fn_destroy_entity != 0 {
             let destroy: extern "system" fn(u64, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
@@ -17310,6 +17328,7 @@ fn delete_entity_native(base: u64, rvas: &RvaTable, generic: u64, ent: u64, kind
         _ => generic,            /* ENTITY::DELETE_ENTITY */
     };
     let _ = natives::call(native, &[Arg::P(&mut by_ref as *mut Cell as usize)]);
+    drop(scope);
     true
 }
 
@@ -31196,6 +31215,40 @@ impl Drop for VmThreadScopeGuard {
     }
 }
 
+/// Puts the thread into the main story script's VM context until the guard is dropped. Some
+/// natives act for the script that calls them (delete an entity, pause the clock, create a
+/// camera) and fault when no script owns the call; the story script is one that may own
+/// entities. `None` if that script is not running or the build's VM functions are unknown.
+fn story_script_scope(base: u64, rvas: &RvaTable) -> Option<VmThreadScopeGuard> {
+    if rvas.g_scr_threads == 0
+        || rvas.fn_scr_gc_scope_enter == 0
+        || rvas.fn_scr_gc_scope_exit == 0
+        || rvas.fn_scr_vm_switch_thread == 0
+        || rvas.fn_scr_vm_restore_thread == 0
+    {
+        return None;
+    }
+    let mut reader = trainer::FastSafeReader::new();
+    let thread = find_main_story_script_thread(base, rvas, &mut reader)?;
+    let enter_gc: extern "system" fn(*mut [u32; 2], u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_scr_gc_scope_enter) as usize) };
+    let switch_vm: extern "system" fn(u64, *mut std::ffi::c_void, *mut u8, u8, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_scr_vm_switch_thread) as usize) };
+    let mut scope = VmThreadScopeGuard {
+        gc_guard: Box::new([0u32; 2]),
+        vm_ctx: Box::new(VmCtxBuf([0u8; 0x68])),
+        switched: false,
+        restore_fn: unsafe { std::mem::transmute((base + rvas.fn_scr_vm_restore_thread) as usize) },
+        gc_exit_fn: unsafe { std::mem::transmute((base + rvas.fn_scr_gc_scope_exit) as usize) },
+    };
+    // Same order as the mission launcher: GC domain 2, then the VM onto the story thread.
+    enter_gc(std::ptr::from_mut(scope.gc_guard.as_mut()), 2);
+    scope.vm_ctx.0[0x60] = 1;
+    switch_vm(thread, std::ptr::null_mut(), scope.vm_ctx.0.as_mut_ptr(), 1, 0);
+    scope.switched = true;
+    Some(scope)
+}
+
 /// Scans `g_scr_threads` for the active main story script thread (`script_hash == script_hash_main`,
 /// `state` not in `4..=7`).
 fn find_main_story_script_thread(
@@ -34584,8 +34637,13 @@ fn native_clock_paused(rvas: &RvaTable, paused: bool) -> bool {
     let Some(native) = natives::prefer("feat_clock_pause", rvas.clock_pause_flag) else {
         return false;
     };
-    let _ = natives::call(native, &[Arg::B(paused)]);
-    true
+    // PAUSE_CLOCK acts for the calling script and faults without one: run it in the story
+    // script's context. It reads two cells (ScriptHook VI's NativeDB), the second unused here.
+    let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
+    let Some(_scope) = story_script_scope(base, rvas) else {
+        return false;
+    };
+    natives::call(native, &[Arg::B(paused), Arg::B(false)]).is_some()
 }
 
 /// Native ped density for this frame (`PED::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME` is unclamped; the
