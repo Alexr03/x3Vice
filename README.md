@@ -75,6 +75,10 @@ source.
 
 - MIT, see `LICENSE`. The original copyright notice is kept, as the licence requires.
 - `config/rvas.json` and `config/names.json` are the tables from the Menyoo DX12 v3.1.8 release.
+- The locations with height 0 in `config/names.json` are from
+  [GTA VI Landmarks Data](https://map.gtadb.org) by gtadb.org and contributors, CC BY 4.0, as
+  reformatted by [Kerosene](https://github.com/ACDevkit/Kerosene) (MIT). They are community-placed
+  and approximate; same-named places have their district added.
 - [Chakra Petch](https://github.com/m4rc1e/Chakra-Petch) and
   [Barlow](https://github.com/jpt/barlow), SIL Open Font License. The licences are in
   `assets/fonts`.

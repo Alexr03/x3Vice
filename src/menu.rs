@@ -708,6 +708,7 @@ pub enum Action {
     LoadSavedVehicle(usize),
     // Teleport
     TeleportForward,
+    UndoLastTeleport,
     TeleportWaypoint,
     TeleportNearestVehicle,
     TeleportPreset(usize),
@@ -10187,6 +10188,7 @@ impl X3ViceState {
                 items.push(MenuItem::submenu("Waypoint Manager [Shift+F6]", SubmenuId::WaypointManager, "Full Waypoint Menu: Drop pins by X/Y, Landmark, Favourite, Ahead, Auto-Pilot & F6 Hotkey!", true));
                 items.push(MenuItem::option("Teleport To Nearest Map POI / Club Blip", Action::TeleportNearestPoiBlip, "Scans live g_BlipPool for the nearest map venue/POI blip & warps safely onto solid ground!", true));
                 items.push(MenuItem::option("Forward (+5m)", Action::TeleportForward, "Warp 5 metres ahead along your live 3D heading (+ vehicle!)", true));
+                items.push(MenuItem::option("Undo Last Teleport", Action::UndoLastTeleport, "Go back to where your last teleport started. Use it again to return.", true));
                 items.push(MenuItem::option("Into Nearest Vehicle", Action::TeleportNearestVehicle, "Finds closest live CVehicle* and warps you straight into the driver's seat!", true));
                 items.push(MenuItem::sep("---Map Reveal & HUD---"));
                 items.push(MenuItem::toggle("Reveal Entire Map (No Fog of War)", self.cfg.reveal_full_map, Action::ToggleRevealFullMap, "Reveals the entire Pause Map & Minimap immediately (removes Fog of War, persisted)!", true));
@@ -13829,6 +13831,15 @@ impl X3ViceState {
             }
 
             // --- Teleport (Real Main-Thread `CEntity::SetMatrix` + `UpdateWorldPosition` — Zero Snap-Back!) ---
+            Action::UndoLastTeleport => {
+                if !hook::has_undo_teleport() {
+                    self.push_toast("x3Vice Teleport", "Undo", "No teleport to undo yet.", Duration::from_secs(3), false);
+                } else if hook::enqueue(MainThreadCmd::UndoTeleport) {
+                    self.push_toast("x3Vice Teleport", "Undo", "Back where your last teleport started.", Duration::from_secs(3), true);
+                } else {
+                    self.push_toast("x3Vice Teleport", "Undo", "Needs the game hook.", Duration::from_secs(3), false);
+                }
+            }
             Action::TeleportForward => {
                 if let Some([x, y, z]) = self.world.player_xyz {
                     let [fx, fy] = self.world.forward_xy.unwrap_or([1.0, 0.0]);
@@ -18778,8 +18789,17 @@ impl X3ViceState {
                     let coords = [loc.x, loc.y, loc.z];
                     self.custom_coords = coords;
                     let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
-                    let res = if hook::enqueue(MainThreadCmd::Teleport(coords)) {
+                    // z 0 = height unknown (the community-placed locations): land on the ground there.
+                    let on_ground = loc.z == 0.0;
+                    let cmd = if on_ground {
+                        MainThreadCmd::TeleportSafe(coords)
+                    } else {
+                        MainThreadCmd::Teleport(coords)
+                    };
+                    let res = if hook::enqueue(cmd) {
                         Ok(())
+                    } else if on_ground {
+                        Err("Needs the game hook to find the ground there")
                     } else {
                         trainer::direct_teleport(base, &self.rvas, coords)
                     };

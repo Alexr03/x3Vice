@@ -433,6 +433,8 @@ pub enum MainThreadCmd {
     SetNewWaypoint([f32; 3]),
     ClearWaypoint,
     TeleportSafe([f32; 3]),
+    /// Back to where the last teleport of more than 20 m started (run again to return).
+    UndoTeleport,
     TeleportToWaypointSafe,
     RemoveWeaponAttachment { item_hash32: u32 },
     ApplyPedOutfitHandle(u32),
@@ -4066,6 +4068,28 @@ pub fn set_initial_population(ped_density: f32, veh_density: f32) {
 static LOD_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static PENDING_WP_SETTLE: Mutex<Option<([f32; 3], u32)>> = Mutex::new(None);
 static HAS_PENDING_WP_SETTLE: AtomicBool = AtomicBool::new(false);
+/// Where the player stood before the last far teleport, for Undo Last Teleport.
+static UNDO_TELEPORT: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+
+/// Whether Undo Last Teleport has somewhere to go back to.
+pub fn has_undo_teleport() -> bool {
+    UNDO_TELEPORT.lock().is_ok_and(|g| g.is_some())
+}
+
+/// Remembers the player's position before a teleport to `dest`. Moves under 20 m are not
+/// remembered: no-clip and nudges also write positions and must not replace the origin.
+fn remember_teleport_origin(base: u64, rvas: &RvaTable, dest: [f32; 3]) {
+    let cur = read_current_vehicle(base, rvas)
+        .or_else(|| read_local_ped(base, rvas))
+        .and_then(|e| trainer::read_entity_basis_and_pos(e, rvas))
+        .map(|(_, _, _, p)| p);
+    if let Some(p) = cur
+        && (dest[0] - p[0]).hypot(dest[1] - p[1]) > 20.0
+        && let Ok(mut g) = UNDO_TELEPORT.lock()
+    {
+        *g = Some(p);
+    }
+}
 static LAST_AUTO_WP_XY: Mutex<Option<[f32; 2]>> = Mutex::new(None);
 static LAST_AUTO_WP_FROM_BUDGETED: AtomicBool = AtomicBool::new(false);
 static AUTO_WP_BUDGET_MISS_STREAK: AtomicU32 = AtomicU32::new(0);
@@ -6619,10 +6643,23 @@ pub fn uninstall() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Whether the foreground window belongs to this process (the game has keyboard focus).
+pub(crate) fn host_focused() -> bool {
+    // SAFETY: plain Win32 window queries.
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut pid = 0u32;
+        !fg.0.is_null() && GetWindowThreadProcessId(fg, Some(&mut pid)) != 0 && pid == GetCurrentProcessId()
+    }
+}
+
+/// Every trainer key and mouse-button read on the game tick (no-clip, drone camera, hotkeys).
+/// `GetAsyncKeyState` is system-wide, so without the focus check typing in another window
+/// while tabbed out still flew the player.
 #[inline]
 fn key_down(vk: i32) -> bool {
     // SAFETY: plain Win32 async key state query.
-    unsafe { GetAsyncKeyState(vk) < 0 }
+    unsafe { GetAsyncKeyState(vk) < 0 && host_focused() }
 }
 
 // Verified `gameinput.rs` `BRIDGE.pad_buttons` masks:
@@ -9396,7 +9433,16 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
                 }
             }
         }
-        MainThreadCmd::Teleport(pos) => write_entity_pos(base, rvas, pos, true),
+        MainThreadCmd::Teleport(pos) => {
+            remember_teleport_origin(base, rvas, pos);
+            write_entity_pos(base, rvas, pos, true)
+        }
+        MainThreadCmd::UndoTeleport => {
+            let back = UNDO_TELEPORT.lock().ok().and_then(|g| *g);
+            if let Some(pos) = back {
+                apply_teleport_safe(base, rvas, pos);
+            }
+        }
         MainThreadCmd::SetPlayerInvisible(on) => apply_player_invisible(base, rvas, on),
         MainThreadCmd::SetSeatbelt(on) => {
             let loops = LOOP_MASK.load(Ordering::Relaxed);
@@ -23279,6 +23325,7 @@ fn apply_teleport_safe(base: u64, rvas: &RvaTable, pos: [f32; 3]) {
     let fallback_z = cur_pos.map_or(25.0, |p| (p[2] + 2.0).clamp(15.0, 60.0));
     let safe_z = trainer::resolve_safe_waypoint_z(base, rvas, pos, fallback_z);
     let target = [pos[0], pos[1], safe_z];
+    remember_teleport_origin(base, rvas, target);
     let far_warp = cur_pos.is_none_or(|p| {
         let dx = target[0] - p[0];
         let dy = target[1] - p[1];

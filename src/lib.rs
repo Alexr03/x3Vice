@@ -1054,6 +1054,10 @@ fn resolve_real_get_async_key_state() -> Option<GetAsyncKeyStateFn> {
 
 #[inline]
 fn key_down(vk: i32) -> bool {
+    // System-wide key state: ignore it while another window has focus.
+    if !hook::host_focused() {
+        return false;
+    }
     if let Some(f) = resolve_real_get_async_key_state() {
         // SAFETY: resolved genuine unhooked `user32!GetAsyncKeyState` entrypoint.
         return unsafe { f(vk) < 0 };
