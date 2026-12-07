@@ -431,7 +431,8 @@ fn routes() -> &'static HashMap<String, (u64, bool)> {
 
 fn parse_routes(text: &str) -> HashMap<String, (u64, bool)> {
     text.lines()
-        .filter(|l| !l.starts_with('#'))
+        // A route marked `off` is kept in the file but never used.
+        .filter(|l| !l.starts_with('#') && l.split('\t').nth(2) != Some("off"))
         .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
             let hash = u64::from_str_radix(f.get(1)?.trim_start_matches("0x"), 16).ok()?;

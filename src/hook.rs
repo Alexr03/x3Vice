@@ -436,6 +436,8 @@ pub enum MainThreadCmd {
     TeleportSafe([f32; 3]),
     /// Back to where the last teleport of more than 20 m started (run again to return).
     UndoTeleport,
+    /// Start a scenario animation (by scenario name hash) on the player or the nearest ped.
+    StartScenario { hash: u32, nearest_npc: bool },
     TeleportToWaypointSafe,
     RemoveWeaponAttachment { item_hash32: u32 },
     ApplyPedOutfitHandle(u32),
@@ -6698,6 +6700,8 @@ fn feature_test_tick(tick: u64) {
         ("teleport 1.5 m up", C::Teleport([pos[0], pos[1], pos[2] + 1.5])),
         ("waypoint 150 m away", C::SetNewWaypoint([pos[0], pos[1] + 150.0, pos[2]])),
         ("clear waypoint", C::ClearWaypoint),
+        ("scenario: arms crossed", C::StartScenario { hash: 0x03F4_C5C7, nearest_npc: false }),
+        ("scenario: stop", C::StopScriptedAnim { nearest_npc: false, immediate: true }),
         ("alpha 128", C::SetPlayerAlpha(128)),
         ("alpha 255", C::SetPlayerAlpha(255)),
         ("thermal on", C::SetNativeVisionFx { kind: 1, enable: true }),
@@ -9756,6 +9760,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             remember_teleport_origin(base, rvas, pos);
             write_entity_pos(base, rvas, pos, true)
         }
+        MainThreadCmd::StartScenario { hash, nearest_npc } => apply_start_scenario(base, rvas, hash, nearest_npc),
         MainThreadCmd::UndoTeleport => {
             let back = UNDO_TELEPORT.lock().ok().and_then(|g| *g);
             if let Some(pos) = back {
@@ -28455,8 +28460,32 @@ fn dispatch_scripted_anim_now(base: u64, rvas: &RvaTable, ped: u64, params: &Pla
 }
 
 #[allow(clippy::too_many_arguments)]
-fn queue_scripted_anim(
-    base: u64,
+/// Scenario animations are how this game plays its ambient animation sets (single clips cannot
+/// be played by a mod): end what the ped is doing, then start the scenario where it stands,
+/// with its intro. Natives only, as Kerosene's Animations menu does it (src/animations.cpp).
+fn apply_start_scenario(base: u64, rvas: &RvaTable, hash: u32, nearest_npc: bool) {
+    let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
+        return;
+    };
+    let Some(h) = get_entity_script_handle(base, rvas, ped) else {
+        return;
+    };
+    let _ = natives::call(0xE9500D321E10C3ED /* TASK::CLEAR_PED_TASKS */, &[Arg::H(h.0), Arg::B(true), Arg::B(false)]);
+    let _ = natives::call(
+        0xEDD6EAB0ADB4ABC9, /* TASK::TASK_START_SCENARIO_IN_PLACE_HASH */
+        &[
+            Arg::H(h.0),
+            Arg::I(i64::from(hash)),
+            Arg::I(-1), // no time limit
+            Arg::B(true), // play the intro
+            Arg::I(0),
+            Arg::F(-1.0),
+            Arg::B(false),
+        ],
+    );
+}
+
+fn queue_scripted_anim(    base: u64,
     rvas: &RvaTable,
     dict_hash: u32,
     clip_hash: u32,

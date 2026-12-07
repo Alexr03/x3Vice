@@ -16804,14 +16804,20 @@ impl X3ViceState {
             Action::ToggleAnimTargetNpc => self.anim_target_npc = !self.anim_target_npc,
             Action::PlayCatalogAnim(idx) => {
                 if let Some(a) = self.anim_catalog.get(idx).cloned() {
-                    let _ = hook::enqueue(MainThreadCmd::PlayScriptedAnim {
+                    // A catalogue entry with this dict is a scenario: its clip hash is the scenario's.
+                    let cmd = if a.dict_hash == crate::names::SCENARIO_DICT {
+                        MainThreadCmd::StartScenario { hash: a.clip_hash, nearest_npc: self.anim_target_npc }
+                    } else {
+                        MainThreadCmd::PlayScriptedAnim {
                         dict_hash: a.dict_hash,
                         clip_hash: a.clip_hash,
                         looped: self.anim_looped,
                         upper_body: self.anim_upper_body,
                         hold_last: self.anim_hold_last,
                         nearest_npc: self.anim_target_npc,
-                    });
+                    }
+                    };
+                    let _ = hook::enqueue(cmd);
                     self.push_toast(
                         "Animation Player",
                         &truncate_menu_label(&a.name, 26),

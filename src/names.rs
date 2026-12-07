@@ -62,6 +62,7 @@ pub struct OutfitNameEntry {
 /// Verified animation clip entry loaded from external `names.json` (`"animations"`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnimCatalogEntry {
+    // (see SCENARIO_DICT below for entries that are scenarios)
     pub category: String,
     pub name: String,
     pub dict_hash: u32,
@@ -69,6 +70,11 @@ pub struct AnimCatalogEntry {
     pub looped: bool,
     pub upper_body: bool,
 }
+
+/// `dict_hash` of an animation catalogue entry that is a scenario, not a clip: its `clip_hash`
+/// is then the scenario's name hash.
+/// shortcut: a marker value in place of a field, add `scenario: bool` if a third kind appears.
+pub const SCENARIO_DICT: u32 = 1;
 
 /// Verified individual clothing/hair/accessory catalog entry loaded from external `names.json` (`"wardrobe_items"`).
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -79,6 +79,8 @@ source.
   [GTA VI Landmarks Data](https://map.gtadb.org) by gtadb.org and contributors, CC BY 4.0, as
   reformatted by [Kerosene](https://github.com/ACDevkit/Kerosene) (MIT). They are community-placed
   and approximate; same-named places have their district added.
+- The animations in categories `Scenario: ...` in `config/names.json` are the scenario list of
+  [Kerosene](https://github.com/ACDevkit/Kerosene) (MIT).
 - `config/nativedb.tsv` is the GTA VI NativeDB from
   [ScriptHook VI](https://github.com/modpapi/scripthook-vi), licensed under
   [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), reformatted to one line per native.
