@@ -36,6 +36,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use super::menu::BRIDGE;
 use super::natives::{self, Arg};
 use super::trainer::{self, RvaTable};
+use crate::natives::{self, Arg};
 
 /// Bitmask flags for continuous per-frame / periodic main-thread trainer loops.
 pub const LOOP_PLAYER_GOD: u64 = 1 << 0;
@@ -19271,12 +19272,20 @@ fn apply_refill_vehicle_fuel(base: u64, rvas: &RvaTable) {
         && tank_cnt <= 16
         && tanks_ptr > 0x10000
     {
-        if rvas.fn_veh_set_all_fuel_tanks != 0 {
+        if let Some(native) = natives::prefer("veh_set_all_fuel_tanks", rvas.fn_veh_set_all_fuel_tanks) {
+            if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+                natives::call(native, &[Arg::H(h.0), Arg::F(1.0)]);
+            }
+        } else if rvas.fn_veh_set_all_fuel_tanks != 0 {
             let set_all: extern "system" fn(u32, u64, f32) =
                 unsafe { std::mem::transmute((base + rvas.fn_veh_set_all_fuel_tanks) as usize) };
             set_all(tank_cnt, tanks_ptr, 1.0);
         }
-        if rvas.fn_veh_refill_fuel_tank != 0 {
+        if let Some(native) = natives::prefer("veh_refill_fuel_tank", rvas.fn_veh_refill_fuel_tank) {
+            if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+                natives::call(native, &[Arg::H(h.0), Arg::F(1.0)]);
+            }
+        } else if rvas.fn_veh_refill_fuel_tank != 0 {
             let refill_one: extern "system" fn(u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_veh_refill_fuel_tank) as usize) };
             for i in 0..u64::from(tank_cnt) {
@@ -19299,7 +19308,11 @@ fn apply_super_wash_vehicle(base: u64, rvas: &RvaTable) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
-    if rvas.fn_veh_wash_native != 0
+    if let Some(native) = natives::prefer("veh_wash_native", rvas.fn_veh_wash_native) {
+        if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+            natives::call(native, &[Arg::H(h.0)]);
+        }
+    } else if rvas.fn_veh_wash_native != 0
         && let Some(h) = get_entity_script_handle(base, rvas, veh)
     {
         // SAFETY: verified 1-arg `veh_wash_native(*const ScriptHandle)` (main-thread safe).
@@ -19401,12 +19414,19 @@ fn apply_vehicle_aux_lights(base: u64, rvas: &RvaTable, enable: bool) {
 }
 
 fn apply_vehicle_siren(base: u64, rvas: &RvaTable, enable: bool) {
-    if rvas.fn_get_veh_engine_comp == 0 || rvas.fn_veh_set_siren == 0 {
+    let native = natives::prefer("veh_set_siren", rvas.fn_veh_set_siren);
+    if native.is_none() && (rvas.fn_get_veh_engine_comp == 0 || rvas.fn_veh_set_siren == 0) {
         return;
     }
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    if let Some(native) = native {
+        if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+            natives::call(native, &[Arg::H(h.0), Arg::B(enable)]);
+        }
+        return;
+    }
     let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
         return;
     };
@@ -19968,7 +19988,11 @@ fn apply_vehicle_bulletproof_tires(base: u64, rvas: &RvaTable, bulletproof: bool
     if wc <= 0x10000 {
         return;
     }
-    if rvas.fn_veh_set_tyres_can_burst != 0
+    if let Some(native) = natives::prefer("veh_set_tyres_can_burst", rvas.fn_veh_set_tyres_can_burst) {
+        if let Some(vh) = get_entity_script_handle(base, rvas, veh) {
+            natives::call(native, &[Arg::H(vh.0), Arg::B(!bulletproof)]);
+        }
+    } else if rvas.fn_veh_set_tyres_can_burst != 0
         && let Some(vh) = get_entity_script_handle(base, rvas, veh)
     {
         let set_burst: extern "system" fn(*const trainer::ScriptHandle, u8) =
@@ -20019,7 +20043,11 @@ fn apply_vehicle_drift_mode(base: u64, rvas: &RvaTable, drift_on: bool) {
     if wc <= 0x10000 {
         return;
     }
-    if rvas.fn_veh_set_reduce_grip != 0
+    if let Some(native) = natives::prefer("veh_set_reduce_grip", rvas.fn_veh_set_reduce_grip) {
+        if let Some(vh) = get_entity_script_handle(base, rvas, veh) {
+            natives::call(native, &[Arg::H(vh.0), Arg::B(drift_on)]);
+        }
+    } else if rvas.fn_veh_set_reduce_grip != 0
         && let Some(vh) = get_entity_script_handle(base, rvas, veh)
     {
         let set_drift: extern "system" fn(*const trainer::ScriptHandle, u8) =
@@ -20054,7 +20082,9 @@ fn apply_vehicle_grip_mult(base: u64, rvas: &RvaTable, mult: f32) {
         Ordering::Relaxed,
     );
     if let Some(vh) = get_entity_script_handle(base, rvas, veh) {
-        if rvas.fn_veh_set_reduce_grip != 0 {
+        if let Some(native) = natives::prefer("veh_set_reduce_grip", rvas.fn_veh_set_reduce_grip) {
+            natives::call(native, &[Arg::H(vh.0), Arg::B(false)]);
+        } else if rvas.fn_veh_set_reduce_grip != 0 {
             let set_drift: extern "system" fn(*const trainer::ScriptHandle, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_veh_set_reduce_grip) as usize) };
             set_drift(&vh, 0);
@@ -20997,7 +21027,15 @@ fn apply_randomize_vehicle_plate_on(base: u64, rvas: &RvaTable, veh: u64, seed: 
         return false;
     };
     let mut did_work = false;
-    if mod_comp > 0x10000 && rvas.fn_veh_randomize_plate_direct != 0 {
+    if mod_comp > 0x10000
+        && let Some(native) =
+            natives::prefer("veh_randomize_plate_direct", rvas.fn_veh_randomize_plate_direct)
+    {
+        if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+            natives::call(native, &[Arg::H(h.0)]);
+            did_work = true;
+        }
+    } else if mod_comp > 0x10000 && rvas.fn_veh_randomize_plate_direct != 0 {
         let rand_fn: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_veh_randomize_plate_direct) as usize) };
         rand_fn(mod_comp);
@@ -23128,7 +23166,11 @@ fn apply_vehicle_gravity_float(base: u64, rvas: &RvaTable, g: f32) {
             return;
         }
     }
-    if rvas.fn_veh_set_gravity_enabled != 0
+    if let Some(native) = natives::prefer("veh_set_gravity_enabled", rvas.fn_veh_set_gravity_enabled) {
+        if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+            natives::call(native, &[Arg::H(h.0), Arg::B(clamped > 0.1)]);
+        }
+    } else if rvas.fn_veh_set_gravity_enabled != 0
         && let Some(h) = get_entity_script_handle(base, rvas, veh)
     {
         let f: extern "system" fn(*const trainer::ScriptHandle, u8) =
@@ -31312,7 +31354,14 @@ fn bypass_vehicle_immobilizer_ex(
     let mut layers_mask = 0u32;
 
     // Layer 1: Door-Lock Engine API, 64-bit lock-reason/override bitsets & door lock flags
-    if rvas.fn_veh_set_doors_locked_direct != 0 {
+    if let Some(native) =
+        natives::prefer("veh_set_doors_locked_direct", rvas.fn_veh_set_doors_locked_direct)
+    {
+        if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+            natives::call(native, &[Arg::H(h.0), Arg::I(1)]);
+            layers_mask |= 1 << 0;
+        }
+    } else if rvas.fn_veh_set_doors_locked_direct != 0 {
         // SAFETY: verified 2-arg `SET_VEHICLE_DOORS_LOCKED(CVehicle*, u32 lock_state=1 UNLOCKED)`.
         let set_locked: extern "system" fn(u64, u32) =
             unsafe { std::mem::transmute((base + rvas.fn_veh_set_doors_locked_direct) as usize) };
@@ -33023,6 +33072,16 @@ fn disable_vehicle_tracker_on(base: u64, rvas: &RvaTable, veh: u64, force_count:
     let before_mod = query_vehicle_tracker_mod_hash(base, rvas, ent_id);
     let mut after_mod = before_mod;
     if before_mod != 0
+        && let Some(native) =
+            natives::prefer("veh_remove_mod_item_native", rvas.fn_veh_remove_mod_item_native)
+    {
+        if let Some(vh) = get_entity_script_handle(base, rvas, veh) {
+            natives::call(native, &[Arg::H(vh.0), Arg::I(i64::from(before_mod))]);
+            DIAG_W8_TRACKER_MOD_REMOVED.store(before_mod, Ordering::Relaxed);
+            after_mod = query_vehicle_tracker_mod_hash(base, rvas, ent_id);
+            changed = true;
+        }
+    } else if before_mod != 0
         && rvas.fn_veh_remove_mod_item_native != 0
         && let Some(vh) = get_entity_script_handle(base, rvas, veh)
     {
@@ -33353,7 +33412,9 @@ fn apply_ghost_preview_vehicle(base: u64, rvas: &RvaTable, veh: u64, hash64: u64
     }
     // 4. Disable gravity + lock doors via ScriptHandle.
     if let Some(vh) = get_entity_script_handle(base, rvas, veh) {
-        if rvas.fn_veh_set_gravity_enabled != 0 {
+        if let Some(native) = natives::prefer("veh_set_gravity_enabled", rvas.fn_veh_set_gravity_enabled) {
+            natives::call(native, &[Arg::H(vh.0), Arg::B(false)]);
+        } else if rvas.fn_veh_set_gravity_enabled != 0 {
             let set_grav: extern "system" fn(*const trainer::ScriptHandle, u8) = unsafe {
                 std::mem::transmute((base + rvas.fn_veh_set_gravity_enabled) as usize)
             };
@@ -33970,7 +34031,8 @@ fn apply_vehicle_lsc_item(base: u64, rvas: &RvaTable, cat_hash: u32, item_hash: 
 }
 
 fn remove_vehicle_lsc_item(base: u64, rvas: &RvaTable, cat_hash: u32, item_hash: u32) {
-    if item_hash == 0 || rvas.fn_veh_remove_mod_item_native == 0 {
+    let native = natives::prefer("veh_remove_mod_item_native", rvas.fn_veh_remove_mod_item_native);
+    if item_hash == 0 || (rvas.fn_veh_remove_mod_item_native == 0 && native.is_none()) {
         return;
     }
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
@@ -33979,9 +34041,13 @@ fn remove_vehicle_lsc_item(base: u64, rvas: &RvaTable, cat_hash: u32, item_hash:
     let Some(h) = get_entity_script_handle(base, rvas, veh) else {
         return;
     };
-    let rem_mod: extern "system" fn(*const trainer::ScriptHandle, u32) -> u8 =
-        unsafe { std::mem::transmute((base + rvas.fn_veh_remove_mod_item_native) as usize) };
-    let _ = rem_mod(&h, item_hash);
+    if let Some(native) = native {
+        natives::call(native, &[Arg::H(h.0), Arg::I(i64::from(item_hash))]);
+    } else {
+        let rem_mod: extern "system" fn(*const trainer::ScriptHandle, u32) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_remove_mod_item_native) as usize) };
+        let _ = rem_mod(&h, item_hash);
+    }
     if let Ok(mut snap) = LSC_SCAN_SNAPSHOT.lock() {
         for cat in &mut snap.1 {
             if cat.cat_hash == cat_hash && cat.current_item == item_hash {
