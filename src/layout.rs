@@ -456,6 +456,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
                 "OpenTextPrompt(PedSearch)", "ClearPedSearch", "CyclePedFilter", "ScanLivePeds",
                 "SpawnLivePed", "=No Peds",
             ]),
+            Extra(&[29]),
         ] },
         // 36 PED_SQUAD
         Page { title: "Squad", like: S::PedSpawner, rows: &[

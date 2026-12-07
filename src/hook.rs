@@ -39,6 +39,7 @@ use crate::natives::{self, Arg};
 
 pub mod esp;
 pub mod extras;
+mod script_spawn;
 
 /// Bitmask flags for continuous per-frame / periodic main-thread trainer loops.
 pub const LOOP_PLAYER_GOD: u64 = 1 << 0;
@@ -6980,6 +6981,7 @@ extern "system" fn x3vice_main_tick_trampoline() {
     crate::natives::selftest_tick(tick);
     feature_test_tick(tick);
     extras::tick(tick);
+    script_spawn::tick();
     esp::tick(tick);
     if tick % 1800 == 0 {
         trainer::bump_safe_mem_epoch();

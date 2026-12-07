@@ -56,6 +56,7 @@ pub const EXTRAS: &[Extra] = &[
     /* 26 */ Extra { label: "Bring Second Character", desc: "Moves the story's other lead to just in front of you.", kind: Kind::Action },
     /* 27 */ Extra { label: "Fast Health Recharge", desc: "Your health comes back five times faster.", kind: Kind::Hold(60) },
     /* 28 */ Extra { label: "Sweaty", desc: "Covers your character in sweat. Turn it off to dry.", kind: Kind::Toggle },
+    /* 29 */ Extra { label: "Spawn Ped (Script Route)", desc: "Experimental. Copies the nearest ped (or you) 3 m ahead through the game's own script. Does nothing until enabled in natives.txt; see script_spawn.log.", kind: Kind::Action },
 ];
 
 /// The game's blips made by Minimap Blips: entity pointer and blip id.
@@ -118,7 +119,7 @@ fn vehicle(base: u64, rvas: &RvaTable) -> Option<[u64; 2]> {
 }
 
 /// The ped closest to the player within 25 m, as a raw pointer.
-fn nearest_ped(base: u64, rvas: &RvaTable) -> Option<u64> {
+pub(super) fn nearest_ped(base: u64, rvas: &RvaTable) -> Option<u64> {
     let me = read_local_ped(base, rvas)?;
     let (_, _, _, pos) = trainer::read_entity_basis_and_pos(me, rvas)?;
     trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, 25.0, &[me], 16)
@@ -393,6 +394,14 @@ pub(super) fn apply(base: u64, rvas: &RvaTable, id: u16, on: bool) {
                         Arg::F(-1.0),
                     ],
                 );
+            }
+        }
+        29 => {
+            // Dormant unless x3viceStuff/natives.txt routes this key; it ships without it.
+            if natives::prefer("feat_script_spawn_ped", 0).is_some() {
+                script_spawn::start(base, rvas);
+            } else {
+                script_spawn::log("Spawn Ped (Script Route) is switched off: no feat_script_spawn_ped route in natives.txt");
             }
         }
         _ => {}
