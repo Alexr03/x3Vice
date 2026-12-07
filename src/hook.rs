@@ -16968,9 +16968,11 @@ fn repair_vehicle_native(base: u64, rvas: &RvaTable, veh: u64) -> bool {
     let Some(native) = natives::prefer("vehicle_repair_silent", rvas.fn_vehicle_repair_silent) else {
         return false;
     };
-    if let Some(h) = get_entity_script_handle(base, rvas, veh) {
-        let _ = natives::call(native, &[Arg::H(h.0)]);
-    }
+    // No handle: not handled, so the caller repairs through the address table.
+    let Some(h) = get_entity_script_handle(base, rvas, veh) else {
+        return false;
+    };
+    let _ = natives::call(native, &[Arg::H(h.0)]);
     true
 }
 
