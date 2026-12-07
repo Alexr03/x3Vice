@@ -713,6 +713,7 @@ pub enum Action {
     Extra(u16),
     ToggleCleanRecording,
     ToggleGhostObserver,
+    ToggleEsp,
     TeleportWaypoint,
     TeleportNearestVehicle,
     TeleportPreset(usize),
@@ -13847,6 +13848,12 @@ impl X3ViceState {
                 self.toasts.clear();
                 self.close_menu();
                 self.clean_recording = true;
+            }
+            Action::ToggleEsp => {
+                let on = !hook::esp::is_on();
+                hook::esp::set_on(on);
+                let text = if on { "ESP on: peds and vehicles within 120 m are marked." } else { "ESP off." };
+                self.push_toast("", "", text, Duration::from_secs(3), false);
             }
             Action::ToggleGhostObserver => {
                 let on = !self.ghost_observer;

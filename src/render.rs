@@ -3254,6 +3254,11 @@ impl X3ViceRenderer {
             self.draw_plugin_overlay_cmds();
         }
 
+        // ESP markers, under the menu and the co-op nametags.
+        if crate::hook::esp::is_on() {
+            self.draw_esp(state.cfg.accent);
+        }
+
         // 4e. Experimental IPv6/UDP P2P Co-Op floating 3D peer nametag pills (0.00 ms when idle).
         if allow_ext && super::coop::should_draw_nametags() {
             self.draw_coop_nametags(&state.cfg);
@@ -5948,6 +5953,34 @@ impl X3ViceRenderer {
                     );
                 }
             }
+        }
+    }
+
+    /// ESP: a diamond over each ped, a bracket over each vehicle, and the distance under it.
+    /// Peds in the accent, vehicles in white; farther ones fade.
+    fn draw_esp(&mut self, accent: Rgba) {
+        for m in crate::hook::esp::marks(CANVAS_W as f32, CANVAS_H as f32) {
+            let fade = (1.0 - m.metres / 140.0).clamp(0.35, 1.0);
+            let a = (235.0 * fade) as u8;
+            let c = if m.vehicle { Rgba::new(255, 255, 255, a) } else { Rgba::new(accent.r, accent.g, accent.b, a) };
+            let (x, y) = (m.x, m.y);
+            let s = if m.vehicle { 9.0 } else { 6.0 };
+            if m.vehicle {
+                for side in [-1.0f32, 1.0] {
+                    self.canvas.draw_line(x + side * s, y - s * 0.6, x + side * s, y + s * 0.6, 1.6, c);
+                    self.canvas.draw_line(x + side * s, y - s * 0.6, x + side * (s - 4.0), y - s * 0.6, 1.6, c);
+                    self.canvas.draw_line(x + side * s, y + s * 0.6, x + side * (s - 4.0), y + s * 0.6, 1.6, c);
+                }
+            } else {
+                let p = [(x, y - s), (x + s, y), (x, y + s), (x - s, y)];
+                for i in 0..4 {
+                    let (p0, p1) = (p[i], p[(i + 1) % 4]);
+                    self.canvas.draw_line(p0.0, p0.1, p1.0, p1.1, 1.6, c);
+                }
+            }
+            let label = format!("{:.0}m", m.metres);
+            let (tw, _) = self.text.measure_volatile(&label, MenuFont::Arial, 12, true);
+            self.text.draw_volatile(&mut self.canvas, &label, x as i32 - tw / 2, (y + s + 3.0) as i32, MenuFont::Arial, 12, true, c, None);
         }
     }
 

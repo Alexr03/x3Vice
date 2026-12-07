@@ -37,6 +37,7 @@ use super::menu::BRIDGE;
 use super::trainer::{self, RvaTable};
 use crate::natives::{self, Arg};
 
+pub mod esp;
 pub mod extras;
 
 /// Bitmask flags for continuous per-frame / periodic main-thread trainer loops.
@@ -6974,6 +6975,7 @@ extern "system" fn x3vice_main_tick_trampoline() {
     crate::natives::selftest_tick(tick);
     feature_test_tick(tick);
     extras::tick(tick);
+    esp::tick(tick);
     if tick % 1800 == 0 {
         trainer::bump_safe_mem_epoch();
     }

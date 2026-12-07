@@ -563,6 +563,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Take(S::HudOptions, &["ToggleShowNotifications", "ToggleStartupToast", "ToggleShowInstructional"]),
             Extra(&[16]),
             Own("Recording Mode", Action::ToggleCleanRecording, "Hides everything x3Vice draws, for clean footage. Press the menu key to bring it back.", None),
+            Own("ESP", Action::ToggleEsp, "Marks peds and vehicles within 120 metres, with their distance.", Some(|_| crate::hook::esp::is_on())),
         ] },
         // 47 SYSTEM
         Page { title: "System", like: S::Settings, rows: &[

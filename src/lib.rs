@@ -4027,7 +4027,7 @@ pub fn record_present_overlay(
     let now = Instant::now();
     rt.state.tick_animations(now);
     sync_capture_flags(&rt.state);
-    let has_ext_draws = plugins::has_plugin_draw_cmds() || coop::should_draw_nametags();
+    let has_ext_draws = plugins::has_plugin_draw_cmds() || coop::should_draw_nametags() || hook::esp::is_on();
     let had_ext_draws = PREV_PLUGIN_DRAWS.load(Ordering::Relaxed);
     let need_ext_clear = had_ext_draws && !has_ext_draws;
     if !rt.state.has_visible_hud() && !has_ext_draws && !need_ext_clear {
@@ -4049,7 +4049,8 @@ pub fn record_present_overlay(
         || (now.duration_since(rt.last_render) >= Duration::from_millis(32)
             && (rt.state.dirty
                 || plugins::has_plugin_draw_cmds()
-                || coop::nametags_need_redraw()));
+                || coop::nametags_need_redraw()
+                || hook::esp::take_dirty()));
     if should_render {
         rt.state.dirty = false;
         rt.last_render = now;
