@@ -181,7 +181,7 @@ fn on_shutdown(ctx: PluginContext) {
 define_x3vice_plugin! {
     name: "Hello Plugin",
     version: "2.0.0",
-    author: "x3Vice DX12",
+    author: "x3Vice",
     description: "Cleanroom Rust SDK v2 demo plugin (nested submenus, 2D HUD overlay, time/weather & live memory).",
     init: on_init,
     tick: Some(on_tick),

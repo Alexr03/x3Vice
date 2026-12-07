@@ -1,4 +1,4 @@
-//! D3D12 swapchain overlay uploader for x3Vice DX12 — Universal DirectX 12 Overlay,
+//! D3D12 swapchain overlay uploader for x3Vice — Universal DirectX 12 Overlay,
 //! plus a standalone interactive Win32 preview window (`x3vice-preview`).
 
 use std::path::{Path, PathBuf};
@@ -849,7 +849,7 @@ pub(crate) fn record_overlay_rect(
 }
 
 /// Interactive standalone preview window (`x3vice-preview`) to test
-/// x3Vice DX12 — Universal DirectX 12 Overlay UI, sounds, themes & controls in 1 second!
+/// x3Vice — Universal DirectX 12 Overlay UI, sounds, themes & controls in 1 second!
 pub fn run_interactive_preview() {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
@@ -928,9 +928,9 @@ pub fn run_interactive_preview() {
     }
 
     super::force_enable_for_preview();
-    let class: Vec<u16> = "X3ViceDX12Preview\0".encode_utf16().collect();
+    let class: Vec<u16> = "X3VicePreview\0".encode_utf16().collect();
     let title: Vec<u16> =
-        "x3Vice DX12 — Universal DirectX 12 Overlay [Live UI & Sound Preview | F7 = Toggle | Arrows/Enter/Bksp]\0"
+        "x3Vice — Universal DirectX 12 Overlay [Live UI & Sound Preview | F7 = Toggle | Arrows/Enter/Bksp]\0"
             .encode_utf16()
             .collect();
 

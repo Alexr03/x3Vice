@@ -4,7 +4,7 @@ default-members = [".", "proxy"]
 resolver = "3"
 
 [package]
-name = "x3vice-dx12"
+name = "x3vice"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
@@ -14,7 +14,7 @@ keywords = ["directx12", "dx12", "overlay", "mod-menu", "gamedev"]
 categories = ["graphics", "rendering", "gui"]
 
 [lib]
-name = "x3vice_dx12"
+name = "x3vice"
 path = "src/lib.rs"
 
 [dependencies]

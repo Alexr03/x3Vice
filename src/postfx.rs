@@ -384,7 +384,7 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 
 /// Locates an optional offline DirectX 12 gameplay backdrop PNG for `x3vice-preview`.
 pub fn find_default_backdrop(stuff_dir: &Path) -> Option<std::path::PathBuf> {
-    if let Some(p) = std::env::var_os("X3VICE_DX12_BACKDROP").filter(|v| !v.is_empty()) {
+    if let Some(p) = std::env::var_os("X3VICE_BACKDROP").filter(|v| !v.is_empty()) {
         let pb = std::path::PathBuf::from(p);
         if pb.is_file() {
             return Some(pb);

@@ -1,8 +1,8 @@
-x3Vice DX12 - Language Packs Folder (x3viceStuff\languages\)
+x3Vice - Language Packs Folder (x3viceStuff\languages\)
 ============================================================
 
 HOW TO SWITCH LANGUAGES:
-- Open x3Vice DX12 in-game (F7 or RB/R1 + D-Pad Left).
+- Open x3Vice in-game (F7 or RB/R1 + D-Pad Left).
 - Go to Settings -> Menu Language and press Left/Right to cycle live between
   English (built-in, 0.00 ms bypass) and any *.json pack installed in this folder.
 - Your choice is saved automatically in x3viceStuff\x3viceConfig.ini (`[ui] language`).

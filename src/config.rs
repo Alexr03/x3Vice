@@ -1318,7 +1318,7 @@ impl X3ViceConfig {
     pub fn format_ini(&self) -> String {
         let b = |v: bool| if v { "true" } else { "false" };
         format!(
-            "; x3Vice DX12 — Native DirectX 12 Overlay Configuration\n\
+            "; x3Vice — Native DirectX 12 Overlay Configuration\n\
              [settings]\n\
              sync_with_config_at_intervals = {}\n\
              open_key = {}\n\
@@ -2089,7 +2089,7 @@ impl StartupPreset {
     pub fn format_ini(&self) -> String {
         let b = |v: bool| if v { "true" } else { "false" };
         format!(
-            "# x3Vice DX12 Startup Preset (auto-applied on boot when [startup_preset] auto_apply = true)\n\
+            "# x3Vice Startup Preset (auto-applied on boot when [startup_preset] auto_apply = true)\n\
              # Chaos Randomizer, Zombie Mode, and FreeCam are intentionally excluded for boot safety.\n\n\
              [performance]\n\
              lod_scale = {:.2}\n\
@@ -2314,17 +2314,17 @@ use std::sync::OnceLock;
 static DEFAULT_STUFF_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Sets a fallback `x3viceStuff` directory (e.g. beside a loaded proxy DLL) used when
-/// `X3VICE_DX12_DIR` / `X3VICE_DX12_DATA_DIR` are unset.
+/// `X3VICE_DIR` / `X3VICE_DATA_DIR` are unset.
 pub fn set_default_stuff_dir(dir: PathBuf) {
     let _ = DEFAULT_STUFF_DIR.set(dir);
 }
 
 /// Resolves the `x3viceStuff` directory beside the configured data dir, proxy DLL, or exe.
 pub fn resolve_stuff_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("X3VICE_DX12_DIR").filter(|v| !v.is_empty()) {
+    if let Some(dir) = std::env::var_os("X3VICE_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
-    if let Some(data) = std::env::var_os("X3VICE_DX12_DATA_DIR").filter(|v| !v.is_empty()) {
+    if let Some(data) = std::env::var_os("X3VICE_DATA_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(data).join("x3viceStuff");
     }
     if let Some(dir) = DEFAULT_STUFF_DIR.get() {

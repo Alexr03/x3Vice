@@ -1,4 +1,4 @@
-//! Cleanroom native DLL plugin host (`x3viceStuff/plugins/*.dll`) for `x3vice-dx12` v2.7.0+.
+//! Cleanroom native DLL plugin host (`x3viceStuff/plugins/*.dll`) for `x3vice` v2.7.0+.
 //!
 //! - Stable C-ABI v1 matching `crates/x3vice-plugin-sdk` (`X3VICE_PLUGIN_API_VERSION = 1`).
 //! - **0.00 ms idle overhead** when 0 plugins are loaded (single relaxed `AtomicUsize` check).
@@ -627,7 +627,7 @@ fn load_single_plugin_locked(path: &Path) -> Result<String, String> {
     let version = read_cstr_opt(info.version).unwrap_or_else(|| "1.0.0".to_owned());
     let author = read_cstr_opt(info.author).unwrap_or_else(|| "Unknown".to_owned());
     let description =
-        read_cstr_opt(info.description).unwrap_or_else(|| "Native x3Vice DX12 plugin".to_owned());
+        read_cstr_opt(info.description).unwrap_or_else(|| "Native x3Vice plugin".to_owned());
 
     let mut reg = PLUGIN_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     reg.active_init_token = 0;

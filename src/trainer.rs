@@ -1,5 +1,5 @@
 //! Cleanroom hot-reloadable RVA trainer engine, `Favourites.ini` persistence,
-//! and bounded Live Memory Scanner for x3Vice DX12.
+//! and bounded Live Memory Scanner for x3Vice.
 //!
 //! Zero game-specific RVAs or hashes are hardcoded in source: all addresses are
 //! dynamically loaded (and hot-reloaded on `Ctrl+F7`) from `<x3viceStuff>/rvas.json`.
@@ -2173,6 +2173,15 @@ impl RvaTable {
     pub fn load(stuff_dir: &Path) -> Self {
         let _ = crate::names::reload(stuff_dir);
         let mut candidates: Vec<std::path::PathBuf> = vec![stuff_dir.join("rvas.json")];
+        // With signatures present the table comes from the scan of the running build
+        // (`signatures::prepare`): until that has run nothing is loaded, because rvas.json's own
+        // addresses are only right for the build it was made on.
+        if stuff_dir.join("signatures.txt").is_file() {
+            match crate::signatures::resolved_path() {
+                Some(p) => candidates.insert(0, p.to_path_buf()),
+                None => return Self::default(),
+            }
+        }
         if let Some(parent) = stuff_dir.parent() {
             candidates.push(parent.join("rvas.json"));
             candidates.push(parent.join("config").join("rvas.json"));
@@ -4823,7 +4832,7 @@ fn parse_all_json_hex_pairs(text: &str) -> std::collections::HashMap<String, u64
     map
 }
 
-fn parse_json_hex(text: &str, key: &str) -> Option<u64> {
+pub(crate) fn parse_json_hex(text: &str, key: &str) -> Option<u64> {
     let needle = format!("\"{key}\"");
     let pos = text.find(&needle)?;
     let rest = &text[pos + needle.len()..];

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Builds the release zip: x3Vice.dll and x3viceStuff\, to drag into a mods folder.
 #>
@@ -27,7 +27,8 @@ New-Item -ItemType Directory -Path $stuff -Force | Out-Null
 Copy-Item "$root\target\release\dxgi.dll" "$stage\x3Vice.dll"
 Copy-Item "$root\LICENSE" "$stuff\LICENSE.txt"
 # No x3viceConfig.ini: the menu writes its own, and a drag-and-drop update must not replace the user's.
-Copy-Item "$root\config\rvas.json", "$root\config\names.json" $stuff
+Copy-Item "$root\config\rvas.json", "$root\config\names.json", "$root\config\signatures.txt" $stuff
+if (Test-Path "$root\config\natives.txt") { Copy-Item "$root\config\natives.txt" $stuff }
 Copy-Item "$root\config\languages", "$root\config\scripts" $stuff -Recurse
 Copy-Item "$root\assets\Previews" "$stuff\Previews" -Recurse
 

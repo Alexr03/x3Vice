@@ -1,4 +1,4 @@
-# x3Vice DX12 - Demo Stunt Boost & Cinematic Slow-Mo Macro
+# x3Vice - Demo Stunt Boost & Cinematic Slow-Mo Macro
 # Run from Main Menu -> Scripts & Macros -> demo_stunt_boost.ms
 
 notify Stunt Boost Demo | Engaging God Mode & Golden Hour!

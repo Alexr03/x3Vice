@@ -1,10 +1,10 @@
 [package]
-name = "x3vice-dx12-proxy"
+name = "x3vice-proxy"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Universal DirectX 12 dxgi.dll drop-in proxy loader for x3vice-dx12."
+description = "Universal DirectX 12 dxgi.dll drop-in proxy loader for x3vice."
 
 [lib]
 name = "dxgi"
@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [dependencies]
-x3vice-dx12 = { path = ".." }
+x3vice = { path = ".." }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

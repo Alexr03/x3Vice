@@ -1,4 +1,4 @@
-//! Complete x3Vice DX12 — Universal DirectX 12 Overlay menu tree, submenu stack,
+//! Complete x3Vice — Universal DirectX 12 Overlay menu tree, submenu stack,
 //! rainbow fader, bottom-left feed notifications, and live Host runtime bridge.
 //!
 //! Menu layout, navigation rules (`MENU_MAXOP = 14`, `MENU_SCROLLOP = 8`,
@@ -321,7 +321,7 @@ fn enqueue_catalog_scan(kind: CatalogScanKind, base: u64, rvas: &RvaTable, silen
     }
     if !CATALOG_WORKER_RUNNING.swap(true, Ordering::AcqRel) {
         let _ = std::thread::Builder::new()
-            .name("x3vice-dx12-catalog-worker".into())
+            .name("x3vice-catalog-worker".into())
             .spawn(catalog_worker_loop);
     }
     queued
@@ -2524,7 +2524,7 @@ impl X3ViceState {
         sound::load_custom_bank(&stuff_dir.join("Sounds"));
 
         // Seed lighting sliders from launch env vars so x3Vice starts matching Run12!
-        let ambient_level = std::env::var("X3VICE_DX12_AMBIENT")
+        let ambient_level = std::env::var("X3VICE_AMBIENT")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
@@ -2532,21 +2532,21 @@ impl X3ViceState {
         let ambient_tint = parse_env_tint().unwrap_or([214, 230, 255]);
         let (ssao_strength, ssao_radius) = parse_env_shade().unwrap_or((1.10, 0.70));
         let ambient_hemi =
-            std::env::var_os("X3VICE_DX12_AMBIENT_HEMI").is_none_or(|v| v != "0");
+            std::env::var_os("X3VICE_AMBIENT_HEMI").is_none_or(|v| v != "0");
 
-        let mouse_sens = std::env::var("X3VICE_DX12_MOUSE_SENS")
+        let mouse_sens = std::env::var("X3VICE_MOUSE_SENS")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(1.0);
-        let mouse_deadzone = std::env::var("X3VICE_DX12_MOUSE_DEADZONE")
+        let mouse_deadzone = std::env::var("X3VICE_MOUSE_DEADZONE")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite())
             .unwrap_or(0.22)
             .clamp(0.0, 0.5);
         let mouse_invert_y =
-            std::env::var_os("X3VICE_DX12_MOUSE_INVERT_Y").is_some_and(|v| v == "1");
+            std::env::var_os("X3VICE_MOUSE_INVERT_Y").is_some_and(|v| v == "1");
 
         let disable_all_npcs = cfg.disable_all_npcs;
         let disable_all_traffic = cfg.disable_all_traffic;
@@ -3064,7 +3064,7 @@ impl X3ViceState {
             state.push_toast(
                 "",
                 "",
-                &format!("x3Vice PC (Metro) loaded. Press {key} or RB + Left. (Still not F8!)"),
+                &format!("x3Vice loaded. Press {key} or RB + D-Pad Left to open."),
                 Duration::from_secs(7),
                 false,
             );
@@ -6468,7 +6468,7 @@ impl X3ViceState {
             self.push_toast(
                 "",
                 "",
-                "x3Vice DX12 Overlay — Pure-Rust DirectX 12 Mod Menu",
+                "x3Vice Overlay — Pure-Rust DirectX 12 Mod Menu",
                 Duration::from_secs(7),
                 true,
             );
@@ -6973,7 +6973,7 @@ impl X3ViceState {
                     items.push(MenuItem::option(
                         "Search Menu Options... [Ctrl+F]",
                         Action::OpenTextPrompt(TextPromptKind::GlobalMenuSearch),
-                        "Instant search across all available x3Vice DX12 options!",
+                        "Instant search across all available x3Vice options!",
                         true,
                     ));
                     items.push(MenuItem::submenu("Vision Hax (GPU Shaders)", SubmenuId::VisionHax, "16 live DirectX 12 HLSL screen filters + Exposure, Contrast & Saturation", true));
@@ -7002,7 +7002,7 @@ impl X3ViceState {
                 } else {
                     "Universal DX12 Overlay"
                 };
-                items.push(MenuItem::tag("Overlay Mode", mode_str.into(), "Active x3Vice DX12 attachment mode", true));
+                items.push(MenuItem::tag("Overlay Mode", mode_str.into(), "Active x3Vice attachment mode", true));
                 items.push(MenuItem::tag("Input Mode", if pad { "Gamepad Pad + KB/M" } else { "PC Keyboard & Mouse" }.into(), "Detected active input controller", true));
                 items.push(MenuItem::tag("Process Image Base", if base != 0 { format!("0x{base:X}") } else { "Preview Mode".into() }, "Mapped virtual base address for scanner / hooks", true));
                 items.push(MenuItem::tag("Presented Frames", format!("{}", BRIDGE.frame_count.load(Ordering::Relaxed)), "Live frames presented through DX12 swapchain", true));
@@ -7027,7 +7027,7 @@ impl X3ViceState {
                     ));
                 }
                 items.push(MenuItem::tag("RVA Trainer Map", if has_trainer && self.rvas.loaded { format!("{} RVAs (Ctrl+F7)", self.rvas.populated_count()) } else { "None (Universal Mode)".into() }, "Drop a matching x3viceStuff/rvas.json to unlock game trainer tabs", true));
-                items.push(MenuItem::tag("x3Vice Version", concat!("v", env!("CARGO_PKG_VERSION"), " Universal DX12").into(), "Pure-Rust DirectX 12 Overlay, Vision Hax & Trainer", true));
+                items.push(MenuItem::tag("x3Vice Version", concat!("v", env!("CARGO_PKG_VERSION")).into(), "The x3Vice version you are running", true));
             }
 
             SubmenuId::PlayerOptions => {
@@ -20952,7 +20952,7 @@ fn local_hms() -> (i32, i32, i32) {
 }
 
 fn parse_env_tint() -> Option<[u8; 3]> {
-    let raw = std::env::var("X3VICE_DX12_AMBIENT_TINT").ok()?;
+    let raw = std::env::var("X3VICE_AMBIENT_TINT").ok()?;
     let v: Vec<f32> = raw
         .split(',')
         .filter_map(|s| s.trim().parse::<f32>().ok())
@@ -20969,7 +20969,7 @@ fn parse_env_tint() -> Option<[u8; 3]> {
 }
 
 fn parse_env_shade() -> Option<(f32, f32)> {
-    let raw = std::env::var("X3VICE_DX12_AMBIENT_SHADE").ok()?;
+    let raw = std::env::var("X3VICE_AMBIENT_SHADE").ok()?;
     let mut parts = raw.split(',').filter_map(|s| s.trim().parse::<f32>().ok());
     let s = parts.next()?;
     let r = parts.next()?;

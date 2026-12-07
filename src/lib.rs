@@ -1,8 +1,8 @@
-//! x3Vice DX12 — Universal DirectX 12 Overlay (integrated into DX12 Host).
+//! x3Vice — Universal DirectX 12 Overlay (integrated into DX12 Host).
 //!
-//! Opt-in behind `X3VICE_DX12=1` (default OFF so automated A/B benchmarks
+//! Opt-in behind `X3VICE_ENABLED=1` (default OFF so automated A/B benchmarks
 //! remain 100% untouched). Provides:
-//! - Pixel-faithful x3Vice DX12 UI (`Menu.cpp` geometry, gradients, rank-globe
+//! - Pixel-faithful x3Vice UI (`Menu.cpp` geometry, gradients, rank-globe
 //!   ON/OFF orbs, Pricedown outlined titlebox, animated `MP_MENU_GLARE`,
 //!   `"REVAMPED FOR DirectX 12"` ribbon, 16 themes, colour swatch previews,
 //!   bottom-left overlay feed toasts, and bottom-right instructional buttons).
@@ -32,6 +32,7 @@ pub mod postfx;
 pub mod previews;
 pub mod render;
 pub mod scripts;
+pub mod signatures;
 pub mod sound;
 pub mod trainer;
 
@@ -540,12 +541,12 @@ pub fn blocks_game_all_analog_and_mouse() -> bool {
 }
 
 /// Enables x3Vice automatically when loaded as a drop-in DX12 proxy (`dxgi.dll`),
-/// unless explicitly disabled via `X3VICE_DX12=0`.
+/// unless explicitly disabled via `X3VICE_ENABLED=0`.
 pub fn enable_proxy_mode(stuff_dir: Option<std::path::PathBuf>) -> bool {
     if let Some(dir) = stuff_dir {
         config::set_default_stuff_dir(dir);
     }
-    if let Ok(v) = std::env::var("X3VICE_DX12") {
+    if let Ok(v) = std::env::var("X3VICE_ENABLED") {
         let t = v.trim();
         if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("no") {
             return false;
@@ -810,14 +811,14 @@ pub fn diagnose_title_image_base_mismatch(rvas: &trainer::RvaTable) -> Option<St
     None
 }
 
-/// Opt-in gate: `X3VICE_DX12=1` (default OFF).
+/// Opt-in gate: `X3VICE_ENABLED=1` (default OFF).
 pub fn enabled() -> bool {
     if PREVIEW_FORCED.load(Ordering::Relaxed) {
         return true;
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("X3VICE_DX12")
+        std::env::var("X3VICE_ENABLED")
             .ok()
             .is_some_and(|v| {
                 let t = v.trim();
@@ -2588,7 +2589,7 @@ fn ensure_input_thread() {
     STARTED.call_once(|| {
         INPUT_THREAD_STARTED.store(true, Ordering::Release);
         let _ = std::thread::Builder::new()
-            .name("x3vice-dx12-input".into())
+            .name("x3vice-input".into())
             .spawn(|| {
                 loop {
                     poll_keyboard_now();
@@ -3147,9 +3148,14 @@ pub fn shutdown() {
     plugins::unload_all_plugins();
 }
 
+/// Asks the menu to reload its config and address table, as Ctrl+F7 does.
+pub fn request_reload() {
+    PENDING_WNDPROC_RELOAD.store(true, Ordering::Release);
+}
+
 /// Records the mapped title PE base address for x3Vice's Engine Inspector &
 /// optionally installs the self-validating 5-byte main-thread cheat dispatcher
-/// when `X3VICE_DX12_LIVE_HOOKS=1`.
+/// when `X3VICE_LIVE_HOOKS=1`.
 pub fn set_title_image_base(base: usize) {
     BRIDGE.title_image_base.store(base as u64, Ordering::Relaxed);
     if enabled() && base != 0 {
@@ -3158,7 +3164,7 @@ pub fn set_title_image_base(base: usize) {
         plugins::sync_rvas(&rvas);
         let auto_hooks = hook::auto_install_env()
             || (PROXY_MODE.load(Ordering::Relaxed)
-                && std::env::var("X3VICE_DX12_LIVE_HOOKS").ok().as_deref() != Some("0"));
+                && std::env::var("X3VICE_LIVE_HOOKS").ok().as_deref() != Some("0"));
         let _hook_res = if auto_hooks {
             let res = hook::install(base as u64, &rvas);
             match res {
@@ -3177,7 +3183,7 @@ pub fn set_title_image_base(base: usize) {
             }
             res
         } else {
-            Err("X3VICE_DX12_LIVE_HOOKS not enabled")
+            Err("X3VICE_LIVE_HOOKS not enabled")
         };
     }
 }

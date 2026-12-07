@@ -1,4 +1,4 @@
-//! Authentic x3Vice DX12 / frontend sound engine (`HUD_FRONTEND_DEFAULT_SOUNDSET`,
+//! Authentic x3Vice / frontend sound engine (`HUD_FRONTEND_DEFAULT_SOUNDSET`,
 //! `HintCamSounds`, `Phone_SoundSet_Default`).
 //!
 //! Uses a lightweight pure-Win32 `winmm.dll` (`waveOut`) polyphonic stereo mixer
@@ -9,7 +9,7 @@
 //! `<x3viceStuff>/Sounds/{focus_in,nav_up_down,nav_left_right,select,back,text_arrive,error}.wav`
 //! and falls back cleanly to a studio-tuned synthesized target engine UI sound bank.
 //!
-//! x3Vice DX12 design & soundset cues inspired by MAFINS's MenyooSP (GPL-3.0).
+//! x3Vice design & soundset cues inspired by MAFINS's MenyooSP (GPL-3.0).
 
 use std::f32::consts::TAU;
 use std::ffi::c_void;
@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
-/// All seven frontend cues used by original x3Vice DX12 (`Menu.cpp` & `Game.cpp`).
+/// All seven frontend cues used by original x3Vice (`Menu.cpp` & `Game.cpp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum MenuSound {
@@ -205,7 +205,7 @@ impl AudioEngine {
             wake: Condvar::new(),
         }));
         let _ = std::thread::Builder::new()
-            .name("x3vice-dx12-audio".into())
+            .name("x3vice-audio".into())
             .spawn(move || mixer_thread(engine));
         engine
     }

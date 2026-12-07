@@ -23,9 +23,9 @@ struct CallCtx {
 
 /// Handlers store vectors with aligned AVX moves, and some write up to 80 bytes of result.
 #[repr(C, align(32))]
-struct Cells([u64; 16]);
+struct Cells([u64; 32]);
 
-pub const MAX_ARGS: usize = 16;
+pub const MAX_ARGS: usize = 32;
 /// How far into a handler the gate can sit: the longest prologues save several XMM registers first.
 const PROLOGUE: usize = 96;
 
@@ -136,22 +136,40 @@ fn copy_image(base: usize, size: usize) -> Vec<u8> {
     copy
 }
 
-/// Scans the running title once; returns how many natives were found.
+/// Finds the title without knowing anything about its build: the mapped executable image of
+/// 64 MiB or more that holds natives. Scans it once and returns its base and a copy of the
+/// image (for the signature scan); `None` while the title is not mapped yet.
 #[cfg(windows)]
-pub fn init(base: usize) -> usize {
-    TABLE
-        .get_or_init(|| {
-            let header = |off: usize| crate::trainer::safe_read::<u32>(base + off);
-            let size = header(0x3C)
-                .and_then(|nt| header(nt as usize + 24 + 56))
-                .map_or(0, |s| s as usize);
-            if base == 0 || size == 0 {
-                return (base, HashMap::new());
-            }
-            (base, scan_image(&copy_image(base, size)))
-        })
-        .1
-        .len()
+pub fn attach() -> Option<(usize, Vec<u8>)> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let read = |a: usize| crate::trainer::safe_read::<u32>(a);
+    let mut at = 0x10000usize;
+    while at < 0x7FFF_FFFF_0000 {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: plain query of our own address space.
+        if unsafe { VirtualQuery(at as *const _, &mut mbi, std::mem::size_of_val(&mbi)) } == 0 {
+            break;
+        }
+        let base = mbi.BaseAddress as usize;
+        at = base + mbi.RegionSize.max(0x1000);
+        if mbi.State != MEM_COMMIT || base & 0xFFFF != 0 || read(base).map(|v| v as u16) != Some(0x5A4D) {
+            continue;
+        }
+        let size = read(base + 0x3C)
+            .filter(|nt| *nt < 0x1000 && read(base + *nt as usize) == Some(0x0000_4550))
+            .and_then(|nt| read(base + nt as usize + 24 + 56))
+            .map_or(0, |s| s as usize);
+        if size < 64 << 20 {
+            continue;
+        }
+        let img = copy_image(base, size);
+        let table = scan_image(&img);
+        if table.len() > 1000 {
+            let _ = TABLE.set((base, table));
+            return Some((base, img));
+        }
+    }
+    None
 }
 /// How many natives the scan found (0 before [`init`]).
 pub fn count() -> usize {
@@ -174,9 +192,9 @@ pub unsafe fn invoke(hash: u64, args: &[u64]) -> Option<[u64; 4]> {
     if args.len() > MAX_ARGS {
         return None;
     }
-    let mut cells = Cells([0; 16]);
+    let mut cells = Cells([0; 32]);
     cells.0[..args.len()].copy_from_slice(args);
-    let mut result = Cells([0; 16]);
+    let mut result = Cells([0; 32]);
     let mut ctx = CallCtx {
         args: cells.0.as_mut_ptr(),
         result: result.0.as_mut_ptr(),
@@ -192,6 +210,96 @@ pub unsafe fn invoke(hash: u64, args: &[u64]) -> Option<[u64; 4]> {
     Some([result.0[0], result.0[1], result.0[2], result.0[3]])
 }
 
+/// One argument of a native, as VISE's signatures name them (`i32`, `u32`, `f32`, `b`, `h`, `v3`).
+#[derive(Clone, Copy, Debug)]
+pub enum Arg {
+    /// An integer or a hash (`i32`, `u32`, `u64`): one cell.
+    I(i64),
+    /// `f32`: its bits in the low half of one cell, never converted to an integer.
+    F(f32),
+    /// `b`: one cell, 0 or 1.
+    B(bool),
+    /// `h`, an entity handle: two cells.
+    H([u64; 2]),
+    /// `v3`: two cells, x and y packed into the first, z in the second.
+    V([f32; 3]),
+}
+
+/// The argument cells for `args`, in order.
+pub fn cells(args: &[Arg]) -> Vec<u64> {
+    let mut out = Vec::with_capacity(args.len() * 2);
+    for a in args {
+        match *a {
+            Arg::I(v) => out.push(v as u64),
+            Arg::F(v) => out.push(u64::from(v.to_bits())),
+            Arg::B(v) => out.push(u64::from(v)),
+            Arg::H(h) => out.extend(h),
+            Arg::V([x, y, z]) => {
+                out.push(u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32);
+                out.push(u64::from(z.to_bits()));
+            }
+        }
+    }
+    out
+}
+
+/// Calls a native on the game tick. `None` if this build has no such native.
+/// Only for code that runs on the game's main tick (the `MainThreadCmd` handlers and loops).
+pub fn call(hash: u64, args: &[Arg]) -> Option<[u64; 4]> {
+    // SAFETY: the caller is on the game tick and passes the arguments the native documents.
+    unsafe { invoke(hash, &cells(args)) }
+}
+
+/// A returned `f32`, `b`, `h` or `v3`, read out of the result cells.
+pub fn ret_f32(r: [u64; 4]) -> f32 {
+    f32::from_bits(r[0] as u32)
+}
+pub fn ret_bool(r: [u64; 4]) -> bool {
+    r[0] as u32 != 0
+}
+pub fn ret_handle(r: [u64; 4]) -> [u64; 2] {
+    [r[0], r[1]]
+}
+pub fn ret_v3(r: [u64; 4]) -> [f32; 3] {
+    [f32::from_bits(r[0] as u32), f32::from_bits((r[0] >> 32) as u32), f32::from_bits(r[1] as u32)]
+}
+
+/// Which native stands in for which `rvas.json` key, from `x3viceStuff/natives.txt`
+/// (`key`, hash, `on` or `try`, name; tab-separated).
+fn routes() -> &'static HashMap<String, (u64, bool)> {
+    static ROUTES: OnceLock<HashMap<String, (u64, bool)>> = OnceLock::new();
+    ROUTES.get_or_init(|| {
+        let path = crate::config::resolve_stuff_dir().join("natives.txt");
+        parse_routes(&std::fs::read_to_string(path).unwrap_or_default())
+    })
+}
+
+fn parse_routes(text: &str) -> HashMap<String, (u64, bool)> {
+    text.lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let hash = u64::from_str_radix(f.get(1)?.trim_start_matches("0x"), 16).ok()?;
+            Some((f[0].to_owned(), (hash, f.get(2) == Some(&"on"))))
+        })
+        .collect()
+}
+
+/// The native to use for the feature behind `rvas.json` key `key`, whose address in this
+/// build is `rva` (0 = not found). A native marked `on` (seen working in the game) is used
+/// first; one marked `try` is used when the address is missing, so a feature survives a new
+/// build, or always with `X3VICE_NATIVES=all`. `X3VICE_NATIVES=off` uses none.
+pub fn prefer(key: &str, rva: u64) -> Option<u64> {
+    static MODE: OnceLock<String> = OnceLock::new();
+    let mode = MODE.get_or_init(|| std::env::var("X3VICE_NATIVES").unwrap_or_default());
+    let &(hash, on) = routes().get(key)?;
+    let wanted = match mode.as_str() {
+        "off" => false,
+        "all" => true,
+        _ => on || rva == 0,
+    };
+    (wanted && handler(hash).is_some()).then_some(hash)
+}
 /// `X3VICE_NATIVE_SELFTEST=1`: once the player exists, calls four read-only natives on the game
 /// tick and writes what came back to `x3viceStuff/natives_selftest.log`, each call announced
 /// before it is made so a crash names the native. Proves the call frame in the running game.
@@ -240,10 +348,48 @@ pub fn selftest_tick(tick: u64) {
     log("selftest done".into());
 }
 
+/// An executable file laid out as the loader maps it, for tests that scan a real one.
+#[cfg(test)]
+pub(crate) fn map_file(file: &[u8]) -> Vec<u8> {
+    let nt = u32_at(file, 0x3C).unwrap() as usize;
+    let sections = u16::from_le_bytes(file[nt + 6..nt + 8].try_into().unwrap()) as usize;
+    let opt_size = u16::from_le_bytes(file[nt + 20..nt + 22].try_into().unwrap()) as usize;
+    let size_of_image = u32_at(file, nt + 24 + 56).unwrap() as usize;
+    let headers = u32_at(file, nt + 24 + 60).unwrap() as usize;
+    let mut img = vec![0u8; size_of_image];
+    img[..headers].copy_from_slice(&file[..headers]);
+    for s in 0..sections {
+        let h = nt + 24 + opt_size + s * 40;
+        let (va, raw_len, raw) = (
+            u32_at(file, h + 12).unwrap() as usize,
+            u32_at(file, h + 16).unwrap() as usize,
+            u32_at(file, h + 20).unwrap() as usize,
+        );
+        let n = raw_len.min(file.len().saturating_sub(raw)).min(size_of_image - va);
+        img[va..va + n].copy_from_slice(&file[raw..raw + n]);
+    }
+    img
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn packs_arguments_as_the_title_reads_them() {
+        let c = cells(&[Arg::H([7, 9]), Arg::V([1.0, 2.0, 3.0]), Arg::B(true), Arg::F(0.5), Arg::I(-1)]);
+        assert_eq!(c[..2], [7, 9]);
+        assert_eq!(c[2], u64::from(1.0f32.to_bits()) | u64::from(2.0f32.to_bits()) << 32);
+        assert_eq!(c[3..], [u64::from(3.0f32.to_bits()), 1, u64::from(0.5f32.to_bits()), u64::MAX]);
+        assert_eq!(ret_v3([c[2], c[3], 0, 0]), [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn reads_the_routing_file() {
+        let r = parse_routes("# key\thash\tstatus\tname\nveh_fix\t0x10\ton\tVEHICLE::X\nveh_wash\t0x20\ttry\tVEHICLE::Y\n");
+        assert_eq!(r["veh_fix"], (0x10, true));
+        assert_eq!(r["veh_wash"], (0x20, false));
+    }
     #[test]
     fn reads_the_hash_a_handler_carries() {
         // push rbx; cmp [rcx+10h],0; js +2; ret; nop; mov rcx, imm64
@@ -264,25 +410,7 @@ mod tests {
     #[test]
     fn scans_a_real_executable() {
         let Ok(path) = std::env::var("X3VICE_GAME_EXE") else { return };
-        let file = std::fs::read(path).expect("read exe");
-        let nt = u32_at(&file, 0x3C).unwrap() as usize;
-        let sections = u16::from_le_bytes(file[nt + 6..nt + 8].try_into().unwrap()) as usize;
-        let opt_size = u16::from_le_bytes(file[nt + 20..nt + 22].try_into().unwrap()) as usize;
-        let size_of_image = u32_at(&file, nt + 24 + 56).unwrap() as usize;
-        let headers = u32_at(&file, nt + 24 + 60).unwrap() as usize;
-        // Lay the file out as the loader maps it.
-        let mut img = vec![0u8; size_of_image];
-        img[..headers].copy_from_slice(&file[..headers]);
-        for s in 0..sections {
-            let h = nt + 24 + opt_size + s * 40;
-            let (va, raw_len, raw) = (
-                u32_at(&file, h + 12).unwrap() as usize,
-                u32_at(&file, h + 16).unwrap() as usize,
-                u32_at(&file, h + 20).unwrap() as usize,
-            );
-            let n = raw_len.min(file.len().saturating_sub(raw)).min(size_of_image - va);
-            img[va..va + n].copy_from_slice(&file[raw..raw + n]);
-        }
+        let img = map_file(&std::fs::read(path).expect("read exe"));
         let found = scan_image(&img);
         println!("natives found: {}", found.len());
         assert!(found.len() > 1000, "only {} natives found", found.len());

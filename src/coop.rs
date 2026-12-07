@@ -813,7 +813,7 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
 pub fn write_invite_file(stuff_dir: &Path, lan_v4: &str, ipv6: &str) -> Option<PathBuf> {
     let _ = std::fs::create_dir_all(stuff_dir);
     let path = stuff_dir.join("coop_invite.txt");
-    let mut out = String::from("# x3Vice-DX12 P2P Co-Op [EXPERIMENTAL] Invite Addresses\n");
+    let mut out = String::from("# x3Vice P2P Co-Op [EXPERIMENTAL] Invite Addresses\n");
     if !lan_v4.is_empty() {
         out.push_str(&format!("LAN_IPV4={lan_v4}\n"));
     }

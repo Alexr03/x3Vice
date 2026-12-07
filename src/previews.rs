@@ -1,4 +1,4 @@
-//! x3Vice DX12 — Live Visual Preview PNG Cards (`x3viceStuff/Previews/{vehicles,weapons,peds,props,weathers}/*.png`).
+//! x3Vice — Live Visual Preview PNG Cards (`x3viceStuff/Previews/{vehicles,weapons,peds,props,weathers}/*.png`).
 //!
 //! Decodes real external 8-bit RGB/RGBA PNGs via `postfx::load_png_backdrop` (using the
 //! workspace's existing `zlib-rs` dependency) with an in-memory thumbnail cache (zero per-frame

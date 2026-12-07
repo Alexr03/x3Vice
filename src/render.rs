@@ -1,4 +1,4 @@
-//! Pixel-faithful x3Vice DX12 — Native DirectX 12 Overlay for GTA 1080p premultiplied-BGRA UI renderer.
+//! Pixel-faithful x3Vice — Native DirectX 12 Overlay for GTA 1080p premultiplied-BGRA UI renderer.
 //!
 //! Geometry, proportions, gradients, rank-globe toggle indicators, footer chevrons,
 //! color swatch previews, feed notifications, and instructional buttons follow
@@ -5481,7 +5481,7 @@ impl X3ViceRenderer {
     /// Cheeky Session Status Counter HUD badge (opt-in inside Misc -> Studio Presets!).
     fn draw_uptime_badge(&mut self, state: &X3ViceState, phase: f32) {
         let messages = [
-            "x3Vice DX12 FOR GTA  |  PURE RUST OVERLAY",
+            "x3Vice FOR GTA  |  PURE RUST OVERLAY",
             "DIRECTX 12 SWAPCHAIN OVERLAY  |  PRESS F7 TO TOGGLE",
             "0.00ms GPU OVERHEAD WHEN CLOSED  |  16 BUILT-IN THEMES",
             "3D OBJECT SPOONER  •  18 FUN GUNS  •  SCHEMA v12.0",
@@ -5529,7 +5529,7 @@ impl X3ViceRenderer {
             let text = if is_live {
                 format!("{:.1} FPS  ({:.1} ms)", snap.fps, snap.frame_ms)
             } else {
-                "x3Vice DX12  •  READY".to_owned()
+                "x3Vice  •  READY".to_owned()
             };
             let (w, h) = if is_live {
                 self.text.measure_volatile(&text, MenuFont::Impact, 26, true)

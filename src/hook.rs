@@ -4516,9 +4516,9 @@ pub fn set_probe_input_bits(bits: u32) {
     PROBE_INPUT_BITS.store(bits, Ordering::Release);
 }
 
-/// Opt-in auto-install flag: `X3VICE_DX12_LIVE_HOOKS=1` (also installable live from x3Vice UI).
+/// Opt-in auto-install flag: `X3VICE_LIVE_HOOKS=1` (also installable live from x3Vice UI).
 pub fn auto_install_env() -> bool {
-    std::env::var("X3VICE_DX12_LIVE_HOOKS")
+    std::env::var("X3VICE_LIVE_HOOKS")
         .ok()
         .is_some_and(|v| {
             let t = v.trim();

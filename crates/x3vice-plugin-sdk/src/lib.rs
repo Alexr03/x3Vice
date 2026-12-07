@@ -1,4 +1,4 @@
-//! Cleanroom C-ABI and safe Rust SDK for authoring native `*.dll` plugins for `x3vice-dx12`.
+//! Cleanroom C-ABI and safe Rust SDK for authoring native `*.dll` plugins for `x3vice`.
 //!
 //! Drop compiled `cdylib` DLLs into `x3viceStuff/plugins/` and load/reload them live from
 //! `Main Menu -> Plugins`.
@@ -32,7 +32,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-/// Stable C-ABI version expected by `x3vice-dx12` v3.0.0+ (100% backwards-compatible with v1 DLLs).
+/// Stable C-ABI version expected by `x3vice` v3.0.0+ (100% backwards-compatible with v1 DLLs).
 pub const X3VICE_PLUGIN_API_VERSION: u32 = 2;
 
 /// Byte size of the v1 `X3VicePluginApi` prefix (header + 14 v1 callbacks).
@@ -76,7 +76,7 @@ impl Default for X3VicePluginInfo {
     }
 }
 
-/// Host function table passed by `x3vice-dx12` to `x3vice_plugin_init`.
+/// Host function table passed by `x3vice` to `x3vice_plugin_init`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct X3VicePluginApi {
@@ -598,7 +598,7 @@ pub mod __private {
     /// Entry helper invoked by [`define_x3vice_plugin!`].
     ///
     /// # Safety
-    /// Called across the C-ABI boundary by the `x3vice-dx12` plugin loader.
+    /// Called across the C-ABI boundary by the `x3vice` plugin loader.
     pub unsafe fn init_entry(
         api: *const X3VicePluginApi,
         out_info: *mut X3VicePluginInfo,
@@ -666,7 +666,7 @@ pub mod __private {
 }
 
 /// Declares the C-ABI entry points (`x3vice_plugin_init`, `x3vice_plugin_tick`,
-/// `x3vice_plugin_shutdown`) for a native `x3vice-dx12` plugin with zero manual FFI boilerplate.
+/// `x3vice_plugin_shutdown`) for a native `x3vice` plugin with zero manual FFI boilerplate.
 #[macro_export]
 macro_rules! define_x3vice_plugin {
     (
