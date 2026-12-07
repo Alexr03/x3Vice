@@ -1,14 +1,14 @@
-//! Menyoo DX12 — Universal DirectX 12 Overlay (integrated into DX12 Host).
+//! x3Vice DX12 — Universal DirectX 12 Overlay (integrated into DX12 Host).
 //!
-//! Opt-in behind `MENYOO_DX12=1` (default OFF so automated A/B benchmarks
+//! Opt-in behind `X3VICE_DX12=1` (default OFF so automated A/B benchmarks
 //! remain 100% untouched). Provides:
-//! - Pixel-faithful Menyoo DX12 UI (`Menu.cpp` geometry, gradients, rank-globe
+//! - Pixel-faithful x3Vice DX12 UI (`Menu.cpp` geometry, gradients, rank-globe
 //!   ON/OFF orbs, Pricedown outlined titlebox, animated `MP_MENU_GLARE`,
 //!   `"REVAMPED FOR DirectX 12"` ribbon, 16 themes, colour swatch previews,
 //!   bottom-left overlay feed toasts, and bottom-right instructional buttons).
 //! - Authentic polyphonic frontend audio (`FocusIn`, `NAV_UP_DOWN`,
 //!   `NAV_LEFT_RIGHT`, `SELECT`, `BACK`, `Text_Arrive_Tone`, `ERROR`) + drop-in
-//!   custom `menyooStuff/Sounds/*.wav` support.
+//!   custom `x3viceStuff/Sounds/*.wav` support.
 //! - Authentic keyboard (`F8`, Arrows/Numpad, Enter, Backspace) + Gamepad
 //!   Controller (`RB + D-Pad Left`, D-Pad, A, B) controls with exact 630 ms
 //!   `MenuPressTimer` hold-repeat and real `Menu::DisableControls()` suppression.
@@ -49,9 +49,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
 };
 
-use menu::{BRIDGE, MenyooState};
+use menu::{BRIDGE, X3ViceState};
 use postfx::PostFxParams;
-use render::{CANVAS_H, CANVAS_W, MenyooRenderer};
+use render::{CANVAS_H, CANVAS_W, X3ViceRenderer};
 
 pub use config::{block_all_game_input_while_open, set_block_all_game_input_while_open};
 
@@ -90,9 +90,9 @@ static BACKSPACE_REPEAT: Mutex<(Option<Instant>, Option<Instant>)> = Mutex::new(
 static PAD_PREV_OPEN: AtomicBool = AtomicBool::new(false);
 static PAD_TIMER: Mutex<PressTimer> = Mutex::new(PressTimer::new_const());
 static START_INSTANT: OnceLock<Instant> = OnceLock::new();
-/// Lock-free mirror of `MenyooState::text_prompt.is_some()` for zero-contention OS input hooks.
+/// Lock-free mirror of `X3ViceState::text_prompt.is_some()` for zero-contention OS input hooks.
 static TEXT_PROMPT_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Lock-free mirror of `MenyooState::pending_rebind.is_some()` for zero-contention OS input hooks.
+/// Lock-free mirror of `X3ViceState::pending_rebind.is_some()` for zero-contention OS input hooks.
 static AWAITING_REBIND_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Lock-free CapsLock toggle mirror (`0 = unknown, 1 = off, 2 = on`), refreshed by `proxy_wndproc`
 /// on the UI thread and toggled locally on `VK_CAPITAL` edges in standalone/preview mode.
@@ -227,11 +227,11 @@ static PAD_CAPTURE_XINPUT_HELD: [AtomicU16; 4] = [
 
 /// XInput `wButtons` mask for D-Pad only (`UP | DOWN | LEFT | RIGHT`).
 pub const XINPUT_MENU_DPAD_MASK: u16 = 0x000F;
-/// XInput `wButtons` mask suppressed while Menyoo is open: D-Pad (`0x000F`) + `A` (`0x1000`) +
+/// XInput `wButtons` mask suppressed while x3Vice is open: D-Pad (`0x000F`) + `A` (`0x1000`) +
 /// `B` (`0x2000`), leaving sticks, triggers, `X`, `Y`, `LB`, `RB`, `Start`, `Back`, `L3`, `R3`
 /// completely usable for walking/driving in-game!
 pub const XINPUT_MENU_NAV_MASK: u16 = 0x300F;
-/// Close-release latch armed whenever Menyoo closes (`menu_open: true -> false`), keeping any
+/// Close-release latch armed whenever x3Vice closes (`menu_open: true -> false`), keeping any
 /// still-held `A` / `B` / `D-Pad` menu button suppressed until physically released (max 500 ms)
 /// so closing the menu via `B` / `Circle` never triggers an in-game punch or phone action!
 static MENU_NAV_PREV_OPEN: AtomicBool = AtomicBool::new(false);
@@ -259,7 +259,7 @@ fn monotonic_ms() -> u64 {
 }
 
 #[inline]
-fn sync_capture_flags(state: &MenyooState) {
+fn sync_capture_flags(state: &X3ViceState) {
     let prompt_active = state.text_prompt.is_some();
     let rebind_active = state.pending_rebind.is_some();
     TEXT_PROMPT_ACTIVE.store(prompt_active, Ordering::Release);
@@ -398,7 +398,7 @@ pub(crate) fn push_mouse_wheel(delta: i32) {
     PENDING_WHEEL.fetch_add(delta, Ordering::Relaxed);
 }
 
-/// Forwards host `WM_MOUSEWHEEL` deltas from the host window proc into Menyoo.
+/// Forwards host `WM_MOUSEWHEEL` deltas from the host window proc into x3Vice.
 pub fn notify_mouse_wheel(delta: i32) {
     push_mouse_wheel(delta);
 }
@@ -414,7 +414,7 @@ pub fn set_telekinesis_wheel_capture(active: bool) {
 }
 
 /// Fast lock-free check (`< 0.3 ns` when OFF) used by `proxy_wndproc` / `RawInput` / SDL to capture
-/// mouse wheel exclusively while Menyoo is closed and Telekinesis is actively levitating a target.
+/// mouse wheel exclusively while x3Vice is closed and Telekinesis is actively levitating a target.
 #[inline]
 pub fn telekinesis_wheel_capture_active() -> bool {
     TELEKINESIS_WHEEL_CAPTURE.load(Ordering::Relaxed) && enabled() && !is_open()
@@ -440,7 +440,7 @@ pub fn set_swapchain_hwnd(hwnd: usize) {
     SWAPCHAIN_HWND.store(hwnd, Ordering::Release);
 }
 
-/// Forwards a fresh (non-repeat) `WM_KEYDOWN` / `WM_SYSKEYDOWN` edge for Menyoo's configured open
+/// Forwards a fresh (non-repeat) `WM_KEYDOWN` / `WM_SYSKEYDOWN` edge for x3Vice's configured open
 /// key (`open_vk`) directly from the swapchain's subclassed `HWND`. Deduplicated cleanly against
 /// the 125 Hz `GetAsyncKeyState` poller so a single press can never double-toggle.
 pub fn notify_wndproc_open_key(ctrl_held: bool) {
@@ -529,7 +529,7 @@ fn reset_focus_input_state(clear_latches: bool) {
     }
 }
 
-/// Lock-free gate: returns `true` when Menyoo is currently open AND the user enabled
+/// Lock-free gate: returns `true` when x3Vice is currently open AND the user enabled
 /// `Block ALL Game Input While Menu Open` (`block_all_game_input_while_open = true`).
 #[inline]
 pub fn blocks_game_all_analog_and_mouse() -> bool {
@@ -538,13 +538,13 @@ pub fn blocks_game_all_analog_and_mouse() -> bool {
         && config::block_all_game_input_while_open()
 }
 
-/// Enables Menyoo automatically when loaded as a drop-in DX12 proxy (`dxgi.dll`),
-/// unless explicitly disabled via `MENYOO_DX12=0`.
+/// Enables x3Vice automatically when loaded as a drop-in DX12 proxy (`dxgi.dll`),
+/// unless explicitly disabled via `X3VICE_DX12=0`.
 pub fn enable_proxy_mode(stuff_dir: Option<std::path::PathBuf>) -> bool {
     if let Some(dir) = stuff_dir {
         config::set_default_stuff_dir(dir);
     }
-    if let Ok(v) = std::env::var("MENYOO_DX12") {
+    if let Ok(v) = std::env::var("X3VICE_DX12") {
         let t = v.trim();
         if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("no") {
             return false;
@@ -555,13 +555,13 @@ pub fn enable_proxy_mode(stuff_dir: Option<std::path::PathBuf>) -> bool {
     let _ = resolve_xinput_get_state();
     PROXY_MODE.store(true, Ordering::Release);
     PREVIEW_FORCED.store(true, Ordering::Release);
-    // Load `menyooConfig.ini` immediately so custom `open_key` / `startup_key` takes effect on frame 0.
+    // Load `x3viceConfig.ini` immediately so custom `open_key` / `startup_key` takes effect on frame 0.
     let _ = runtime();
     ensure_input_thread();
     true
 }
 
-/// Returns the active Win32 virtual-key code configured to toggle Menyoo (e.g. `0x76` = F7).
+/// Returns the active Win32 virtual-key code configured to toggle x3Vice (e.g. `0x76` = F7).
 pub fn open_key_vk() -> u32 {
     BRIDGE.open_vk.load(Ordering::Relaxed)
 }
@@ -809,14 +809,14 @@ pub fn diagnose_title_image_base_mismatch(rvas: &trainer::RvaTable) -> Option<St
     None
 }
 
-/// Opt-in gate: `MENYOO_DX12=1` (default OFF).
+/// Opt-in gate: `X3VICE_DX12=1` (default OFF).
 pub fn enabled() -> bool {
     if PREVIEW_FORCED.load(Ordering::Relaxed) {
         return true;
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("MENYOO_DX12")
+        std::env::var("X3VICE_DX12")
             .ok()
             .is_some_and(|v| {
                 let t = v.trim();
@@ -831,7 +831,7 @@ pub(crate) fn force_enable_for_preview() {
     rt.state.open_menu();
 }
 
-/// Exact Menyoo `MenuPressTimer` (`Menu.cpp` lines 54-113):
+/// Exact x3Vice `MenuPressTimer` (`Menu.cpp` lines 54-113):
 /// 630 ms initial hold delay before rapid scroll repeats every 55 ms.
 #[derive(Default)]
 struct PressTimer {
@@ -893,7 +893,7 @@ impl PressTimer {
         back: bool,
         via_controller: bool,
         needs_sync: &AtomicBool,
-        state: &mut MenyooState,
+        state: &mut X3ViceState,
     ) {
         let now = Instant::now();
 
@@ -1002,8 +1002,8 @@ impl PressTimer {
 }
 
 struct Runtime {
-    state: MenyooState,
-    renderer: MenyooRenderer,
+    state: X3ViceState,
+    renderer: X3ViceRenderer,
     timer: PressTimer,
     last_render: Instant,
 }
@@ -1012,7 +1012,7 @@ static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
 
 fn runtime() -> &'static Mutex<Runtime> {
     RUNTIME.get_or_init(|| {
-        let mut state = MenyooState::new();
+        let mut state = X3ViceState::new();
         sync_capture_flags(&state);
         i18n::init_languages(&state.stuff_dir, &state.cfg.language);
         scripts::init_scripts(&state.stuff_dir);
@@ -1022,7 +1022,7 @@ fn runtime() -> &'static Mutex<Runtime> {
         }
         Mutex::new(Runtime {
             state,
-            renderer: MenyooRenderer::new(),
+            renderer: X3ViceRenderer::new(),
             timer: PressTimer::default(),
             last_render: Instant::now() - Duration::from_secs(1),
         })
@@ -1032,7 +1032,7 @@ fn runtime() -> &'static Mutex<Runtime> {
 type GetAsyncKeyStateFn = unsafe extern "system" fn(i32) -> i16;
 
 /// Resolves the genuine unhooked `user32!GetAsyncKeyState` directly via `GetProcAddress`
-/// so Menyoo's own input polling never observes host `.exe` IAT suppression hooks.
+/// so x3Vice's own input polling never observes host `.exe` IAT suppression hooks.
 fn resolve_real_get_async_key_state() -> Option<GetAsyncKeyStateFn> {
     static FN: OnceLock<Option<GetAsyncKeyStateFn>> = OnceLock::new();
     *FN.get_or_init(|| unsafe {
@@ -1074,7 +1074,7 @@ fn text_prompt_max_len(kind: menu::TextPromptKind) -> usize {
     }
 }
 
-/// Comprehensive virtual-key set scanned while a Menyoo `TextPrompt` modal is open.
+/// Comprehensive virtual-key set scanned while a x3Vice `TextPrompt` modal is open.
 /// Covers all US + ISO + ABNT2 + JIS printable letters, digits, numpad operators, and symbols.
 const TEXT_PROMPT_PRINTABLE_VKS: &[usize] = &[
     // Space
@@ -1241,7 +1241,7 @@ fn resolve_clipboard_win32() -> Option<ClipboardWin32Fns> {
     })
 }
 
-/// Updates Menyoo's lock-free CapsLock state mirror from the foreground window's UI thread.
+/// Updates x3Vice's lock-free CapsLock state mirror from the foreground window's UI thread.
 #[inline]
 pub fn note_caps_lock_state(on: bool) {
     CAPS_LOCK_MIRROR.store(if on { 2 } else { 1 }, Ordering::Relaxed);
@@ -1269,7 +1269,7 @@ pub(crate) fn is_prompt_printable_char(c: char) -> bool {
 }
 
 /// Queues a synthetic/Unicode-keyboard (`WM_CHAR` with `scancode == 0`) printable ASCII character
-/// into Menyoo's active `TextPrompt` without locking `RUNTIME` on the window-proc thread.
+/// into x3Vice's active `TextPrompt` without locking `RUNTIME` on the window-proc thread.
 pub fn push_synthetic_text_char(ch: char) {
     if !enabled() || !TEXT_PROMPT_ACTIVE.load(Ordering::Acquire) || !is_prompt_printable_char(ch) {
         return;
@@ -1416,7 +1416,7 @@ fn translate_vk_with_hkl(
     }
 }
 
-/// Sanitizes clipboard text for a single-line Menyoo `TextPrompt`:
+/// Sanitizes clipboard text for a single-line x3Vice `TextPrompt`:
 /// strips `\r`, `\n`, `\t`, control characters, and non-ASCII bytes; trims accidental leading or
 /// trailing whitespace (e.g. copying `[2001:db8::1]:27015` from chat); preserves all printable
 /// ASCII symbols (`0x20..=0x7E`); and clamps cleanly to `max_append` characters.
@@ -1565,7 +1565,7 @@ pub fn write_clipboard_unicode_text(text: &str) -> bool {
 /// Inserts sanitized clipboard text directly into an active `TextPrompt`, respecting its per-prompt
 /// buffer cap (`64` chars for `CoopJoinAddr`, `48` chars for standard prompts) and firing a single
 /// UI feedback cue. Returns the number of characters appended.
-pub(crate) fn apply_pasted_text_to_state(state: &mut MenyooState, raw: &str) -> usize {
+pub(crate) fn apply_pasted_text_to_state(state: &mut X3ViceState, raw: &str) -> usize {
     let Some(p) = state.text_prompt.as_mut() else {
         return 0;
     };
@@ -1604,7 +1604,7 @@ type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 
 /// Resolves the genuine unhooked `XInputGetState` export directly from `xinput1_4.dll` /
 /// `xinput9_1_0.dll` / `xinput1_3.dll` via `GetProcAddress`, preferring whichever XInput DLL
-/// is already loaded in the process so Menyoo never reads its own host IAT hook.
+/// is already loaded in the process so x3Vice never reads its own host IAT hook.
 fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
     static FN: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
     *FN.get_or_init(|| unsafe {
@@ -1816,10 +1816,10 @@ fn norm_joy_axis(raw: u32, invert: bool) -> f32 {
     }
 }
 
-/// Translates a WinMM `JOYINFOEX` snapshot into Menyoo's unified `BRIDGE.pad_*` bitmask & axes.
+/// Translates a WinMM `JOYINFOEX` snapshot into x3Vice's unified `BRIDGE.pad_*` bitmask & axes.
 ///
 /// Works identically for PS5 DualSense & PS4 DualShock 4 over BOTH USB and Bluetooth:
-/// - **R1 + D-Pad Left** toggles Menyoo open/close (`0x0800 | 0x0100`).
+/// - **R1 + D-Pad Left** toggles x3Vice open/close (`0x0800 | 0x0100`).
 /// - **Cross (`Bit 1`)** = Select (`0x0004`), **Circle (`Bit 2`)** = Back (`0x0008`).
 /// - **L1/R1 (`Bits 4/5`)** = LB/RB (`0x0400`/`0x0800`), **Left Stick** = FreeCam/NoClip.
 /// - `has_pov` MUST come from `(JOYCAPSW.wCaps & JOYCAPS_HASPOV) != 0` so non-POV HID devices
@@ -1998,7 +1998,7 @@ fn publish_pad_sample(s: &PadSample) {
 
 /// Lock-free ingestion of live Sony DualSense / DualShock 4 RawInput HID reports snooped by
 /// `dxgi.dll!hook_get_raw_input_data` (USB + Bluetooth short/extended reports).
-/// Never locks `RUNTIME` on the host input thread; arbitrated cleanly by Menyoo's 125 Hz poller.
+/// Never locks `RUNTIME` on the host input thread; arbitrated cleanly by x3Vice's 125 Hz poller.
 pub fn note_raw_hid_gamepad(mask: u32, lt: u8, rt: u8, lx: f32, ly: f32, pad_kind: u8) {
     if !enabled() {
         return;
@@ -2050,7 +2050,7 @@ fn sdl_btn_to_bridge_bit(btn: i32) -> u32 {
 
 /// Lock-free ingestion of live unmasked `SDL_GetGamepadButton` / `SDL_PollEvent` button states
 /// snooped by `dxgi.dll` on SDL3/SDL2 hosts (so PS5 DualSense / DS4 / Xbox controllers handled
-/// via `SDL3.dll` open & navigate Menyoo seamlessly!).
+/// via `SDL3.dll` open & navigate x3Vice seamlessly!).
 pub fn note_host_sdl_gamepad_button(btn: i32, pressed: bool) {
     if !enabled() || !(0..=14).contains(&btn) {
         return;
@@ -2548,7 +2548,7 @@ fn mouse_hover_should_dispatch(
 }
 
 /// Maps a client-area cursor coordinate `(pt_x, pt_y)` inside a window of client size `(cw, ch)`
-/// to Menyoo's `1920x1080` logical canvas. Safely rejects minimized / degenerate windows (`<= 0`)
+/// to x3Vice's `1920x1080` logical canvas. Safely rejects minimized / degenerate windows (`<= 0`)
 /// and out-of-bounds coordinates (including negative multi-monitor coordinates) while clamping
 /// high-DPI / ultrawide edge rounding strictly inside `0..CANVAS_W` × `0..CANVAS_H`.
 #[inline]
@@ -2564,7 +2564,7 @@ fn map_client_point_to_canvas(pt_x: i32, pt_y: i32, cw: i32, ch: i32) -> Option<
     ))
 }
 
-/// Starts a lightweight 120 Hz keyboard poller so Menyoo responds instantaneously
+/// Starts a lightweight 120 Hz keyboard poller so x3Vice responds instantaneously
 /// even if DirectX 12 is currently loading or running at low FPS.
 #[inline]
 fn ensure_input_thread() {
@@ -2575,7 +2575,7 @@ fn ensure_input_thread() {
     STARTED.call_once(|| {
         INPUT_THREAD_STARTED.store(true, Ordering::Release);
         let _ = std::thread::Builder::new()
-            .name("menyoo-dx12-input".into())
+            .name("x3vice-dx12-input".into())
             .spawn(|| {
                 loop {
                     poll_keyboard_now();
@@ -2664,7 +2664,7 @@ fn poll_keyboard_now() {
     let open_raw = open_vk != 0 && key_down(open_vk);
     let ctrl = open_raw && key_down(0x11); // Only query VK_CONTROL when open_vk is held!
 
-    // Hot-reload `menyooConfig.ini`, `rvas.json`, `Favourites.ini`, and `Sounds/*.wav` on Ctrl + OpenKey!
+    // Hot-reload `x3viceConfig.ini`, `rvas.json`, `Favourites.ini`, and `Sounds/*.wav` on Ctrl + OpenKey!
     let reload_chord = ctrl && open_raw;
     let trigger_reload =
         (reload_chord && !PREV_RELOAD.swap(reload_chord, Ordering::Relaxed)) || wnd_reload;
@@ -3052,7 +3052,7 @@ fn poll_keyboard_now() {
         );
     }
 
-    // Classic Menyoo Mouse Support (`Menu::bit_mouse`) while menu is open.
+    // Classic x3Vice Mouse Support (`Menu::bit_mouse`) while menu is open.
     if state.is_open && state.cfg.mouse_support {
         let lmb = key_down(0x01);
         let rmb = key_down(0x02);
@@ -3118,7 +3118,7 @@ fn poll_keyboard_now() {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-pub(crate) fn with_state_mut<R>(f: impl FnOnce(&mut MenyooState) -> R) -> R {
+pub(crate) fn with_state_mut<R>(f: impl FnOnce(&mut X3ViceState) -> R) -> R {
     let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
     let out = f(&mut rt.state);
     sync_capture_flags(&rt.state);
@@ -3126,7 +3126,7 @@ pub(crate) fn with_state_mut<R>(f: impl FnOnce(&mut MenyooState) -> R) -> R {
 }
 
 /// Cleanly shuts down P2P Co-Op, scripts, Rainbomizer hooks, and all loaded native plugins
-/// (`menyoo_plugin_shutdown` + `FreeLibrary`).
+/// (`x3vice_plugin_shutdown` + `FreeLibrary`).
 pub fn shutdown() {
     coop::shutdown();
     scripts::stop_all_scripts();
@@ -3134,9 +3134,9 @@ pub fn shutdown() {
     plugins::unload_all_plugins();
 }
 
-/// Records the mapped title PE base address for Menyoo's Engine Inspector &
+/// Records the mapped title PE base address for x3Vice's Engine Inspector &
 /// optionally installs the self-validating 5-byte main-thread cheat dispatcher
-/// when `MENYOO_DX12_LIVE_HOOKS=1`.
+/// when `X3VICE_DX12_LIVE_HOOKS=1`.
 pub fn set_title_image_base(base: usize) {
     BRIDGE.title_image_base.store(base as u64, Ordering::Relaxed);
     if enabled() && base != 0 {
@@ -3145,7 +3145,7 @@ pub fn set_title_image_base(base: usize) {
         plugins::sync_rvas(&rvas);
         let auto_hooks = hook::auto_install_env()
             || (PROXY_MODE.load(Ordering::Relaxed)
-                && std::env::var("MENYOO_DX12_LIVE_HOOKS").ok().as_deref() != Some("0"));
+                && std::env::var("X3VICE_DX12_LIVE_HOOKS").ok().as_deref() != Some("0"));
         let _hook_res = if auto_hooks {
             let res = hook::install(base as u64, &rvas);
             match res {
@@ -3153,25 +3153,25 @@ pub fn set_title_image_base(base: usize) {
                     tracing::info!(
                         base = format_args!("{base:#x}"),
                         callsite = format_args!("{:#x}", rvas.main_tick_callsite),
-                        "Menyoo 5-byte main-thread cheat dispatcher installed"
+                        "x3Vice 5-byte main-thread cheat dispatcher installed"
                     );
                     if let Ok(mut rt) = runtime().try_lock() {
                         rt.state.rvas = rvas;
                         rt.state.dirty = true;
                     }
                 }
-                Err(e) => tracing::warn!(reason = e, "Menyoo main-thread cheat hook not installed"),
+                Err(e) => tracing::warn!(reason = e, "x3Vice main-thread cheat hook not installed"),
             }
             res
         } else {
-            Err("MENYOO_DX12_LIVE_HOOKS not enabled")
+            Err("X3VICE_DX12_LIVE_HOOKS not enabled")
         };
     }
 }
 
-/// Feeds real Gamepad controller button bitmask (from host input) into Menyoo.
-/// Exact classic Menyoo combo: `RB (0x800) + D-Pad Left (0x100)` toggles open/close.
-/// Returns `true` if Menyoo is currently open and the caller should suppress menu buttons.
+/// Feeds real Gamepad controller button bitmask (from host input) into x3Vice.
+/// Exact classic x3Vice combo: `RB (0x800) + D-Pad Left (0x100)` toggles open/close.
+/// Returns `true` if x3Vice is currently open and the caller should suppress menu buttons.
 pub fn feed_gamepad_buttons(buttons: u32, pad_connected: bool) -> bool {
     HOST_FEEDS_GAMEPAD.store(pad_connected, Ordering::Relaxed);
     feed_gamepad_buttons_inner(buttons, pad_connected)
@@ -3343,7 +3343,7 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
         || nav_suppress != 0
 }
 
-/// True while Menyoo is open (used by `gameinput.rs` for `Menu::DisableControls()`).
+/// True while x3Vice is open (used by `gameinput.rs` for `Menu::DisableControls()`).
 pub fn is_open() -> bool {
     enabled() && BRIDGE.menu_open.load(Ordering::Relaxed)
 }
@@ -3356,13 +3356,13 @@ fn full_keyboard_capture_active() -> bool {
         || BRIDGE.awaiting_rebind.load(Ordering::Relaxed)
 }
 
-/// Returns whether `menyooStuff/menyoo_proxy.log` diagnostic logging is enabled in config.
+/// Returns whether `x3viceStuff/x3vice_proxy.log` diagnostic logging is enabled in config.
 pub fn proxy_log_enabled() -> bool {
     BRIDGE.proxy_log_enabled.load(Ordering::Relaxed)
 }
 
 /// Lock-free gate for per-frame FPS/frametime sampling in `dxgi.dll`:
-/// false whenever Menyoo is closed and both FPS & Telemetry HUD widgets are disabled!
+/// false whenever x3Vice is closed and both FPS & Telemetry HUD widgets are disabled!
 pub fn wants_fps_telemetry() -> bool {
     enabled()
         && (BRIDGE.menu_open.load(Ordering::Relaxed)
@@ -3371,7 +3371,7 @@ pub fn wants_fps_telemetry() -> bool {
 }
 
 /// Lock-free gate for `QueryVideoMemoryInfo` / `K32GetProcessMemoryInfo` OS queries in `dxgi.dll`:
-/// true ONLY while Menyoo is open OR `display_telemetry` is explicitly enabled!
+/// true ONLY while x3Vice is open OR `display_telemetry` is explicitly enabled!
 pub fn wants_memory_telemetry() -> bool {
     enabled()
         && (BRIDGE.menu_open.load(Ordering::Relaxed)
@@ -3419,7 +3419,7 @@ fn blocks_game_vk_with_ctrl(vk: u32, ctrl_held: bool) -> bool {
 
 /// Returns whether Win32 virtual key `vk` should be blocked from reaching the host game.
 ///
-/// - While a Menyoo `text_prompt` (e.g. Search / Custom Coords) or keybind rebind is active
+/// - While a x3Vice `text_prompt` (e.g. Search / Custom Coords) or keybind rebind is active
 ///   (plus a brief release latch after closing with `Enter`/`Esc`), blocks the entire keyboard
 ///   (`0x08..=0xFE`) so typing never moves the player or opens in-game menus.
 /// - During normal menu navigation: blocks ONLY the configured open toggle key (`open_vk`,
@@ -3439,7 +3439,7 @@ pub fn blocks_game_vk(vk: u32) -> bool {
     blocks_game_vk_with_mods(vk, ctrl_f_guard, alt_quick_guard)
 }
 
-/// Returns whether a Win32 virtual key belongs to Menyoo and should be blocked from the game.
+/// Returns whether a Win32 virtual key belongs to x3Vice and should be blocked from the game.
 pub fn blocks_key(vk: u32) -> bool {
     blocks_game_vk(vk)
 }
@@ -3581,7 +3581,7 @@ fn blocks_game_sdl_scancode_with_ctrl(scancode: u32, ctrl_held: bool) -> bool {
 ///
 /// - During `text_prompt` / `awaiting_rebind`: suppresses all standard keyboard scancodes (`4..=231`).
 /// - Always suppresses the configured open toggle key (default `F7` = scancode `64`).
-/// - While Menyoo is open: suppresses Arrow keys (`79..=82`), `Return` (`40`), `Backspace` (`42`),
+/// - While x3Vice is open: suppresses Arrow keys (`79..=82`), `Return` (`40`), `Backspace` (`42`),
 ///   Numpad nav keys (`KP_ENTER 88`, `KP_2 90`, `KP_4 92`, `KP_5 93`, `KP_6 94`, `KP_8 96`,
 ///   `KP_0 98`), and `F` (`9`) strictly while `Ctrl` is held (`Ctrl+F` Global Menu Search),
 ///   leaving `WASD` (`26, 4, 22, 7`), plain `F`, `Space` (`44`), `Esc` (`41`), etc. untouched!
@@ -3656,10 +3656,10 @@ pub fn blocks_game_sdl_gamepad_button(btn: i32) -> bool {
 /// Returns the exact `XINPUT_GAMEPAD_*` `wButtons` bitmask that should be cleared from the
 /// host game's `XInputGetState` result for controller `user_index` (`0..4`).
 ///
-/// - While a Menyoo `text_prompt` or keybind rebind is active (or during its 50 ms post-exit
+/// - While a x3Vice `text_prompt` or keybind rebind is active (or during its 50 ms post-exit
 ///   grace window): returns [`XINPUT_CAPTURE_BUTTONS_MASK`] (`0xF33F`: D-Pad + Start/Back +
 ///   LB/RB + A/B/X/Y), leaving thumbstick clicks (`L3`/`R3`), sticks, and triggers untouched.
-/// - While Menyoo is open: returns [`XINPUT_MENU_NAV_MASK`] (`0x300F`: D-Pad + `A` + `B`),
+/// - While x3Vice is open: returns [`XINPUT_MENU_NAV_MASK`] (`0x300F`: D-Pad + `A` + `B`),
 ///   leaving sticks, triggers, `X`, `Y`, `LB`, `RB`, `Start`, `Back`, `L3`, `R3` untouched!
 /// - After closing the menu (e.g. pressing `B`/`Circle`): latches any still-held `A`/`B`/`D-Pad`
 ///   bits until physically released (max 500 ms) so closing never leaks an in-game punch/phone tap.
@@ -3751,7 +3751,7 @@ pub fn xinput_suppressed_buttons_mask(raw_buttons: u16) -> u16 {
 }
 
 /// Returns `true` when Controller D-Pad bits (`0x000F`: Up/Down/Left/Right) should be masked
-/// from the host game's `XInputGetState`: while Menyoo is open, while the `RB + D-Pad Left`
+/// from the host game's `XInputGetState`: while x3Vice is open, while the `RB + D-Pad Left`
 /// toggle chord is active (until `D-Pad Left` releases), or during modal input capture.
 pub fn blocks_game_dpad() -> bool {
     if !enabled() {
@@ -3776,8 +3776,8 @@ pub fn blocks_game_dpad() -> bool {
 }
 
 /// Returns `true` when `WM_CHAR` / `WM_SYSCHAR` should be swallowed from the host game:
-/// while a Menyoo `text_prompt` / keybind rebind is active (plus its brief close latch),
-/// OR while Menyoo is open with `Block ALL Game Input While Menu Open` enabled.
+/// while a x3Vice `text_prompt` / keybind rebind is active (plus its brief close latch),
+/// OR while x3Vice is open with `Block ALL Game Input While Menu Open` enabled.
 pub fn blocks_game_char() -> bool {
     if !enabled() {
         return false;
@@ -3787,7 +3787,7 @@ pub fn blocks_game_char() -> bool {
         || blocks_game_all_analog_and_mouse()
 }
 
-/// Live PC KB+M overrides set from Menyoo -> Player Options -> Controls & Camera.
+/// Live PC KB+M overrides set from x3Vice -> Player Options -> Controls & Camera.
 pub fn live_kbm_overrides() -> Option<(f32, f32, bool)> {
     if !enabled() || !BRIDGE.kbm_override.load(Ordering::Acquire) {
         return None;
@@ -3932,7 +3932,7 @@ pub fn live_postfx_params() -> Option<PostFxParams> {
     Some(params)
 }
 
-/// Advances Menyoo's presented-frame counter once per swapchain Present (even when closed).
+/// Advances x3Vice's presented-frame counter once per swapchain Present (even when closed).
 #[inline]
 pub fn note_present_frame() {
     if enabled() {
@@ -3966,7 +3966,7 @@ pub fn record_present_postfx(
 /// or IPv6 P2P Co-Op 3D peer nametags, so turning them off triggers one clean transparent clear frame.
 static PREV_PLUGIN_DRAWS: AtomicBool = AtomicBool::new(false);
 
-/// True if Menyoo has anything to composite on top of this frame.
+/// True if x3Vice has anything to composite on top of this frame.
 /// Uses lock-free `AtomicBool` checks so closed-state overhead is ~0.5 ns (`0.00 ms` GPU!).
 pub fn has_overlay_to_draw() -> bool {
     if !enabled() {
@@ -4042,7 +4042,7 @@ pub fn record_present_overlay(
 }
 
 /// Cached optional real DirectX 12 3D gameplay backdrop PNG (`frame-3655.png` / `backdrop.png`)
-/// so `menyoo-preview` showcases Menyoo + real Vision Hax shaders offline!
+/// so `x3vice-preview` showcases x3Vice + real Vision Hax shaders offline!
 fn cached_preview_backdrop(stuff_dir: &std::path::Path) -> Option<&'static [u32]> {
     static BACKDROP: OnceLock<Option<Vec<u32>>> = OnceLock::new();
     BACKDROP
@@ -4121,14 +4121,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_menyoo_main_postfx_banners_and_mouse_cleanly() {
+    fn renders_x3vice_main_postfx_banners_and_mouse_cleanly() {
         let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = MenyooState::new();
+        let mut state = X3ViceState::new();
         state.open_menu();
-        let mut renderer = MenyooRenderer::new();
+        let mut renderer = X3ViceRenderer::new();
         renderer.render(&state);
         let non_zero = renderer.canvas.pixels.iter().filter(|&&p| p != 0).count();
-        assert!(non_zero > 50_000, "expected substantial Menyoo UI coverage, got {non_zero}");
+        assert!(non_zero > 50_000, "expected substantial x3Vice UI coverage, got {non_zero}");
 
         // Verify mouse hit-testing moves selection onto row 4 (Weapon Options) cleanly.
         let menu_x = ((0.06 + state.cfg.menu_pos_x) * CANVAS_W as f32).round() as i32;
@@ -4203,7 +4203,7 @@ mod tests {
         trainer::save_custom_theme(tmp.path(), "Neon Gold", &state.cfg).expect("save custom theme");
         let listed = trainer::list_custom_themes(tmp.path());
         assert_eq!(listed, vec!["Neon Gold".to_owned()]);
-        let mut cfg_copy = config::MenyooConfig::default();
+        let mut cfg_copy = config::X3ViceConfig::default();
         assert!(trainer::load_custom_theme(tmp.path(), "Neon Gold", &mut cfg_copy));
 
         state.open_text_prompt(menu::TextPromptKind::CustomCoords);
@@ -4272,7 +4272,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(expl.raw[0x13c..0x140].try_into().unwrap()), 0xFFFF_FFFF);
 
         // Verify all 10 newly wired features are marked LIVE (`is_live == true`) in the menu tree!
-        let check_live = |s: &mut MenyooState, sub: menu::SubmenuId, label: &str| {
+        let check_live = |s: &mut X3ViceState, sub: menu::SubmenuId, label: &str| {
             s.current_sub = sub;
             let items = s.build_items();
             let found = items.iter().find(|it| it.label == label);
@@ -4335,15 +4335,15 @@ mod tests {
         state.spooner_mode = false;
         state.sync_hook_loops();
 
-        // Optional visual verification dump over real DirectX 12 `frame-3655.png` when `MENYOO_DUMP_DIR` is set!
-        if let Ok(dir) = std::env::var("MENYOO_DUMP_DIR") {
+        // Optional visual verification dump over real DirectX 12 `frame-3655.png` when `X3VICE_DUMP_DIR` is set!
+        if let Ok(dir) = std::env::var("X3VICE_DUMP_DIR") {
             let dir = std::path::PathBuf::from(dir);
             let _ = std::fs::create_dir_all(&dir);
             let bg = postfx::find_default_backdrop(&state.stuff_dir)
                 .and_then(|p| postfx::load_png_backdrop(&p, CANVAS_W, CANVAS_H));
 
-            // 1. Pure 1:1 MAFINS Menyoo Classic Cyan Main Menu over real DirectX 12 3D frame!
-            state.cfg = config::MenyooConfig::default();
+            // 1. Pure 1:1 MAFINS x3Vice Classic Cyan Main Menu over real DirectX 12 3D frame!
+            state.cfg = config::X3ViceConfig::default();
             state.current_sub = menu::SubmenuId::MainMenu;
             state.current_op = 0;
             renderer.render(&state);
@@ -4351,7 +4351,7 @@ mod tests {
                 &renderer.canvas,
                 bg.as_deref(),
                 PostFxParams::default(),
-                &dir.join("menyoo_1to1_main.bmp"),
+                &dir.join("x3vice_1to1_main.bmp"),
             );
 
             // 2. Classic Armory shop banner + rankglobe_21x21_colour green/red toggles!
@@ -4364,7 +4364,7 @@ mod tests {
                 &renderer.canvas,
                 bg.as_deref(),
                 PostFxParams::default(),
-                &dir.join("menyoo_1to1_weapons.bmp"),
+                &dir.join("x3vice_1to1_weapons.bmp"),
             );
 
             // 3. Studio Presets submenu + Golden Hour 2.39:1 + Breaking News Live Feed ticker + Delay Badge!
@@ -4377,7 +4377,7 @@ mod tests {
             state.push_toast(
                 "Live Feed",
                 "LIVE",
-                "BREAKING: Modders ported Menyoo to DirectX 12 before target engine announced PC.",
+                "BREAKING: Modders ported x3Vice to DirectX 12 before target engine announced PC.",
                 Duration::from_secs(8),
                 false,
             );
@@ -4386,7 +4386,7 @@ mod tests {
                 &renderer.canvas,
                 bg.as_deref(),
                 PostFxParams { mode: 4, strength: 0.80, ..PostFxParams::default() },
-                &dir.join("menyoo_1to1_quirks_trailer1.bmp"),
+                &dir.join("x3vice_1to1_quirks_trailer1.bmp"),
             );
 
             // 4. Vehicle Spawner with Metro Garage shop banner + scrolling footer arrows!
@@ -4400,7 +4400,7 @@ mod tests {
                 &renderer.canvas,
                 bg.as_deref(),
                 PostFxParams::default(),
-                &dir.join("menyoo_1to1_vehicles.bmp"),
+                &dir.join("x3vice_1to1_vehicles.bmp"),
             );
         }
     }
@@ -4458,7 +4458,7 @@ mod tests {
         PREVIEW_FORCED.store(true, Ordering::Release);
         let prev_block_all = block_all_game_input_while_open();
         assert!(
-            config::MenyooConfig::default().block_all_game_input_while_open,
+            config::X3ViceConfig::default().block_all_game_input_while_open,
             "Block ALL Game Input While Menu Open must default ON out of the box"
         );
         clear_capture_close_latch();
@@ -4724,7 +4724,7 @@ mod tests {
     #[test]
     fn freecam_keybinds_save_load_and_azerty_preset_work() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let mut cfg = config::MenyooConfig::default();
+        let mut cfg = config::X3ViceConfig::default();
         assert_eq!(cfg.freecam_fwd_vk, 0x57); // W
         cfg.freecam_fwd_vk = 0x5A; // Z
         cfg.freecam_left_vk = 0x51; // Q
@@ -4733,7 +4733,7 @@ mod tests {
         cfg.freecam_toggle_vk = 0x78; // F9
         cfg.save(tmp.path()).expect("save config");
 
-        let loaded = config::MenyooConfig::load(tmp.path());
+        let loaded = config::X3ViceConfig::load(tmp.path());
         assert_eq!(loaded.freecam_fwd_vk, 0x5A);
         assert_eq!(loaded.freecam_left_vk, 0x51);
         assert_eq!(loaded.freecam_up_vk, 0x45);
@@ -4812,7 +4812,7 @@ mod tests {
         info.dw_buttons = (1 << 5) | (1 << 1) | (1 << 6); // R1 + Cross + L2
         info.dw_pov = 27000;
         info.dw_xpos = 65535;
-        info.dw_ypos = 0; // Up in WinMM -> +1.0 in Menyoo!
+        info.dw_ypos = 0; // Up in WinMM -> +1.0 in x3Vice!
         let (mask, lt, rt, lx, ly) = translate_joy_to_bridge(&info, PAD_KIND_PLAYSTATION, true);
         assert_eq!(mask & 0x0900, 0x0900, "R1 + D-Pad Left must map to RB | LEFT");
         assert_eq!(mask & 0x0004, 0x0004, "Cross must map to Select (A)");
@@ -4999,10 +4999,10 @@ mod tests {
         assert_eq!(mask_open, XINPUT_MENU_NAV_MASK);
         assert_eq!(all_btns & !mask_open, 0x4000 | 0x8000 | 0x0100 | 0x0200 | 0x0010);
 
-        // Press B (0x0008 in bridge -> 0x2000 in XInput) on Main Menu to close Menyoo:
+        // Press B (0x0008 in bridge -> 0x2000 in XInput) on Main Menu to close x3Vice:
         // While B is STILL physically held right after close, XInput MUST keep suppressing B (0x2000)!
         let _ = feed_gamepad_buttons(0x0008, true);
-        assert!(!is_open(), "B on Main Menu should close Menyoo");
+        assert!(!is_open(), "B on Main Menu should close x3Vice");
         assert_eq!(xinput_suppressed_buttons_mask_for(0, 0x2000), 0x2000, "held B must stay latched after close");
         assert_eq!(xinput_suppressed_buttons_mask_for(0, 0x4000), 0, "unrelated X stays unblocked");
 
@@ -5112,7 +5112,7 @@ mod tests {
         assert_eq!(vk_to_ascii_us_fallback(0xBA, true, true), Some(':'));
 
         // 2. End-to-end keystroke simulation typing `[2001:db8::1]:27015` into `CoopJoinAddr`!
-        let mut state = MenyooState::new();
+        let mut state = X3ViceState::new();
         state.open_text_prompt(menu::TextPromptKind::CoopJoinAddr);
         state.text_prompt.as_mut().unwrap().buffer.clear();
         let ipv6_keys: &[(usize, bool)] = &[
@@ -5180,7 +5180,7 @@ mod tests {
         assert_eq!(sanitize_clipboard_paste("\r\n\t\x00", 48), "");
 
         // 2. `apply_pasted_text_to_state` pastes IPv6 into `CoopJoinAddr` & respects 48-char cap!
-        let mut state = MenyooState::new();
+        let mut state = X3ViceState::new();
         state.open_text_prompt(menu::TextPromptKind::CoopJoinAddr);
         state.text_prompt.as_mut().unwrap().buffer.clear();
         let added = apply_pasted_text_to_state(&mut state, "  [2001:db8::1]:27015\r\n");
@@ -5286,7 +5286,7 @@ mod tests {
         let prev_en = PREVIEW_FORCED.swap(true, Ordering::SeqCst);
         let prev_block_all = block_all_game_input_while_open();
         assert!(
-            config::MenyooConfig::default().block_all_game_input_while_open,
+            config::X3ViceConfig::default().block_all_game_input_while_open,
             "Block ALL Game Input While Menu Open must default ON out of the box"
         );
         clear_capture_close_latch();
@@ -5362,7 +5362,7 @@ mod tests {
         // Simulate `WM_KEYDOWN(F7)` delivered to the subclassed swapchain HWND.
         notify_wndproc_open_key(false);
         poll_keyboard_now();
-        assert!(is_open(), "WndProc open key edge must open Menyoo cleanly");
+        assert!(is_open(), "WndProc open key edge must open x3Vice cleanly");
 
         // Verify a duplicate `WM_KEYDOWN` right after a poll toggle within 160ms is ignored!
         LAST_POLL_OPEN_MS.store(monotonic_ms(), Ordering::Relaxed);
@@ -5413,7 +5413,7 @@ mod tests {
         assert!(joy_has_activity(&non_pov, true));
 
         // 2. Anti-phantom-scroll guard: even if `D-Pad Up (0x0040)` is ALREADY stuck HIGH before
-        //    Menyoo opens (via F7 OR via RB + Left), opening the menu MUST NOT scroll or latch repeat!
+        //    x3Vice opens (via F7 OR via RB + Left), opening the menu MUST NOT scroll or latch repeat!
         const PAD_UP: u32 = 0x0040;
         const PAD_DOWN: u32 = 0x0080;
         with_state_mut(|s| {
@@ -5445,7 +5445,7 @@ mod tests {
         //    and resets cleanly after `notify_focus_lost()` (`Alt+Tab`)!
         let mut kb_timer = PressTimer::default();
         let kb_sync = AtomicBool::new(true);
-        let mut state = MenyooState::new();
+        let mut state = X3ViceState::new();
         state.open_menu();
         state.current_sub = menu::SubmenuId::MainMenu;
         state.current_op = 4;
@@ -5600,7 +5600,7 @@ mod tests {
         assert!(!telekinesis_wheel_capture_active());
         assert_eq!(take_telekinesis_wheel_delta(), 0);
 
-        // Opening Menyoo immediately yields scroll control back to the menu (`!is_open()` guard)
+        // Opening x3Vice immediately yields scroll control back to the menu (`!is_open()` guard)
         set_telekinesis_wheel_capture(true);
         assert!(telekinesis_wheel_capture_active());
         with_state_mut(|s| s.open_menu());

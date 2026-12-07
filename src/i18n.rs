@@ -1,8 +1,8 @@
-//! Zero-dependency external language pack loader (`<menyooStuff>/languages/*.json`).
+//! Zero-dependency external language pack loader (`<x3viceStuff>/languages/*.json`).
 //!
 //! Built-in English (`"en"`) short-circuits on a single relaxed `AtomicBool` load
 //! (`0.00 ms` overhead, zero locks, zero heap allocations). Any installed JSON language
-//! pack under `<menyooStuff>/languages/*.json` can be switched live without restarting.
+//! pack under `<x3viceStuff>/languages/*.json` can be switched live without restarting.
 //!
 //! Expected JSON format:
 //! ```json
@@ -644,7 +644,7 @@ fn acquire_i18n_lock_if_not_held() -> I18nTestGuard {
 }
 
 /// Serializes cross-module unit tests that mutate global `i18n` state (including indirect
-/// `MenyooState::new()` calls on other test threads) so parallel `cargo test` never races.
+/// `X3ViceState::new()` calls on other test threads) so parallel `cargo test` never races.
 #[cfg(test)]
 pub(crate) fn test_lock() -> I18nTestGuard {
     acquire_i18n_lock_if_not_held()
@@ -656,7 +656,7 @@ mod tests {
 
     fn make_temp_stuff(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_i18n_test_{tag}_{}",
+            "x3vice_i18n_test_{tag}_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

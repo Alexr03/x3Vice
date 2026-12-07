@@ -1,4 +1,4 @@
-//! Zero-compile embedded script & macro runner (`menyooStuff/scripts/*.ms` & `*.txt`).
+//! Zero-compile embedded script & macro runner (`x3viceStuff/scripts/*.ms` & `*.txt`).
 //!
 //! - Pure-Rust, zero external dependencies, non-blocking tick-by-tick execution.
 //! - **0.00 ms idle overhead** when no script is running (single relaxed `AtomicUsize` check).
@@ -40,7 +40,7 @@ pub enum ScriptStep {
     RainbomizerPeds(bool),
 }
 
-/// UI state sync events emitted by `.ms` scripts so `MenyooState` mirrors script-driven
+/// UI state sync events emitted by `.ms` scripts so `X3ViceState` mirrors script-driven
 /// toggles cleanly (preventing `sync_loop_mask()` from clobbering active script cheats).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ScriptUiSync {
@@ -90,7 +90,7 @@ pub fn has_running_scripts() -> bool {
     ACTIVE_SCRIPT_COUNT.load(Ordering::Relaxed) != 0
 }
 
-/// Ensures `menyooStuff/scripts/` exists and scans available `*.ms` and `*.txt` scripts.
+/// Ensures `x3viceStuff/scripts/` exists and scans available `*.ms` and `*.txt` scripts.
 pub fn init_scripts(stuff_dir: &Path) {
     {
         let mut g = SCRIPT_STUFF_DIR.lock().unwrap_or_else(|e| e.into_inner());
@@ -101,7 +101,7 @@ pub fn init_scripts(stuff_dir: &Path) {
     let _ = reload_scripts();
 }
 
-/// Rescans `menyooStuff/scripts/` (`*.ms` and `*.txt`, skipping `README.txt`).
+/// Rescans `x3viceStuff/scripts/` (`*.ms` and `*.txt`, skipping `README.txt`).
 pub fn reload_scripts() -> usize {
     let stuff_dir = SCRIPT_STUFF_DIR
         .lock()
@@ -170,7 +170,7 @@ pub fn reload_scripts() -> usize {
     cnt
 }
 
-/// Returns all discovered scripts in `menyooStuff/scripts/`.
+/// Returns all discovered scripts in `x3viceStuff/scripts/`.
 pub fn list_scripts() -> Vec<ScriptEntry> {
     SCRIPT_CATALOG
         .lock()
@@ -763,7 +763,7 @@ mod tests {
         assert_eq!(steps[13], ScriptStep::WaitMs(25));
 
         // Catalog load & non-blocking wait tick test
-        let dir = std::env::temp_dir().join(format!("menyoo_scripts_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("x3vice_scripts_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("scripts")).expect("create scripts dir");
         std::fs::write(dir.join("scripts").join("README.txt"), "notify Ignore | Me").unwrap();
@@ -834,7 +834,7 @@ mod tests {
         assert_eq!(outer_after, 2, "outer repeat block must survive excess nesting");
 
         // 3. Oversized (> 256 KiB) `.txt` files in `scripts/` are skipped without stalling hot-reload.
-        let dir = std::env::temp_dir().join(format!("menyoo_scripts_cap_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("x3vice_scripts_cap_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("scripts")).unwrap();
         std::fs::write(

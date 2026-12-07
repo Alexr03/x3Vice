@@ -1,9 +1,9 @@
-//! Cleanroom native DLL plugin host (`menyooStuff/plugins/*.dll`) for `menyoo-dx12` v2.7.0+.
+//! Cleanroom native DLL plugin host (`x3viceStuff/plugins/*.dll`) for `x3vice-dx12` v2.7.0+.
 //!
-//! - Stable C-ABI v1 matching `crates/menyoo-plugin-sdk` (`MENYOO_PLUGIN_API_VERSION = 1`).
+//! - Stable C-ABI v1 matching `crates/x3vice-plugin-sdk` (`X3VICE_PLUGIN_API_VERSION = 1`).
 //! - **0.00 ms idle overhead** when 0 plugins are loaded (single relaxed `AtomicUsize` check).
 //! - Safe live hot-reload (`Reload Plugins`) & clean unload (`Unload All Plugins` -> `shutdown` ->
-//!   unregister menus -> `FreeLibrary`) with structured logging to `menyooStuff/plugins.log`.
+//!   unregister menus -> `FreeLibrary`) with structured logging to `x3viceStuff/plugins.log`.
 //! - Every memory read/write from plugins goes through Win32 `VirtualQuery` page validation so a
 //!   bad plugin pointer can never crash the host process.
 
@@ -25,8 +25,8 @@ use super::hook::{self, MainThreadCmd};
 use super::menu::BRIDGE;
 use super::trainer::{self, RvaTable};
 
-/// Stable C-ABI version shared with `menyoo-plugin-sdk` v2 (100% backwards-compatible with v1 DLLs).
-pub const MENYOO_PLUGIN_API_VERSION: u32 = 2;
+/// Stable C-ABI version shared with `x3vice-plugin-sdk` v2 (100% backwards-compatible with v1 DLLs).
+pub const X3VICE_PLUGIN_API_VERSION: u32 = 2;
 
 const MAX_LOADED_PLUGINS: usize = 32;
 const MAX_PLUGIN_SUBMENUS: usize = 128;
@@ -57,13 +57,13 @@ pub type ToggleCallback = extern "C" fn(enabled: bool, user_data: usize);
 pub type SliderCallback = extern "C" fn(value: f32, user_data: usize);
 
 type PluginInitFn =
-    unsafe extern "C" fn(api: *const MenyooPluginApi, out_info: *mut MenyooPluginInfo) -> i32;
+    unsafe extern "C" fn(api: *const X3VicePluginApi, out_info: *mut X3VicePluginInfo) -> i32;
 type PluginTickFn = extern "C" fn();
 type PluginShutdownFn = extern "C" fn();
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct MenyooPluginInfo {
+pub struct X3VicePluginInfo {
     pub api_version: u32,
     pub name: *const c_char,
     pub version: *const c_char,
@@ -71,10 +71,10 @@ pub struct MenyooPluginInfo {
     pub description: *const c_char,
 }
 
-impl Default for MenyooPluginInfo {
+impl Default for X3VicePluginInfo {
     fn default() -> Self {
         Self {
-            api_version: MENYOO_PLUGIN_API_VERSION,
+            api_version: X3VICE_PLUGIN_API_VERSION,
             name: std::ptr::null(),
             version: std::ptr::null(),
             author: std::ptr::null(),
@@ -85,7 +85,7 @@ impl Default for MenyooPluginInfo {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct MenyooPluginApi {
+pub struct X3VicePluginApi {
     pub api_version: u32,
     pub struct_size: u32,
     pub log: extern "C" fn(level: u32, msg: *const c_char),
@@ -142,9 +142,9 @@ pub struct MenyooPluginApi {
     pub draw_overlay_text: extern "C" fn(x: i32, y: i32, text: *const c_char, rgba: u32),
 }
 
-static HOST_PLUGIN_API: MenyooPluginApi = MenyooPluginApi {
-    api_version: MENYOO_PLUGIN_API_VERSION,
-    struct_size: size_of::<MenyooPluginApi>() as u32,
+static HOST_PLUGIN_API: X3VicePluginApi = X3VicePluginApi {
+    api_version: X3VICE_PLUGIN_API_VERSION,
+    struct_size: size_of::<X3VicePluginApi>() as u32,
     log: host_log,
     notify: host_notify,
     game_base: host_game_base,
@@ -389,7 +389,7 @@ pub fn update_world_snapshot(ped: u64, veh: u64, xyz: Option<[f32; 3]>) {
     }
 }
 
-/// Ensures `menyooStuff/plugins/` exists and loads all `*.dll` plugins if `enabled == true`.
+/// Ensures `x3viceStuff/plugins/` exists and loads all `*.dll` plugins if `enabled == true`.
 pub fn init_plugins(stuff_dir: &Path, enabled: bool) {
     PLUGINS_ENABLED.store(enabled, Ordering::Release);
     {
@@ -405,7 +405,7 @@ pub fn init_plugins(stuff_dir: &Path, enabled: bool) {
     let _ = reload_plugins();
 }
 
-/// Unloads any active plugins and scans `menyooStuff/plugins/*.dll` fresh.
+/// Unloads any active plugins and scans `x3viceStuff/plugins/*.dll` fresh.
 /// Returns `(loaded_count, error_count)`.
 pub fn reload_plugins() -> (usize, usize) {
     let _life = PLUGIN_LIFECYCLE_LOCK
@@ -557,19 +557,19 @@ fn load_single_plugin_locked(path: &Path) -> Result<String, String> {
     }
 
     // SAFETY: Valid `HMODULE` + NUL-terminated ASCII symbol names.
-    let init_sym = unsafe { GetProcAddress(hmod, b"menyoo_plugin_init\0".as_ptr()) };
+    let init_sym = unsafe { GetProcAddress(hmod, b"x3vice_plugin_init\0".as_ptr()) };
     let Some(init_raw) = init_sym else {
         unsafe {
             let _ = FreeLibrary(hmod);
         }
-        return Err(format!("{filename}: missing required export `menyoo_plugin_init`"));
+        return Err(format!("{filename}: missing required export `x3vice_plugin_init`"));
     };
     let tick_fn: Option<PluginTickFn> =
-        unsafe { GetProcAddress(hmod, b"menyoo_plugin_tick\0".as_ptr()) }.map(|f| unsafe {
+        unsafe { GetProcAddress(hmod, b"x3vice_plugin_tick\0".as_ptr()) }.map(|f| unsafe {
             std::mem::transmute::<unsafe extern "system" fn() -> isize, PluginTickFn>(f)
         });
     let shutdown_fn: Option<PluginShutdownFn> =
-        unsafe { GetProcAddress(hmod, b"menyoo_plugin_shutdown\0".as_ptr()) }.map(|f| unsafe {
+        unsafe { GetProcAddress(hmod, b"x3vice_plugin_shutdown\0".as_ptr()) }.map(|f| unsafe {
             std::mem::transmute::<unsafe extern "system" fn() -> isize, PluginShutdownFn>(f)
         });
     let init_fn: PluginInitFn = unsafe {
@@ -585,7 +585,7 @@ fn load_single_plugin_locked(path: &Path) -> Result<String, String> {
         tok
     };
 
-    let mut info = MenyooPluginInfo::default();
+    let mut info = X3VicePluginInfo::default();
     let init_res = catch_unwind(AssertUnwindSafe(|| unsafe {
         init_fn(&HOST_PLUGIN_API, &mut info)
     }));
@@ -597,7 +597,7 @@ fn load_single_plugin_locked(path: &Path) -> Result<String, String> {
             unsafe {
                 let _ = FreeLibrary(hmod);
             }
-            return Err(format!("{filename}: menyoo_plugin_init panicked"));
+            return Err(format!("{filename}: x3vice_plugin_init panicked"));
         }
     };
 
@@ -606,10 +606,10 @@ fn load_single_plugin_locked(path: &Path) -> Result<String, String> {
         unsafe {
             let _ = FreeLibrary(hmod);
         }
-        return Err(format!("{filename}: menyoo_plugin_init returned error code {rc}"));
+        return Err(format!("{filename}: x3vice_plugin_init returned error code {rc}"));
     }
 
-    if info.api_version == 0 || info.api_version > MENYOO_PLUGIN_API_VERSION {
+    if info.api_version == 0 || info.api_version > X3VICE_PLUGIN_API_VERSION {
         if let Some(shutdown) = shutdown_fn {
             let _ = catch_unwind(AssertUnwindSafe(|| shutdown()));
         }
@@ -619,7 +619,7 @@ fn load_single_plugin_locked(path: &Path) -> Result<String, String> {
         }
         return Err(format!(
             "{filename}: unsupported plugin API version {} (supported 1..={})",
-            info.api_version, MENYOO_PLUGIN_API_VERSION
+            info.api_version, X3VICE_PLUGIN_API_VERSION
         ));
     }
 
@@ -627,7 +627,7 @@ fn load_single_plugin_locked(path: &Path) -> Result<String, String> {
     let version = read_cstr_opt(info.version).unwrap_or_else(|| "1.0.0".to_owned());
     let author = read_cstr_opt(info.author).unwrap_or_else(|| "Unknown".to_owned());
     let description =
-        read_cstr_opt(info.description).unwrap_or_else(|| "Native Menyoo DX12 plugin".to_owned());
+        read_cstr_opt(info.description).unwrap_or_else(|| "Native x3Vice DX12 plugin".to_owned());
 
     let mut reg = PLUGIN_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     reg.active_init_token = 0;
@@ -667,7 +667,7 @@ fn rollback_plugin_registrations(token: u32) {
     }
 }
 
-/// Runs every loaded plugin's optional `menyoo_plugin_tick()` on the main simulation thread.
+/// Runs every loaded plugin's optional `x3vice_plugin_tick()` on the main simulation thread.
 /// **0.00 ms** when 0 plugins are loaded (single relaxed atomic check).
 pub fn tick_plugins() {
     if PLUGIN_COUNT.load(Ordering::Relaxed) == 0 {
@@ -1437,12 +1437,12 @@ mod tests {
         unload_all_plugins();
         assert!(!has_loaded_plugins());
         assert_eq!(loaded_count(), 0);
-        // Verify ABI struct sizes match `menyoo-plugin-sdk` v2 (14 v1 + 10 v2 callbacks = 24).
-        assert_eq!(HOST_PLUGIN_API.api_version, MENYOO_PLUGIN_API_VERSION);
-        assert_eq!(HOST_PLUGIN_API.struct_size as usize, size_of::<MenyooPluginApi>());
-        assert_eq!(size_of::<MenyooPluginInfo>(), size_of::<u64>() * 5);
+        // Verify ABI struct sizes match `x3vice-plugin-sdk` v2 (14 v1 + 10 v2 callbacks = 24).
+        assert_eq!(HOST_PLUGIN_API.api_version, X3VICE_PLUGIN_API_VERSION);
+        assert_eq!(HOST_PLUGIN_API.struct_size as usize, size_of::<X3VicePluginApi>());
+        assert_eq!(size_of::<X3VicePluginInfo>(), size_of::<u64>() * 5);
         assert_eq!(
-            size_of::<MenyooPluginApi>(),
+            size_of::<X3VicePluginApi>(),
             size_of::<u32>() * 2 + size_of::<usize>() * 24
         );
 

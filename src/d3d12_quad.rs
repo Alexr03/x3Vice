@@ -271,7 +271,7 @@ fn compile_hlsl_src(src: &str, entry: PCSTR, target: PCSTR) -> Option<ID3DBlob> 
                     String::from_utf8_lossy(bytes).into_owned()
                 })
                 .unwrap_or_else(|| "unknown D3DCompile error".into());
-            tracing::warn!(error = %msg, "Menyoo d3d12_quad HLSL compile failed");
+            tracing::warn!(error = %msg, "x3Vice d3d12_quad HLSL compile failed");
             None
         }
     }
@@ -582,7 +582,7 @@ pub fn normalize_rtv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
     }
 }
 
-/// Chooses a D3D12-legal SRV format for Menyoo's sRGB-encoded 2D overlay canvas:
+/// Chooses a D3D12-legal SRV format for x3Vice's sRGB-encoded 2D overlay canvas:
 /// `_TYPELESS` overlay textures (`GpuSurface`) resolve to `_UNORM_SRGB` on `_SRGB` and linear
 /// scRGB HDR (`R16G16B16A16_FLOAT`) swapchains for accurate gamma decode without double-gamma
 /// washout, and to `_UNORM` on standard `_UNORM` / HDR10 swapchains. Already-typed textures keep
@@ -723,7 +723,7 @@ pub fn record_fullscreen_quad(
     true
 }
 
-/// Records the Menyoo Vision Hax / Color Grading fullscreen shader pass from
+/// Records the x3Vice Vision Hax / Color Grading fullscreen shader pass from
 /// `scene` (`PIXEL_SHADER_RESOURCE`) into `back` (`RENDER_TARGET`).
 #[cfg(windows)]
 pub fn record_postfx(
@@ -935,7 +935,7 @@ pub fn record_postfx_on_backbuffer(
                 scratch_guard.len() - 1
             }
             (Err(e), _) => {
-                tracing::warn!(error = %e, "Menyoo Vision Hax scratch copy creation failed");
+                tracing::warn!(error = %e, "x3Vice Vision Hax scratch copy creation failed");
                 return false;
             }
             _ => return false,

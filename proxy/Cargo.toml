@@ -1,10 +1,10 @@
 [package]
-name = "menyoo-dx12-proxy"
+name = "x3vice-dx12-proxy"
 version = "3.1.8"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Universal DirectX 12 dxgi.dll drop-in proxy loader for menyoo-dx12."
+description = "Universal DirectX 12 dxgi.dll drop-in proxy loader for x3vice-dx12."
 
 [lib]
 name = "dxgi"
@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [dependencies]
-menyoo-dx12 = { path = ".." }
+x3vice-dx12 = { path = ".." }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

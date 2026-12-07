@@ -5,8 +5,8 @@ Cargo.lock
 *.pdb
 *.log
 *.tmp
-menyooStuff/rvas.json
-menyooStuff/Outfits/*.json
-menyooStuff/Vehicles/*.json
-menyooStuff/Spooner/*.json
+x3viceStuff/rvas.json
+x3viceStuff/Outfits/*.json
+x3viceStuff/Vehicles/*.json
+x3viceStuff/Spooner/*.json
 !config/rvas.example.json

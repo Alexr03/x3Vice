@@ -1,9 +1,9 @@
-//! Menyoo DX12 — Live Visual Preview PNG Cards (`menyooStuff/Previews/{vehicles,weapons,peds,props,weathers}/*.png`).
+//! x3Vice DX12 — Live Visual Preview PNG Cards (`x3viceStuff/Previews/{vehicles,weapons,peds,props,weathers}/*.png`).
 //!
 //! Decodes real external 8-bit RGB/RGBA PNGs via `postfx::load_png_backdrop` (using the
 //! workspace's existing `zlib-rs` dependency) with an in-memory thumbnail cache (zero per-frame
 //! disk I/O), and supports live in-game viewport snapping to save new `.png` previews directly
-//! into `menyooStuff/Previews/`.
+//! into `x3viceStuff/Previews/`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -76,7 +76,7 @@ pub fn slugify(s: &str) -> String {
     out
 }
 
-/// Maps Menyoo's live vehicle category label (`"Bikes & Cycles"`, `"Cars"`, `"Helicopters"`, ...)
+/// Maps x3Vice's live vehicle category label (`"Bikes & Cycles"`, `"Cars"`, `"Helicopters"`, ...)
 /// + optional vehicle name hints onto the best studio preview PNG slug.
 pub fn vehicle_category_slug(category: &str, name: &str) -> &'static str {
     let c = category.to_ascii_lowercase();
@@ -237,7 +237,7 @@ pub fn weather_category_slug(name: &str) -> &'static str {
     }
 }
 
-/// Bounded LRU in-memory RGBA (`0xFFRRGGBB`) thumbnail cache for `menyooStuff/Previews/*.png`.
+/// Bounded LRU in-memory RGBA (`0xFFRRGGBB`) thumbnail cache for `x3viceStuff/Previews/*.png`.
 ///
 /// Caches both decoded thumbnails (bounded to `MAX_ENTRIES = 64` via true LRU eviction)
 /// and negative path misses (cleared on `clear()` / live preview snap) so browsing menus

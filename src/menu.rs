@@ -1,4 +1,4 @@
-//! Complete Menyoo DX12 — Universal DirectX 12 Overlay menu tree, submenu stack,
+//! Complete x3Vice DX12 — Universal DirectX 12 Overlay menu tree, submenu stack,
 //! rainbow fader, bottom-left feed notifications, and live Host runtime bridge.
 //!
 //! Menu layout, navigation rules (`MENU_MAXOP = 14`, `MENU_SCROLLOP = 8`,
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU8, AtomicU32, AtomicU64, At
 use std::time::{Duration, Instant};
 
 use super::config::{
-    FREECAM_CYCLE_KEYS, MenuFont, MenyooConfig, OPEN_KEYS, PRESET_COLOURS, Rgba, StartupPreset,
+    FREECAM_CYCLE_KEYS, MenuFont, X3ViceConfig, OPEN_KEYS, PRESET_COLOURS, Rgba, StartupPreset,
     THEMES, resolve_stuff_dir, vk_name,
 };
 use super::hook::{self, MainThreadCmd};
@@ -63,7 +63,7 @@ fn is_aquatic_animal_name(name: &str, model_name: &str) -> bool {
 /// Global live controls read on hot paths by `ambient.rs`, `host.rs`, `perfmon.rs`,
 /// `gameinput.rs`, and `pc_kbm.rs` with zero lock contention.
 pub struct LiveBridge {
-    /// True while Menyoo is open (tells `gameinput.rs` to suppress menu keys/buttons).
+    /// True while x3Vice is open (tells `gameinput.rs` to suppress menu keys/buttons).
     pub menu_open: AtomicBool,
     /// Active open/close virtual key (`VK_F8` = 0x77 by default).
     pub open_vk: AtomicU32,
@@ -109,7 +109,7 @@ pub struct LiveBridge {
     pub pad_rt_u8: AtomicU32,
     pub pad_lx_bits: AtomicU32,
     pub pad_ly_bits: AtomicU32,
-    /// Pending frame capture request from Menyoo.
+    /// Pending frame capture request from x3Vice.
     pub capture_requested: AtomicBool,
     /// Lock-free visibility bit (`0.00 ms` bypass in `host.rs` when false!).
     pub overlay_active: AtomicBool,
@@ -138,9 +138,9 @@ pub struct LiveBridge {
     pub awaiting_rebind: AtomicBool,
     /// True while an in-menu keyboard text prompt (Search / Hash / Coords / Name) is open.
     pub text_prompt_active: AtomicBool,
-    /// Mirrors `menyooConfig.ini` `[settings] proxy_log_enabled` lock-free for `dxgi.dll`.
+    /// Mirrors `x3viceConfig.ini` `[settings] proxy_log_enabled` lock-free for `dxgi.dll`.
     pub proxy_log_enabled: AtomicBool,
-    /// Mirrors `menyooConfig.ini` `[hud] display_telemetry` lock-free for OS VRAM/RAM query gating.
+    /// Mirrors `x3viceConfig.ini` `[hud] display_telemetry` lock-free for OS VRAM/RAM query gating.
     pub display_telemetry: AtomicBool,
     /// Cinema FreeCam Roll input (`-1` = roll left Q/LB/L1, `0` = neutral, `+1` = roll right E/RB/R1).
     pub freecam_roll_input: AtomicI8,
@@ -321,7 +321,7 @@ fn enqueue_catalog_scan(kind: CatalogScanKind, base: u64, rvas: &RvaTable, silen
     }
     if !CATALOG_WORKER_RUNNING.swap(true, Ordering::AcqRel) {
         let _ = std::thread::Builder::new()
-            .name("menyoo-dx12-catalog-worker".into())
+            .name("x3vice-dx12-catalog-worker".into())
             .spawn(catalog_worker_loop);
     }
     queued
@@ -551,7 +551,7 @@ impl FontTarget {
 pub enum ItemRight {
     None,
     SubmenuArrow,
-    /// Menyoo's iconic circular green/red `rankglobe_21x21_colour` ON/OFF dot!
+    /// x3Vice's iconic circular green/red `rankglobe_21x21_colour` ON/OFF dot!
     ToggleGlobe(bool),
     /// Checkmark / blank box (`TICKOL::TICK` / `TICKOL::BOXTICK`).
     Tick(bool),
@@ -902,7 +902,7 @@ pub enum Action {
     CleanActiveWeapon,
     ToggleFastReloadFlag,
     CycleWeaponAmmoType,
-    // Schema v9.0 Full Menyoo Remake: Armed Defenders/Attackers, Gang Wars, Vehicle Wheel/Stunts, World Chaos & Spooner DB
+    // Schema v9.0 Full x3Vice Remake: Armed Defenders/Attackers, Gang Wars, Vehicle Wheel/Stunts, World Chaos & Spooner DB
     CyclePedSpawnRole,
     CyclePedWeapon,
     TogglePedSpawnInvincible,
@@ -2008,10 +2008,10 @@ pub struct SavedCoord {
     pub coords: [f32; 3],
 }
 
-/// Complete Menyoo menu runtime state.
-pub struct MenyooState {
+/// Complete x3Vice menu runtime state.
+pub struct X3ViceState {
     pub stuff_dir: PathBuf,
-    pub cfg: MenyooConfig,
+    pub cfg: X3ViceConfig,
     pub is_open: bool,
     pub first_open_done: bool,
     pub current_sub: SubmenuId,
@@ -2054,7 +2054,7 @@ pub struct MenyooState {
     pub rapid_fire: bool,
     pub rapid_fire_hz: u32,
 
-    // Classic Menyoo trainer toggles (persisted & bridge-ready for Engine scrNative)
+    // Classic x3Vice trainer toggles (persisted & bridge-ready for Engine scrNative)
     pub player_invincible: bool,
     pub player_invisible: bool,
     pub player_no_ragdoll: bool,
@@ -2501,13 +2501,13 @@ pub struct MenyooState {
     last_ui_anim_tick: Option<Instant>,
 }
 
-impl MenyooState {
+impl X3ViceState {
     pub fn new() -> Self {
         Self::new_in_dir(resolve_stuff_dir())
     }
 
     fn new_in_dir(stuff_dir: PathBuf) -> Self {
-        let cfg = MenyooConfig::load(&stuff_dir);
+        let cfg = X3ViceConfig::load(&stuff_dir);
         let rvas = RvaTable::load(&stuff_dir);
         let favourite_coords = trainer::load_favourites(&stuff_dir);
         let custom_themes = trainer::list_custom_themes(&stuff_dir);
@@ -2520,8 +2520,8 @@ impl MenyooState {
         sound::set_volume(cfg.sound_volume);
         sound::load_custom_bank(&stuff_dir.join("Sounds"));
 
-        // Seed lighting sliders from launch env vars so Menyoo starts matching Run12!
-        let ambient_level = std::env::var("MENYOO_DX12_AMBIENT")
+        // Seed lighting sliders from launch env vars so x3Vice starts matching Run12!
+        let ambient_level = std::env::var("X3VICE_DX12_AMBIENT")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
@@ -2529,21 +2529,21 @@ impl MenyooState {
         let ambient_tint = parse_env_tint().unwrap_or([214, 230, 255]);
         let (ssao_strength, ssao_radius) = parse_env_shade().unwrap_or((1.10, 0.70));
         let ambient_hemi =
-            std::env::var_os("MENYOO_DX12_AMBIENT_HEMI").is_none_or(|v| v != "0");
+            std::env::var_os("X3VICE_DX12_AMBIENT_HEMI").is_none_or(|v| v != "0");
 
-        let mouse_sens = std::env::var("MENYOO_DX12_MOUSE_SENS")
+        let mouse_sens = std::env::var("X3VICE_DX12_MOUSE_SENS")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(1.0);
-        let mouse_deadzone = std::env::var("MENYOO_DX12_MOUSE_DEADZONE")
+        let mouse_deadzone = std::env::var("X3VICE_DX12_MOUSE_DEADZONE")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite())
             .unwrap_or(0.22)
             .clamp(0.0, 0.5);
         let mouse_invert_y =
-            std::env::var_os("MENYOO_DX12_MOUSE_INVERT_Y").is_some_and(|v| v == "1");
+            std::env::var_os("X3VICE_DX12_MOUSE_INVERT_Y").is_some_and(|v| v == "1");
 
         let disable_all_npcs = cfg.disable_all_npcs;
         let disable_all_traffic = cfg.disable_all_traffic;
@@ -2791,7 +2791,7 @@ impl MenyooState {
             veh_radio_muted: false,
             veh_tint_param: 0.0,
             veh_alpha: 255,
-            veh_plate_text: "MENYOO".into(),
+            veh_plate_text: "X3VICE".into(),
             explosion_tag_idx: 0,
             wep_triggerbot: false,
             wep_tranq_rounds: false,
@@ -3061,7 +3061,7 @@ impl MenyooState {
             state.push_toast(
                 "",
                 "",
-                &format!("Menyoo PC (Metro) loaded. Press {key} or RB + Left. (Still not F8!)"),
+                &format!("x3Vice PC (Metro) loaded. Press {key} or RB + Left. (Still not F8!)"),
                 Duration::from_secs(7),
                 false,
             );
@@ -3193,10 +3193,10 @@ impl MenyooState {
         }
     }
 
-    /// Hot-reloads `menyooConfig.ini`, `rvas.json`, `Favourites.ini`, and `Sounds/*.wav`
+    /// Hot-reloads `x3viceConfig.ini`, `rvas.json`, `Favourites.ini`, and `Sounds/*.wav`
     /// without restarting the game (`Ctrl+F7`).
     pub fn hot_reload_all(&mut self) {
-        self.cfg = MenyooConfig::load(&self.stuff_dir);
+        self.cfg = X3ViceConfig::load(&self.stuff_dir);
         self.rvas = RvaTable::load(&self.stuff_dir);
         self.disable_all_npcs = self.cfg.disable_all_npcs;
         self.disable_all_traffic = self.cfg.disable_all_traffic;
@@ -3275,7 +3275,7 @@ impl MenyooState {
         let (np, nv, nw, no) = crate::names::stats();
         let names_tot = np + nv + nw + no;
         self.push_toast(
-            "Menyoo Hot-Reload",
+            "x3Vice Hot-Reload",
             "Ctrl+F7 Live Reload",
             &format!("Reloaded INI, Favourites, {n} RVAs & {names_tot} Names."),
             Duration::from_secs(4),
@@ -4237,22 +4237,22 @@ impl MenyooState {
             ),
             TextPromptKind::SaveCustomTheme => (
                 "Save Custom Theme (.ini)",
-                "Saved to menyooStuff/Themes/<name>.ini",
+                "Saved to x3viceStuff/Themes/<name>.ini",
                 "My Vice Theme".into(),
             ),
             TextPromptKind::SaveCustomVehicle => (
                 "Save Custom Vehicle Preset (.json)",
-                "Saved to menyooStuff/Vehicles/<name>.json",
+                "Saved to x3viceStuff/Vehicles/<name>.json",
                 format!("Vice Ride #{}", self.saved_vehicles.len() + 1),
             ),
             TextPromptKind::SaveSpoonerScene => (
                 "Save Object Spooner Scene (.json)",
-                "Saved to menyooStuff/Spooner/<name>.json",
+                "Saved to x3viceStuff/Spooner/<name>.json",
                 format!("Metro Map #{}", self.spooner_scenes.len() + 1),
             ),
             TextPromptKind::SaveSpoonerMapName => (
                 "Save Stunt / Spooner Map (.json)",
-                "Saved to menyooStuff/Maps/<name>.json (transforms + attachments)",
+                "Saved to x3viceStuff/Maps/<name>.json (transforms + attachments)",
                 format!("Stunt Map #{}", self.spooner_maps.len() + 1),
             ),
             TextPromptKind::CoopJoinAddr => (
@@ -4262,7 +4262,7 @@ impl MenyooState {
             ),
             TextPromptKind::SaveOutfit => (
                 "Save Wardrobe Outfit (.json)",
-                "Saved to menyooStuff/Outfits/<name>.json",
+                "Saved to x3viceStuff/Outfits/<name>.json",
                 format!("Vice Outfit #{}", self.saved_outfits.len() + 1),
             ),
             TextPromptKind::CustomPlate => (
@@ -4320,7 +4320,7 @@ impl MenyooState {
             ),
             TextPromptKind::SavePartPreset => (
                 "Save Wardrobe Parts Preset (.json)",
-                "Saves copied/inspected clothing parts to menyooStuff/saved_outfits.json",
+                "Saves copied/inspected clothing parts to x3viceStuff/saved_outfits.json",
                 format!("Part Set #{}", self.saved_part_presets.len() + 1),
             ),
             TextPromptKind::LiveStatSearch => (
@@ -4345,7 +4345,7 @@ impl MenyooState {
             ),
             TextPromptKind::SaveBookmarkName => (
                 "Save Custom Teleport Bookmark",
-                "Saves current XYZ & heading into menyooStuff/teleports.json",
+                "Saves current XYZ & heading into x3viceStuff/teleports.json",
                 format!("Spot #{}", self.teleport_bookmarks.len() + 1),
             ),
             TextPromptKind::GlobalMenuSearch => (
@@ -4520,10 +4520,10 @@ impl MenyooState {
                 if let [x, y, z] = nums[..] && x.is_finite() && y.is_finite() && z.is_finite() {
                     self.custom_coords = [x, y, z];
                     sound::play(MenuSound::Select);
-                    self.push_toast("Menyoo Teleport", "Coordinates Set", &format!("{x:.1}, {y:.1}, {z:.1}"), Duration::from_secs(3), false);
+                    self.push_toast("x3Vice Teleport", "Coordinates Set", &format!("{x:.1}, {y:.1}, {z:.1}"), Duration::from_secs(3), false);
                 } else {
                     sound::play(MenuSound::Error);
-                    self.push_toast("Menyoo Teleport", "Parse Error", "Enter 3 numbers: X, Y, Z", Duration::from_secs(3), false);
+                    self.push_toast("x3Vice Teleport", "Parse Error", "Enter 3 numbers: X, Y, Z", Duration::from_secs(3), false);
                 }
             }
             TextPromptKind::FavouriteName => {
@@ -4542,7 +4542,7 @@ impl MenyooState {
                     Ok(()) => {
                         self.custom_themes = trainer::list_custom_themes(&self.stuff_dir);
                         sound::play(MenuSound::Select);
-                        self.push_toast("Menyoo Themes", "Saved Custom Theme", val, Duration::from_secs(4), true);
+                        self.push_toast("x3Vice Themes", "Saved Custom Theme", val, Duration::from_secs(4), true);
                     }
                     Err(_) => sound::play(MenuSound::Error),
                 }
@@ -4608,7 +4608,7 @@ impl MenyooState {
                         self.push_toast(
                             "Apex Customs",
                             "Saved Shareable JSON",
-                            &format!("Saved menyooStuff\\Vehicles\\{val}.json — copy & share with friends!"),
+                            &format!("Saved x3viceStuff\\Vehicles\\{val}.json — copy & share with friends!"),
                             Duration::from_secs(5),
                             true,
                         );
@@ -4626,7 +4626,7 @@ impl MenyooState {
                         self.push_toast(
                             "Object Spooner",
                             "Scene Saved",
-                            &format!("Saved \"{val}\" ({count} entities) to menyooStuff/Spooner/"),
+                            &format!("Saved \"{val}\" ({count} entities) to x3viceStuff/Spooner/"),
                             Duration::from_secs(4),
                             true,
                         );
@@ -4644,7 +4644,7 @@ impl MenyooState {
                         self.push_toast(
                             "Stunt Maps",
                             "Map Saved",
-                            &format!("Saved \"{val}\" ({count} entities) to menyooStuff/Maps/!"),
+                            &format!("Saved \"{val}\" ({count} entities) to x3viceStuff/Maps/!"),
                             Duration::from_secs(4),
                             true,
                         );
@@ -4727,7 +4727,7 @@ impl MenyooState {
                             "Wardrobe",
                             "Outfit Saved",
                             &format!(
-                                "Saved \"{val}\" ({item_cnt} parts, {morph_cnt} morphs) to menyooStuff/Outfits/!"
+                                "Saved \"{val}\" ({item_cnt} parts, {morph_cnt} morphs) to x3viceStuff/Outfits/!"
                             ),
                             Duration::from_secs(4),
                             true,
@@ -4980,7 +4980,7 @@ impl MenyooState {
                             self.push_toast(
                                 "Part Saver",
                                 "Preset Saved",
-                                &format!("Saved '{val}' ({part_cnt} parts) to menyooStuff/saved_outfits.json!"),
+                                &format!("Saved '{val}' ({part_cnt} parts) to x3viceStuff/saved_outfits.json!"),
                                 Duration::from_secs(3),
                                 true,
                             );
@@ -5248,7 +5248,7 @@ impl MenyooState {
         }
     }
 
-    /// Runs an on-demand case-insensitive search across all Menyoo submenus (`0 ms` idle cost —
+    /// Runs an on-demand case-insensitive search across all x3Vice submenus (`0 ms` idle cost —
     /// executes strictly when the user submits a Global Menu Search query!).
     pub fn run_global_menu_search(&mut self, query_raw: &str) {
         let q = query_raw.trim();
@@ -5419,7 +5419,7 @@ impl MenyooState {
         );
     }
 
-    /// Quick hotkeys usable even while Menyoo is closed (`Alt+H/B/V/T`).
+    /// Quick hotkeys usable even while x3Vice is closed (`Alt+H/B/V/T`).
     pub fn run_quick_hotkey(&mut self, code: u8) {
         if !self.cfg.quick_hotkeys {
             return;
@@ -5460,7 +5460,7 @@ impl MenyooState {
         self.dirty = true;
     }
 
-    /// Handles classic Menyoo Mouse Support (`Menu::bit_mouse`) in `1920x1080` canvas coords.
+    /// Handles classic x3Vice Mouse Support (`Menu::bit_mouse`) in `1920x1080` canvas coords.
     /// Returns `true` when PlayStation (PS5 DualSense / PS4) prompt badges should be rendered
     /// (respecting `Settings -> Controller Prompts` override and auto-detected `BRIDGE.pad_kind`).
     pub fn use_playstation_glyphs(&self) -> bool {
@@ -5589,7 +5589,7 @@ impl MenyooState {
         }
     }
 
-    /// Re-pushes all persisted `menyooConfig.ini` toggles into `hook.rs` AFTER the hook is live
+    /// Re-pushes all persisted `x3viceConfig.ini` toggles into `hook.rs` AFTER the hook is live
     /// and the local player ped has spawned (fixes settings dropped before `hook::is_installed()`!).
     pub fn apply_boot_persisted_config(&mut self) {
         self.player_no_hit_reactions = self.cfg.no_hit_reactions;
@@ -6149,7 +6149,7 @@ impl MenyooState {
         for (title, sub, body) in crate::scripts::drain_script_toasts() {
             self.push_toast(&title, &sub, &body, Duration::from_secs(4), true);
         }
-        // Mirror `.ms` script toggles into `MenyooState` so `sync_loop_mask()` never clobbers them!
+        // Mirror `.ms` script toggles into `X3ViceState` so `sync_loop_mask()` never clobbers them!
         let mut script_synced = false;
         for ev in crate::scripts::drain_ui_sync() {
             match ev {
@@ -6378,7 +6378,7 @@ impl MenyooState {
             .overlay_active
             .store(self.has_visible_hud(), Ordering::Release);
 
-        // Authentic Menyoo 20 ms Rainbow Fader (`TickRainbowFader` in Routine.cpp).
+        // Authentic x3Vice 20 ms Rainbow Fader (`TickRainbowFader` in Routine.cpp).
         if self.cfg.rainbow_mode
             && self.is_open
             && now.duration_since(self.last_rainbow_tick) >= Duration::from_millis(20)
@@ -6425,7 +6425,7 @@ impl MenyooState {
                 self.dirty = true;
             }
         }
-        // Periodic config sync every 30s (matching `TickMenyooConfig` in Routine.cpp).
+        // Periodic config sync every 30s (matching `TickX3ViceConfig` in Routine.cpp).
         if self.cfg.sync_with_config
             && now.duration_since(self.last_auto_save) >= Duration::from_secs(30)
         {
@@ -6463,7 +6463,7 @@ impl MenyooState {
             self.push_toast(
                 "",
                 "",
-                "Menyoo DX12 Overlay — Pure-Rust DirectX 12 Mod Menu",
+                "x3Vice DX12 Overlay — Pure-Rust DirectX 12 Mod Menu",
                 Duration::from_secs(7),
                 true,
             );
@@ -6781,7 +6781,7 @@ impl MenyooState {
 
     pub fn current_title(&self) -> String {
         match self.current_sub {
-            SubmenuId::MainMenu => "MENYOO".into(),
+            SubmenuId::MainMenu => "x3Vice".into(),
             SubmenuId::Players => "Players".into(),
             SubmenuId::PlayerOptions => "Player Options".into(),
             SubmenuId::InventoryItems => "Inventory & Consumables".into(),
@@ -6807,7 +6807,7 @@ impl MenyooState {
             SubmenuId::VehicleOptions => "Vehicle Options".into(),
             SubmenuId::VehicleTechSystems => "Vehicle Tech Systems".into(),
             SubmenuId::VehicleSpawner => "Vehicle Spawner".into(),
-            SubmenuId::VehicleCustoms => "Menyoo Customs".into(),
+            SubmenuId::VehicleCustoms => "x3Vice Customs".into(),
             SubmenuId::VehicleLscMods => "Vehicle LSC Mods".into(),
             SubmenuId::VehicleTuningIds => "Tuning & Mod IDs".into(),
             SubmenuId::VehicleExtras => "Extras (1-13) & Neon".into(),
@@ -6879,7 +6879,7 @@ impl MenyooState {
                     items.push(MenuItem::option(
                         &format!("Search Menu: \"{}\" ({hits_len})", self.global_menu_search_query),
                         Action::OpenTextPrompt(TextPromptKind::GlobalMenuSearch),
-                        "Type a new query to search every option across all Menyoo submenus (Ctrl+F)!",
+                        "Type a new query to search every option across all x3Vice submenus (Ctrl+F)!",
                         true,
                     ));
                     items.push(MenuItem::option(
@@ -6915,7 +6915,7 @@ impl MenyooState {
                     items.push(MenuItem::option(
                         "Search Menu Options... [Ctrl+F]",
                         Action::OpenTextPrompt(TextPromptKind::GlobalMenuSearch),
-                        "Instant search across every option in Menyoo — press Enter to jump straight to any feature!",
+                        "Instant search across every option in x3Vice — press Enter to jump straight to any feature!",
                         true,
                     ));
                     items.push(MenuItem::submenu("Players", SubmenuId::Players, "Active session & hardware status", true));
@@ -6941,20 +6941,20 @@ impl MenyooState {
                     } else {
                         format!("Scripts & Macros ({s_cnt})")
                     };
-                    items.push(MenuItem::submenu(&s_lbl, SubmenuId::Scripts, "Run zero-compile .ms / .txt automation macros from menyooStuff/scripts/", true));
+                    items.push(MenuItem::submenu(&s_lbl, SubmenuId::Scripts, "Run zero-compile .ms / .txt automation macros from x3viceStuff/scripts/", true));
                     let p_cnt = crate::plugins::loaded_count();
                     let p_lbl = if p_cnt == 0 {
                         "Plugins".to_owned()
                     } else {
                         format!("Plugins ({p_cnt})")
                     };
-                    items.push(MenuItem::submenu(&p_lbl, SubmenuId::Plugins, "Load, reload & run native Rust DLL plugins from menyooStuff/plugins/*.dll", true));
+                    items.push(MenuItem::submenu(&p_lbl, SubmenuId::Plugins, "Load, reload & run native Rust DLL plugins from x3viceStuff/plugins/*.dll", true));
                     items.push(MenuItem::submenu("Settings", SubmenuId::Settings, "Themes, colours, fonts, sounds & INI config", true));
                 } else {
                     items.push(MenuItem::option(
                         "Search Menu Options... [Ctrl+F]",
                         Action::OpenTextPrompt(TextPromptKind::GlobalMenuSearch),
-                        "Instant search across all available Menyoo DX12 options!",
+                        "Instant search across all available x3Vice DX12 options!",
                         true,
                     ));
                     items.push(MenuItem::submenu("Vision Hax (GPU Shaders)", SubmenuId::VisionHax, "16 live DirectX 12 HLSL screen filters + Exposure, Contrast & Saturation", true));
@@ -6967,9 +6967,9 @@ impl MenyooState {
                     } else {
                         format!("Plugins ({p_cnt})")
                     };
-                    items.push(MenuItem::submenu(&p_lbl, SubmenuId::Plugins, "Load, reload & run native Rust DLL plugins from menyooStuff/plugins/*.dll", true));
+                    items.push(MenuItem::submenu(&p_lbl, SubmenuId::Plugins, "Load, reload & run native Rust DLL plugins from x3viceStuff/plugins/*.dll", true));
                     items.push(MenuItem::submenu("Settings & Themes", SubmenuId::Settings, "16 Themes, custom colours, fonts, position, sounds & INI config", true));
-                    items.push(MenuItem::submenu("Session & Game Info", SubmenuId::Players, "Universal Mode: drop menyooStuff/rvas.json next to your .exe to unlock Trainer tabs", true));
+                    items.push(MenuItem::submenu("Session & Game Info", SubmenuId::Players, "Universal Mode: drop x3viceStuff/rvas.json next to your .exe to unlock Trainer tabs", true));
                 }
             }
 
@@ -6983,7 +6983,7 @@ impl MenyooState {
                 } else {
                     "Universal DX12 Overlay"
                 };
-                items.push(MenuItem::tag("Overlay Mode", mode_str.into(), "Active Menyoo DX12 attachment mode", true));
+                items.push(MenuItem::tag("Overlay Mode", mode_str.into(), "Active x3Vice DX12 attachment mode", true));
                 items.push(MenuItem::tag("Input Mode", if pad { "Gamepad Pad + KB/M" } else { "PC Keyboard & Mouse" }.into(), "Detected active input controller", true));
                 items.push(MenuItem::tag("Process Image Base", if base != 0 { format!("0x{base:X}") } else { "Preview Mode".into() }, "Mapped virtual base address for scanner / hooks", true));
                 items.push(MenuItem::tag("Presented Frames", format!("{}", BRIDGE.frame_count.load(Ordering::Relaxed)), "Live frames presented through DX12 swapchain", true));
@@ -7007,8 +7007,8 @@ impl MenyooState {
                         true,
                     ));
                 }
-                items.push(MenuItem::tag("RVA Trainer Map", if has_trainer && self.rvas.loaded { format!("{} RVAs (Ctrl+F7)", self.rvas.populated_count()) } else { "None (Universal Mode)".into() }, "Drop a matching menyooStuff/rvas.json to unlock game trainer tabs", true));
-                items.push(MenuItem::tag("Menyoo Version", concat!("v", env!("CARGO_PKG_VERSION"), " Universal DX12").into(), "Pure-Rust DirectX 12 Overlay, Vision Hax & Trainer", true));
+                items.push(MenuItem::tag("RVA Trainer Map", if has_trainer && self.rvas.loaded { format!("{} RVAs (Ctrl+F7)", self.rvas.populated_count()) } else { "None (Universal Mode)".into() }, "Drop a matching x3viceStuff/rvas.json to unlock game trainer tabs", true));
+                items.push(MenuItem::tag("x3Vice Version", concat!("v", env!("CARGO_PKG_VERSION"), " Universal DX12").into(), "Pure-Rust DirectX 12 Overlay, Vision Hax & Trainer", true));
             }
 
             SubmenuId::PlayerOptions => {
@@ -7078,7 +7078,7 @@ impl MenyooState {
                 items.push(MenuItem::option("Clone Player (Defender Twin)", Action::ClonePlayerPed(1), "Spawns an armed invincible twin of your player ped who fights for you!", true));
                 items.push(MenuItem::option("Clone Player (Evil Attacker)", Action::ClonePlayerPed(2), "Spawns an armed hostile clone of your player ped who attacks you!", true));
                 items.push(MenuItem::toggle("Auto-Clean", self.player_auto_clean, Action::ToggleAutoClean, "Continuously cleans dirt and damage decals", true));
-                items.push(MenuItem::toggle("Drunk Mode (Stagger Sway)", self.player_drunk_mode, Action::ToggleDrunkMode, "Classic Menyoo staggered walking weave while on foot!", true));
+                items.push(MenuItem::toggle("Drunk Mode (Stagger Sway)", self.player_drunk_mode, Action::ToggleDrunkMode, "Classic x3Vice staggered walking weave while on foot!", true));
                 items.push(MenuItem::toggle("Ignored By Everyone", self.player_ignored, Action::ToggleIgnored, "LIVE SetPoliceIgnorePlayer + SetEveryoneIgnorePlayer + ped AI flags!", true));
                 items.push(MenuItem::option("Randomize Wardrobe", Action::RandomizeWardrobe, "LIVE native SetPedRandomVariation on local player ped!", true));
 
@@ -7090,7 +7090,7 @@ impl MenyooState {
                 items.push(MenuItem::option("Hulk Ground Slam Now", Action::HulkGroundSlamNow, "Blasts a 44m radial shockwave + perimeter impact ring launching cars & NPCs skyward!", true));
                 items.push(MenuItem::toggle("Hulk Slam Hotkey (Space+E / LB+X)", self.hulk_slam_loop, Action::ToggleHulkSlamLoop, "Press Space+E or LB+X on foot anytime to unleash a Hulk Ground Slam!", true));
                 items.push(MenuItem::toggle("Grapple / Web Pull (Hold G / LB+RB)", self.grapple_pull_mode, Action::ToggleGrapplePull, "Hold G or LB+RB to zip/swing rapidly along your crosshair vector!", true));
-                items.push(MenuItem::toggle("Breathe Fire (Hold F / RB)", self.player_breathe_fire, Action::ToggleBreatheFire, "Classic Menyoo dragon breath: hold F or Gamepad RB on foot to breathe flame streams!", true));
+                items.push(MenuItem::toggle("Breathe Fire (Hold F / RB)", self.player_breathe_fire, Action::ToggleBreatheFire, "Classic x3Vice dragon breath: hold F or Gamepad RB on foot to breathe flame streams!", true));
                 items.push(MenuItem::toggle("Ghost Rider Mode", self.player_ghost_rider, Action::ToggleGhostRider, "Flaming player aura & blazing rear wheel trail when driving!", true));
                 items.push(MenuItem::toggle("Player Forcefield Aura", self.player_forcefield, Action::TogglePlayerForcefield, "Continuously repels nearby NPCs & vehicles radially outward!", true));
                 items.push(MenuItem::toggle("PTFX Hand Flame Trails", self.player_hand_flame_ptfx, Action::ToggleHandFlamePtfx, "Twin flame particle trails streaming from both hands!", true));
@@ -7226,7 +7226,7 @@ impl MenyooState {
                     items.push(MenuItem::tag(
                         "No Inventory Items Matched",
                         "0 Found".into(),
-                        "Ensure menyooStuff/names.json (Schema v5) is present (Ctrl+F7 to reload) or clear search.",
+                        "Ensure x3viceStuff/names.json (Schema v5) is present (Ctrl+F7 to reload) or clear search.",
                         true,
                     ));
                 }
@@ -7602,7 +7602,7 @@ impl MenyooState {
                             (
                                 format!("[DELETE] {name}"),
                                 Action::DeleteSavedOutfit(idx),
-                                "Permanently deletes this saved outfit .json from menyooStuff/Outfits/!",
+                                "Permanently deletes this saved outfit .json from x3viceStuff/Outfits/!",
                             )
                         } else {
                             (
@@ -7703,7 +7703,7 @@ impl MenyooState {
                 items.push(MenuItem::option(
                     "Lock Current Skin Permanently",
                     Action::LockCurrentSkinPermanently,
-                    "Locks whichever skin you are wearing right now as your persistent skin in menyooConfig.ini!",
+                    "Locks whichever skin you are wearing right now as your persistent skin in x3viceConfig.ini!",
                     true,
                 ));
                 if self.permanent_skin_enabled || self.permanent_skin_hash64 != 0 || w3.ped_factory_hook_installed {
@@ -7994,7 +7994,7 @@ impl MenyooState {
                 items.push(MenuItem::option(
                     "Dump All Live Stats to TSV",
                     Action::DumpLiveStatsTsv,
-                    "Writes all discovered live stats to menyooStuff/live_stats_dump.tsv!",
+                    "Writes all discovered live stats to x3viceStuff/live_stats_dump.tsv!",
                     true,
                 ));
                 items.push(MenuItem::tag(
@@ -8245,7 +8245,7 @@ impl MenyooState {
                     items.push(MenuItem::tag(
                         "No Body Morphs Loaded",
                         "Schema v4 names.json".into(),
-                        "Deploy Schema v4 names.json to menyooStuff/ and press Ctrl+F7.",
+                        "Deploy Schema v4 names.json to x3viceStuff/ and press Ctrl+F7.",
                         false,
                     ));
                 } else {
@@ -8339,7 +8339,7 @@ impl MenyooState {
                     items.push(MenuItem::tag(
                         "No Tattoos Loaded",
                         "Schema v4 names.json".into(),
-                        "Deploy Schema v4 names.json to menyooStuff/ and press Ctrl+F7.",
+                        "Deploy Schema v4 names.json to x3viceStuff/ and press Ctrl+F7.",
                         false,
                     ));
                 } else {
@@ -8414,7 +8414,7 @@ impl MenyooState {
                 items.push(MenuItem::option(
                     "Dump Live Stats to TSV",
                     Action::DumpLiveStatsTsv,
-                    "Writes all discovered live stats to menyooStuff/live_stats_dump.tsv!",
+                    "Writes all discovered live stats to x3viceStuff/live_stats_dump.tsv!",
                     true,
                 ));
                 let matched = self.filtered_live_stats();
@@ -8716,7 +8716,7 @@ impl MenyooState {
                 items.push(MenuItem::option(
                     &format!("Save Clipboard Preset ({clip_or_insp_cnt})... (.json)"),
                     Action::OpenTextPrompt(TextPromptKind::SavePartPreset),
-                    "Saves all copied/inspected clothing parts to menyooStuff/saved_outfits.json!",
+                    "Saves all copied/inspected clothing parts to x3viceStuff/saved_outfits.json!",
                     true,
                 ));
                 items.push(MenuItem::sep("---Apply Cross-Ped Transfer---"));
@@ -8911,7 +8911,7 @@ impl MenyooState {
                     items.push(MenuItem::tag(
                         "No Items Loaded / Matched",
                         "0 Found".into(),
-                        "Ensure menyooStuff/names.json is present (Ctrl+F7 to reload) or adjust Gender/Slot filters.",
+                        "Ensure x3viceStuff/names.json is present (Ctrl+F7 to reload) or adjust Gender/Slot filters.",
                         true,
                     ));
                 }
@@ -9016,7 +9016,7 @@ impl MenyooState {
                     items.push(MenuItem::tag(
                         "No Animations Loaded / Matched",
                         "0 Found".into(),
-                        "Ensure menyooStuff/names.json is present (Ctrl+F7 to reload) or clear search.",
+                        "Ensure x3viceStuff/names.json is present (Ctrl+F7 to reload) or clear search.",
                         true,
                     ));
                 }
@@ -9097,7 +9097,7 @@ impl MenyooState {
                 }
                 let ride_on = (hook::active_loop_mask_ex() & hook::LOOP_EX_ANIMAL_RIDE) != 0;
                 items.push(MenuItem::option("Summon Tamed Pet Companion", Action::SummonPetCompanion, "Spawns an invincible friendly pet/companion ped that follows you!", true));
-                items.push(MenuItem::toggle("Ride Nearest Ped (Mount)", ride_on, Action::ToggleRideNearestPed, "Classic Menyoo AnimalRiding: mount nearest ped & steer with WASD + Space!", true));
+                items.push(MenuItem::toggle("Ride Nearest Ped (Mount)", ride_on, Action::ToggleRideNearestPed, "Classic x3Vice AnimalRiding: mount nearest ped & steer with WASD + Space!", true));
                 items.push(MenuItem::option("Warp Into Nearest Train / Rail Car", Action::WarpToNearestTrain, "Scans g_VehiclePool up to 800m for a train/rail car and warps you aboard!", true));
                 items.push(MenuItem::option("Spawn 3v3 3v3 Squad Shootout!", Action::SpawnGangWar3v3, "Spawns 3 Armed Defenders vs 3 Armed Attackers in an instant street shootout!", true));
                 items.push(MenuItem::option("Clone Player (Defender Twin)", Action::ClonePlayerPed(1), "Spawns an armed invincible twin of your current player ped!", true));
@@ -9318,11 +9318,11 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Sandbox Engine Fuel, Lights & Mods", SubmenuId::VehicleTechSystems, "Real-Time Fuel, Headlights/High-Beams/Siren, 4-Layer Wash, Nitrous/Turbo/Xenon & Car Jump!", true));
                 items.push(MenuItem::submenu("Vehicle Spawner", SubmenuId::VehicleSpawner, "Auto-streaming All-Vehicles Sandbox Engine spawner + Spawn Inside & search", true));
                 items.push(MenuItem::submenu("Tuning & Mod IDs", SubmenuId::VehicleTuningIds, "Raw steppers: Livery, Bitfield 1 & 2 Slots (0-31), Paint IDs, Tint, Neon & Grip!", true));
-                items.push(MenuItem::submenu("Menyoo Customs", SubmenuId::VehicleCustoms, "LIVE Primary & Secondary RGB, Driving Style, Tint, Alpha, Plate, Power & Saved Rides", true));
+                items.push(MenuItem::submenu("x3Vice Customs", SubmenuId::VehicleCustoms, "LIVE Primary & Secondary RGB, Driving Style, Tint, Alpha, Plate, Power & Saved Rides", true));
                 items.push(MenuItem::submenu("Dynamic LSC Vehicle Mods (LIVE)", SubmenuId::VehicleLscMods, "Auto-scans live vehicle visual & performance mod categories + 1-Click Max Out!", true));
                 items.push(MenuItem::submenu("Extras (1-13) & Per-Channel Neon", SubmenuId::VehicleExtras, "Toggle Vehicle Extras #1-#13, Subwoofer (bit 25) & L/R/F/B Neon Tubes!", true));
                 items.push(MenuItem::submenu("Vehicle Doors", SubmenuId::VehicleDoors, "Open All, Shut All, Pop Doors, Latch & per-door controls (LIVE)", true));
-                items.push(MenuItem::submenu("Saved Vehicles", SubmenuId::SavedVehicles, "Save & load custom tuned rides from menyooStuff/Vehicles/*.json", true));
+                items.push(MenuItem::submenu("Saved Vehicles", SubmenuId::SavedVehicles, "Save & load custom tuned rides from x3viceStuff/Vehicles/*.json", true));
                 items.push(MenuItem::sep("---Keyless / Immobilizer Bypass (LIVE)---"));
                 let w6 = hook::wave6_status();
                 items.push(MenuItem::toggle(
@@ -9424,7 +9424,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Horn Boost (E / L3)", self.veh_horn_boost, Action::ToggleVehHornBoost, "Hold Horn (E or L3) for instant forward rocket boost!", true));
                 items.push(MenuItem::toggle("Vehicle Weapons (Fire/Horn)", self.veh_weapons, Action::ToggleVehWeapons, "Fire explosive rockets ahead of your vehicle with LMB / E / L3!", true));
                 items.push(MenuItem::toggle("Vehicle Fly Mode", self.veh_fly, Action::ToggleVehFly, "Fly your car across Metro (W/S + Space/Ctrl + Shift turbo)!", true));
-                items.push(MenuItem::toggle("Drive On Water", self.veh_drive_on_water, Action::ToggleVehDriveOnWater, "Classic Menyoo Jesus-car mode: glide across oceans & canals smoothly!", true));
+                items.push(MenuItem::toggle("Drive On Water", self.veh_drive_on_water, Action::ToggleVehDriveOnWater, "Classic x3Vice Jesus-car mode: glide across oceans & canals smoothly!", true));
                 items.push(MenuItem::slider("Water Plane Height", format!("{:.1} m", self.water_plane_z), Action::AdjustWaterPlaneZ, "Adjust Drive-On-Water / Sky-Highway elevation (-5.0m to +25.0m)", true));
                 items.push(MenuItem::toggle("Drive On Walls (Downforce)", self.veh_super_downforce, Action::ToggleVehSuperDownforce, "Super downforce along vehicle -up axis so cars grip steep ramps & walls!", true));
                 items.push(MenuItem::toggle("Phantom Wedge / Ramp Plow", self.veh_ramp_plow, Action::ToggleVehRampPlow, "Blasts oncoming traffic skyward & out of your path while driving!", true));
@@ -9460,7 +9460,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Infinite Fuel Loop", self.veh_inf_fuel, Action::ToggleVehInfFuel, "Continuously locks Sandbox Engine real-time fuel tanks at 100%!", true));
                 items.push(MenuItem::slider("Fuel Burn Rate", format!("{:.1}x", self.veh_fuel_rate), Action::AdjustVehFuelRate, "Native CVehicleFuelComp consumption scale (0.0x Zero Burn - 5.0x)", true));
                 items.push(MenuItem::option("4-Layer Super Wash", Action::SuperWashVehicle, "Wipes dirt, mud, blood & snow layers cleanly off vehicle!", true));
-                items.push(MenuItem::sep("---Driving Hax (Classic Menyoo)---"));
+                items.push(MenuItem::sep("---Driving Hax (Classic x3Vice)---"));
                 items.push(MenuItem::toggle("Car Jump (Space / RB)", self.veh_car_jump, Action::ToggleVehCarJump, "Press Spacebar or RB while driving to bunny-hop over traffic!", true));
                 items.push(MenuItem::toggle("Instant Super Brake (X / LT+A)", self.veh_super_brake, Action::ToggleVehSuperBrake, "Hold X or Gamepad LT+A while driving for instantaneous zero-skid full stop!", true));
                 items.push(MenuItem::toggle("Sticky Tires / Downforce", self.veh_sticky_tires, Action::ToggleVehStickyTires, "Applies extra road-hugging downforce while accelerating!", true));
@@ -9530,7 +9530,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Spawn Inside Vehicle", self.cfg.spawn_inside_vehicle, Action::ToggleSpawnInsideVehicle, "Automatically warps player into the driver's seat right after spawn!", true));
                 items.push(MenuItem::toggle("Keep Previous Spawned Cars", self.cfg.keep_spawned_vehicles, Action::ToggleKeepSpawnedVehicles, "Detaches previous cheat vehicle handle so spawning doesn't delete your last car", true));
                 items.push(MenuItem::toggle("Live 3D Ghost Preview (Hover)", self.veh_ghost_preview, Action::ToggleVehGhostPreview, "Hovers a translucent spinning 3D vehicle preview 6.5m ahead after 350ms hover!", true));
-                items.push(MenuItem::option("Snap Vehicle Thumbnail (PNG)", Action::SnapVehicleThumbnail, "Captures a 320x180 PNG preview of your active vehicle into menyooStuff/Previews/vehicles/!", true));
+                items.push(MenuItem::option("Snap Vehicle Thumbnail (PNG)", Action::SnapVehicleThumbnail, "Captures a 320x180 PNG preview of your active vehicle into x3viceStuff/Previews/vehicles/!", true));
 
                 let needle = self.vehicle_search.trim().to_ascii_lowercase();
                 let show_all = self.veh_category_idx == 0;
@@ -9669,7 +9669,7 @@ impl MenyooState {
                 ));
                 items.push(MenuItem::option("Max Upgrade & Repair (All)", Action::MaxUpgradeVehicle, "Equips top upgrades, washes dirt to 0%, repairs full damage & boosts engine 2.0x!", true));
                 items.push(MenuItem::option("Fix & Wash Vehicle", Action::VehicleRepair, "Instantly repairs body/engine damage and washes all dirt & mud off!", true));
-                items.push(MenuItem::submenu("Saved Vehicles (Shareable JSON)", SubmenuId::SavedVehicles, "Save & load shareable custom car builds in menyooStuff\\Vehicles\\<name>.json!", true));
+                items.push(MenuItem::submenu("Saved Vehicles (Shareable JSON)", SubmenuId::SavedVehicles, "Save & load shareable custom car builds in x3viceStuff\\Vehicles\\<name>.json!", true));
                 items.push(MenuItem::toggle("Vehicle Invincibility", self.veh_invincible, Action::ToggleVehInvincible, "Native damage-proof God Mode for your current/last vehicle", true));
 
                 items.push(MenuItem::sep("---Paint Jobs & Respray (160 Named Paints)---"));
@@ -10094,8 +10094,8 @@ impl MenyooState {
                 items.push(MenuItem::option("Save Current Vehicle Build... (.json)", Action::OpenTextPrompt(TextPromptKind::SaveCustomVehicle), "Saves build JSON to Vehicles\\<name>.json (paint, mods, tint, neon, plate & grip)!", true));
                 items.push(MenuItem::tag(
                     "Shareable Build Folder",
-                    "menyooStuff\\Vehicles\\*.json".into(),
-                    "Drop any .json build file into menyooStuff\\Vehicles\\ to load it in 1 click!",
+                    "x3viceStuff\\Vehicles\\*.json".into(),
+                    "Drop any .json build file into x3viceStuff\\Vehicles\\ to load it in 1 click!",
                     true,
                 ));
                 items.push(MenuItem::toggle(
@@ -10115,7 +10115,7 @@ impl MenyooState {
                             (
                                 format!("[DELETE] {name}"),
                                 Action::DeleteSavedVehicle(idx),
-                                "Permanently deletes this saved custom ride .json from menyooStuff/Vehicles/!",
+                                "Permanently deletes this saved custom ride .json from x3viceStuff/Vehicles/!",
                             )
                         } else {
                             (
@@ -10266,7 +10266,7 @@ impl MenyooState {
                 items.push(MenuItem::option(
                     "Save Active Waypoint To Favourites...",
                     Action::OpenTextPrompt(TextPromptKind::WaypointFavName),
-                    "Bookmark your current active map waypoint to menyooStuff/Favourites.ini!",
+                    "Bookmark your current active map waypoint to x3viceStuff/Favourites.ini!",
                     true,
                 ));
                 items.push(MenuItem::option(
@@ -10326,7 +10326,7 @@ impl MenyooState {
                 items.push(MenuItem::slider("  Y", format!("{:.1}", self.custom_coords[1]), Action::AdjustCoordY, "Adjust Y coordinate (+/- 10m)", true));
                 items.push(MenuItem::slider("  Z", format!("{:.1}", self.custom_coords[2]), Action::AdjustCoordZ, "Adjust Z altitude (+/- 5m)", true));
                 items.push(MenuItem::option("Apply Teleport", Action::ApplyCustomCoords, "Warps cleanly via CEntity::SetMatrix + UpdateWorldPosition (no snap-back)", true));
-                items.push(MenuItem::option("Save To Favourites...", Action::OpenTextPrompt(TextPromptKind::FavouriteName), "Type custom name and persist to menyooStuff/Favourites.ini", true));
+                items.push(MenuItem::option("Save To Favourites...", Action::OpenTextPrompt(TextPromptKind::FavouriteName), "Type custom name and persist to x3viceStuff/Favourites.ini", true));
             }
 
             SubmenuId::TeleportFavourites => {
@@ -10347,7 +10347,7 @@ impl MenyooState {
                 items.push(MenuItem::option(
                     "Save Current Spot... (teleports.json)",
                     Action::OpenTextPrompt(TextPromptKind::SaveBookmarkName),
-                    "Saves your current player X, Y, Z & heading into menyooStuff/teleports.json!",
+                    "Saves your current player X, Y, Z & heading into x3viceStuff/teleports.json!",
                     true,
                 ));
                 items.push(MenuItem::toggle(
@@ -10420,7 +10420,7 @@ impl MenyooState {
                     items.push(MenuItem::tag(
                         "World Atlas",
                         "No locations in names.json".into(),
-                        "Populate locations[] in menyooStuff/names.json (Schema v6) & press Ctrl+F7 to hot-reload!",
+                        "Populate locations[] in x3viceStuff/names.json (Schema v6) & press Ctrl+F7 to hot-reload!",
                         true,
                     ));
                 } else if matching.is_empty() {
@@ -10953,7 +10953,7 @@ impl MenyooState {
                     items.push(MenuItem::tag(
                         "No Missions Loaded",
                         "Schema v3 names.json".into(),
-                        "Place names.json in menyooStuff/ and press Ctrl+F7 to populate Mission Launcher!",
+                        "Place names.json in x3viceStuff/ and press Ctrl+F7 to populate Mission Launcher!",
                         true,
                     ));
                 } else if self.filtered_mission_indices.is_empty() {
@@ -11400,7 +11400,7 @@ impl MenyooState {
                     "Manage every spawned/grabbed Prop, Vehicle & Ped: Teleport, Bring, AI Task & Edit!",
                     true,
                 ));
-                items.push(MenuItem::submenu("Saved Spooner Scenes", SubmenuId::SpoonerScenes, "Save & load full Object Spooner maps from menyooStuff/Spooner/*.json!", true));
+                items.push(MenuItem::submenu("Saved Spooner Scenes", SubmenuId::SpoonerScenes, "Save & load full Object Spooner maps from x3viceStuff/Spooner/*.json!", true));
                 items.push(MenuItem::submenu(
                     &format!("Stunt Maps & Builds ({})", self.spooner_maps.len()),
                     SubmenuId::SpoonerMaps,
@@ -11572,7 +11572,7 @@ impl MenyooState {
             }
 
             SubmenuId::SpoonerScenes => {
-                items.push(MenuItem::option("Save Current Spooner Scene...", Action::OpenTextPrompt(TextPromptKind::SaveSpoonerScene), "Saves all tracked props/vehicles/peds to menyooStuff/Spooner/<name>.json", true));
+                items.push(MenuItem::option("Save Current Spooner Scene...", Action::OpenTextPrompt(TextPromptKind::SaveSpoonerScene), "Saves all tracked props/vehicles/peds to x3viceStuff/Spooner/<name>.json", true));
                 items.push(MenuItem::sep(&format!("---Saved Scenes ({})---", self.spooner_scenes.len())));
                 if self.spooner_scenes.is_empty() {
                     items.push(MenuItem::tag("No Saved Scenes Yet", "Empty".into(), "Spawn or grab props then choose 'Save Current Spooner Scene...' above!", true));
@@ -11619,7 +11619,7 @@ impl MenyooState {
                             (
                                 format!("[DELETE] {name}"),
                                 Action::DeleteSpoonerMap(idx),
-                                "Permanently deletes this saved map .json from menyooStuff/Maps/!",
+                                "Permanently deletes this saved map .json from x3viceStuff/Maps/!",
                             )
                         } else {
                             (
@@ -11839,7 +11839,7 @@ impl MenyooState {
                 items.push(MenuItem::option(
                     "Scan / Refresh Nearby LAN Hosts",
                     Action::CoopRefreshLanHosts,
-                    "Listens on UDP 27016 for any Menyoo Host on your Wi-Fi/LAN (zero IP typing)!",
+                    "Listens on UDP 27016 for any x3Vice Host on your Wi-Fi/LAN (zero IP typing)!",
                     true,
                 ));
                 if self.coop_lan_hosts.is_empty() {
@@ -11995,7 +11995,7 @@ impl MenyooState {
                     items.push(MenuItem::submenu(
                         "Browse Full Animation Player",
                         SubmenuId::AnimationPlayer,
-                        "Open the full Animation Player catalog (load menyooStuff/names.json for quick dance clips)!",
+                        "Open the full Animation Player catalog (load x3viceStuff/names.json for quick dance clips)!",
                         true,
                     ));
                 }
@@ -12160,7 +12160,7 @@ impl MenyooState {
                 items.push(MenuItem::option("LOD Preset: 2.50x Ultra Sharp", Action::SetLodScalePreset(250), "Pushes full-detail geometry & foliage 2.50x farther into the distance!", true));
                 items.push(MenuItem::sep("---Startup Preset (RAM & Perf Saver)---"));
                 items.push(MenuItem::option("Save Current Preset for Next Start", Action::SaveStartupPreset, "Saves LOD, density, weather/time, FOV & safe cheats to startup_preset.ini!", true));
-                items.push(MenuItem::option("Load Saved Preset Now", Action::LoadStartupPreset, "Immediately applies your saved menyooStuff/startup_preset.ini settings!", true));
+                items.push(MenuItem::option("Load Saved Preset Now", Action::LoadStartupPreset, "Immediately applies your saved x3viceStuff/startup_preset.ini settings!", true));
                 items.push(MenuItem::toggle("Auto-Apply Preset on Game Start", self.cfg.startup_preset_auto_apply, Action::ToggleStartupPresetAutoApply, "Auto-restores startup_preset.ini when gameplay loads (great for 16 GB RAM rigs!)", true));
                 items.push(MenuItem::sep("---Flight, Hydraulics & Explosions---"));
                 items.push(MenuItem::toggle("FreeCam (No-Clip Flight)", self.freecam_enabled, Action::ToggleFreeCam, "WASD + Space/Ctrl + Shift turbo free flight across Metro", true));
@@ -12179,7 +12179,7 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Gator Vision (FLIR)", self.cfg.vision_preset == 2, Action::QuirkToggleGatorVision, "Toggle FLIR thermal optics for Wetlands swamp spotting", true));
                 items.push(MenuItem::sep("---Breaking News Feed---"));
                 items.push(MenuItem::option("Post Metro Local Headline", Action::QuirkMetroManHeadline, "Broadcasts a fresh Metro breaking news ticker", true));
-                items.push(MenuItem::option("Why Isn't It F8?", Action::QuirkF8MuscleMemory, "A gentle reminder for 10-year Menyoo muscle memory", true));
+                items.push(MenuItem::option("Why Isn't It F8?", Action::QuirkF8MuscleMemory, "A gentle reminder for 10-year x3Vice muscle memory", true));
             }
 
             SubmenuId::VisionHax => {
@@ -12218,25 +12218,25 @@ impl MenyooState {
                     2 => "Force OFF",
                     _ => "Default",
                 };
-                items.push(MenuItem::toggle("Display FPS Counter", self.cfg.display_fps, Action::ToggleDisplayFps, "Classic Menyoo FPS & frame-time counter (top-right)", true));
+                items.push(MenuItem::toggle("Display FPS Counter", self.cfg.display_fps, Action::ToggleDisplayFps, "Classic x3Vice FPS & frame-time counter (top-right)", true));
                 items.push(MenuItem::toggle("Display Telemetry Bar", self.cfg.display_telemetry, Action::ToggleDisplayTelemetry, "Compact FPS/VRAM/RAM live HUD bar", true));
                 if !proxy {
                     items.push(MenuItem::slider("Host PerfMon", pm_label.into(), Action::CyclePerfmonWindow, "Show or hide the top-left Win32 PerfMon overlay", true));
                 }
                 items.push(MenuItem::toggle("Display Clock", self.cfg.display_clock, Action::ToggleDisplayClock, "Digital clock HUD in top-right", true));
-                items.push(MenuItem::toggle("Analogue Clock Face", self.cfg.display_analogue_clock, Action::ToggleAnalogueClock, "Classic Menyoo circular analogue watch face", true));
+                items.push(MenuItem::toggle("Analogue Clock Face", self.cfg.display_analogue_clock, Action::ToggleAnalogueClock, "Classic x3Vice circular analogue watch face", true));
                 if has_trainer {
                     items.push(MenuItem::toggle("Digital Speedometer", self.cfg.display_speedo, Action::ToggleDisplaySpeedo, "Bottom-right MPH/KPH speedometer gauge", true));
                     items.push(MenuItem::slider("Speedo Unit", if self.cfg.speedo_kph { "KPH" } else { "MPH" }.into(), Action::ToggleSpeedoKph, "Switch speedometer between MPH and KPH", true));
                     items.push(MenuItem::toggle("Compass Heading", self.cfg.display_compass, Action::ToggleCompass, "Top-center N/E/S/W compass strip", true));
-                    items.push(MenuItem::toggle("Display Coords (XYZH)", self.cfg.display_xyzh, Action::ToggleDisplayXyzh, "Classic Menyoo top-right X / Y / Z / Heading live readout", true));
+                    items.push(MenuItem::toggle("Display Coords (XYZH)", self.cfg.display_xyzh, Action::ToggleDisplayXyzh, "Classic x3Vice top-right X / Y / Z / Heading live readout", true));
                 }
                 items.push(MenuItem::toggle("Cinematic Bars (2.39:1)", self.cfg.cinematic_bars, Action::ToggleCinematicBars, "Widescreen film letterbox bars", true));
                 items.push(MenuItem::slider("Custom Crosshair", CROSSHAIR_STYLES[self.cfg.crosshair_style].into(), Action::CycleCrosshair, "Centre-screen aiming reticle", true));
                 items.push(MenuItem::toggle("Feed Notifications", self.cfg.show_notifications, Action::ToggleShowNotifications, "Show classic bottom-left feed popups", true));
                 items.push(MenuItem::toggle("Startup Welcome Toast", self.cfg.startup_toast, Action::ToggleStartupToast, "Show 7s loaded toast on launch (OFF = zero frame-0 GPU submit for Frame Gen / Smooth Motion)", true));
                 items.push(MenuItem::toggle("Instructional Buttons", self.cfg.show_instructional, Action::ToggleShowInstructional, "Show bottom-right Select / Back / Exit legend", true));
-                items.push(MenuItem::toggle("Show Description Bar", self.cfg.show_description_bar, Action::ToggleShowDescriptionBar, "Optional tooltip box under menu footer (OFF = pure 1:1 Menyoo)", true));
+                items.push(MenuItem::toggle("Show Description Bar", self.cfg.show_description_bar, Action::ToggleShowDescriptionBar, "Optional tooltip box under menu footer (OFF = pure 1:1 x3Vice)", true));
             }
 
             SubmenuId::EngineTools => {
@@ -12244,11 +12244,11 @@ impl MenyooState {
                 let cap_label = FPS_CAPS
                     .get(self.cfg.fps_cap_idx)
                     .map_or("Uncapped", |&(_, l)| l);
-                items.push(MenuItem::option("Hot-Reload Config & RVAs (Ctrl+F7)", Action::HotReloadAll, "Reloads menyooConfig.ini, rvas.json, Favourites.ini & WAVs live", true));
+                items.push(MenuItem::option("Hot-Reload Config & RVAs (Ctrl+F7)", Action::HotReloadAll, "Reloads x3viceConfig.ini, rvas.json, Favourites.ini & WAVs live", true));
                 items.push(MenuItem::submenu("Live Memory Scanner", SubmenuId::MemoryScanner, "Scan & edit Float32/Int32 values in live game RAM", true));
                 items.push(MenuItem::submenu("RVA Bridge Inspector", SubmenuId::RvaInspector, "Inspect hot-loaded rvas.json pointers & main-thread cheat hook", true));
                 if proxy {
-                    items.push(MenuItem::option("Save Screenshot (PNG)", Action::SaveOverlayScreenshot, "Captures full-res DX12 backbuffer PNG to menyooStuff/Screenshots/ (SDR & HDR)", true));
+                    items.push(MenuItem::option("Save Screenshot (PNG)", Action::SaveOverlayScreenshot, "Captures full-res DX12 backbuffer PNG to x3viceStuff/Screenshots/ (SDR & HDR)", true));
                 } else {
                     items.push(MenuItem::option("Capture Frame + Targets (F8)", Action::TriggerShaderCapture, "Triggers Host shader_capture report + PNG dump", true));
                 }
@@ -12309,7 +12309,7 @@ impl MenyooState {
                 } else {
                     "Missing rvas.json".into()
                 };
-                items.push(MenuItem::tag("RVA Config", status, "Loaded dynamically outside git from menyooStuff/rvas.json", true));
+                items.push(MenuItem::tag("RVA Config", status, "Loaded dynamically outside git from x3viceStuff/rvas.json", true));
                 items.push(MenuItem::toggle("Main-Thread Cheat Hook", hook::is_installed(), Action::ToggleMainHook, "Installs/uninstalls self-validating 5-byte CALL rel32 main-thread dispatcher", true));
                 items.push(MenuItem::tag("Main-Thread Ticks", format!("{} / {}", hook::tick_count(), hook::executed_count()), "Frames & executed cheat calls on game simulation thread", true));
                 items.push(MenuItem::option("Hot-Reload rvas.json (Ctrl+F7)", Action::HotReloadAll, "Reload RVAs, Favourites, Themes, INI & Sounds live", true));
@@ -12336,19 +12336,19 @@ impl MenyooState {
                 items.push(MenuItem::option(
                     "Reload Plugins",
                     Action::ReloadPlugins,
-                    "Cleanly unloads active plugins and rescans menyooStuff/plugins/*.dll live!",
+                    "Cleanly unloads active plugins and rescans x3viceStuff/plugins/*.dll live!",
                     true,
                 ));
                 items.push(MenuItem::option(
                     "Unload All Plugins",
                     Action::UnloadAllPlugins,
-                    "Calls menyoo_plugin_shutdown(), clears plugin menus & releases all plugin DLLs cleanly!",
+                    "Calls x3vice_plugin_shutdown(), clears plugin menus & releases all plugin DLLs cleanly!",
                     true,
                 ));
                 items.push(MenuItem::tag(
                     "Plugins Folder",
-                    "menyooStuff/plugins/".into(),
-                    "Drop compiled *.dll plugins built with menyoo-plugin-sdk into this folder",
+                    "x3viceStuff/plugins/".into(),
+                    "Drop compiled *.dll plugins built with x3vice-plugin-sdk into this folder",
                     true,
                 ));
                 if !submenus.is_empty() {
@@ -12372,7 +12372,7 @@ impl MenyooState {
                     items.push(MenuItem::tag(
                         "No Plugins Loaded",
                         "0 Active".into(),
-                        "Drop native *.dll plugins into menyooStuff/plugins/ and select Reload Plugins!",
+                        "Drop native *.dll plugins into x3viceStuff/plugins/ and select Reload Plugins!",
                         true,
                     ));
                 } else {
@@ -12459,7 +12459,7 @@ impl MenyooState {
                 items.push(MenuItem::option(
                     &format!("Reload Scripts Folder ({} Found)", scripts.len()),
                     Action::ReloadScripts,
-                    "Rescans menyooStuff/scripts/*.ms and *.txt zero-compile automation macros!",
+                    "Rescans x3viceStuff/scripts/*.ms and *.txt zero-compile automation macros!",
                     true,
                 ));
                 items.push(MenuItem::option(
@@ -12486,8 +12486,8 @@ impl MenyooState {
                 if scripts.is_empty() {
                     items.push(MenuItem::tag(
                         "No Scripts Found",
-                        "menyooStuff/scripts/".into(),
-                        "Drop .ms or .txt scripts into menyooStuff/scripts/ and click Reload above!",
+                        "x3viceStuff/scripts/".into(),
+                        "Drop .ms or .txt scripts into x3viceStuff/scripts/ and click Reload above!",
                         true,
                     ));
                 } else {
@@ -12514,19 +12514,19 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::option(
-                    "Reset Menu Config (menyooConfig.ini) to Defaults",
+                    "Reset Menu Config (x3viceConfig.ini) to Defaults",
                     Action::ResetMenuSettings,
-                    "Resets ONLY menu theme, colours & settings in menyooConfig.ini to defaults!",
+                    "Resets ONLY menu theme, colours & settings in x3viceConfig.ini to defaults!",
                     true,
                 ));
                 items.push(MenuItem::toggle(
                     "Block ALL Game Input While Menu Open",
                     self.cfg.block_all_game_input_while_open,
                     Action::ToggleBlockAllGameInput,
-                    "ON: blocks game movement, camera, shooting & controller while Menyoo is open!",
+                    "ON: blocks game movement, camera, shooting & controller while x3Vice is open!",
                     true,
                 ));
-                items.push(MenuItem::submenu("Themes", SubmenuId::SettingsThemes, "16 instant themes: Menyoo Classic Cyan, Vice & all 12 MAFINS themes", true));
+                items.push(MenuItem::submenu("Themes", SubmenuId::SettingsThemes, "16 instant themes: x3Vice Classic Cyan, Vice & all 12 MAFINS themes", true));
                 items.push(MenuItem::slider("UI Style", ui_style_lbl.into(), Action::ToggleModernUi, "Switch between Modern Revamp (rounded glass cards & pill highlights) and Classic MenyooSP", true));
                 items.push(MenuItem::submenu("Menu Colours", SubmenuId::SettingsColours, "Customize every RGBA element + live swatch preview & Rainbow Mode", true));
                 items.push(MenuItem::submenu("Menu Fonts", SubmenuId::SettingsFonts, "Switch Pricedown, Comprime, Chalet, HouseScript & Caps fonts", true));
@@ -12541,13 +12541,13 @@ impl MenyooState {
                     "Menu Language",
                     crate::i18n::active_language_name(),
                     Action::CycleMenuLanguage,
-                    "Switch UI language live via menyooStuff/languages/*.json (0.00 ms English path)!",
+                    "Switch UI language live via x3viceStuff/languages/*.json (0.00 ms English path)!",
                     true,
                 ));
                 items.push(MenuItem::option(
                     "Reload Language Packs",
                     Action::ReloadLanguages,
-                    "Rescans menyooStuff/languages/*.json live without restarting!",
+                    "Rescans x3viceStuff/languages/*.json live without restarting!",
                     true,
                 ));
                 items.push(MenuItem::sep("---Startup Preset (Auto-Restore on Boot)---"));
@@ -12557,9 +12557,9 @@ impl MenyooState {
                     "None"
                 };
                 items.push(MenuItem::option("Save Current Preset for Next Start", Action::SaveStartupPreset, "Saves RAM/LOD/density settings, weather/time locks, FOV & safe cheats to startup_preset.ini!", true));
-                items.push(MenuItem::option(&format!("Load Saved Preset Now ({preset_state})"), Action::LoadStartupPreset, "Immediately loads & applies menyooStuff/startup_preset.ini!", true));
+                items.push(MenuItem::option(&format!("Load Saved Preset Now ({preset_state})"), Action::LoadStartupPreset, "Immediately loads & applies x3viceStuff/startup_preset.ini!", true));
                 items.push(MenuItem::toggle("Auto-Apply Preset on Game Start", self.cfg.startup_preset_auto_apply, Action::ToggleStartupPresetAutoApply, "Automatically applies startup_preset.ini once your live player ped spawns!", true));
-                items.push(MenuItem::option("Clear Saved Preset", Action::ClearStartupPreset, "Deletes menyooStuff/startup_preset.ini so the game launches with defaults.", true));
+                items.push(MenuItem::option("Clear Saved Preset", Action::ClearStartupPreset, "Deletes x3viceStuff/startup_preset.ini so the game launches with defaults.", true));
                 items.push(MenuItem::sep("---Visuals & Behaviour---"));
                 items.push(MenuItem::toggle("Gradients", self.cfg.gradients, Action::ToggleGradients, "Classic CommonMenu Gradient_Nav / Gradient_Bgd shading", true));
                 items.push(MenuItem::toggle("Titlebox Globe", self.cfg.titlebox_globe, Action::ToggleTitleboxGlobe, "Animated MP_MENU_GLARE halftone globe inside header", true));
@@ -12570,25 +12570,25 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Mouse Support", self.cfg.mouse_support, Action::ToggleMouseSupport, "Hover, Left-Click select/slide, Right-Click back & Wheel scroll", true));
                 items.push(MenuItem::toggle("Shop Header Banners", self.cfg.category_banners, Action::ToggleCategoryBanners, "Classic Armory & Apex Customs shop banners on shop submenus", true));
                 items.push(MenuItem::toggle("Show Item Preview PNGs", self.cfg.show_previews, Action::ToggleShowPreviews, "Floating visual PNG preview cards for Vehicles, Weapons, Peds, Props & Weathers", true));
-                items.push(MenuItem::toggle("Show Description Bar", self.cfg.show_description_bar, Action::ToggleShowDescriptionBar, "Optional tooltip box beneath footer (OFF = pure 1:1 Menyoo)", true));
+                items.push(MenuItem::toggle("Show Description Bar", self.cfg.show_description_bar, Action::ToggleShowDescriptionBar, "Optional tooltip box beneath footer (OFF = pure 1:1 x3Vice)", true));
                 items.push(MenuItem::toggle("Quick Hotkeys (Alt+H/B/V/T)", self.cfg.quick_hotkeys, Action::ToggleQuickHotkeys, "Alt+H Heal, Alt+B Bullet Time, Alt+V Vision Hax, Alt+T Warp Forward", true));
-                items.push(MenuItem::toggle("Sync Menyoo With Config File", self.cfg.sync_with_config, Action::ToggleSyncConfig, "Auto-save settings to menyooStuff/menyooConfig.ini every 30s", true));
-                items.push(MenuItem::toggle("Proxy Diagnostic Log", self.cfg.proxy_log_enabled, Action::ToggleProxyLog, "Write startup & hook diagnostics to menyooStuff/menyoo_proxy.log", true));
-                items.push(MenuItem::option("Save Config Now", Action::SaveConfigNow, "Write menyooStuff/menyooConfig.ini immediately", true));
-                items.push(MenuItem::option("Reset Menu Settings", Action::ResetMenuSettings, "Restore exact 1:1 Menyoo Classic Cyan defaults", true));
+                items.push(MenuItem::toggle("Sync x3Vice With Config File", self.cfg.sync_with_config, Action::ToggleSyncConfig, "Auto-save settings to x3viceStuff/x3viceConfig.ini every 30s", true));
+                items.push(MenuItem::toggle("Proxy Diagnostic Log", self.cfg.proxy_log_enabled, Action::ToggleProxyLog, "Write startup & hook diagnostics to x3viceStuff/x3vice_proxy.log", true));
+                items.push(MenuItem::option("Save Config Now", Action::SaveConfigNow, "Write x3viceStuff/x3viceConfig.ini immediately", true));
+                items.push(MenuItem::option("Reset Menu Settings", Action::ResetMenuSettings, "Restore exact 1:1 x3Vice Classic Cyan defaults", true));
             }
 
             SubmenuId::SettingsThemes => {
                 let ui_style_lbl = if self.cfg.modern_ui { "Modern Revamp" } else { "Classic" };
                 items.push(MenuItem::slider("UI Style", ui_style_lbl.into(), Action::ToggleModernUi, "Switch between Modern Revamp (rounded glass cards & pill highlights) and Classic MenyooSP", true));
-                items.push(MenuItem::option("Save Current Theme As... (.ini)", Action::OpenTextPrompt(TextPromptKind::SaveCustomTheme), "Export your custom colours & fonts to menyooStuff/Themes/", true));
+                items.push(MenuItem::option("Save Current Theme As... (.ini)", Action::OpenTextPrompt(TextPromptKind::SaveCustomTheme), "Export your custom colours & fonts to x3viceStuff/Themes/", true));
                 if !self.custom_themes.is_empty() {
                     items.push(MenuItem::sep("---Saved Custom Themes---"));
                     for (idx, name) in self.custom_themes.iter().enumerate() {
                         items.push(MenuItem::option(
                             name,
                             Action::ApplyCustomTheme(idx),
-                            "Load custom theme from menyooStuff/Themes/",
+                            "Load custom theme from x3viceStuff/Themes/",
                             true,
                         ));
                     }
@@ -12625,7 +12625,7 @@ impl MenyooState {
                         true,
                     ).with_preview(col));
                 }
-                items.push(MenuItem::toggle("Rainbow Mode", self.cfg.rainbow_mode, Action::ToggleRainbow, "Classic Menyoo smooth 20ms HSV rainbow titlebox cycle", true));
+                items.push(MenuItem::toggle("Rainbow Mode", self.cfg.rainbow_mode, Action::ToggleRainbow, "Classic x3Vice smooth 20ms HSV rainbow titlebox cycle", true));
             }
 
             SubmenuId::SettingsColourEdit(target) => {
@@ -12676,7 +12676,7 @@ impl MenyooState {
             SubmenuId::SettingsSound => {
                 items.push(MenuItem::toggle("Menu Sounds", self.cfg.sound_enabled, Action::ToggleSoundEnabled, "Enable authentic Sandbox frontend audio cues", true));
                 items.push(MenuItem::slider("Sound Volume", format!("{}%", self.cfg.sound_volume), Action::AdjustSoundVolume, "Master menu audio volume (0% - 100%)", true));
-                items.push(MenuItem::option("Reload Custom WAVs", Action::ReloadCustomSounds, "Scan menyooStuff/Sounds/*.wav for custom Classic Sandbox rips", true));
+                items.push(MenuItem::option("Reload Custom WAVs", Action::ReloadCustomSounds, "Scan x3viceStuff/Sounds/*.wav for custom Classic Sandbox rips", true));
                 items.push(MenuItem::sep("---Test Frontend Cues---"));
                 for cue in [
                     MenuSound::FocusIn,
@@ -12767,7 +12767,7 @@ impl MenyooState {
         }
     }
 
-    /// Completes an interactive "Press Any Key" FreeCam rebind and persists it to `menyooConfig.ini`.
+    /// Completes an interactive "Press Any Key" FreeCam rebind and persists it to `x3viceConfig.ini`.
     pub fn finish_rebind(&mut self, vk: u8) {
         let Some(slot) = self.pending_rebind.take() else {
             return;
@@ -12816,7 +12816,7 @@ impl MenyooState {
     }
 
     /// Global Waypoint quick hotkey (`F6` = instant warp to active waypoint; `Shift+F6` = open
-    /// Menyoo directly into `Waypoint Manager & GPS`). Works even while the menu is closed!
+    /// x3Vice directly into `Waypoint Manager & GPS`). Works even while the menu is closed!
     pub fn trigger_waypoint_hotkey(&mut self, open_manager: bool) {
         if !self.waypoint_hotkey_f6 {
             return;
@@ -12897,7 +12897,7 @@ impl MenyooState {
                 if hook::enqueue(MainThreadCmd::ReplenishAndRepair) {
                     self.push_toast("", "", "Chugged a Sprunk & topped off your gear. Health & car restored!", Duration::from_secs(4), true);
                 } else {
-                    self.push_toast("Menyoo", "Hook Off", "Enable Main-Thread Cheat Hook in RVA Inspector first.", Duration::from_secs(4), false);
+                    self.push_toast("x3Vice", "Hook Off", "Enable Main-Thread Cheat Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
             }
             Action::TogglePlayerInvincible => {
@@ -13385,7 +13385,7 @@ impl MenyooState {
                 self.auto_sprint = !self.auto_sprint;
                 self.sync_bridge();
                 self.push_toast(
-                    "Menyoo Controls",
+                    "x3Vice Controls",
                     "LIVE Input Assist",
                     if self.auto_sprint { "Auto-Sprint ON" } else { "Auto-Sprint OFF" },
                     Duration::from_secs(3),
@@ -13398,7 +13398,7 @@ impl MenyooState {
             }
             Action::TestRumble => {
                 BRIDGE.test_rumble_ticks.store(32, Ordering::Release);
-                self.push_toast("Menyoo Controls", "Haptics", "Sent rumble pulse to Slot 0 pad.", Duration::from_secs(2), false);
+                self.push_toast("x3Vice Controls", "Haptics", "Sent rumble pulse to Slot 0 pad.", Duration::from_secs(2), false);
             }
 
             // --- Vehicle ---
@@ -13491,7 +13491,7 @@ impl MenyooState {
             }
             Action::WarpIntoLastVehicle => {
                 if hook::enqueue(MainThreadCmd::WarpIntoLastSpawnedVehicle) {
-                    self.push_toast("Menyoo Vehicle", "Driver Seat", "Warped into last spawned vehicle!", Duration::from_secs(3), true);
+                    self.push_toast("x3Vice Vehicle", "Driver Seat", "Warped into last spawned vehicle!", Duration::from_secs(3), true);
                 }
             }
             Action::ClearVehicleSearch => {
@@ -13505,24 +13505,24 @@ impl MenyooState {
                 self.veh_dirt_level = 0.0;
                 let _ = hook::enqueue(MainThreadCmd::SetVehicleDirtLevel(0.0));
                 if hook::enqueue(MainThreadCmd::VehicleRepairSilent) {
-                    self.push_toast("Menyoo Vehicle", "LIVE Repair", "Repaired & washed vehicle on main thread!", Duration::from_secs(3), true);
+                    self.push_toast("x3Vice Vehicle", "LIVE Repair", "Repaired & washed vehicle on main thread!", Duration::from_secs(3), true);
                 } else {
-                    self.push_toast("Menyoo Vehicle", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
+                    self.push_toast("x3Vice Vehicle", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
             }
             Action::FlipVehicleUpright => {
                 if hook::enqueue(MainThreadCmd::FlipVehicleUpright) {
-                    self.push_toast("Menyoo Vehicle", "Flip Upright", "Leveled vehicle upright onto road!", Duration::from_secs(3), true);
+                    self.push_toast("x3Vice Vehicle", "Flip Upright", "Leveled vehicle upright onto road!", Duration::from_secs(3), true);
                 }
             }
             Action::DeleteCurrentVehicle => {
                 if hook::enqueue(MainThreadCmd::DeleteCurrentVehicle) {
-                    self.push_toast("Menyoo Vehicle", "Deleted", "Removed vehicle via DestroyEntity!", Duration::from_secs(3), true);
+                    self.push_toast("x3Vice Vehicle", "Deleted", "Removed vehicle via DestroyEntity!", Duration::from_secs(3), true);
                 }
             }
             Action::ToggleVehicleEngine => {
                 if hook::enqueue(MainThreadCmd::ToggleVehicleEngine) {
-                    self.push_toast("Menyoo Vehicle", "Engine", "Toggled vehicle engine state!", Duration::from_secs(3), false);
+                    self.push_toast("x3Vice Vehicle", "Engine", "Toggled vehicle engine state!", Duration::from_secs(3), false);
                 }
             }
             Action::VehicleDoorsAll(mode) => {
@@ -13541,7 +13541,7 @@ impl MenyooState {
                 self.veh_weapons = !self.veh_weapons;
                 self.sync_hook_loops();
                 self.push_toast(
-                    "Menyoo Vehicle",
+                    "x3Vice Vehicle",
                     "Vehicle Weapons",
                     if self.veh_weapons { "Vehicle Rockets ON — Press LMB / E / L3 while driving!" } else { "Vehicle Weapons OFF." },
                     Duration::from_secs(3),
@@ -13569,7 +13569,7 @@ impl MenyooState {
                 if let Some((name, rgb)) = PRESET_COLOURS.get(idx) {
                     self.veh_sec_rgb = *rgb;
                     let _ = hook::enqueue(MainThreadCmd::SetVehicleSecondaryRgb(*rgb));
-                    self.push_toast("Menyoo Customs", "Secondary Paint", &format!("Applied 2nd color: {name}"), Duration::from_secs(3), true);
+                    self.push_toast("x3Vice Customs", "Secondary Paint", &format!("Applied 2nd color: {name}"), Duration::from_secs(3), true);
                 }
             }
             Action::ToggleVehNeon => {
@@ -13795,14 +13795,14 @@ impl MenyooState {
                     self.veh_custom_rgb = *rgb;
                     self.sync_hook_loops();
                     let _ = hook::enqueue(MainThreadCmd::SetVehicleCustomRgb(*rgb));
-                    self.push_toast("Menyoo Customs", "LIVE Paint", &format!("Painted vehicle: {name}"), Duration::from_secs(3), true);
+                    self.push_toast("x3Vice Customs", "LIVE Paint", &format!("Painted vehicle: {name}"), Duration::from_secs(3), true);
                 }
             }
             Action::ToggleAutoDrive => {
                 self.auto_drive = !self.auto_drive;
                 self.sync_bridge();
                 self.push_toast(
-                    "Menyoo Vehicle",
+                    "x3Vice Vehicle",
                     "LIVE Cruise Control",
                     if self.auto_drive { "Auto-Drive RT Cruise ON" } else { "Auto-Drive RT Cruise OFF" },
                     Duration::from_secs(3),
@@ -13830,16 +13830,16 @@ impl MenyooState {
                                 self.push_toast("", "", "Teleported +5.0m forward along facing heading.", Duration::from_secs(3), false);
                             }
                         }
-                        Err(e) => self.push_toast("Menyoo Teleport", "Status", e, Duration::from_secs(3), false),
+                        Err(e) => self.push_toast("x3Vice Teleport", "Status", e, Duration::from_secs(3), false),
                     }
                 } else {
-                    self.push_toast("Menyoo Teleport", "Preview", "Waiting for live player ped pointer.", Duration::from_secs(3), false);
+                    self.push_toast("x3Vice Teleport", "Preview", "Waiting for live player ped pointer.", Duration::from_secs(3), false);
                 }
             }
             Action::TeleportWaypoint => {
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                 if base == 0 {
-                    self.push_toast("Menyoo Teleport", "Preview Mode", "Launch game & drop a map waypoint to warp live.", Duration::from_secs(3), false);
+                    self.push_toast("x3Vice Teleport", "Preview Mode", "Launch game & drop a map waypoint to warp live.", Duration::from_secs(3), false);
                 } else if let Some((wp, is_map)) = trainer::read_active_waypoint(base, &self.rvas) {
                     let fallback_z = self
                         .world
@@ -13862,7 +13862,7 @@ impl MenyooState {
                             } else {
                                 let src = if is_map { "Map Waypoint" } else { "GPS Objective" };
                                 self.push_toast(
-                                    "Menyoo Teleport",
+                                    "x3Vice Teleport",
                                     src,
                                     &format!("Warped safely to {:.0}, {:.0}, {:.0}!", target[0], target[1], target[2]),
                                     Duration::from_secs(4),
@@ -13870,12 +13870,12 @@ impl MenyooState {
                                 );
                             }
                         }
-                        Err(e) => self.push_toast("Menyoo Teleport", "Waypoint", e, Duration::from_secs(3), false),
+                        Err(e) => self.push_toast("x3Vice Teleport", "Waypoint", e, Duration::from_secs(3), false),
                     }
                 } else {
                     sound::play(MenuSound::Error);
                     self.push_toast(
-                        "Menyoo Waypoints",
+                        "x3Vice Waypoints",
                         "No Active Waypoint / Pin",
                         "Place a GPS Waypoint or Map Pin on Pause Map (Esc/Start), OR press Shift+F6!",
                         Duration::from_secs(5),
@@ -13885,9 +13885,9 @@ impl MenyooState {
             }
             Action::TeleportNearestVehicle => {
                 if hook::enqueue(MainThreadCmd::TeleportIntoNearestVehicle) {
-                    self.push_toast("Menyoo Teleport", "Nearest Vehicle", "Warped into closest vehicle's driver seat!", Duration::from_secs(3), true);
+                    self.push_toast("x3Vice Teleport", "Nearest Vehicle", "Warped into closest vehicle's driver seat!", Duration::from_secs(3), true);
                 } else {
-                    self.push_toast("Menyoo Teleport", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
+                    self.push_toast("x3Vice Teleport", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
             }
             Action::TeleportPreset(idx) => {
@@ -13900,8 +13900,8 @@ impl MenyooState {
                         trainer::direct_teleport(base, &self.rvas, *c)
                     };
                     match res {
-                        Ok(()) => self.push_toast("Menyoo Teleport", "LIVE Warp", &format!("Warped -> {name}"), Duration::from_secs(3), true),
-                        Err(e) => self.push_toast("Menyoo Teleport", name, e, Duration::from_secs(3), false),
+                        Ok(()) => self.push_toast("x3Vice Teleport", "LIVE Warp", &format!("Warped -> {name}"), Duration::from_secs(3), true),
+                        Err(e) => self.push_toast("x3Vice Teleport", name, e, Duration::from_secs(3), false),
                     }
                 }
             }
@@ -13912,7 +13912,7 @@ impl MenyooState {
                 if let Some(pos) = self.world.player_xyz {
                     self.custom_coords = pos;
                     self.push_toast(
-                        "Menyoo Teleport",
+                        "x3Vice Teleport",
                         "Live Coordinates",
                         &format!("Grabbed {:.1}, {:.1}, {:.1}", pos[0], pos[1], pos[2]),
                         Duration::from_secs(3),
@@ -13920,7 +13920,7 @@ impl MenyooState {
                     );
                 } else {
                     sound::play(MenuSound::Error);
-                    self.push_toast("Menyoo Teleport", "Live Coordinates", "No live player ped pointer yet.", Duration::from_secs(3), false);
+                    self.push_toast("x3Vice Teleport", "Live Coordinates", "No live player ped pointer yet.", Duration::from_secs(3), false);
                 }
             }
             Action::ApplyCustomCoords => {
@@ -13932,7 +13932,7 @@ impl MenyooState {
                 };
                 match res {
                     Ok(()) => self.push_toast(
-                        "Menyoo Teleport",
+                        "x3Vice Teleport",
                         "LIVE Direct Teleport",
                         &format!(
                             "Warped to {:.1}, {:.1}, {:.1}",
@@ -13941,7 +13941,7 @@ impl MenyooState {
                         Duration::from_secs(3),
                         true,
                     ),
-                    Err(e) => self.push_toast("Menyoo Teleport", "Status", e, Duration::from_secs(3), false),
+                    Err(e) => self.push_toast("x3Vice Teleport", "Status", e, Duration::from_secs(3), false),
                 }
             }
             Action::SaveFavouriteCoord => {
@@ -13951,7 +13951,7 @@ impl MenyooState {
                     coords: self.custom_coords,
                 });
                 let _ = trainer::save_favourites(&self.stuff_dir, &self.favourite_coords);
-                self.push_toast("Menyoo Teleport", "Favourites.ini", "Saved spot to menyooStuff/Favourites.ini.", Duration::from_secs(3), true);
+                self.push_toast("x3Vice Teleport", "Favourites.ini", "Saved spot to x3viceStuff/Favourites.ini.", Duration::from_secs(3), true);
             }
             Action::ApplyFavouriteCoord(idx) => {
                 if let Some(fav) = self.favourite_coords.get(idx).cloned() {
@@ -13963,8 +13963,8 @@ impl MenyooState {
                         trainer::direct_teleport(base, &self.rvas, fav.coords)
                     };
                     match res {
-                        Ok(()) => self.push_toast("Menyoo Teleport", "LIVE Warp", &format!("Warped -> {}", fav.name), Duration::from_secs(3), true),
-                        Err(e) => self.push_toast("Menyoo Teleport", &fav.name, e, Duration::from_secs(3), false),
+                        Ok(()) => self.push_toast("x3Vice Teleport", "LIVE Warp", &format!("Warped -> {}", fav.name), Duration::from_secs(3), true),
+                        Err(e) => self.push_toast("x3Vice Teleport", &fav.name, e, Duration::from_secs(3), false),
                     }
                 }
             }
@@ -14166,7 +14166,7 @@ impl MenyooState {
                 self.rapid_fire = !self.rapid_fire;
                 self.sync_bridge();
                 self.push_toast(
-                    "Menyoo Weapons",
+                    "x3Vice Weapons",
                     "LIVE Rapid-Fire",
                     if self.rapid_fire { "Trigger Rapid-Fire ON" } else { "Trigger Rapid-Fire OFF" },
                     Duration::from_secs(3),
@@ -14195,7 +14195,7 @@ impl MenyooState {
                     self.active_lighting_preset = Some(idx);
                     BRIDGE.ambient_override.store(true, Ordering::Release);
                     self.sync_bridge();
-                    self.push_toast("Menyoo Lighting", "LIVE Applied", p.name, Duration::from_secs(3), false);
+                    self.push_toast("x3Vice Lighting", "LIVE Applied", p.name, Duration::from_secs(3), false);
                 }
             }
             Action::AdjustAmbientLevel => {
@@ -14229,7 +14229,7 @@ impl MenyooState {
                     self.active_lighting_preset = None;
                     BRIDGE.ambient_override.store(true, Ordering::Release);
                     self.sync_bridge();
-                    self.push_toast("Menyoo Lighting", "Sky Tint", name, Duration::from_secs(2), false);
+                    self.push_toast("x3Vice Lighting", "Sky Tint", name, Duration::from_secs(2), false);
                 }
             }
             Action::AdjustSsaoStrength => {
@@ -14254,7 +14254,7 @@ impl MenyooState {
                 BRIDGE.ambient_override.store(true, Ordering::Release);
                 self.sync_bridge();
                 self.push_toast(
-                    "Menyoo World",
+                    "x3Vice World",
                     "EMP Blackout",
                     if self.emp_blackout { "Indirect GI Blackout ON" } else { "Indirect GI Restored" },
                     Duration::from_secs(3),
@@ -14276,7 +14276,7 @@ impl MenyooState {
                         interp: 0.0,
                         lock: self.engine_weather_locked,
                     }) {
-                        self.push_toast("Menyoo Weather", "LIVE Weather", &format!("Set weather: {}", w.name), Duration::from_secs(3), true);
+                        self.push_toast("x3Vice Weather", "LIVE Weather", &format!("Set weather: {}", w.name), Duration::from_secs(3), true);
                     } else {
                         let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                         let _ = trainer::direct_set_weather(base, &self.rvas, w.id, self.engine_weather_locked);
@@ -14315,7 +14315,7 @@ impl MenyooState {
                     lock: self.engine_weather_locked,
                 }) {
                     self.push_toast(
-                        "Menyoo Weather",
+                        "x3Vice Weather",
                         "LIVE ForceWeather",
                         &format!("Queued weather #{} (lock={}) on main thread.", self.engine_weather_id, self.engine_weather_locked),
                         Duration::from_secs(3),
@@ -14325,21 +14325,21 @@ impl MenyooState {
                     let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                     match trainer::direct_set_weather(base, &self.rvas, self.engine_weather_id, self.engine_weather_locked) {
                         Ok(()) => self.push_toast(
-                            "Menyoo Weather",
+                            "x3Vice Weather",
                             "LIVE Direct Weather",
                             &format!("Applied weather #{} (lock={})", self.engine_weather_id, self.engine_weather_locked),
                             Duration::from_secs(3),
                             true,
                         ),
-                        Err(e) => self.push_toast("Menyoo Weather", "Status", e, Duration::from_secs(3), false),
+                        Err(e) => self.push_toast("x3Vice Weather", "Status", e, Duration::from_secs(3), false),
                     }
                 }
             }
             Action::CycleEngineWeatherLive => {
                 if hook::enqueue(MainThreadCmd::CycleWeather) {
-                    self.push_toast("Menyoo Weather", "LIVE Cheat #6", "Cycled engine weather on main thread!", Duration::from_secs(3), true);
+                    self.push_toast("x3Vice Weather", "LIVE Cheat #6", "Cycled engine weather on main thread!", Duration::from_secs(3), true);
                 } else {
-                    self.push_toast("Menyoo Weather", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
+                    self.push_toast("x3Vice Weather", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
             }
 
@@ -14402,7 +14402,7 @@ impl MenyooState {
                 self.bullet_time_on_aim = !self.bullet_time_on_aim;
                 self.sync_bridge();
                 self.push_toast(
-                    "Menyoo Time",
+                    "x3Vice Time",
                     "LIVE Bullet Time",
                     if self.bullet_time_on_aim {
                         "Bullet Time on Aim (LT / RMB) ON"
@@ -14423,7 +14423,7 @@ impl MenyooState {
                 self.timescale = 1.0;
                 self.bullet_time_on_aim = false;
                 self.sync_bridge();
-                self.push_toast("Menyoo Time", "LIVE Game Speed", "Restored 1.00x real-time speed.", Duration::from_secs(3), false);
+                self.push_toast("x3Vice Time", "LIVE Game Speed", "Restored 1.00x real-time speed.", Duration::from_secs(3), false);
             }
 
             // --- Object Spooner (Schema v5 LIVE!) ---
@@ -14666,9 +14666,9 @@ impl MenyooState {
             Action::TriggerExplosionAhead => {
                 let (tag, name) = EXPLOSION_TAGS[self.explosion_tag_idx % EXPLOSION_TAGS.len()];
                 if hook::enqueue(MainThreadCmd::SpawnExplosionAhead { tag }) {
-                    self.push_toast("Menyoo World", "BOOM!", &format!("Detonated {name} 16m ahead via AddExplosion!"), Duration::from_secs(3), true);
+                    self.push_toast("x3Vice World", "BOOM!", &format!("Detonated {name} 16m ahead via AddExplosion!"), Duration::from_secs(3), true);
                 } else {
-                    self.push_toast("Menyoo World", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
+                    self.push_toast("x3Vice World", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
             }
 
@@ -14823,9 +14823,9 @@ impl MenyooState {
                     self.clamp_selection(true);
                 }
                 let body = if err == 0 {
-                    format!("Loaded {ok} native plugin(s) from menyooStuff/plugins/!")
+                    format!("Loaded {ok} native plugin(s) from x3viceStuff/plugins/!")
                 } else {
-                    format!("Loaded {ok} plugin(s) with {err} error(s) — check menyooStuff/plugins.log.")
+                    format!("Loaded {ok} plugin(s) with {err} error(s) — check x3viceStuff/plugins.log.")
                 };
                 self.push_toast(
                     "Plugins",
@@ -14932,7 +14932,7 @@ impl MenyooState {
                     "Startup Preset",
                     if removed { "Preset Cleared" } else { "Nothing Saved" },
                     if removed {
-                        "Deleted menyooStuff/startup_preset.ini cleanly."
+                        "Deleted x3viceStuff/startup_preset.ini cleanly."
                     } else {
                         "No startup_preset.ini was present."
                     },
@@ -15044,7 +15044,7 @@ impl MenyooState {
                     self.push_toast(
                         "Inventory",
                         "Catalog Empty",
-                        "Ensure menyooStuff/names.json (Schema v5) is loaded (Ctrl+F7).",
+                        "Ensure x3viceStuff/names.json (Schema v5) is loaded (Ctrl+F7).",
                         Duration::from_secs(3),
                         false,
                     );
@@ -15296,7 +15296,7 @@ impl MenyooState {
                 self.push_toast(
                     "Muscle Memory",
                     "F7 vs F8",
-                    "10 years of pressing F8 dies hard. F7 = Menyoo here, F8 = Host shader capture!",
+                    "10 years of pressing F8 dies hard. F7 = x3Vice here, F8 = Host shader capture!",
                     Duration::from_secs(6),
                     false,
                 );
@@ -15315,7 +15315,7 @@ impl MenyooState {
                 self.push_toast(
                     "Screenshot",
                     "Saved PNG",
-                    &format!("Captured menyooStuff/Screenshots/{name}"),
+                    &format!("Captured x3viceStuff/Screenshots/{name}"),
                     Duration::from_secs(4),
                     true,
                 );
@@ -15345,7 +15345,7 @@ impl MenyooState {
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                 match trainer::detach_last_spawned_vehicle(base, &self.rvas) {
                     Ok(()) => self.push_toast("", "", "Detached previous spawned vehicle handle (next spawn won't despawn it).", Duration::from_secs(4), true),
-                    Err(e) => self.push_toast("Menyoo", "Status", e, Duration::from_secs(3), false),
+                    Err(e) => self.push_toast("x3Vice", "Status", e, Duration::from_secs(3), false),
                 }
             }
             Action::ScanCycleType => {
@@ -15673,7 +15673,7 @@ impl MenyooState {
                 }
             }
 
-            // --- Schema v9.0 Full Menyoo Remake Handlers ---
+            // --- Schema v9.0 Full x3Vice Remake Handlers ---
             Action::CyclePedSpawnRole => {
                 self.ped_spawn_role = ((self.ped_spawn_role as i32 + step_dir).rem_euclid(PED_SPAWN_ROLES.len() as i32)) as u8;
             }
@@ -16236,7 +16236,7 @@ impl MenyooState {
             Action::TeleportNearestPoiBlip => {
                 if hook::enqueue(MainThreadCmd::TeleportToNearestPoiBlip) {
                     self.push_toast(
-                        "Menyoo Teleport",
+                        "x3Vice Teleport",
                         "Nearest Map POI",
                         "Warping safely to nearest live Map POI / Venue blip!",
                         Duration::from_secs(3),
@@ -16878,7 +16878,7 @@ impl MenyooState {
                         Ok(_) => self.push_toast(
                             "Engine Stats",
                             "TSV Dump Saved",
-                            &format!("Wrote {} live stats to menyooStuff/live_stats_dump.tsv!", stats.len()),
+                            &format!("Wrote {} live stats to x3viceStuff/live_stats_dump.tsv!", stats.len()),
                             Duration::from_secs(4),
                             true,
                         ),
@@ -17430,7 +17430,7 @@ impl MenyooState {
                     self.push_toast(
                         "Mission Launcher",
                         "Catalog Empty",
-                        "Load Schema v3 names.json in menyooStuff/ and press Ctrl+F7.",
+                        "Load Schema v3 names.json in x3viceStuff/ and press Ctrl+F7.",
                         Duration::from_secs(4),
                         false,
                     );
@@ -17479,7 +17479,7 @@ impl MenyooState {
                     self.push_toast(
                         "Mission Launcher",
                         "Script Store Dump",
-                        "Queued 1 ms read-only dump to menyooStuff/script_store_dump.txt!",
+                        "Queued 1 ms read-only dump to x3viceStuff/script_store_dump.txt!",
                         Duration::from_secs(3),
                         true,
                     );
@@ -18670,7 +18670,7 @@ impl MenyooState {
                         self.push_toast(
                             "Wardrobe",
                             "Deleted Outfit",
-                            &format!("Removed \"{name}\" from menyooStuff/Outfits/."),
+                            &format!("Removed \"{name}\" from x3viceStuff/Outfits/."),
                             Duration::from_secs(3),
                             false,
                         );
@@ -18691,7 +18691,7 @@ impl MenyooState {
                         self.push_toast(
                             "Apex Customs",
                             "Deleted Ride",
-                            &format!("Removed \"{name}\" from menyooStuff/Vehicles/."),
+                            &format!("Removed \"{name}\" from x3viceStuff/Vehicles/."),
                             Duration::from_secs(3),
                             false,
                         );
@@ -19270,7 +19270,7 @@ impl MenyooState {
                     self.push_toast(
                         "Stunt Maps",
                         "Deleted",
-                        &format!("Removed \"{name}\" from menyooStuff/Maps/."),
+                        &format!("Removed \"{name}\" from x3viceStuff/Maps/."),
                         Duration::from_secs(3),
                         false,
                     );
@@ -19319,7 +19319,7 @@ impl MenyooState {
                 self.push_toast(
                     "Scripts & Macros",
                     "Reloaded",
-                    &format!("Found {n} script(s) in menyooStuff/scripts/."),
+                    &format!("Found {n} script(s) in x3viceStuff/scripts/."),
                     Duration::from_secs(3),
                     n > 0,
                 );
@@ -19356,7 +19356,7 @@ impl MenyooState {
                 self.push_toast(
                     "Menu Language",
                     "Reloaded",
-                    &format!("Loaded {n} external language pack(s) from menyooStuff/languages/."),
+                    &format!("Loaded {n} external language pack(s) from x3viceStuff/languages/."),
                     Duration::from_secs(3),
                     true,
                 );
@@ -19615,7 +19615,7 @@ impl MenyooState {
                         self.push_toast(
                             "P2P Co-Op [EXPERIMENTAL]",
                             "Lobby Hosting",
-                            &format!("Hosting on {bind_addr} — LAN beacon active & saved menyooStuff/coop_invite.txt!"),
+                            &format!("Hosting on {bind_addr} — LAN beacon active & saved x3viceStuff/coop_invite.txt!"),
                             Duration::from_secs(6),
                             true,
                         );
@@ -19638,7 +19638,7 @@ impl MenyooState {
                     self.push_toast(
                         "P2P Co-Op [EXPERIMENTAL]",
                         if ok { "Copied LAN IPv4" } else { "Saved Invite File" },
-                        &format!("{} (also in menyooStuff/coop_invite.txt)", st.lan_ipv4_display),
+                        &format!("{} (also in x3viceStuff/coop_invite.txt)", st.lan_ipv4_display),
                         Duration::from_secs(5),
                         true,
                     );
@@ -19656,7 +19656,7 @@ impl MenyooState {
                     self.push_toast(
                         "P2P Co-Op [EXPERIMENTAL]",
                         if ok { "Copied Global IPv6" } else { "Saved Invite File" },
-                        &format!("{} (also in menyooStuff/coop_invite.txt)", st.ipv6_display),
+                        &format!("{} (also in x3viceStuff/coop_invite.txt)", st.ipv6_display),
                         Duration::from_secs(5),
                         true,
                     );
@@ -20115,13 +20115,13 @@ impl MenyooState {
             Action::ApplyTheme(idx) => {
                 if let Some(theme) = THEMES.get(idx) {
                     self.cfg.apply_theme(theme);
-                    self.push_toast("Menyoo Themes", "Theme Applied", theme.name, Duration::from_secs(3), false);
+                    self.push_toast("x3Vice Themes", "Theme Applied", theme.name, Duration::from_secs(3), false);
                 }
             }
             Action::ApplyCustomTheme(idx) => {
                 if let Some(name) = self.custom_themes.get(idx).cloned() {
                     if trainer::load_custom_theme(&self.stuff_dir, &name, &mut self.cfg) {
-                        self.push_toast("Menyoo Themes", "Custom Theme Loaded", &name, Duration::from_secs(3), true);
+                        self.push_toast("x3Vice Themes", "Custom Theme Loaded", &name, Duration::from_secs(3), true);
                     } else {
                         sound::play(MenuSound::Error);
                     }
@@ -20173,7 +20173,7 @@ impl MenyooState {
             Action::ToggleModernUi => {
                 self.cfg.modern_ui = !self.cfg.modern_ui;
                 self.push_toast(
-                    "Menyoo Display",
+                    "x3Vice Display",
                     if self.cfg.modern_ui { "Modern Revamp UI" } else { "Classic UI" },
                     if self.cfg.modern_ui {
                         "Switched to Modern Revamp rounded-glass UI across all 16 themes!"
@@ -20198,7 +20198,7 @@ impl MenyooState {
             Action::ToggleShowPreviews => {
                 self.cfg.show_previews = !self.cfg.show_previews;
                 self.push_toast(
-                    "Menyoo Previews",
+                    "x3Vice Previews",
                     if self.cfg.show_previews { "PNG Cards ON" } else { "PNG Cards OFF" },
                     if self.cfg.show_previews {
                         "Showing floating PNG preview cards beside menu."
@@ -20328,7 +20328,7 @@ impl MenyooState {
                 self.push_toast(
                     "FreeCam Keybinds",
                     name,
-                    "Applied preset and saved to menyooConfig.ini.",
+                    "Applied preset and saved to x3viceConfig.ini.",
                     Duration::from_secs(3),
                     true,
                 );
@@ -20537,9 +20537,9 @@ impl MenyooState {
             Action::ReloadCustomSounds => {
                 sound::load_custom_bank(&self.stuff_dir.join("Sounds"));
                 self.push_toast(
-                    "Menyoo Audio",
+                    "x3Vice Audio",
                     "Sound Bank",
-                    "Scanned menyooStuff/Sounds/*.wav",
+                    "Scanned x3viceStuff/Sounds/*.wav",
                     Duration::from_secs(3),
                     true,
                 );
@@ -20568,7 +20568,7 @@ impl MenyooState {
                         "Full Input Block OFF"
                     },
                     if self.cfg.block_all_game_input_while_open {
-                        "Game movement, aim, mouse & controller blocked whenever Menyoo is open."
+                        "Game movement, aim, mouse & controller blocked whenever x3Vice is open."
                     } else {
                         "Normal pass-through restored (you can walk/drive while menu is open)."
                     },
@@ -20628,14 +20628,14 @@ impl MenyooState {
                 Ok(_) => self.push_toast(
                     "",
                     "",
-                    "Saved menyooConfig.ini — faster than Engine announcing Sandbox Engine PC.",
+                    "Saved x3viceConfig.ini — faster than Engine announcing Sandbox Engine PC.",
                     Duration::from_secs(4),
                     true,
                 ),
                 Err(_) => sound::play(MenuSound::Error),
             },
             Action::ResetMenuSettings => {
-                self.cfg = MenyooConfig::default();
+                self.cfg = X3ViceConfig::default();
                 crate::config::set_block_all_game_input_while_open(
                     self.cfg.block_all_game_input_while_open,
                 );
@@ -20646,7 +20646,7 @@ impl MenyooState {
                 self.push_toast(
                     "Menu Config",
                     "Config Reset",
-                    "Restored menyooConfig.ini defaults (theme, keybinds & input settings).",
+                    "Restored x3viceConfig.ini defaults (theme, keybinds & input settings).",
                     Duration::from_secs(3),
                     true,
                 );
@@ -20914,7 +20914,7 @@ fn local_hms() -> (i32, i32, i32) {
 }
 
 fn parse_env_tint() -> Option<[u8; 3]> {
-    let raw = std::env::var("MENYOO_DX12_AMBIENT_TINT").ok()?;
+    let raw = std::env::var("X3VICE_DX12_AMBIENT_TINT").ok()?;
     let v: Vec<f32> = raw
         .split(',')
         .filter_map(|s| s.trim().parse::<f32>().ok())
@@ -20931,7 +20931,7 @@ fn parse_env_tint() -> Option<[u8; 3]> {
 }
 
 fn parse_env_shade() -> Option<(f32, f32)> {
-    let raw = std::env::var("MENYOO_DX12_AMBIENT_SHADE").ok()?;
+    let raw = std::env::var("X3VICE_DX12_AMBIENT_SHADE").ok()?;
     let mut parts = raw.split(',').filter_map(|s| s.trim().parse::<f32>().ok());
     let s = parts.next()?;
     let r = parts.next()?;
@@ -21285,7 +21285,7 @@ mod tests {
     #[test]
     fn qa_modal_blocks_menu_navigation_and_back_cancels_modal_only() {
         let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut s = MenyooState::new();
+        let mut s = X3ViceState::new();
         s.is_open = true;
         s.current_op = 1;
         s.open_text_prompt(TextPromptKind::MissionSearch);
@@ -21396,16 +21396,16 @@ mod tests {
     fn startup_toast_disabled_keeps_overlay_completely_idle_on_launch() {
         let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_startup_toast_off_test_{}",
+            "x3vice_startup_toast_off_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp stuff dir");
-        let mut cfg = MenyooConfig::default();
+        let mut cfg = X3ViceConfig::default();
         cfg.startup_toast = false;
         cfg.save(&dir).expect("save cfg");
         BRIDGE.overlay_active.store(false, Ordering::Release);
-        let state = MenyooState::new_in_dir(dir.clone());
+        let state = X3ViceState::new_in_dir(dir.clone());
         assert!(!state.cfg.startup_toast);
         assert!(state.toasts.is_empty());
         assert!(!state.has_visible_hud());
@@ -21417,12 +21417,12 @@ mod tests {
     fn stationary_mouse_never_steals_focus_and_ps_glyph_override_works() {
         let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_mouse_ps_glyph_test_{}",
+            "x3vice_mouse_ps_glyph_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
-        let mut s = MenyooState::new_in_dir(dir.clone());
+        let mut s = X3ViceState::new_in_dir(dir.clone());
         s.open_menu();
         s.current_sub = SubmenuId::MainMenu;
         s.current_op = 0;
@@ -21544,12 +21544,12 @@ mod tests {
         // W8G: Ghost preview defaults strictly OFF and Wardrobe Stack Mode defaults strictly ON!
         let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_wave8_defaults_test_{}",
+            "x3vice_wave8_defaults_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
-        let s = MenyooState::new_in_dir(dir.clone());
+        let s = X3ViceState::new_in_dir(dir.clone());
         assert!(!s.veh_ghost_preview);
         assert!(s.wardrobe_stack_mode);
         assert_eq!(s.wardrobe_gender_filter_idx, 0);
@@ -21560,12 +21560,12 @@ mod tests {
     fn wave9_saved_outfits_bookmarks_and_cinema_dolly_ui_actions() {
         let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_wave9_ui_test_{}",
+            "x3vice_wave9_ui_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
-        let mut s = MenyooState::new_in_dir(dir.clone());
+        let mut s = X3ViceState::new_in_dir(dir.clone());
 
         // W9A: SavedOutfits & SavedVehicles delete modes default safely OFF
         assert!(!s.saved_outfit_delete_mode);
@@ -21843,12 +21843,12 @@ mod tests {
         hook::set_loop_mask(0);
         hook::set_loop_mask_ex(0);
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_v311_comm_wave_test_{}",
+            "x3vice_v311_comm_wave_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create test dir");
-        let mut s = MenyooState::new_in_dir(dir.clone());
+        let mut s = X3ViceState::new_in_dir(dir.clone());
         s.is_open = true;
 
         // 1. Main Menu top row exposes Global Menu Search & searching jumps directly to exact submenu + option!
@@ -21865,7 +21865,7 @@ mod tests {
         let jumped_items = s.build_items();
         assert!(jumped_items[s.current_op].label.contains("No Hit Reactions"));
 
-        // Pressing Back while global search results are showing clears search cleanly without closing Menyoo!
+        // Pressing Back while global search results are showing clears search cleanly without closing x3Vice!
         s.run_global_menu_search("Sea Level");
         assert!(s.global_search_active);
         assert!(s.global_search_hits.iter().any(|h| h.sub == SubmenuId::WaterSeaLevel));
@@ -21903,7 +21903,7 @@ mod tests {
         s.execute(Action::ToggleWardrobeClearBeforeApply, 1);
         assert!(s.wardrobe_clear_before_apply);
 
-        // 5. Global Menu Search finds Live License Plate Editor inside Menyoo Customs!
+        // 5. Global Menu Search finds Live License Plate Editor inside x3Vice Customs!
         s.run_global_menu_search("License Plate");
         assert!(s.global_search_active);
         assert!(s.global_search_hits.iter().any(|h| h.sub == SubmenuId::VehicleCustoms && h.label.contains("License Plate Text")));
@@ -21936,7 +21936,7 @@ mod tests {
         s.execute(Action::SaveStartupPreset, 1);
         assert!(s.cfg.startup_preset_auto_apply);
 
-        let mut fresh = MenyooState::new_in_dir(dir.clone());
+        let mut fresh = X3ViceState::new_in_dir(dir.clone());
         let loaded_preset = StartupPreset::load(&dir).expect("startup_preset.ini saved");
         fresh.apply_startup_preset(&loaded_preset, true);
         assert!(fresh.player_invincible);
@@ -21980,7 +21980,7 @@ mod tests {
         hook::set_loop_mask_ex(0);
         crate::config::set_block_all_game_input_while_open(true);
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_v312_menu_test_{}",
+            "x3vice_v312_menu_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -21995,7 +21995,7 @@ mod tests {
         assert_eq!(format_classic_paint_name(135), "#135 Hot Pink");
         assert_eq!(format_classic_paint_name(158), "#158 Pure Gold");
 
-        let mut s = MenyooState::new();
+        let mut s = X3ViceState::new();
         s.stuff_dir = dir.clone();
         // 2. Block ALL Game Input defaults ON and syncs lock-free config atomic & persists.
         assert!(s.cfg.block_all_game_input_while_open);
@@ -22086,9 +22086,9 @@ mod tests {
         let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         hook::set_loop_mask(0);
         hook::set_loop_mask_ex(0);
-        let dir = std::env::temp_dir().join(format!("menyoo_v313_qa_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("x3vice_v313_qa_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut s = MenyooState::new_in_dir(dir.clone());
+        let mut s = X3ViceState::new_in_dir(dir.clone());
         s.rvas.loaded = true;
         s.open_menu();
 
@@ -22187,14 +22187,14 @@ mod tests {
         hook::set_loop_mask(0);
         hook::set_loop_mask_ex(0);
         let dir = std::env::temp_dir().join(format!(
-            "menyoo_v314_menu_audit_{}",
+            "x3vice_v314_menu_audit_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir test dir");
 
-        // Save a custom vehicle preset on disk AFTER MenyooState is created so only `enter_sub(SavedVehicles)` loads it!
-        let mut s = MenyooState::new_in_dir(dir.clone());
+        // Save a custom vehicle preset on disk AFTER X3ViceState is created so only `enter_sub(SavedVehicles)` loads it!
+        let mut s = X3ViceState::new_in_dir(dir.clone());
         s.open_menu();
         assert!(s.saved_vehicles.is_empty());
         let veh = trainer::SavedCustomVehicle {
@@ -22337,7 +22337,7 @@ mod tests {
         assert!(matches!(&nr.right, ItemRight::Tag(t) if t == "Story Only"));
 
         // 5. Expanded StartupPreset captures & restores body physique, 6 ped flags, weapon/vehicle/world toggles
-        //    and persists `auto_apply = true` to menyooConfig.ini immediately on save!
+        //    and persists `auto_apply = true` to x3viceConfig.ini immediately on save!
         s.body_fat = -0.35;
         s.body_muscle = 0.85;
         s.body_physique_scale = 1.04;
@@ -22369,10 +22369,10 @@ mod tests {
         s.cfg.startup_preset_auto_apply = false;
         s.execute(Action::SaveStartupPreset, 0);
         assert!(s.cfg.startup_preset_auto_apply);
-        assert!(MenyooConfig::load(&dir).startup_preset_auto_apply);
+        assert!(X3ViceConfig::load(&dir).startup_preset_auto_apply);
 
         let loaded_p = StartupPreset::load(&dir).expect("startup_preset.ini saved");
-        let mut fresh = MenyooState::new_in_dir(dir.clone());
+        let mut fresh = X3ViceState::new_in_dir(dir.clone());
         fresh.apply_startup_preset(&loaded_p, true);
         assert!((fresh.body_fat + 0.35).abs() < 1e-2 && (fresh.body_muscle - 0.85).abs() < 1e-2);
         assert!(fresh.lock_body_physique && fresh.player_leave_engine_on && fresh.player_no_auto_holster);
@@ -22396,7 +22396,7 @@ mod tests {
     #[test]
     fn v314_clickable_animated_header_search_button() {
         let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut s = MenyooState::new();
+        let mut s = X3ViceState::new();
         s.cfg.mouse_support = true;
         s.cfg.modern_ui = true;
         s.open_menu();
@@ -22468,7 +22468,7 @@ mod tests {
         let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         hook::set_loop_mask(0);
         hook::set_loop_mask_ex(0);
-        let mut s = MenyooState::new();
+        let mut s = X3ViceState::new();
         s.enter_sub(SubmenuId::CashEditor);
         for acct in 0..3u8 {
             s.cash_account_idx = acct;
@@ -22500,7 +22500,7 @@ mod tests {
         let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         hook::set_loop_mask(0);
         hook::set_loop_mask_ex(0);
-        let mut s = MenyooState::new();
+        let mut s = X3ViceState::new();
 
         // 1. Player Options Superpowers row lengths & toggles + Gravity Gun/Telekinesis mutual exclusion.
         s.enter_sub(SubmenuId::PlayerOptions);
@@ -22600,7 +22600,7 @@ mod tests {
     #[test]
     fn v317_ui_titles_and_footer_description_length_guard() {
         let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut s = MenyooState::new();
+        let mut s = X3ViceState::new();
         let all_subs = [
             SubmenuId::MainMenu,
             SubmenuId::Players,
@@ -22712,7 +22712,7 @@ mod tests {
     #[test]
     fn v318_vanilla_reset_gravity_and_aimbot_labels() {
         let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut s = MenyooState::new();
+        let mut s = X3ViceState::new();
         s.veh_gravity_idx = 0; // Zero-G
         s.player_proofs_mask = 0xFF;
         s.reset_all_to_vanilla();

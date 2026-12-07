@@ -1,4 +1,4 @@
-//! Authentic Menyoo DX12 / frontend sound engine (`HUD_FRONTEND_DEFAULT_SOUNDSET`,
+//! Authentic x3Vice DX12 / frontend sound engine (`HUD_FRONTEND_DEFAULT_SOUNDSET`,
 //! `HintCamSounds`, `Phone_SoundSet_Default`).
 //!
 //! Uses a lightweight pure-Win32 `winmm.dll` (`waveOut`) polyphonic stereo mixer
@@ -6,10 +6,10 @@
 //! scrolling, sleeps with 0% CPU when idle).
 //!
 //! Automatically loads optional user-supplied PCM `.wav` overrides from
-//! `<menyooStuff>/Sounds/{focus_in,nav_up_down,nav_left_right,select,back,text_arrive,error}.wav`
+//! `<x3viceStuff>/Sounds/{focus_in,nav_up_down,nav_left_right,select,back,text_arrive,error}.wav`
 //! and falls back cleanly to a studio-tuned synthesized target engine UI sound bank.
 //!
-//! Menyoo DX12 design & soundset cues inspired by MAFINS's MenyooSP (GPL-3.0).
+//! x3Vice DX12 design & soundset cues inspired by MAFINS's MenyooSP (GPL-3.0).
 
 use std::f32::consts::TAU;
 use std::ffi::c_void;
@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
-/// All seven frontend cues used by original Menyoo DX12 (`Menu.cpp` & `Game.cpp`).
+/// All seven frontend cues used by original x3Vice DX12 (`Menu.cpp` & `Game.cpp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum MenuSound {
@@ -120,7 +120,7 @@ pub fn volume() -> u32 {
     SOUND_VOLUME.load(Ordering::Relaxed)
 }
 
-/// Triggers a Menyoo frontend cue asynchronously on the polyphonic mixer.
+/// Triggers a x3Vice frontend cue asynchronously on the polyphonic mixer.
 pub fn play(sound: MenuSound) {
     if !SOUND_ENABLED.load(Ordering::Relaxed) {
         return;
@@ -134,7 +134,7 @@ pub fn play(sound: MenuSound) {
     engine.trigger(sound, gain);
 }
 
-/// Reloads custom `.wav` overrides from `<sounds_dir>` (e.g. `menyooStuff/Sounds/`).
+/// Reloads custom `.wav` overrides from `<sounds_dir>` (e.g. `x3viceStuff/Sounds/`).
 pub fn load_custom_bank(sounds_dir: &Path) {
     let engine = ENGINE.get_or_init(AudioEngine::start);
     let mut bank = engine.bank.lock().unwrap_or_else(|e| e.into_inner());
@@ -163,7 +163,7 @@ pub fn load_custom_bank(sounds_dir: &Path) {
         tracing::info!(
             dir = %sounds_dir.display(),
             count = loaded,
-            "Menyoo loaded custom WAV frontend sound overrides"
+            "x3Vice loaded custom WAV frontend sound overrides"
         );
     }
 }
@@ -205,7 +205,7 @@ impl AudioEngine {
             wake: Condvar::new(),
         }));
         let _ = std::thread::Builder::new()
-            .name("menyoo-dx12-audio".into())
+            .name("x3vice-dx12-audio".into())
             .spawn(move || mixer_thread(engine));
         engine
     }
@@ -225,7 +225,7 @@ impl AudioEngine {
 }
 
 // ---------------------------------------------------------------------------
-// Studio-tuned classic sandbox / Menyoo frontend sound synthesis (44.1 kHz stereo)
+// Studio-tuned classic sandbox / x3Vice frontend sound synthesis (44.1 kHz stereo)
 // ---------------------------------------------------------------------------
 
 /// Deterministic xorshift PRNG for clean repeatable percussive click transients.
@@ -453,7 +453,7 @@ fn synth_error() -> Vec<[f32; 2]> {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal PCM WAV decoder for optional custom `menyooStuff/Sounds/*.wav`
+// Minimal PCM WAV decoder for optional custom `x3viceStuff/Sounds/*.wav`
 // ---------------------------------------------------------------------------
 
 fn decode_wav_stereo_f32(bytes: &[u8]) -> Option<Vec<[f32; 2]>> {
@@ -737,7 +737,7 @@ fn mixer_thread(engine: &'static AudioEngine) {
                     open_warned = true;
                     tracing::warn!(
                         code = res,
-                        "Menyoo audio: waveOutOpen unavailable (silent mode until audio device available)"
+                        "x3Vice audio: waveOutOpen unavailable (silent mode until audio device available)"
                     );
                 }
                 let mut q = engine.queue.lock().unwrap_or_else(|e| e.into_inner());

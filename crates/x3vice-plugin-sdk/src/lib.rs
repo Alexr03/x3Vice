@@ -1,11 +1,11 @@
-//! Cleanroom C-ABI and safe Rust SDK for authoring native `*.dll` plugins for `menyoo-dx12`.
+//! Cleanroom C-ABI and safe Rust SDK for authoring native `*.dll` plugins for `x3vice-dx12`.
 //!
-//! Drop compiled `cdylib` DLLs into `menyooStuff/plugins/` and load/reload them live from
+//! Drop compiled `cdylib` DLLs into `x3viceStuff/plugins/` and load/reload them live from
 //! `Main Menu -> Plugins`.
 //!
 //! # Quick Start
 //! ```no_run
-//! use menyoo_plugin_sdk::{PluginContext, define_menyoo_plugin};
+//! use x3vice_plugin_sdk::{PluginContext, define_x3vice_plugin};
 //!
 //! fn on_init(ctx: PluginContext) -> Result<(), String> {
 //!     let menu = ctx
@@ -17,7 +17,7 @@
 //!     Ok(())
 //! }
 //!
-//! define_menyoo_plugin! {
+//! define_x3vice_plugin! {
 //!     name: "My Plugin",
 //!     version: "1.0.0",
 //!     author: "Author",
@@ -32,13 +32,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-/// Stable C-ABI version expected by `menyoo-dx12` v3.0.0+ (100% backwards-compatible with v1 DLLs).
-pub const MENYOO_PLUGIN_API_VERSION: u32 = 2;
+/// Stable C-ABI version expected by `x3vice-dx12` v3.0.0+ (100% backwards-compatible with v1 DLLs).
+pub const X3VICE_PLUGIN_API_VERSION: u32 = 2;
 
-/// Byte size of the v1 `MenyooPluginApi` prefix (header + 14 v1 callbacks).
-pub const MENYOO_PLUGIN_API_V1_SIZE: usize = size_of::<u32>() * 2 + size_of::<usize>() * 14;
+/// Byte size of the v1 `X3VicePluginApi` prefix (header + 14 v1 callbacks).
+pub const X3VICE_PLUGIN_API_V1_SIZE: usize = size_of::<u32>() * 2 + size_of::<usize>() * 14;
 
-/// Log severity levels accepted by [`MenyooPluginApi::log`].
+/// Log severity levels accepted by [`X3VicePluginApi::log`].
 pub const LOG_LEVEL_INFO: u32 = 0;
 pub const LOG_LEVEL_WARN: u32 = 1;
 pub const LOG_LEVEL_ERROR: u32 = 2;
@@ -50,13 +50,13 @@ pub type ToggleCallback = extern "C" fn(enabled: bool, user_data: usize);
 /// Raw C-ABI callback invoked when a plugin menu Slider changes value.
 pub type SliderCallback = extern "C" fn(value: f32, user_data: usize);
 
-/// Metadata filled by the plugin inside `menyoo_plugin_init`.
+/// Metadata filled by the plugin inside `x3vice_plugin_init`.
 ///
 /// All string pointers MUST reference static NUL-terminated UTF-8 strings valid for the lifetime
 /// of the loaded plugin DLL.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct MenyooPluginInfo {
+pub struct X3VicePluginInfo {
     pub api_version: u32,
     pub name: *const c_char,
     pub version: *const c_char,
@@ -64,10 +64,10 @@ pub struct MenyooPluginInfo {
     pub description: *const c_char,
 }
 
-impl Default for MenyooPluginInfo {
+impl Default for X3VicePluginInfo {
     fn default() -> Self {
         Self {
-            api_version: MENYOO_PLUGIN_API_VERSION,
+            api_version: X3VICE_PLUGIN_API_VERSION,
             name: std::ptr::null(),
             version: std::ptr::null(),
             author: std::ptr::null(),
@@ -76,10 +76,10 @@ impl Default for MenyooPluginInfo {
     }
 }
 
-/// Host function table passed by `menyoo-dx12` to `menyoo_plugin_init`.
+/// Host function table passed by `x3vice-dx12` to `x3vice_plugin_init`.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct MenyooPluginApi {
+pub struct X3VicePluginApi {
     pub api_version: u32,
     pub struct_size: u32,
     pub log: extern "C" fn(level: u32, msg: *const c_char),
@@ -136,10 +136,10 @@ pub struct MenyooPluginApi {
     pub draw_overlay_text: extern "C" fn(x: i32, y: i32, text: *const c_char, rgba: u32),
 }
 
-/// Safe ergonomic wrapper around the host [`MenyooPluginApi`] table.
+/// Safe ergonomic wrapper around the host [`X3VicePluginApi`] table.
 #[derive(Clone, Copy)]
 pub struct PluginContext {
-    api: *const MenyooPluginApi,
+    api: *const X3VicePluginApi,
 }
 
 // SAFETY: Host API callbacks are thread-safe and valid for the lifetime of the loaded plugin.
@@ -160,16 +160,16 @@ impl PluginContext {
     /// Wraps a raw host API pointer after validating non-null, version, and struct size.
     ///
     /// # Safety
-    /// `api` must point to a valid [`MenyooPluginApi`] that outlives the plugin's active session.
-    pub unsafe fn from_raw(api: *const MenyooPluginApi) -> Option<Self> {
+    /// `api` must point to a valid [`X3VicePluginApi`] that outlives the plugin's active session.
+    pub unsafe fn from_raw(api: *const X3VicePluginApi) -> Option<Self> {
         if api.is_null() {
             return None;
         }
-        // SAFETY: Caller guarantees `api` points to a readable `MenyooPluginApi` prefix.
+        // SAFETY: Caller guarantees `api` points to a readable `X3VicePluginApi` prefix.
         let hdr = unsafe { &*(api as *const [u32; 2]) };
         let ver = hdr[0];
         let sz = hdr[1] as usize;
-        if ver == 0 || ver > MENYOO_PLUGIN_API_VERSION || sz < MENYOO_PLUGIN_API_V1_SIZE {
+        if ver == 0 || ver > X3VICE_PLUGIN_API_VERSION || sz < X3VICE_PLUGIN_API_V1_SIZE {
             return None;
         }
         Some(Self { api })
@@ -179,11 +179,11 @@ impl PluginContext {
     fn has_v2(&self) -> bool {
         // SAFETY: Validated non-null header in `from_raw`.
         let hdr = unsafe { &*(self.api as *const [u32; 2]) };
-        hdr[0] >= 2 && (hdr[1] as usize) >= size_of::<MenyooPluginApi>()
+        hdr[0] >= 2 && (hdr[1] as usize) >= size_of::<X3VicePluginApi>()
     }
 
     #[inline]
-    fn api(&self) -> &MenyooPluginApi {
+    fn api(&self) -> &X3VicePluginApi {
         // SAFETY: Validated non-null and matching layout in `from_raw`.
         unsafe { &*self.api }
     }
@@ -193,7 +193,7 @@ impl PluginContext {
         self.api().api_version
     }
 
-    /// Writes a message to `menyooStuff/plugins.log` at the given severity (`0=info, 1=warn, 2=error`).
+    /// Writes a message to `x3viceStuff/plugins.log` at the given severity (`0=info, 1=warn, 2=error`).
     pub fn log(&self, level: u32, msg: &str) {
         let c = to_cstring_lossy(msg);
         (self.api().log)(level, c.as_ptr());
@@ -211,7 +211,7 @@ impl PluginContext {
         self.log(LOG_LEVEL_ERROR, msg);
     }
 
-    /// Displays an in-game Menyoo bottom-left feed toast notification.
+    /// Displays an in-game x3Vice bottom-left feed toast notification.
     pub fn notify(&self, title: &str, subtitle: &str, body: &str) {
         let t = to_cstring_lossy(title);
         let s = to_cstring_lossy(subtitle);
@@ -482,7 +482,7 @@ impl MenuHandle {
     }
 }
 
-/// Internal runtime support used by [`define_menyoo_plugin!`] and closure callbacks.
+/// Internal runtime support used by [`define_x3vice_plugin!`] and closure callbacks.
 #[doc(hidden)]
 pub mod __private {
     use super::*;
@@ -514,7 +514,7 @@ pub mod __private {
         }
     }
 
-    static ACTIVE_API: AtomicPtr<MenyooPluginApi> = AtomicPtr::new(std::ptr::null_mut());
+    static ACTIVE_API: AtomicPtr<X3VicePluginApi> = AtomicPtr::new(std::ptr::null_mut());
     static CALLBACK_ARENA: Mutex<Vec<StoredCallback>> = Mutex::new(Vec::new());
 
     pub fn active_context() -> Option<PluginContext> {
@@ -595,13 +595,13 @@ pub mod __private {
         }));
     }
 
-    /// Entry helper invoked by [`define_menyoo_plugin!`].
+    /// Entry helper invoked by [`define_x3vice_plugin!`].
     ///
     /// # Safety
-    /// Called across the C-ABI boundary by the `menyoo-dx12` plugin loader.
+    /// Called across the C-ABI boundary by the `x3vice-dx12` plugin loader.
     pub unsafe fn init_entry(
-        api: *const MenyooPluginApi,
-        out_info: *mut MenyooPluginInfo,
+        api: *const X3VicePluginApi,
+        out_info: *mut X3VicePluginInfo,
         name: &'static CStr,
         version: &'static CStr,
         author: &'static CStr,
@@ -612,10 +612,10 @@ pub mod __private {
             return -1;
         };
         if !out_info.is_null() {
-            // SAFETY: Host provides a writable `MenyooPluginInfo` pointer.
+            // SAFETY: Host provides a writable `X3VicePluginInfo` pointer.
             unsafe {
-                *out_info = MenyooPluginInfo {
-                    api_version: MENYOO_PLUGIN_API_VERSION,
+                *out_info = X3VicePluginInfo {
+                    api_version: X3VICE_PLUGIN_API_VERSION,
                     name: name.as_ptr(),
                     version: version.as_ptr(),
                     author: author.as_ptr(),
@@ -623,7 +623,7 @@ pub mod __private {
                 };
             }
         }
-        ACTIVE_API.store(api as *mut MenyooPluginApi, Ordering::Release);
+        ACTIVE_API.store(api as *mut X3VicePluginApi, Ordering::Release);
         match catch_unwind(AssertUnwindSafe(|| init_fn(ctx))) {
             Ok(Ok(())) => 0,
             Ok(Err(err)) => {
@@ -665,10 +665,10 @@ pub mod __private {
     }
 }
 
-/// Declares the C-ABI entry points (`menyoo_plugin_init`, `menyoo_plugin_tick`,
-/// `menyoo_plugin_shutdown`) for a native `menyoo-dx12` plugin with zero manual FFI boilerplate.
+/// Declares the C-ABI entry points (`x3vice_plugin_init`, `x3vice_plugin_tick`,
+/// `x3vice_plugin_shutdown`) for a native `x3vice-dx12` plugin with zero manual FFI boilerplate.
 #[macro_export]
-macro_rules! define_menyoo_plugin {
+macro_rules! define_x3vice_plugin {
     (
         name: $name:literal,
         version: $version:literal,
@@ -676,7 +676,7 @@ macro_rules! define_menyoo_plugin {
         description: $description:literal,
         init: $init:path $(,)?
     ) => {
-        $crate::define_menyoo_plugin! {
+        $crate::define_x3vice_plugin! {
             name: $name,
             version: $version,
             author: $author,
@@ -694,7 +694,7 @@ macro_rules! define_menyoo_plugin {
         init: $init:path,
         tick: $tick:path $(,)?
     ) => {
-        $crate::define_menyoo_plugin! {
+        $crate::define_x3vice_plugin! {
             name: $name,
             version: $version,
             author: $author,
@@ -712,7 +712,7 @@ macro_rules! define_menyoo_plugin {
         init: $init:path,
         shutdown: $shutdown:path $(,)?
     ) => {
-        $crate::define_menyoo_plugin! {
+        $crate::define_x3vice_plugin! {
             name: $name,
             version: $version,
             author: $author,
@@ -732,9 +732,9 @@ macro_rules! define_menyoo_plugin {
         shutdown: $shutdown:expr $(,)?
     ) => {
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn menyoo_plugin_init(
-            api: *const $crate::MenyooPluginApi,
-            out_info: *mut $crate::MenyooPluginInfo,
+        pub unsafe extern "C" fn x3vice_plugin_init(
+            api: *const $crate::X3VicePluginApi,
+            out_info: *mut $crate::X3VicePluginInfo,
         ) -> i32 {
             const NAME: &::std::ffi::CStr =
                 match ::std::ffi::CStr::from_bytes_with_nul(concat!($name, "\0").as_bytes()) {
@@ -772,12 +772,12 @@ macro_rules! define_menyoo_plugin {
         }
 
         #[unsafe(no_mangle)]
-        pub extern "C" fn menyoo_plugin_tick() {
+        pub extern "C" fn x3vice_plugin_tick() {
             $crate::__private::tick_entry($tick);
         }
 
         #[unsafe(no_mangle)]
-        pub extern "C" fn menyoo_plugin_shutdown() {
+        pub extern "C" fn x3vice_plugin_shutdown() {
             $crate::__private::shutdown_entry($shutdown);
         }
     };
@@ -917,19 +917,19 @@ mod tests {
 
     #[test]
     fn sdk_abi_layout_and_context_roundtrip() {
-        assert_eq!(MENYOO_PLUGIN_API_VERSION, 2);
+        assert_eq!(X3VICE_PLUGIN_API_VERSION, 2);
         assert_eq!(
-            size_of::<MenyooPluginInfo>(),
+            size_of::<X3VicePluginInfo>(),
             size_of::<u64>() * 5 // u32 + 4B pad + 4 pointers on x64
         );
         assert_eq!(
-            size_of::<MenyooPluginApi>(),
+            size_of::<X3VicePluginApi>(),
             size_of::<u32>() * 2 + size_of::<usize>() * 24
         );
 
-        let api = MenyooPluginApi {
-            api_version: MENYOO_PLUGIN_API_VERSION,
-            struct_size: size_of::<MenyooPluginApi>() as u32,
+        let api = X3VicePluginApi {
+            api_version: X3VICE_PLUGIN_API_VERSION,
+            struct_size: size_of::<X3VicePluginApi>() as u32,
             log: mock_log,
             notify: mock_notify,
             game_base: mock_game_base,

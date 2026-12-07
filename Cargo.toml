@@ -1,10 +1,10 @@
 [workspace]
-members = [".", "proxy", "crates/menyoo-plugin-sdk", "examples/hello-plugin"]
+members = [".", "proxy", "crates/x3vice-plugin-sdk", "examples/hello-plugin"]
 default-members = [".", "proxy"]
 resolver = "3"
 
 [package]
-name = "menyoo-dx12"
+name = "x3vice-dx12"
 version = "3.1.8"
 edition = "2024"
 rust-version = "1.88"
@@ -14,11 +14,11 @@ keywords = ["directx12", "dx12", "overlay", "mod-menu", "gamedev"]
 categories = ["graphics", "rendering", "gui"]
 
 [lib]
-name = "menyoo_dx12"
+name = "x3vice_dx12"
 path = "src/lib.rs"
 
 [[bin]]
-name = "menyoo-preview"
+name = "x3vice-preview"
 path = "src/main.rs"
 
 [dependencies]
