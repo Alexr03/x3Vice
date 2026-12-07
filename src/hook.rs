@@ -6727,6 +6727,17 @@ fn feature_test_tick(tick: u64) {
     if step > steps.len() {
         return;
     }
+    // `X3VICE_FEATURE_TEST_FAULT=1`: first call a native known to fault when a mod calls it
+    // (CLOCK::PAUSE_CLOCK), to see the fault caught and the native lock given back. Every later
+    // step is then also a check that natives still answer.
+    if step == from as usize && std::env::var("X3VICE_FEATURE_TEST_FAULT").is_ok_and(|v| v == "1") {
+        log("fault probe: calling CLOCK::PAUSE_CLOCK".into());
+        let r = natives::call(0x6D40C881B2E5A6F3 /* CLOCK::PAUSE_CLOCK */, &[Arg::B(true), Arg::B(false)]);
+        log(format!("  returned {r:x?}, faults so far {}, last {:x?}", natives::fault_count(), natives::take_fault()));
+    }
+    if let Some((hash, code)) = natives::take_fault() {
+        log(format!("  FAULT in native {hash:#018x}, exception {code:#x} (recovered)"));
+    }
     // What the previous step left behind.
     log(format!(
         "  state: clock hour {}, in vehicle {:?}, position {:.1} {:.1} {:.1}",
@@ -8091,7 +8102,9 @@ fn write_entity_pos_native(base: u64, rvas: &RvaTable, native: u64, pos: [f32; 3
         &[
             natives::Arg::H(h),
             natives::Arg::V(pos),
-            natives::Arg::B(false),
+            // First flag true = keep the ped's tasks. With it false each call ends them, and
+            // repeated quickly that faults in the game's task teardown (ScriptHook VI, TRAINER.md).
+            natives::Arg::B(true),
             natives::Arg::B(false),
             natives::Arg::B(false),
             natives::Arg::B(false),

@@ -106,7 +106,138 @@ pub fn scan_image(img: &[u8]) -> HashMap<u64, u32> {
     found
 }
 
+/// The lock every native handler takes around its body, and the function that releases it, as
+/// RVAs. A handler opens with `lea r64, [rip+lock]`, `call acquire` and leaves through a call or
+/// jump to `release`; both are read out of the handlers' own code, so no address is fixed. The
+/// lock and release are the ones most handlers agree on. (The idea of recovering the lock after a
+/// fault is ScriptHook VI's; this is our own reading of the handlers.)
+pub fn find_lock(img: &[u8], table: &HashMap<u64, u32>) -> Option<(u32, u32)> {
+    let rel = |at: usize| u32_at(img, at).map(|r| i64::from(r as i32));
+    let mut sites: HashMap<(i64, i64), HashMap<i64, u32>> = HashMap::new();
+    for &rva in table.values().take(800) {
+        let rva = rva as usize;
+        let Some(code) = img.get(rva..rva + 512) else { continue };
+        // `lea r64, [rip+disp32]` (REX.W, 8D, mod 00 rm 101), then `call rel32` within 8 bytes.
+        let found = (0..48).find_map(|i| {
+            let lea = (code[i] == 0x48 || code[i] == 0x4C) && code[i + 1] == 0x8D && code[i + 2] & 0xC7 == 0x05;
+            let call = (i + 7..=i + 15).find(|&j| code[j] == 0xE8)?;
+            lea.then_some((i, call))
+        });
+        let Some((i, j)) = found else { continue };
+        let (Some(disp), Some(to)) = (rel(rva + i + 3), rel(rva + j + 1)) else { continue };
+        let lock = (rva + i + 7) as i64 + disp;
+        let acquire = (rva + j + 5) as i64 + to;
+        let targets = sites.entry((lock, acquire)).or_default();
+        let mut seen = Vec::new();
+        for k in j + 5..code.len() - 5 {
+            if code[k] == 0xE8 || code[k] == 0xE9 {
+                let t = (rva + k + 5) as i64 + rel(rva + k + 1).unwrap_or(0);
+                if t != acquire && !seen.contains(&t) {
+                    seen.push(t);
+                    *targets.entry(t).or_default() += 1;
+                }
+            }
+        }
+    }
+    let ((lock, _), targets) = sites.into_iter().max_by_key(|(_, t)| t.values().copied().max().unwrap_or(0))?;
+    let (&release, &votes) = targets.iter().max_by_key(|(_, n)| **n)?;
+    let inside = |v: i64| v > 0 && (v as usize) < img.len();
+    (votes >= 16 && inside(lock) && inside(release)).then_some((lock as u32, release as u32))
+}
+
 static TABLE: OnceLock<(usize, HashMap<u64, u32>)> = OnceLock::new();
+/// The native lock and its release function in the running title (addresses), if found.
+static LOCK: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+/// How many native calls have faulted, and the last one's hash and exception code.
+static FAULTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LAST_FAULT: std::sync::Mutex<Option<(u64, u32)>> = std::sync::Mutex::new(None);
+
+/// The native that faulted last and its exception code, once; `None` if none has since the last call.
+pub fn take_fault() -> Option<(u64, u32)> {
+    LAST_FAULT.lock().ok()?.take()
+}
+
+/// How many native calls have faulted and been recovered from.
+pub fn fault_count() -> u32 {
+    FAULTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Runs a handler so that a hardware fault inside it comes back as an error instead of ending
+/// the game: a vectored handler puts the thread back where it was before the call.
+#[cfg(windows)]
+mod guard {
+    use std::cell::Cell;
+    use std::sync::Once;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, RtlCaptureContext,
+    };
+
+    thread_local! {
+        static SAVED: Cell<*const CONTEXT> = const { Cell::new(std::ptr::null()) };
+        static FAULT: Cell<u32> = const { Cell::new(0) };
+    }
+
+    unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the system passes valid pointers for the duration of the call.
+        let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode } as u32;
+        // Access violation, illegal instruction, integer divide by zero, privileged instruction.
+        if !matches!(code, 0xC000_0005 | 0xC000_001D | 0xC000_0094 | 0xC000_0096) {
+            return 0; // not ours: keep searching
+        }
+        let saved = SAVED.with(|s| s.replace(std::ptr::null()));
+        if saved.is_null() {
+            return 0; // this thread is not inside a guarded native call
+        }
+        FAULT.with(|f| f.set(code));
+        // SAFETY: `saved` points at the context captured in `call`, whose frame is still live.
+        unsafe { *(*info).ContextRecord = *saved };
+        -1 // continue execution, from where the context was captured
+    }
+
+    /// Calls `handler(arg)`. `Err(code)` if it faulted.
+    ///
+    /// # Safety
+    /// `handler` must be a function taking one pointer argument.
+    #[inline(never)]
+    pub unsafe fn call(handler: usize, arg: *mut core::ffi::c_void) -> Result<(), u32> {
+        static INSTALL: Once = Once::new();
+        // SAFETY: registering a handler; it only acts on threads inside `call`.
+        INSTALL.call_once(|| unsafe {
+            AddVectoredExceptionHandler(1, Some(on_exception));
+        });
+        // SAFETY: an all-zero CONTEXT is a valid value to capture into.
+        let mut saved: CONTEXT = unsafe { std::mem::zeroed() };
+        FAULT.with(|f| f.set(0));
+        // SAFETY: plain capture. Execution comes back to the next line a second time if the
+        // handler faults, with FAULT set: nothing between here and the check may live in a register.
+        unsafe { RtlCaptureContext(&mut saved) };
+        let fault = FAULT.with(|f| f.get());
+        if fault != 0 {
+            return Err(fault);
+        }
+        SAVED.with(|s| s.set(&saved));
+        // SAFETY: the caller vouches for `handler`.
+        unsafe {
+            let f: extern "system" fn(*mut core::ffi::c_void) = std::mem::transmute(handler);
+            f(arg);
+        }
+        SAVED.with(|s| s.set(std::ptr::null()));
+        Ok(())
+    }
+}
+
+/// How deep this thread holds the native lock (0 if it does not).
+#[cfg(windows)]
+fn lock_depth(lock: usize) -> u32 {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    // The owner's thread id is the high half of the lock's first qword; the depth is at +16.
+    let owner = crate::trainer::safe_read::<u64>(lock).map_or(u32::MAX, |v| (v >> 32) as u32);
+    // SAFETY: plain query.
+    if owner != unsafe { GetCurrentThreadId() } {
+        return 0;
+    }
+    crate::trainer::safe_read::<u32>(lock + 16).unwrap_or(0)
+}
 
 /// A private copy of the running image, `copy[rva]`. A host can leave pages of the title
 /// unmapped or unreadable, so the readable regions are copied one by one and the rest stays zero.
@@ -165,6 +296,8 @@ pub fn attach() -> Option<(usize, Vec<u8>)> {
         let img = copy_image(base, size);
         let table = scan_image(&img);
         if table.len() > 1000 {
+            let lock = find_lock(&img, &table).map(|(l, r)| (base + l as usize, base + r as usize));
+            let _ = LOCK.set(lock);
             let _ = TABLE.set((base, table));
             return Some((base, img));
         }
@@ -201,11 +334,29 @@ pub unsafe fn invoke(hash: u64, args: &[u64]) -> Option<[u64; 4]> {
         arg_count: args.len() as i32,
         reserved: 0,
     };
+    let lock = LOCK.get().copied().flatten();
+    let depth = lock.map_or(0, |(l, _)| lock_depth(l));
     // SAFETY: `handler` is a native handler found by its embedded hash; the caller vouches
     // for the thread and the arguments.
-    unsafe {
-        let call: extern "system" fn(*mut CallCtx) = std::mem::transmute(handler);
-        call(&mut ctx);
+    let ran = unsafe { guard::call(handler, (&mut ctx as *mut CallCtx).cast()) };
+    if let Err(code) = ran {
+        // The handler faulted while holding the game's native lock: every other thread that
+        // calls a native would wait on it for ever. Give back what this call took.
+        if let Some((l, release)) = lock {
+            // SAFETY: the title's own release function, on the lock this thread holds.
+            let release: extern "system" fn(usize) = unsafe { std::mem::transmute(release) };
+            for _ in 0..16 {
+                if lock_depth(l) <= depth {
+                    break;
+                }
+                release(l);
+            }
+        }
+        FAULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut last) = LAST_FAULT.lock() {
+            *last = Some((hash, code));
+        }
+        return None;
     }
     Some([result.0[0], result.0[1], result.0[2], result.0[3]])
 }
@@ -417,6 +568,11 @@ mod tests {
         let img = map_file(&std::fs::read(path).expect("read exe"));
         let found = scan_image(&img);
         println!("natives found: {}", found.len());
+        println!("native lock and release: {:x?}", find_lock(&img, &found));
+        if crate::signatures::build_of(&img) == (0x6af7_83d4, 0x0b06_d000) {
+            // What our native-hook library has for 1.0.2.1.
+            assert_eq!(find_lock(&img, &found), Some((0x0AAD_44E0, 0x04D9_DAB0)));
+        }
         assert!(found.len() > 1000, "only {} natives found", found.len());
 
         let Ok(profile) = std::env::var("X3VICE_NATIVE_PROFILE") else { return };
