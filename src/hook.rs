@@ -8368,7 +8368,11 @@ fn step_extra_powers_and_photo_freeze(
         if (settle_left == 10 || settle_left == 3)
             && let Some(ped) = read_local_ped(base, rvas)
         {
-            if rvas.fn_reset_entity_alpha != 0 {
+            if let Some(native) = natives::prefer("reset_entity_alpha", rvas.fn_reset_entity_alpha) {
+                if let Some(h) = get_entity_script_handle(base, rvas, ped) {
+                    let _ = natives::call(native, &[Arg::H(h.0)]);
+                }
+            } else if rvas.fn_reset_entity_alpha != 0 {
                 let reset_alpha: extern "system" fn(u64) =
                     unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
                 reset_alpha(ped);
@@ -11017,7 +11021,11 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
         set_ped_config_flag(base, rvas, ped, 424, false); // DisableReloadMultiplier
         set_ped_config_flag(base, rvas, ped, 477, false); // RagdollFloatsIndefinitely
         clear_ped_tasks_any(base, rvas, ped);
-        if rvas.fn_reset_entity_alpha != 0 {
+        if let Some(native) = natives::prefer("reset_entity_alpha", rvas.fn_reset_entity_alpha) {
+            if let Some(h) = get_entity_script_handle(base, rvas, ped) {
+                let _ = natives::call(native, &[Arg::H(h.0)]);
+            }
+        } else if rvas.fn_reset_entity_alpha != 0 {
             let reset_a: extern "system" fn(u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
             reset_a(ped);
@@ -12279,6 +12287,10 @@ fn apply_player_invisible(base: u64, rvas: &RvaTable, invisible: bool) {
             let f: extern "system" fn(u64, u32, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
             f(ped, 0, 0);
+        }
+    } else if let Some(native) = natives::prefer("reset_entity_alpha", rvas.fn_reset_entity_alpha) {
+        if let Some(h) = get_entity_script_handle(base, rvas, ped) {
+            let _ = natives::call(native, &[Arg::H(h.0)]);
         }
     } else if rvas.fn_reset_entity_alpha != 0 {
         let f: extern "system" fn(u64) =
