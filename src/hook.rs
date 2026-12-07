@@ -21966,7 +21966,9 @@ fn step_soft_aimbot(base: u64, rvas: &RvaTable) {
         && rvas.fn_cam_get_orbit != 0
         && rvas.fn_cam_orbit_set_angles != 0;
     if read_current_vehicle(base, rvas).is_some()
-        || (!has_orbit_api && rvas.fn_cam_set_world_heading_and_pitch == 0)
+        || (!has_orbit_api
+            && rvas.fn_cam_set_world_heading_and_pitch == 0
+            && natives::prefer("cam_set_world_heading_and_pitch", 0).is_none())
     {
         AIMBOT_LOCKED_PED.store(0, Ordering::Relaxed);
         return;
@@ -22009,7 +22011,17 @@ fn step_soft_aimbot(base: u64, rvas: &RvaTable) {
         AIMBOT_LOCKED_PED.store(0, Ordering::Relaxed);
         return;
     };
-    let applied = if has_orbit_api {
+    let applied = if let Some(native) = natives::prefer(
+        "cam_set_world_heading_and_pitch",
+        rvas.fn_cam_set_world_heading_and_pitch,
+    ) {
+        // CAMERA::_CAM_SET_GAMEPLAY_HEADING_AND_PITCH: f32 heading, f32 pitch, f32 interpScale, b skipReset
+        natives::call(
+            native,
+            &[Arg::F(next_h), Arg::F(next_p), Arg::F(0.0), Arg::B(false)],
+        )
+        .is_some()
+    } else if has_orbit_api {
         apply_aimbot_orbit_angles(base, rvas, next_h, next_p)
     } else if rvas.fn_cam_set_world_heading_and_pitch != 0 {
         let set_aim: extern "system" fn(f32, f32, f32, u8, u8) =
