@@ -34,8 +34,9 @@ captured. Turn "Block ALL Game Input While Menu Open" on in System > Settings to
 The zip holds everything, including the game-address tables (`rvas.json`, `names.json`).
 `Install-x3Vice.cmd` in the zip does the same copy for you; it is untested.
 
-Releases are built by GitHub Actions (`.github/workflows/release.yml`) whenever a `v*` tag is
-pushed.
+Releases are built by GitHub Actions (`.github/workflows/release.yml`): pushing a branch named
+`release/<version>` publishes that version, tagged `v<version>`. The version in `Cargo.toml` must
+match.
 
 ## Build
 
