@@ -8057,7 +8057,59 @@ fn teleport_entity_native(
     called_vtable
 }
 
+/// Native path of `write_entity_pos`: ENTITY::SET_ENTITY_COORDS on the vehicle or the player ped
+/// (as Kerosene's teleport does), then the same unfreeze / settle velocity. False = no handle, use the old code.
+fn write_entity_pos_native(base: u64, rvas: &RvaTable, native: u64, pos: [f32; 3], reset_vel: bool) -> bool {
+    if !pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
+        return false;
+    }
+    let veh = read_current_vehicle(base, rvas);
+    let handle = match veh {
+        Some(v) => get_entity_script_handle(base, rvas, v).map(|h| h.0),
+        None => natives::call(0x6471F11FF69D8A77 /* PLAYER::PLAYER_PED_ID */, &[]).map(natives::ret_handle),
+    };
+    let Some(h) = handle else { return false };
+    if h == [0, 0] {
+        return false;
+    }
+    // ENTITY::SET_ENTITY_COORDS h,v3,b,b,b,b,f32 (VISE natives-verified-1.0.2.1.md)
+    let moved = natives::call(
+        native,
+        &[
+            natives::Arg::H(h),
+            natives::Arg::V(pos),
+            natives::Arg::B(false),
+            natives::Arg::B(false),
+            natives::Arg::B(false),
+            natives::Arg::B(false),
+            natives::Arg::F(-1.0),
+        ],
+    );
+    if moved.is_none() {
+        return false;
+    }
+    DIAG_TELEPORTS.fetch_add(1, Ordering::Relaxed);
+    if veh.is_some() {
+        let freecam = (LOOP_MASK.load(Ordering::Relaxed) & LOOP_FREECAM_NOCLIP) != 0;
+        if !freecam {
+            // ENTITY::FREEZE_ENTITY_POSITION h,b
+            natives::call(0x294E68AB82610485, &[natives::Arg::H(h), natives::Arg::B(false)]);
+        }
+        if reset_vel {
+            let vel = if freecam { [0.0, 0.0, 0.0] } else { [0.0, 0.0, -0.8] };
+            // ENTITY::SET_ENTITY_VELOCITY h,v3
+            natives::call(0x91692E90E3664484, &[natives::Arg::H(h), natives::Arg::V(vel)]);
+        }
+    }
+    true
+}
+
 fn write_entity_pos(base: u64, rvas: &RvaTable, pos: [f32; 3], reset_vel: bool) {
+    if let Some(native) = natives::prefer("feat_set_entity_coords", 0)
+        && write_entity_pos_native(base, rvas, native, pos, reset_vel)
+    {
+        return;
+    }
     if let Some(veh) = read_current_vehicle(base, rvas) {
         let _ = teleport_entity_native(base, rvas, veh, pos, None, false);
         let freecam = (LOOP_MASK.load(Ordering::Relaxed) & LOOP_FREECAM_NOCLIP) != 0;
@@ -23870,8 +23922,24 @@ struct WepCompReqBuf([u8; 0x290]);
 
 /// Sets a live map/GPS waypoint & triggers real radar route building via `set_new_waypoint`.
 fn apply_set_new_waypoint(base: u64, rvas: &RvaTable, pos: [f32; 3]) {
-    if rvas.fn_set_new_waypoint == 0 || !pos.iter().all(|v| v.is_finite()) {
+    let native = natives::prefer("set_new_waypoint", rvas.fn_set_new_waypoint);
+    if (rvas.fn_set_new_waypoint == 0 && native.is_none()) || !pos.iter().all(|v| v.is_finite()) {
         return;
+    }
+    if let Some(native) = native {
+        // HUD::_SET_NEW_WAYPOINT_AT_COORD: three UNPACKED f32 cells + i32 (VISE re-deep cam-hud-streaming), not a v3.
+        if natives::call(
+            native,
+            &[natives::Arg::F(pos[0]), natives::Arg::F(pos[1]), natives::Arg::F(pos[2]), natives::Arg::I(0)],
+        )
+        .is_some()
+        {
+            DIAG_LAST_WAYPOINT_SET.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if rvas.fn_set_new_waypoint == 0 {
+            return;
+        }
     }
     let p1 = Vec4Aligned([pos[0], pos[1], pos[2], 0.0]);
     let p2 = Vec4Aligned([0.0; 4]);
@@ -23885,6 +23953,12 @@ fn apply_set_new_waypoint(base: u64, rvas: &RvaTable, pos: [f32; 3]) {
 
 /// Clears the active map/GPS waypoint cleanly via `set_waypoint_off`.
 fn apply_clear_waypoint(base: u64, rvas: &RvaTable) {
+    let native = natives::prefer("set_waypoint_off", rvas.fn_set_waypoint_off);
+    if let Some(native) = native
+        && natives::call(native, &[]).is_some()
+    {
+        return;
+    }
     if rvas.fn_set_waypoint_off == 0 {
         return;
     }
