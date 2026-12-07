@@ -12,7 +12,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    ANTIALIASED_QUALITY, AddFontResourceExW, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
+    ANTIALIASED_QUALITY, AddFontMemResourceEx, AddFontResourceExW, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DIB_RGB_COLORS, DT_LEFT, DT_NOCLIP,
     DT_NOPREFIX, DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, FONT_CHARSET,
     FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FR_PRIVATE, FW_HEAVY, FW_NORMAL,
@@ -90,6 +90,7 @@ fn face_chain(style: MenuFont, bold: bool) -> Vec<FaceChoice> {
     match style {
         // GTA font 7: Pricedown (x3Vice titles). Pricedown's caps are shorter than Impact's.
         MenuFont::Pricedown => vec![
+            fc("Chakra Petch", 700, 0, 1.0), // x3Vice titles
             fc("Pricedown Bl", normal, 0, 1.16),
             fc("Pricedown", normal, 0, 1.16),
             fc("Impact", FW_HEAVY.0 as i32, 0, 1.0),
@@ -107,9 +108,13 @@ fn face_chain(style: MenuFont, bold: bool) -> Vec<FaceChoice> {
             fc("House Script", normal, 0, 1.0),
             fc("Segoe Script", normal, 1, 1.0),
         ],
-        MenuFont::Caps => vec![fc("Bahnschrift SemiCondensed", semibold, 0, 1.0)],
+        MenuFont::Caps => vec![
+            fc("Chakra Petch SemiBold", normal, 0, 1.0), // x3Vice section labels
+            fc("Bahnschrift SemiCondensed", semibold, 0, 1.0),
+        ],
         // GTA font 0: Chalet London (values, option count, instructional buttons).
         MenuFont::Arial => vec![
+            fc(if bold { "Barlow SemiBold" } else { "Barlow Medium" }, normal, 0, 1.0), // x3Vice rows
             fc("Chalet London", body, 0, 1.0),
             fc("Chalet-LondonNineteenSixty", body, 0, 1.0),
             fc("Segoe UI", body, 0, 1.0),
@@ -146,10 +151,25 @@ fn create_gdi_font(face: &str, px_h: i32, weight: i32, italic: u32) -> HFONT {
 pub fn register_private_fonts(stuff_dir: &std::path::Path) -> usize {
     static REGISTERED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *REGISTERED.get_or_init(|| {
-        let Ok(entries) = std::fs::read_dir(stuff_dir.join("Fonts")) else {
-            return 0;
-        };
+        // x3Vice's own faces travel inside the DLL (SIL OFL, see assets/fonts).
+        const BUILT_IN: [&[u8]; 4] = [
+            include_bytes!("../assets/fonts/ChakraPetch-Bold.ttf"),
+            include_bytes!("../assets/fonts/ChakraPetch-SemiBold.ttf"),
+            include_bytes!("../assets/fonts/Barlow-Medium.ttf"),
+            include_bytes!("../assets/fonts/Barlow-SemiBold.ttf"),
+        ];
         let mut count = 0;
+        for font in BUILT_IN {
+            let mut added = 0u32;
+            // SAFETY: the bytes are a static TTF; GDI copies them and keeps them for the process.
+            let handle = unsafe { AddFontMemResourceEx(font.as_ptr().cast(), font.len() as u32, None, &mut added) };
+            if !handle.is_invalid() {
+                count += 1;
+            }
+        }
+        let Ok(entries) = std::fs::read_dir(stuff_dir.join("Fonts")) else {
+            return count;
+        };
         for path in entries.flatten().map(|e| e.path()) {
             let is_font = path
                 .extension()
@@ -3975,7 +3995,7 @@ impl X3ViceRenderer {
         let ty = header_y + (banner_h - title_lay.th) / 2 + title_shift_y + if on_main { 0 } else { 7 };
         if !on_main && !cfg.centre_title {
             self.text
-                .draw(&mut self.canvas, "x3VICE", menu_x + 17, ty - 16, MenuFont::Arial, 12, true, cfg.accent, None);
+                .draw(&mut self.canvas, "x3VICE", menu_x + 17, ty - 16, MenuFont::Pricedown, 12, true, cfg.accent, None);
         }
         let head_luma = 0.5 * (color_luma(pal.head_top) + color_luma(pal.head_bot));
         let title_outline = if head_luma < 40.0 {
