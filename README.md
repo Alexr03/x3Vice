@@ -26,16 +26,16 @@ captured. Turn "Block ALL Game Input While Menu Open" on in System > Settings to
 
 ## Install
 
-1. Build `dxgi.dll` (below).
-2. Put it beside the game's executable, with a folder named `x3viceStuff` next to it.
-3. Put `rvas.json` and `names.json` in `x3viceStuff`. These are the game-address tables, and
-   they are not in this repository; `config/rvas.example.json` is an empty template. The
-   tables this code expects are the ones published with Menyoo DX12 v3.1.8. Without them the
-   menu opens with the trainer pages missing.
-4. Start the game and press F7. The key is `open_key` in `x3viceStuff/x3viceConfig.ini`, and can
+1. Download the zip from [Releases](https://github.com/Alexr03/x3Vice/releases) and unzip it.
+2. Drag `dxgi.dll` and the `x3viceStuff` folder beside the game's executable.
+3. Start the game and press F7. The key is `open_key` in `x3viceStuff/x3viceConfig.ini`, and can
    be changed in System > Settings.
 
-`Install-x3Vice.cmd` and `scripts/install.ps1` are untested.
+The zip holds everything, including the game-address tables (`rvas.json`, `names.json`).
+`Install-x3Vice.cmd` in the zip does the same copy for you; it is untested.
+
+Releases are built by GitHub Actions (`.github/workflows/release.yml`) whenever a `v*` tag is
+pushed.
 
 ## Build
 
@@ -68,6 +68,7 @@ closed-source; x3Vice takes nothing from them and is developed independently. It
 source.
 
 - MIT, see `LICENSE`. The original copyright notice is kept, as the licence requires.
+- `config/rvas.json` and `config/names.json` are the tables from the Menyoo DX12 v3.1.8 release.
 - [Chakra Petch](https://github.com/m4rc1e/Chakra-Petch) and
   [Barlow](https://github.com/jpt/barlow), SIL Open Font License. The licences are in
   `assets/fonts`.

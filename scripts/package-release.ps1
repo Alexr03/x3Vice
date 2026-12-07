@@ -276,7 +276,6 @@ IN-GAME:
 - Press F6 to warp straight to your map waypoint (Shift+F6 opens Waypoint Manager).
 - Press Ctrl + F7 to hot-reload config, rvas.json, names.json, languages & scripts live.
 - Troubleshooting: check x3viceStuff\x3vice_proxy.log right after launching!
-- Discord: https://discord.gg/P5yrCNCDFT
 "@ | Set-Content -LiteralPath "$stage\README.txt" -Encoding ASCII
 
 Compress-Archive -LiteralPath $stage -DestinationPath $zipPath -Force

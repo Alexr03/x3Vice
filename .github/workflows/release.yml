@@ -1,0 +1,20 @@
+name: Release
+
+# Push a tag like v1.0.0 and this builds x3Vice and publishes the drag-and-drop zip.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --release --lib
+      - run: ./scripts/package-release.ps1 -Version $env:GITHUB_REF_NAME -RvasPath config/rvas.json -NamesPath config/names.json
+      - run: gh release create $env:GITHUB_REF_NAME (Get-Item dist/*.zip).FullName --title "x3Vice $env:GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
