@@ -17083,7 +17083,7 @@ fn arm_ped_with_weapon(base: u64, rvas: &RvaTable, npc: u64, weapon_hash32: u32)
 
 /// Issues native `SCRIPT_TASK_COMBAT` (`TASK_COMBAT_PED`) from `ped` onto `target`.
 fn issue_task_combat_ped(base: u64, rvas: &RvaTable, ped: u64, target: u64) -> bool {
-    if rvas.fn_task_combat_ped == 0
+    if (rvas.fn_task_combat_ped == 0 && natives::prefer("task_combat_ped", 0).is_none())
         || ped < 0x10000
         || target < 0x10000
         || ped == target
@@ -17098,6 +17098,14 @@ fn issue_task_combat_ped(base: u64, rvas: &RvaTable, ped: u64, target: u64) -> b
     ) else {
         return false;
     };
+    if let Some(native) = natives::prefer("task_combat_ped", rvas.fn_task_combat_ped) {
+        let _ = natives::call(
+            native,
+            &[Arg::H(ped_h.0), Arg::H(tgt_h.0), Arg::I(0), Arg::I(16), Arg::I(120_000), Arg::I(0)],
+        );
+        DIAG_COMBAT_TASKS_ISSUED.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
     // SAFETY: verified 6-arg `TASK_COMBAT_PED(&ped_h, &tgt_h, combat_flags=0, threat_flags=16, duration_ms=120000, extra=0)`.
     let task_combat: extern "system" fn(
         *const trainer::ScriptHandle,
@@ -17183,7 +17191,7 @@ fn issue_task_hands_up_now(
     facing: u64,
     duration_ms: i32,
 ) -> bool {
-    if rvas.fn_task_hands_up == 0
+    if (rvas.fn_task_hands_up == 0 && natives::prefer("task_hands_up", 0).is_none())
         || ped < 0x10000
         || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
     {
@@ -17202,6 +17210,19 @@ fn issue_task_hands_up_now(
         // NULL facing handle avoids self-facing abort; `flags = 0` plays smooth enter -> loop.
         (trainer::ScriptHandle::default(), 0i32, 0u32)
     };
+    if let Some(native) = natives::prefer("task_hands_up", rvas.fn_task_hands_up) {
+        let _ = natives::call(
+            native,
+            &[
+                Arg::H(ped_h.0),
+                Arg::I(i64::from(duration_ms)),
+                Arg::H(face_h.0),
+                Arg::I(i64::from(time_to_face)),
+                Arg::I(i64::from(flags)),
+            ],
+        );
+        return true;
+    }
     // SAFETY: verified 5-arg `TASK_HANDS_UP(&ped_h, duration_ms, &face_h, time_to_face, flags)`.
     let task_hu: extern "system" fn(
         *const trainer::ScriptHandle,
@@ -17217,7 +17238,7 @@ fn issue_task_hands_up_now(
 /// Issues native `SCRIPT_TASK_HANDS_UP` onto any ped, streaming & pinning the required clip
 /// dictionary asynchronously with zero main-thread stall when not yet resident.
 fn issue_task_hands_up(base: u64, rvas: &RvaTable, ped: u64, facing: u64, duration_ms: i32) -> bool {
-    if rvas.fn_task_hands_up == 0
+    if (rvas.fn_task_hands_up == 0 && natives::prefer("task_hands_up", 0).is_none())
         || ped < 0x10000
         || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
     {
@@ -20544,7 +20565,11 @@ fn autopilot_driving_flags() -> i32 {
 
 /// Issues native `SCRIPT_TASK_VEHICLE_CHASE` (`&ped_h, &target_h, flags=0`).
 fn issue_task_vehicle_chase(base: u64, rvas: &RvaTable, ped: u64, target: u64) -> bool {
-    if rvas.fn_task_vehicle_chase == 0 || ped < 0x10000 || target < 0x10000 || ped == target {
+    if (rvas.fn_task_vehicle_chase == 0 && natives::prefer("task_vehicle_chase", 0).is_none())
+        || ped < 0x10000
+        || target < 0x10000
+        || ped == target
+    {
         return false;
     }
     let (Some(ped_h), Some(tgt_h)) = (
@@ -20553,6 +20578,11 @@ fn issue_task_vehicle_chase(base: u64, rvas: &RvaTable, ped: u64, target: u64) -
     ) else {
         return false;
     };
+    if let Some(native) = natives::prefer("task_vehicle_chase", rvas.fn_task_vehicle_chase) {
+        let _ = natives::call(native, &[Arg::H(ped_h.0), Arg::H(tgt_h.0), Arg::I(0)]);
+        DIAG_AUTOPILOT_TASKS.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
     let chase: extern "system" fn(*const trainer::ScriptHandle, *const trainer::ScriptHandle, i32) =
         unsafe { std::mem::transmute((base + rvas.fn_task_vehicle_chase) as usize) };
     chase(&ped_h, &tgt_h, 0);
@@ -20638,7 +20668,10 @@ fn issue_task_vehicle_drive_to_coord(
 
 /// Issues native `SCRIPT_TASK_USE_NEAREST_SCENARIO_TO_POS` on any ped (benches, railings, ATMs, props).
 fn issue_task_use_nearest_scenario(base: u64, rvas: &RvaTable, ped: u64, radius: f32) -> bool {
-    if rvas.fn_task_use_nearest_scenario_to_pos == 0 || ped < 0x10000 {
+    if (rvas.fn_task_use_nearest_scenario_to_pos == 0
+        && natives::prefer("task_use_nearest_scenario_to_pos", 0).is_none())
+        || ped < 0x10000
+    {
         return false;
     }
     let Some(ped_h) = get_entity_script_handle(base, rvas, ped) else {
@@ -20647,6 +20680,26 @@ fn issue_task_use_nearest_scenario(base: u64, rvas: &RvaTable, ped: u64, radius:
     let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
         return false;
     };
+    if let Some(native) = natives::prefer(
+        "task_use_nearest_scenario_to_pos",
+        rvas.fn_task_use_nearest_scenario_to_pos,
+    ) {
+        let _ = natives::call(
+            native,
+            &[
+                Arg::H(ped_h.0),
+                Arg::V(ppos),
+                Arg::F(radius.clamp(5.0, 80.0)),
+                Arg::I(-1),
+                Arg::B(true),
+                Arg::B(false),
+                Arg::B(false),
+                Arg::B(false),
+            ],
+        );
+        DIAG_SCENARIO_TASKS.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
     let pos_v = trainer::Vec4A([ppos[0], ppos[1], ppos[2], 0.0]);
     let use_scen: extern "system" fn(
         *const trainer::ScriptHandle,
@@ -23027,7 +23080,15 @@ fn apply_player_emote_action(base: u64, rvas: &RvaTable, kind: u8) {
         }
         8 => {
             // Cower / Take Cover (`TASK_COWER(&ped_h, 10000, &null_h, 0)`)
-            if rvas.fn_task_cower != 0
+            if let Some(native) = natives::prefer("task_cower", rvas.fn_task_cower) {
+                if let Some(ped_h) = get_entity_script_handle(base, rvas, ped) {
+                    let null_h = trainer::ScriptHandle::default();
+                    let _ = natives::call(
+                        native,
+                        &[Arg::H(ped_h.0), Arg::I(10_000), Arg::H(null_h.0), Arg::I(0)],
+                    );
+                }
+            } else if rvas.fn_task_cower != 0
                 && let Some(ped_h) = get_entity_script_handle(base, rvas, ped)
             {
                 let null_h = trainer::ScriptHandle::default();
