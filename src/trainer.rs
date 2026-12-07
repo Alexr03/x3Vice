@@ -2147,6 +2147,10 @@ pub struct RvaTable {
     pub rainbo_ped_inline_callsite: u64,
     pub rainbo_ped_inline_orig_target: u64,
     pub fn_set_wind_speed: u64,
+    // Schema v37 functions (Native Mat34V / Metabolism Ped Height Scale Readback & Override)
+    pub fn_ped_get_scale_metab: u64,
+    pub fn_ped_set_scale_override: u64,
+    pub fn_ped_clear_scale_override: u64,
     /// Dynamic MetaVehicle mod category label -> hash pairs loaded from `veh_mod_categories`.
     pub veh_mod_categories: Vec<(String, u32)>,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
@@ -3546,6 +3550,16 @@ impl RvaTable {
         t.fn_set_wind_speed = parse_json_hex(&text, "set_wind_speed")
             .or_else(|| parse_json_hex(&text, "fn_set_wind_speed"))
             .unwrap_or(0);
+        // Schema v37 functions (Native Ped Height Scale Readback & Override)
+        t.fn_ped_get_scale_metab = parse_json_hex(&text, "ped_get_scale_metab")
+            .or_else(|| parse_json_hex(&text, "fn_ped_get_scale_metab"))
+            .unwrap_or(0);
+        t.fn_ped_set_scale_override = parse_json_hex(&text, "ped_set_scale_override")
+            .or_else(|| parse_json_hex(&text, "fn_ped_set_scale_override"))
+            .unwrap_or(0);
+        t.fn_ped_clear_scale_override = parse_json_hex(&text, "ped_clear_scale_override")
+            .or_else(|| parse_json_hex(&text, "fn_ped_clear_scale_override"))
+            .unwrap_or(0);
         t.veh_mod_categories = parse_veh_mod_categories(&text);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
@@ -4653,6 +4667,9 @@ impl RvaTable {
             self.rainbo_ped_inline_callsite,
             self.rainbo_ped_inline_orig_target,
             self.fn_set_wind_speed,
+            self.fn_ped_get_scale_metab,
+            self.fn_ped_set_scale_override,
+            self.fn_ped_clear_scale_override,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -12634,5 +12651,36 @@ mod tests {
         assert_eq!(t.rainbo_ped_inline_orig_target, 0x0103_0500);
         assert_eq!(t.fn_set_wind_speed, 0x0104_0000);
         assert_eq!(t.populated_count(), base_count + 24);
+    }
+
+    #[test]
+    fn v317_schema_v37_native_height_scale_rvas() {
+        let json = r#"{
+            "schema_version": 37,
+            "functions": {
+                "ped_get_scale_metab": "0x01050010",
+                "ped_set_scale_override": "0x01050020",
+                "ped_clear_scale_override": "0x01050030"
+            }
+        }"#;
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_v37_rva_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir v37 test");
+        std::fs::write(dir.join("rvas.json"), "{}").expect("write empty rvas.json");
+        let base_count = RvaTable::load(&dir).populated_count();
+        std::fs::write(dir.join("rvas.json"), json).expect("write rvas.json");
+        let t = RvaTable::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(t.fn_ped_get_scale_metab, 0x0105_0010);
+        assert_eq!(t.fn_ped_set_scale_override, 0x0105_0020);
+        assert_eq!(t.fn_ped_clear_scale_override, 0x0105_0030);
+        assert_eq!(t.populated_count(), base_count + 3);
     }
 }

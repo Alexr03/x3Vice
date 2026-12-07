@@ -416,7 +416,7 @@ pub fn set_telekinesis_wheel_capture(active: bool) {
 /// mouse wheel exclusively while Menyoo is closed and Telekinesis is actively levitating a target.
 #[inline]
 pub fn telekinesis_wheel_capture_active() -> bool {
-    TELEKINESIS_WHEEL_CAPTURE.load(Ordering::Relaxed) && enabled()
+    TELEKINESIS_WHEEL_CAPTURE.load(Ordering::Relaxed) && enabled() && !is_open()
 }
 
 /// Accumulates signed Win32 `WM_MOUSEWHEEL` detents (`±120` per notch) for Telekinesis push/pull.
@@ -469,7 +469,7 @@ pub fn notify_focus_lost() {
     PENDING_FOCUS_RESET.store(true, Ordering::Release);
     PAD_TOGGLE_CHORD_ACTIVE.store(false, Ordering::Relaxed);
     PENDING_WHEEL.store(0, Ordering::Relaxed);
-    TELEKINESIS_WHEEL_DELTA.store(0, Ordering::Relaxed);
+    set_telekinesis_wheel_capture(false);
     PENDING_WNDPROC_OPEN.store(false, Ordering::Release);
     PENDING_WNDPROC_RELOAD.store(false, Ordering::Release);
     PREV_MOUSE_CX.store(i32::MIN, Ordering::Relaxed);
@@ -5570,10 +5570,20 @@ mod tests {
         assert_eq!(take_telekinesis_wheel_delta(), 180);
         assert_eq!(take_telekinesis_wheel_delta(), 0);
 
-        // Focus loss (`Alt+Tab`) clears pending delta without leaving stale push/pull impulse
+        // Focus loss (`Alt+Tab`) clears BOTH capture active flag and pending delta so inactive
+        // hovered-window wheel events can never stay swallowed after Alt+Tab!
         notify_telekinesis_wheel(360);
         notify_focus_lost();
+        assert!(!telekinesis_wheel_capture_active());
         assert_eq!(take_telekinesis_wheel_delta(), 0);
+
+        // Opening Menyoo immediately yields scroll control back to the menu (`!is_open()` guard)
+        set_telekinesis_wheel_capture(true);
+        assert!(telekinesis_wheel_capture_active());
+        with_state_mut(|s| s.open_menu());
+        assert!(!telekinesis_wheel_capture_active());
+        with_state_mut(|s| s.close_menu());
+        assert!(telekinesis_wheel_capture_active());
 
         // Disabling capture clears pending delta & deactivates immediately
         notify_telekinesis_wheel(-240);

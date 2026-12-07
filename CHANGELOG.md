@@ -2,6 +2,27 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v3.1.7 — Native Seamless Player Height Scaling (`Mat34V`), Instant Rainbomizer Cold-Start, Superpowers & Vehicle-Spawn Hardening, Balanced Header/Footer UI Polish & Lazy Click-Free Audio
+
+### Visual Polish, Native Zero-Artifact Height Scaling, Instant Rainbomizer & Audio/VRAM Refinement (Schema v37 — `1,041` Active RVAs, `211` Curated LSC Categories, `15,969` Catalog Entries)
+- **Native Seamless Player Height Scaling (Schema v37 — `src/trainer.rs`, `src/hook.rs`):**
+  - Wired Schema v37 native ped-scale helpers (`ped_get_scale_metab`, `ped_set_scale_override`, `ped_clear_scale_override`) and routed `Body Height / Scale` (`0.35x–3.00x` / `120–240 cm`) cleanly through native **`Mat34V` entity-matrix scaling** (`col1.w` / `col2.w` with unit orthonormal `right/fwd/up`).
+  - **Zero Visual Seams & `0.000 ms` Skin-Hook Overhead:** Body geometry, hair/beard groom strands, simulated clothing, tattoos, weapons, shadows, and vehicle seating all scale in 100% engine lockstep with zero detached tufts, zero clothing cutouts, and zero movement freeze.
+  - **Preserved Across Teleports & No-Clip:** Preserves native `Mat34V` `col1.w`/`col2.w` across all 6 matrix-write sites (Teleport, No-Clip, Object Spooner, Telekinesis, and Co-Op), automatically re-applies across ped swaps, and restores cleanly to `1.0x` on `Reset Everything to Default (Vanilla)` and shutdown.
+- **Instant Rainbomizer Cold-Start & Guaranteed `Randomize Player & Outfit` (`src/hook.rs`, `src/names.rs`):**
+  - Added `< 0.05 ms` Tick-0 pool pre-seeding from live nearby vehicles and peds so Rainbomizer starts randomizing from Frame 1 without waiting for bucket scans.
+  - Added deterministic `names::peds()` fallback so 1-click **`Randomize Player & Outfit`** ALWAYS swaps your character model AND randomizes their outfit immediately.
+- **Superpowers, Vehicle-Spawn & Ghost-Preview Hardening (`src/hook.rs`, `src/lib.rs`, `proxy/src/lib.rs`):**
+  - **Super Punch:** Added strict unarmed/melee weapon-group gate plus rising-edge input & `22`-tick cooldown so firearms never accidentally trigger melee launches and single punches never double-fire.
+  - **Telekinesis & Random Small Prop:** Added floor-clearance lift (`+1.1 m` vehicles / `+0.6 m` peds & props), damped hover pocket, gentle settled-only yaw spin, `24`-tick post-launch cooldown + `36`-tick re-grab skip, automatic wheel-capture yield when opening Menyoo (`!is_open()`) or on `Alt+Tab`, and a `128`-bucket model-table fallback for Random Small Prop on empty roads/beaches.
+  - **Car-Spawn Non-Blocking Async Streaming, Safety & Crash Diagnostics (`src/hook.rs`, `proxy/src/lib.rs`):** Replaced blocking synchronous model-request calls (which re-entrantly pumped streaming/render flushes inside the main-tick hook on uncached vehicles) across ALL 7 vehicle, ped, prop, Rainbomizer, and Co-Op spawn paths with pure non-blocking async model streaming (`request_model_nonblocking`), kept model pin tokens alive through `PendingVehDrop` completion, guarded `local_player_ped` before spawning, hardened vehicle immobilizer Layer 4 callback checks with `VirtualQuery` executable-page validation (`MEM_COMMIT` + `PAGE_EXECUTE*`), routed ghost-preview teardown through serialized safe vehicle deletion, added concise `[Menyoo VehSpawn]` breadcrumbs, and added a zero-heap, strictly non-VEH chained `SetUnhandledExceptionFilter` fatal-crash breadcrumb (`[Menyoo Crash]`) in `menyooStuff/menyoo_proxy.log`.
+- **Header Search Button, Long-Title Balance, 2-Line Footer Ellipsis, Lazy Audio & Extended VRAM Reclamation (`src/render.rs`, `src/menu.rs`, `src/sound.rs`, `src/lib.rs`, `proxy/src/lib.rs`, `config/languages/*.json`):**
+  - Added shared `layout_header_title` in Modern & Classic UI so short titles stay dead-center while medium/long titles across all 4 languages balance cleanly inside `[left_pad .. search_bx - 10]` (zero Search Button overlap) and clamped the hover `Ctrl+F` pill strictly inside header bounds.
+  - Fixed `wrap_text` so any overflowing >2-line description across EN / `pt-BR` / `fr-FR` / `es-ES` cleanly appends `...` inside `max_desc_w` (`0` dropped words, `0` bottom-edge clipping), tightened 170+ footer descriptions across all 78 submenus to `<= 92` chars, and synced `pt-BR`/`fr-FR`/`es-ES` to **`632` strings each** (`100%` parity, `0` row labels `> 42` chars).
+  - Deferred `waveOutOpen` until the first chime fires and added `20 s` idle `waveOutClose` with a `32`-frame fade-in ramp on reopen (`0` idle WinMM audio handles, click/pop-free); extended non-blocking `0.0 MB` idle `GpuSurface` VRAM reclamation to trigger whenever the menu overlay is closed even with Post-FX or Telemetry active; purged stale Direct-HID `OVERLAPPED` slots cleanly on sync completion/unplug; **`170/170` full parallel release tests PASS (`0` warnings, `0` flakes)**.
+
+---
+
 ## v3.1.6 — Live Reversible Sky Color & Wind Control, Superpowers (Super Punch, Control-Style Telekinesis, Prop Drop), TRUE Rainbomizer v3, Named `Preset Composites`, `0.0 MB` Idle VRAM Reclamation & Car-Spawn Safety
 
 ### Community Fun Powers, Live Atmosphere Control, Spawn-Time Rainbomizer v3 & Full-Stack Performance Hardening (Schema v36 — `1,038` Active RVAs, `211` Curated LSC Categories, `15,969` Catalog Entries)

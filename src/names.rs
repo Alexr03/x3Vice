@@ -278,6 +278,19 @@ pub fn lookup_ped(hash64: u64) -> Option<PedNameEntry> {
     guard.peds.get(&hash64).cloned()
 }
 
+/// Returns all loaded ped catalog entries `(hash64, PedNameEntry)` sorted deterministically
+/// by `hash64`.
+pub fn peds() -> Vec<(u64, PedNameEntry)> {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<(u64, PedNameEntry)> = guard
+        .peds
+        .iter()
+        .map(|(&h, e)| (h, e.clone()))
+        .collect();
+    out.sort_unstable_by_key(|(h, _)| *h);
+    out
+}
+
 /// Looks up a vehicle display name by its 64-bit model hash.
 pub fn lookup_vehicle(hash64: u64) -> Option<String> {
     if hash64 == 0 {

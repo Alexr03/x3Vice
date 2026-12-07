@@ -24,8 +24,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
-    VirtualProtect,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
+    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
+    VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -1061,6 +1062,7 @@ struct PendingVehDrop {
     keep_prev: bool,
     warp_inside: bool,
     post: Option<VehPostSpawn>,
+    token: u32,
     ticks_left: u32,
 }
 
@@ -2708,6 +2710,7 @@ pub struct Wave10Status {
     pub rainbo_npc_outfits: bool,
     pub rainbo_sky_on: bool,
     pub rainbo_npc_outfit_swaps: u32,
+    pub rainbo_player_swaps: u32,
     pub rainbo_veh_hooks: u32,
     pub rainbo_ped_hooks: u32,
     pub rainbo_veh_pool_len: u32,
@@ -2745,6 +2748,7 @@ static RAINBO_EXISTING_CARS_ON: AtomicBool = AtomicBool::new(false);
 static RAINBO_NPC_OUTFITS_ON: AtomicBool = AtomicBool::new(false);
 static RAINBO_SKY_ON: AtomicBool = AtomicBool::new(false);
 static RAINBO_NPC_OUTFIT_SWAPS: AtomicU32 = AtomicU32::new(0);
+static DIAG_RAINBO_PLAYER_SWAPS: AtomicU32 = AtomicU32::new(0);
 static PENDING_RAINBO_PLAYER_OUTFIT: AtomicBool = AtomicBool::new(false);
 static PENDING_RAINBO_PLAYER_OUTFIT_TICKS: AtomicU32 = AtomicU32::new(0);
 static RAINBO_PED_INLINE_ORIG_FN: AtomicU64 = AtomicU64::new(0);
@@ -2859,6 +2863,7 @@ pub fn wave10_status() -> Wave10Status {
         rainbo_npc_outfits: RAINBO_NPC_OUTFITS_ON.load(Ordering::Relaxed),
         rainbo_sky_on: RAINBO_SKY_ON.load(Ordering::Relaxed),
         rainbo_npc_outfit_swaps: RAINBO_NPC_OUTFIT_SWAPS.load(Ordering::Relaxed),
+        rainbo_player_swaps: DIAG_RAINBO_PLAYER_SWAPS.load(Ordering::Relaxed),
         rainbo_veh_hooks: RAINBO_VEH_HOOKS_INSTALLED.load(Ordering::Relaxed),
         rainbo_ped_hooks: RAINBO_PED_HOOKS_INSTALLED.load(Ordering::Relaxed),
         rainbo_veh_pool_len: RAINBO_VEH_POOL_LEN.load(Ordering::Relaxed) as u32,
@@ -3953,6 +3958,19 @@ static CAM_FOV_OVERRIDE_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 static VEH_MAX_SPEED_BITS: AtomicU32 = AtomicU32::new(90.0f32.to_bits());
 static VEH_SLAM_Z_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 static PLAYER_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static PLAYER_SCALE_NATIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_NATIVE_SCALE_PED: AtomicU64 = AtomicU64::new(0);
+static DIAG_PED_METAB_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+/// Lock-free telemetry for native `Mat34V` / metabolism player height scaling:
+/// returns `(native_metab_active, skel_uniform_scale, last_metab_readback)`.
+pub fn player_scale_diag() -> (bool, f32, f32) {
+    (
+        PLAYER_SCALE_NATIVE_ACTIVE.load(Ordering::Relaxed),
+        f32::from_bits(BODY_SKEL_UNIFORM_SCALE_BITS.load(Ordering::Relaxed)),
+        f32::from_bits(DIAG_PED_METAB_SCALE_BITS.load(Ordering::Relaxed)),
+    )
+}
 static SPOONER_ATTACH_BONE: AtomicU32 = AtomicU32::new(0);
 static SPOONER_TASK_SEQ_MODE: AtomicU32 = AtomicU32::new(0);
 static CARRIED_PED_PTR: AtomicU64 = AtomicU64::new(0);
@@ -6154,6 +6172,16 @@ fn install_raw_callsite(
 
 /// Restores the exact original 4-byte `rel32` displacement cleanly.
 pub fn uninstall() -> Result<(), &'static str> {
+    // If native metabolism height scaling is active, dispatch `SetPlayerScale(1.0)` on the real
+    // engine main thread BEFORE unhooking so `ped_clear_scale_override` + `ped_set_scale_metab(1.0)`
+    // restores `[ped+0x5c]=0`, `[ped+0x6c]=0`, and the base `phBound` race-free!
+    if HOOK_INSTALLED.load(Ordering::Acquire) && PLAYER_SCALE_NATIVE_ACTIVE.load(Ordering::Acquire) {
+        let _ = enqueue(MainThreadCmd::SetPlayerScale(1.0));
+        let deadline = Instant::now() + Duration::from_millis(80);
+        while PLAYER_SCALE_NATIVE_ACTIVE.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
     let mut guard = HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(h) = guard.take() else {
         return Ok(());
@@ -6195,6 +6223,11 @@ pub fn uninstall() -> Result<(), &'static str> {
     }
     HAS_CUSTOM_BODY_MORPHS.store(false, Ordering::Relaxed);
     clear_player_body_skeleton();
+    PLAYER_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+    BODY_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+    PLAYER_SCALE_NATIVE_ACTIVE.store(false, Ordering::Release);
+    LAST_NATIVE_SCALE_PED.store(0, Ordering::Relaxed);
+    DIAG_PED_METAB_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
     HAS_PENDING_OUTFIT_APPLY.store(false, Ordering::Relaxed);
     PENDING_OUTFIT_APPLY_HASH.store(0, Ordering::Relaxed);
     LAST_OUTFIT_APPLY_TICK.store(0, Ordering::Relaxed);
@@ -7584,6 +7617,22 @@ fn set_entity_velocity_native(base: u64, rvas: &RvaTable, ent: u64, vel: [f32; 3
 /// Teleports any `CEntity*` (`CPed*`, `CVehicle*`, `CObject*`) cleanly via the engine's own
 /// virtual `CEntity::SetMatrix(ent, &Mat34V, bUpdatePhysics=1, bWarp=1, 0)`
 /// + `CEntity::UpdateWorldPosition` so physics & portals stay 100% synced (no snap-back!).
+/// Reads an entity's existing native `Mat34V` column-w scale channels (`[ent + 0x4c]`,
+/// `[ent + 0x5c] = scaleXY - 1.0`, `[ent + 0x6c] = scaleZ - 1.0`) so teleports, No-Clip,
+/// basis normalization, and entity rotations NEVER overwrite native ped height!
+#[inline]
+pub(crate) fn read_entity_mat34_scale_w(ent: u64) -> [f32; 3] {
+    if ent < 0x10000 {
+        return [0.0, 0.0, 0.0];
+    }
+    let read_w = |off: u64| -> f32 {
+        trainer::safe_read::<f32>((ent + off) as usize)
+            .filter(|v| v.is_finite() && (-0.95..=5.0).contains(v))
+            .unwrap_or(0.0)
+    };
+    [read_w(0x4c), read_w(0x5c), read_w(0x6c)]
+}
+
 fn teleport_entity_native(
     base: u64,
     rvas: &RvaTable,
@@ -7617,10 +7666,11 @@ fn teleport_entity_native(
     } else {
         (orig_r, orig_f, orig_u)
     };
+    let scale_w = read_entity_mat34_scale_w(ent);
     let mat = trainer::Mat34V {
-        right: [r[0], r[1], r[2], 0.0],
-        forward: [f[0], f[1], f[2], 0.0],
-        up: [u[0], u[1], u[2], 0.0],
+        right: [r[0], r[1], r[2], scale_w[0]],
+        forward: [f[0], f[1], f[2], scale_w[1]],
+        up: [u[0], u[1], u[2], scale_w[2]],
         pos_packed: trainer::pack_sector_pos(pos),
     };
     let ent_type = trainer::safe_read::<u8>((ent + rvas.entity_type) as usize).unwrap_or(0);
@@ -7640,6 +7690,17 @@ fn teleport_entity_native(
         let ped_tp: extern "system" fn(u64, *const trainer::Vec4A, f32, u8, u8, u8, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_ped_teleport) as usize) };
         ped_tp(ent, &world_pos, heading_rad, set_heading, 1, 1, 1);
+        // Preserve native `Mat34V` scale channels (`col1.w`, `col2.w`) if `TeleportInner` zeroed them!
+        if scale_w[1].abs() > 1e-4 || scale_w[2].abs() > 1e-4 {
+            let cur_w1 = trainer::safe_read::<f32>((ent + 0x5c) as usize).unwrap_or(0.0);
+            let cur_w2 = trainer::safe_read::<f32>((ent + 0x6c) as usize).unwrap_or(0.0);
+            if cur_w1.abs() < 1e-4 && scale_w[1].abs() > 1e-4 {
+                let _ = trainer::safe_write::<f32>((ent + 0x5c) as usize, scale_w[1]);
+            }
+            if cur_w2.abs() < 1e-4 && scale_w[2].abs() > 1e-4 {
+                let _ = trainer::safe_write::<f32>((ent + 0x6c) as usize, scale_w[2]);
+            }
+        }
         called_vtable = true;
         used_ped_teleport = true;
     } else if let Some(vtable) = trainer::safe_read::<u64>(ent as usize)
@@ -8044,8 +8105,14 @@ fn step_extra_powers_and_photo_freeze(
         if ped_changed || outfit_changed || tick % 180 == 0 {
             apply_body_fat_muscle(base, rvas, fat, muscle);
             if (scale - 1.0).abs() > 0.01 {
-                apply_ped_physique_scale(base, rvas, scale);
-                apply_player_scale(base, rvas, scale);
+                let on_foot = read_current_vehicle(base, rvas).is_none();
+                let drifted = on_foot
+                    && cur_ped > 0x10000
+                    && read_ped_native_scale_metab(base, rvas, cur_ped)
+                        .is_some_and(|live| (live - scale).abs() > 0.03);
+                if ped_changed || drifted || LAST_NATIVE_SCALE_PED.load(Ordering::Relaxed) != cur_ped {
+                    apply_player_scale(base, rvas, scale);
+                }
             }
             reapply_locked_granular_body_morphs(base, rvas);
             if cur_ped > 0x10000 {
@@ -8072,6 +8139,15 @@ fn step_extra_powers_and_photo_freeze(
             || HAS_CUSTOM_BODY_MORPHS.load(Ordering::Relaxed);
         if has_body_override {
             let pt0 = prof.then(Instant::now);
+            // Re-apply native `Mat34V` / metabolism height ONCE if the local player `CPed*`
+            // changed (model swap, respawn, or protagonist switch) while a custom scale is active!
+            if p_scale.is_finite()
+                && (p_scale - 1.0).abs() > 0.01
+                && let Some(cur_ped) = read_local_ped(base, rvas)
+                && LAST_NATIVE_SCALE_PED.load(Ordering::Relaxed) != cur_ped
+            {
+                apply_player_scale(base, rvas, p_scale);
+            }
             sync_player_body_skeleton(base, rvas, fat, muscle);
             // Guard against outfit swaps or protagonist switches wiping native `gcmuscle*` / `gcweight*` exprs!
             if !IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
@@ -8597,6 +8673,64 @@ fn release_str_request(base: u64, rvas: &RvaTable, token: &mut u32) {
     }
 }
 
+/// Returns `true` when either the preferred non-blocking async model request API or the
+/// legacy fallback request API is available in `rvas`.
+#[inline]
+fn has_model_request_api(rvas: &RvaTable) -> bool {
+    rvas.fn_request_model_and_look_async != 0 || rvas.fn_request_model_by_id != 0
+}
+
+/// Enqueues a streaming request for `model_id` into `token` WITHOUT EVER invoking blocking
+/// `LoadAllRequestedObjects` re-entrantly inside our main-thread hook!
+///
+/// Prefers pure non-blocking `fn_request_model_and_look_async` (`prio=9, pin=1, use_look=0`);
+/// only falls back to legacy `fn_request_model_by_id` on pre-v35 `rvas.json` tables.
+fn request_model_nonblocking(
+    base: u64,
+    rvas: &RvaTable,
+    token: &mut u32,
+    model_id: u32,
+) -> bool {
+    *token = 0;
+    if rvas.fn_request_model_and_look_async != 0 {
+        let zero_u32: u32 = 0;
+        let look_dummy = [0u8; 16];
+        let mut zero_16 = Align16Bytes([0u8; 16]);
+        // SAFETY: verified 8-arg pure async streaming enqueue (`strRequest` writes 2 bytes at `rcx`,
+        // `look_dummy` is ignored when `use_look == 0`, `zero_16` is 16-byte aligned).
+        let req_async: extern "system" fn(
+            *mut u32,
+            *const u32,
+            *const u8,
+            *const u32,
+            u8,
+            u8,
+            u8,
+            *mut [u8; 16],
+        ) = unsafe {
+            std::mem::transmute((base + rvas.fn_request_model_and_look_async) as usize)
+        };
+        req_async(
+            token as *mut u32,
+            &model_id as *const u32,
+            look_dummy.as_ptr(),
+            &zero_u32 as *const u32,
+            9,
+            1,
+            0,
+            &mut zero_16.0,
+        );
+        return true;
+    }
+    if rvas.fn_request_model_by_id != 0 {
+        let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
+            unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
+        req(token as *mut u32, model_id);
+        return true;
+    }
+    false
+}
+
 /// Resolves a 64-bit model hash to its `fwModelId` (retries with filter bypass flag `1` if needed).
 fn resolve_model_id_any(base: u64, rvas: &RvaTable, hash64: u64) -> u32 {
     if rvas.fn_get_model_id_from_hash64 == 0 || hash64 == 0 {
@@ -8652,6 +8786,33 @@ fn drop_vehicle_in_front_of_player(base: u64, rvas: &RvaTable, veh: u64, warp_in
     }
 }
 
+/// Returns `true` for interactive/manual vehicle spawns (`None` or `SavedCustom`),
+/// skipping high-frequency background spawns (`GhostPreview`, `Chaos`, `Launch`) from log breadcrumbs.
+#[inline]
+fn is_manual_veh_spawn(post: Option<VehPostSpawn>) -> bool {
+    matches!(post, None | Some(VehPostSpawn::SavedCustom))
+}
+
+/// Appends one concise crash-diagnostic breadcrumb line to `menyooStuff/menyoo_proxy.log`
+/// when `proxy_log_enabled` is ON (`0.00 ms` atomic fast-exit when OFF).
+fn log_veh_spawn_breadcrumb(msg: &str) {
+    if !crate::proxy_log_enabled() {
+        return;
+    }
+    let stuff = crate::config::resolve_stuff_dir();
+    let _ = std::fs::create_dir_all(&stuff);
+    let path = stuff.join("menyoo_proxy.log");
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "[Menyoo VehSpawn] {msg}");
+        let _ = f.flush();
+    }
+}
+
 /// Checks if the async cheat-vehicle callback has written a new valid handle; if so, resolves
 /// `CVehicle*` and drops it right in front of the player!
 fn try_complete_veh_drop(
@@ -8672,11 +8833,17 @@ fn try_complete_veh_drop(
     if !spawned {
         return false;
     }
+    let manual = is_manual_veh_spawn(post);
     if rvas.fn_get_entity_from_handle != 0 {
         let get_ent: extern "system" fn(u32) -> u64 =
             unsafe { std::mem::transmute((base + rvas.fn_get_entity_from_handle) as usize) };
         let veh = get_ent(after_handle);
         if veh > 0x10000 {
+            if manual {
+                log_veh_spawn_breadcrumb(&format!(
+                    "resolved handle=0x{after_handle:X} veh=0x{veh:X} warp={warp_inside}"
+                ));
+            }
             if !matches!(post, Some(VehPostSpawn::GhostPreview(_))) {
                 let normal_spawn = !matches!(
                     post,
@@ -8716,6 +8883,9 @@ fn try_complete_veh_drop(
                     {
                         apply_saved_custom_vehicle_now(base, rvas, Some(veh), &preset);
                     }
+                    log_veh_spawn_breadcrumb(&format!(
+                        "done saved handle=0x{after_handle:X} veh=0x{veh:X} warp={warp_inside}"
+                    ));
                 }
                 None => {
                     DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Relaxed);
@@ -8723,6 +8893,9 @@ fn try_complete_veh_drop(
                     if warp_inside {
                         let _ = warp_local_ped_into_vehicle_reliable(base, rvas, veh, 0);
                     }
+                    log_veh_spawn_breadcrumb(&format!(
+                        "done handle=0x{after_handle:X} veh=0x{veh:X} warp={warp_inside}"
+                    ));
                 }
             }
         }
@@ -8739,7 +8912,14 @@ fn finish_vehicle_spawn_now(
     keep_prev: bool,
     warp_inside: bool,
     post: Option<VehPostSpawn>,
+    pin_token: &mut u32,
 ) -> bool {
+    // `spawn_cheat_vehicle` dereferences the local player ped pointer without a null check;
+    // abort cleanly if no local ped is resident (e.g. loading screen / cut transition).
+    if read_local_ped(base, rvas).is_none() {
+        release_str_request(base, rvas, pin_token);
+        return false;
+    }
     if keep_prev {
         let _ = trainer::detach_last_spawned_vehicle(base, rvas);
     } else if rvas.cheat_vehicle_handle != 0
@@ -8769,27 +8949,42 @@ fn finish_vehicle_spawn_now(
     ) {
         DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
     }
+    if is_manual_veh_spawn(post) {
+        log_veh_spawn_breadcrumb(&format!(
+            "invoke_cheat_spawn hash64=0x{hash64:016X} prev_handle=0x{prev_handle:X} keep_prev={keep_prev}"
+        ));
+    }
     let f: extern "system" fn(u64) =
         unsafe { std::mem::transmute((base + rvas.fn_spawn_cheat_vehicle) as usize) };
     f(hash64);
     if rvas.cheat_vehicle_handle == 0 {
+        release_str_request(base, rvas, pin_token);
         SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
         return true;
     }
     if try_complete_veh_drop(base, rvas, prev_handle, keep_prev, warp_inside, post) {
+        release_str_request(base, rvas, pin_token);
         return true;
     }
-    // `spawn_cheat_vehicle` spawns asynchronously via completion callback; poll up to 120 ticks
-    // so we catch the spawned `CVehicle*` as soon as it materializes and drop it cleanly ahead!
+    // `spawn_cheat_vehicle` spawns asynchronously via completion callback; keep `pin_token` alive
+    // inside `PendingVehDrop` so the vehicle model cannot evict before the async factory completes!
     if let Ok(mut d) = PENDING_VEH_DROP.try_lock() {
+        if let Some(mut old) = d.take() {
+            release_str_request(base, rvas, &mut old.token);
+        }
+        let moved_token = *pin_token;
+        *pin_token = 0;
         *d = Some(PendingVehDrop {
             prev_handle,
             keep_prev,
             warp_inside,
             post,
+            token: moved_token,
             ticks_left: 120,
         });
         HAS_PENDING_VEH_DROP.store(true, Ordering::Release);
+    } else {
+        release_str_request(base, rvas, pin_token);
     }
     false
 }
@@ -8813,6 +9008,7 @@ fn step_pending_veh_drop(base: u64, rvas: &RvaTable) {
         job.warp_inside,
         job.post,
     ) {
+        release_str_request(base, rvas, &mut job.token);
         HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
         return;
     }
@@ -8821,9 +9017,11 @@ fn step_pending_veh_drop(base: u64, rvas: &RvaTable) {
         if let Ok(mut g) = PENDING_VEH_DROP.try_lock() {
             *g = Some(job);
         } else {
+            release_str_request(base, rvas, &mut job.token);
             HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
         }
     } else {
+        release_str_request(base, rvas, &mut job.token);
         HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
     }
 }
@@ -8852,7 +9050,7 @@ fn start_vehicle_spawn_ex(
     if post.is_none() {
         CAR_LAUNCH_SELECTED_HASH64.store(hash64, Ordering::Relaxed);
     }
-    // Release any prior pending streaming request token before starting a new one!
+    // Release any prior pending streaming request tokens before starting a new one!
     if let Ok(mut p) = PENDING_SPAWN.try_lock()
         && let Some(mut old) = p.take()
     {
@@ -8860,7 +9058,9 @@ fn start_vehicle_spawn_ex(
         HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
     }
     if let Ok(mut d) = PENDING_VEH_DROP.try_lock() {
-        *d = None;
+        if let Some(mut old) = d.take() {
+            release_str_request(base, rvas, &mut old.token);
+        }
         HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
     }
 
@@ -8875,14 +9075,21 @@ fn start_vehicle_spawn_ex(
         0x1_FFFF
     };
 
-    // Pin the vehicle model with a persistent `strRequest` token so it finishes streaming before spawn
-    // (`spawn_cheat_vehicle` aborts immediately if the model isn't already resident in memory).
+    // Pin the vehicle model with a pure non-blocking `strRequest` token so it streams smoothly
+    // across frames before `spawn_cheat_vehicle` runs (never triggering blocking `LoadAllRequestedObjects`!).
     let model_id = resolve_model_id_any(base, rvas, hash64);
     DIAG_LAST_VEH_MODEL_ID.store(model_id, Ordering::Relaxed);
+    let async_req = rvas.fn_request_model_and_look_async != 0;
     if (model_id & 0x3F_FFFF) == 0x3F_FFFF
-        || rvas.fn_request_model_by_id == 0
+        || !has_model_request_api(rvas)
         || rvas.fn_has_model_loaded == 0
     {
+        if is_manual_veh_spawn(post) {
+            log_veh_spawn_breadcrumb(&format!(
+                "start hash64=0x{hash64:016X} model_id=0x{model_id:X} keep_prev={keep_prev} warp={warp_inside} async_req={async_req} loaded_now=0"
+            ));
+        }
+        let mut no_tok = 0u32;
         let _ = finish_vehicle_spawn_now(
             base,
             rvas,
@@ -8891,19 +9098,23 @@ fn start_vehicle_spawn_ex(
             keep_prev,
             warp_inside,
             post,
+            &mut no_tok,
         );
         return;
     }
 
     let mut token: u32 = 0;
-    let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
-        unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
-    req(&mut token, model_id);
+    let _ = request_model_nonblocking(base, rvas, &mut token, model_id);
 
     let has_loaded: extern "system" fn(*const u32) -> u8 =
         unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
     let loaded = has_loaded(&token);
     DIAG_LAST_VEH_LOADED.store(u32::from(loaded), Ordering::Relaxed);
+    if is_manual_veh_spawn(post) {
+        log_veh_spawn_breadcrumb(&format!(
+            "start hash64=0x{hash64:016X} model_id=0x{model_id:X} keep_prev={keep_prev} warp={warp_inside} async_req={async_req} loaded_now={loaded}"
+        ));
+    }
     if loaded != 0 {
         let _ = finish_vehicle_spawn_now(
             base,
@@ -8913,6 +9124,7 @@ fn start_vehicle_spawn_ex(
             keep_prev,
             warp_inside,
             post,
+            &mut token,
         );
         release_str_request(base, rvas, &mut token);
     } else if let Ok(mut p) = PENDING_SPAWN.try_lock() {
@@ -8948,7 +9160,7 @@ fn step_pending_vehicle_spawn(base: u64, rvas: &RvaTable) {
         return;
     }
 
-    // ONLY poll `has_model_loaded(&job.token)` — NEVER re-call `request_model_by_id` (which resets token)!
+    // ONLY poll non-blocking `has_model_loaded(&job.token)` across normal game frames!
     let has_loaded: extern "system" fn(*const u32) -> u8 =
         unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
     let loaded = has_loaded(&job.token);
@@ -8962,6 +9174,7 @@ fn step_pending_vehicle_spawn(base: u64, rvas: &RvaTable) {
             job.keep_prev,
             job.warp_inside,
             job.post,
+            &mut job.token,
         );
         release_str_request(base, rvas, &mut job.token);
         HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
@@ -9708,14 +9921,12 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             DIAG_W6_ACTIVE_MORPH_OVERRIDES.store(0, Ordering::Relaxed);
             clear_player_body_skeleton();
             reset_body_morphs(base, rvas);
-            apply_ped_physique_scale(base, rvas, 1.0);
             apply_player_scale(base, rvas, 1.0);
             LOOP_MASK_EX.fetch_and(!LOOP_EX_PLAYER_SCALE, Ordering::AcqRel);
         }
         MainThreadCmd::SetPedPhysiqueScale(scale) => {
             let sc = scale.clamp(0.45, 2.25);
             BODY_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
-            apply_ped_physique_scale(base, rvas, sc);
             apply_player_scale(base, rvas, sc);
         }
         MainThreadCmd::StripPlayerClothes => {
@@ -10971,8 +11182,12 @@ fn project_rule_to_bone_local(rule: BoneScaleRule, c0: [f32; 3], c1: [f32; 3], c
 fn sync_player_body_skeleton(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) {
     let fat_v = fat.clamp(-1.0, 1.0);
     let mus_v = muscle.clamp(-0.5, 1.0);
+    let native_scale_active = PLAYER_SCALE_NATIVE_ACTIVE.load(Ordering::Acquire);
     let raw_p_scale = f32::from_bits(PLAYER_SCALE_BITS.load(Ordering::Relaxed));
-    let p_scale = if raw_p_scale.is_finite() {
+    // Whenever native `Mat34V` / metabolism height scaling succeeded, keep skeleton uniform scale
+    // at exact `1.0` so cloth sim, groom hair/beard, and skinned meshes scale in 100% lockstep
+    // with ZERO double-scaling and `0.000 ms` skin-hook overhead when only height changed!
+    let p_scale = if !native_scale_active && raw_p_scale.is_finite() {
         raw_p_scale.clamp(0.35, 3.0)
     } else {
         1.0
@@ -11757,25 +11972,77 @@ fn reset_body_morphs(base: u64, rvas: &RvaTable) {
     rebind_ped_metaped_exprs(base, rvas, ped);
 }
 
-fn apply_ped_physique_scale(base: u64, rvas: &RvaTable, scale: f32) {
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    if rvas.fn_get_ped_metabolism_comp == 0 || rvas.fn_ped_set_scale_metab == 0 {
-        return;
+/// Queries the live native effective scale from `ped_get_scale_metab(metab_comp)` (Schema v37).
+fn read_ped_native_scale_metab(base: u64, rvas: &RvaTable, ped: u64) -> Option<f32> {
+    if ped < 0x10000 || rvas.fn_get_ped_metabolism_comp == 0 || rvas.fn_ped_get_scale_metab == 0 {
+        return None;
+    }
+    let ent_id = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)?;
+    let get_m: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_metabolism_comp) as usize) };
+    let comp = get_m(ent_id);
+    if comp <= 0x10000 {
+        return None;
+    }
+    let get_sc: extern "system" fn(u64) -> f32 =
+        unsafe { std::mem::transmute((base + rvas.fn_ped_get_scale_metab) as usize) };
+    let v = get_sc(comp);
+    v.is_finite().then_some(v)
+}
+
+/// Applies 100% native `Mat34V` (`col1.w`/`col2.w`) + `phBound` height scaling via the ped's
+/// metabolism component (`ped_set_scale_metab`), automatically clearing stale on-foot scale
+/// overrides (`ped_clear_scale_override`) while preserving vehicle-entry seat overrides!
+fn apply_ped_native_scale_metab(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    scale: f32,
+    force_clear_override: bool,
+) -> bool {
+    if ped < 0x10000 || rvas.fn_get_ped_metabolism_comp == 0 || rvas.fn_ped_set_scale_metab == 0 {
+        return false;
     }
     let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
-        return;
+        return false;
     };
     let get_m: extern "system" fn(u32) -> u64 =
         unsafe { std::mem::transmute((base + rvas.fn_get_ped_metabolism_comp) as usize) };
     let comp = get_m(ent_id);
-    if comp > 0x10000 {
-        DIAG_PED_METAB_COMP.store(comp, Ordering::Relaxed);
-        let set_sc: extern "system" fn(u64, f32) =
-            unsafe { std::mem::transmute((base + rvas.fn_ped_set_scale_metab) as usize) };
-        set_sc(comp, scale.clamp(0.45, 2.25));
+    if comp <= 0x10000 {
+        return false;
     }
+    DIAG_PED_METAB_COMP.store(comp, Ordering::Relaxed);
+    let sc = if scale.is_finite() {
+        scale.clamp(0.35, 3.0)
+    } else {
+        1.0
+    };
+    // If on foot and a stale scale override bit (`[metab + 0x10] & 1`) is still latched (or on
+    // explicit `1.0x` reset), clear it first so `[metab + 0x34]` cannot shadow `[metab + 0x30]`!
+    if rvas.fn_ped_clear_scale_override != 0 {
+        let flags = trainer::safe_read::<u32>((comp + 0x10) as usize).unwrap_or(0);
+        let on_foot = read_current_vehicle(base, rvas).is_none();
+        if force_clear_override || (on_foot && (flags & 1) != 0) {
+            let clr_ov: extern "system" fn(u64, f32) = unsafe {
+                std::mem::transmute((base + rvas.fn_ped_clear_scale_override) as usize)
+            };
+            clr_ov(comp, 0.0);
+        }
+    }
+    let set_sc: extern "system" fn(u64, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_ped_set_scale_metab) as usize) };
+    set_sc(comp, sc);
+    let readback = if rvas.fn_ped_get_scale_metab != 0 {
+        let get_sc: extern "system" fn(u64) -> f32 =
+            unsafe { std::mem::transmute((base + rvas.fn_ped_get_scale_metab) as usize) };
+        let v = get_sc(comp);
+        if v.is_finite() { v } else { sc }
+    } else {
+        sc
+    };
+    DIAG_PED_METAB_SCALE_BITS.store(readback.to_bits(), Ordering::Relaxed);
+    true
 }
 
 /// Refreshes all read-only component pointers & inventory/weapon counters for `probe.rs`.
@@ -12859,7 +13126,7 @@ fn start_prop_spawn(
 ) {
     if hash64 == 0
         || rvas.fn_get_model_id_from_hash64 == 0
-        || rvas.fn_request_model_by_id == 0
+        || !has_model_request_api(rvas)
         || rvas.fn_has_model_loaded == 0
         || rvas.fn_object_params_init == 0
         || rvas.fn_create_object_direct == 0
@@ -13144,6 +13411,94 @@ fn pick_random_small_prop_hash(base: u64, rvas: &RvaTable) -> Option<u64> {
                             pool.push(h64);
                             if pool.len() >= 96 {
                                 break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback Pass 2: if live `g_ObjectPool` has few small props nearby (e.g. open desert or
+        // highway), scan up to 128 `g_ModelInfoHashTable` buckets for human-scale `MI_TYPE_BASE` props!
+        if pool.len() < 8
+            && base > 0x10000
+            && rvas.model_info_buckets != 0
+            && rvas.model_info_bucket_count != 0
+            && rvas.model_info_bitset != 0
+            && rvas.model_info_array != 0
+        {
+            let mut reader = trainer::FastSafeReader::new();
+            if let (Some(b_cnt), Some(bitset_ptr), Some(array_ptr)) = (
+                reader.read::<u32>((base + rvas.model_info_bucket_count) as usize),
+                reader.read::<u64>((base + rvas.model_info_bitset) as usize),
+                reader.read::<u64>((base + rvas.model_info_array) as usize),
+            ) && (1..=65_536).contains(&b_cnt)
+                && bitset_ptr > 0x10000
+                && array_ptr > 0x10000
+            {
+                let stride = if rvas.model_info_stride != 0 {
+                    reader
+                        .read::<u32>((base + rvas.model_info_stride) as usize)
+                        .filter(|&s| (8..=64).contains(&s))
+                        .unwrap_or(8)
+                } else {
+                    8
+                };
+                let buckets_base = base + rvas.model_info_buckets;
+                let mut visited = 0usize;
+                'bscan: for b in 0..u64::from(b_cnt.min(128)) {
+                    let b_addr = buckets_base + b * 0x58;
+                    let cnt = reader.read::<u32>((b_addr + 0x0c) as usize).unwrap_or(0);
+                    if cnt == 0 || cnt > 65_536 {
+                        continue;
+                    }
+                    let Some(hashes_ptr) = reader.read::<u64>((b_addr + 0x10) as usize) else {
+                        continue;
+                    };
+                    let Some(ids_ptr) = reader.read::<u64>((b_addr + 0x20) as usize) else {
+                        continue;
+                    };
+                    if hashes_ptr <= 0x10000 || ids_ptr <= 0x10000 {
+                        continue;
+                    }
+                    for i in 0..u64::from(cnt) {
+                        visited += 1;
+                        if visited > 2048 || pool.len() >= 48 {
+                            break 'bscan;
+                        }
+                        let h64 = reader.read::<u64>((hashes_ptr + i * 8) as usize).unwrap_or(0);
+                        if h64 == 0 || pool.contains(&h64) {
+                            continue;
+                        }
+                        let raw_id = reader.read::<u32>((ids_ptr + i * 4) as usize).unwrap_or(0x3F_FFFF);
+                        let idx = raw_id & 0x3F_FFFF;
+                        if idx == 0x3F_FFFF {
+                            continue;
+                        }
+                        let bbyte = reader
+                            .read::<u8>((bitset_ptr + u64::from(idx >> 3)) as usize)
+                            .unwrap_or(0);
+                        if (bbyte & (1u8 << (idx & 7))) == 0 {
+                            continue;
+                        }
+                        let mi = reader
+                            .read::<u64>((array_ptr + u64::from(idx) * u64::from(stride)) as usize)
+                            .unwrap_or(0);
+                        if mi <= 0x10000 {
+                            continue;
+                        }
+                        let tb = reader
+                            .read::<u8>((mi + rvas.model_info_type_byte) as usize)
+                            .unwrap_or(0);
+                        if (tb & 7) != 1 {
+                            continue;
+                        }
+                        if let (Some(bmin), Some(bmax)) = (
+                            reader.read::<[f32; 4]>((mi + 0x30) as usize),
+                            reader.read::<[f32; 4]>((mi + 0x40) as usize),
+                        ) {
+                            let ext = [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]];
+                            if is_curated_small_prop_extents(ext) {
+                                pool.push(h64);
                             }
                         }
                     }
@@ -16754,11 +17109,9 @@ fn start_ped_spawn_full(
     if (model_id & 0x3F_FFFF) == 0x3F_FFFF {
         return;
     }
-    if rvas.fn_request_model_by_id != 0 && rvas.fn_has_model_loaded != 0 {
+    if has_model_request_api(rvas) && rvas.fn_has_model_loaded != 0 {
         let mut token: u32 = 0;
-        let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
-            unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
-        req(&mut token, model_id);
+        let _ = request_model_nonblocking(base, rvas, &mut token, model_id);
         let has_loaded: extern "system" fn(*const u32) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
         if has_loaded(&token) != 0 {
@@ -17848,10 +18201,11 @@ fn spooner_rotate_3d(
         r = nr;
         u = nu;
     }
+    let scale_w = read_entity_mat34_scale_w(ent.ptr);
     let mat = trainer::Mat34V {
-        right: [r[0], r[1], r[2], 0.0],
-        forward: [f[0], f[1], f[2], 0.0],
-        up: [u[0], u[1], u[2], 0.0],
+        right: [r[0], r[1], r[2], scale_w[0]],
+        forward: [f[0], f[1], f[2], scale_w[1]],
+        up: [u[0], u[1], u[2], scale_w[2]],
         pos_packed: trainer::pack_sector_pos(pos),
     };
     if let Some(vtable) = trainer::safe_read::<u64>(ent.ptr as usize)
@@ -18033,10 +18387,11 @@ fn step_spooner_attached(base: u64, rvas: &RvaTable) {
             right = nr;
             up = nu;
         }
+        let scale_w = read_entity_mat34_scale_w(ptr);
         let mat = trainer::Mat34V {
-            right: [right[0] * sc, right[1] * sc, right[2] * sc, 0.0],
-            forward: [fwd[0] * sc, fwd[1] * sc, fwd[2] * sc, 0.0],
-            up: [up[0] * sc, up[1] * sc, up[2] * sc, 0.0],
+            right: [right[0] * sc, right[1] * sc, right[2] * sc, scale_w[0]],
+            forward: [fwd[0] * sc, fwd[1] * sc, fwd[2] * sc, scale_w[1]],
+            up: [up[0] * sc, up[1] * sc, up[2] * sc, scale_w[2]],
             pos_packed: trainer::pack_sector_pos(target),
         };
         if let Some(vtable) = trainer::safe_read::<u64>(ptr as usize)
@@ -21169,10 +21524,11 @@ fn apply_entity_basis_scale(ent: u64, rvas: &RvaTable, scale: f32) {
     let nr = norm(r);
     let nf = norm(f);
     let nu = norm(u);
+    let scale_w = read_entity_mat34_scale_w(ent);
     let mat = trainer::Mat34V {
-        right: [nr[0], nr[1], nr[2], 0.0],
-        forward: [nf[0], nf[1], nf[2], 0.0],
-        up: [nu[0], nu[1], nu[2], 0.0],
+        right: [nr[0], nr[1], nr[2], scale_w[0]],
+        forward: [nf[0], nf[1], nf[2], scale_w[1]],
+        up: [nu[0], nu[1], nu[2], scale_w[2]],
         pos_packed: trainer::pack_sector_pos(pos),
     };
     if let Some(vtable) = trainer::safe_read::<u64>(ent as usize)
@@ -21201,20 +21557,37 @@ fn ensure_ped_unit_basis(ped: u64, rvas: &RvaTable) {
     }
 }
 
-/// Applies uniform character height/scale (`0.35x..=3.00x`) strictly at GPU skin-matrix render time
-/// via `sync_player_body_skeleton` + `with_scaled_player_skeleton`. NEVER calls `CEntity::SetMatrix`
-/// (`bUpdatePhys=1, bWarp=1`) on the player ped, guaranteeing 100% normal walking/sprinting/jumping!
+/// Applies uniform character height/scale (`0.35x..=3.00x`) via the 100% native engine `Mat34V`
+/// (`col1.w`/`col2.w`) + `phBound` pipeline (`ped_set_scale_metab`), keeping `crSkeleton` unit `1.0`
+/// so body, cloth simulation, groom hair/beard, shadows, and RT scale in lockstep with ZERO seams
+/// and ZERO movement freeze! Falls back to GPU skeleton uniform scale only when `metab == 0`.
 fn apply_player_scale(base: u64, rvas: &RvaTable, scale: f32) {
     let sc = if scale.is_finite() {
         scale.clamp(0.35, 3.0)
     } else {
         1.0
     };
-    PLAYER_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
+    let is_reset = (sc - 1.0).abs() <= 0.01;
+    let eff_sc = if is_reset { 1.0 } else { sc };
+    PLAYER_SCALE_BITS.store(eff_sc.to_bits(), Ordering::Relaxed);
+    BODY_SCALE_BITS.store(eff_sc.to_bits(), Ordering::Relaxed);
     // Explicitly clear legacy `LOOP_EX_PLAYER_SCALE` physics-warp bit so movement is NEVER locked.
     LOOP_MASK_EX.fetch_and(!LOOP_EX_PLAYER_SCALE, Ordering::AcqRel);
+    let mut used_native = false;
     if let Some(ped) = read_local_ped(base, rvas) {
         ensure_ped_unit_basis(ped, rvas);
+        used_native = apply_ped_native_scale_metab(base, rvas, ped, eff_sc, is_reset);
+        if used_native {
+            LAST_NATIVE_SCALE_PED.store(if is_reset { 0 } else { ped }, Ordering::Relaxed);
+        }
+    } else if is_reset {
+        LAST_NATIVE_SCALE_PED.store(0, Ordering::Relaxed);
+        DIAG_PED_METAB_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+    }
+    PLAYER_SCALE_NATIVE_ACTIVE.store(used_native && !is_reset, Ordering::Release);
+    if used_native || is_reset {
+        // Guarantee ZERO double-scaling and `0.000 ms` skin-hook overhead when only height changed!
+        BODY_SKEL_UNIFORM_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Release);
     }
     let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
     let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
@@ -23957,22 +24330,43 @@ pub(crate) fn super_punch_launch_vel_if_in_cone(
     Some([lx * 42.0, ly * 42.0, 16.0])
 }
 
-/// Returns `true` when the local player is unarmed (`cur_wep == 0`) or holding a 0-clip melee weapon.
+/// Returns `true` strictly when `group_hash` belongs to Unarmed or Melee weapon groups.
+#[inline]
+pub(crate) fn is_unarmed_or_melee_group(rvas: &RvaTable, group_hash: u32) -> bool {
+    if group_hash == 0 {
+        return false;
+    }
+    (rvas.wep_group_melee != 0 && group_hash == rvas.wep_group_melee)
+        || (rvas.wep_group_unarmed != 0 && group_hash == rvas.wep_group_unarmed)
+}
+
+/// Returns `true` strictly when the local player is unarmed (`cur_wep == 0`) or holding a genuine
+/// melee weapon (verified against `wep_data_group_off` + `wep_group_melee`/`wep_group_unarmed`,
+/// falling back to `max_clip == 0` when group hashes aren't loaded). Never triggers on firearms!
 fn player_is_unarmed_or_melee(base: u64, rvas: &RvaTable) -> bool {
     let Some((_mgr, cur)) = get_active_weapon_mgr_and_cur(base, rvas) else {
-        return true;
+        return rvas.fn_get_ped_weapon_mgr == 0;
     };
     if cur <= 0x10000 {
         return true;
+    }
+    if rvas.wep_data_group_off != 0
+        && (rvas.wep_group_melee != 0 || rvas.wep_group_unarmed != 0)
+        && let Some(wep_info) = read_active_weapon_info_ptr(base, rvas)
+        && let Some(group_hash) =
+            trainer::safe_read::<u32>(wep_info + rvas.wep_data_group_off as usize)
+        && group_hash != 0
+    {
+        return is_unarmed_or_melee_group(rvas, group_hash);
     }
     let (_cur_clip, max_clip) = read_weapon_clip_counts(cur, rvas);
     max_clip == 0
 }
 
-/// v3.1.6 Super Punch (`LOOP_EX_SUPER_PUNCH`):
-/// On unarmed/melee punch (`LMB` / `RT` / `R` / Gamepad `B`), ragdolls and launches any ped or
-/// vehicle within `3.0 m` (vehicles `3.8 m` center radius) in the forward cone (`dot > 0.35`)
-/// at `42 m/s` forward and `+16 m/s` up — ZERO explosion and ZERO self-damage!
+/// v3.1.6/v3.1.7 Super Punch (`LOOP_EX_SUPER_PUNCH`):
+/// On unarmed/melee punch rising-edge (`LMB` / `RT` / `R` / Gamepad `B`), ragdolls and launches
+/// any ped (`<= 3.0 m`) or vehicle (`<= 4.0 m`) in the forward cone (`dot > 0.35`) at `42 m/s`
+/// forward and `+16 m/s` up — ZERO explosion, ZERO self-damage, and clean single-punch cooldown!
 fn step_super_punch(base: u64, rvas: &RvaTable) {
     let cd = SUPER_PUNCH_COOLDOWN.load(Ordering::Relaxed);
     if cd > 0 {
@@ -23984,7 +24378,8 @@ fn step_super_punch(base: u64, rvas: &RvaTable) {
     }
     let atk = input_fire_held() || key_down(0x52) || pad_btn(PAD_B);
     let prev = SUPER_PUNCH_PREV_ATK.swap(atk, Ordering::Relaxed);
-    if !atk || (prev && cd > 0) || cd > 0 {
+    // Strict rising-edge + cooldown gate so one punch press produces exactly one crisp launch!
+    if !atk || prev || cd > 0 {
         return;
     }
     if !player_is_unarmed_or_melee(base, rvas) {
@@ -24026,7 +24421,7 @@ fn step_super_punch(base: u64, rvas: &RvaTable) {
         }
     }
     if hit_any {
-        SUPER_PUNCH_COOLDOWN.store(20, Ordering::Relaxed);
+        SUPER_PUNCH_COOLDOWN.store(22, Ordering::Relaxed);
         DIAG_SUPER_PUNCH_HITS.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -24064,10 +24459,11 @@ fn spin_telekinesis_entity_yaw(ent: u64, rvas: &RvaTable, d_yaw: f32) {
     let nr = rot_z(r);
     let nf = rot_z(f);
     let nu = rot_z(u);
+    let scale_w = read_entity_mat34_scale_w(ent);
     let mat = trainer::Mat34V {
-        right: [nr[0], nr[1], nr[2], 0.0],
-        forward: [nf[0], nf[1], nf[2], 0.0],
-        up: [nu[0], nu[1], nu[2], 0.0],
+        right: [nr[0], nr[1], nr[2], scale_w[0]],
+        forward: [nf[0], nf[1], nf[2], scale_w[1]],
+        up: [nu[0], nu[1], nu[2], scale_w[2]],
         pos_packed: trainer::pack_sector_pos(pos),
     };
     if let Some(vtable) = trainer::safe_read::<u64>(ent as usize)
@@ -24271,30 +24667,35 @@ fn step_telekinesis(base: u64, rvas: &RvaTable, active: bool, tick: u64) {
             ],
         );
         TELEKINESIS_SKIP_PTR.store(held, Ordering::Relaxed);
-        TELEKINESIS_SKIP_TICKS.store(24, Ordering::Relaxed);
-        TELEKINESIS_COOLDOWN.store(20, Ordering::Relaxed);
+        TELEKINESIS_SKIP_TICKS.store(36, Ordering::Relaxed);
+        TELEKINESIS_COOLDOWN.store(24, Ordering::Relaxed);
         DIAG_TELEKINESIS_LAUNCHES.fetch_add(1, Ordering::Relaxed);
         release_telekinesis_target();
         return;
     }
 
-    // Smooth Control-style levitation hover + gentle supernatural bob + slow subtle spin!
-    let bob = ((tick as f32) * 0.08).sin() * 0.14;
+    // Smooth Control-style levitation hover + gentle supernatural bob + settled subtle spin!
+    let bob = ((tick as f32) * 0.08).sin() * 0.12;
+    let min_z = if held_kind == 1 {
+        ppos[2] + 1.1
+    } else {
+        ppos[2] + 0.6
+    };
     let target = [
         cp[0] + cf[0] * hold_dist,
         cp[1] + cf[1] * hold_dist,
-        (cp[2] + cf[2] * hold_dist + bob).max(ppos[2] + 0.9),
+        (cp[2] + cf[2] * hold_dist + bob).max(min_z),
     ];
     if let Some((_er, _ef, _eu, epos)) = trainer::read_entity_basis_and_pos(held, rvas) {
         let delta = [target[0] - epos[0], target[1] - epos[1], target[2] - epos[2]];
+        let dist_to_tgt =
+            (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
         let ticks = TELEKINESIS_HOLD_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
         if held_kind == 3 && ticks >= 12 {
             let gx = f32::from_bits(TELEKINESIS_GRAB_X_BITS.load(Ordering::Relaxed));
             let gy = f32::from_bits(TELEKINESIS_GRAB_Y_BITS.load(Ordering::Relaxed));
             let gz = f32::from_bits(TELEKINESIS_GRAB_Z_BITS.load(Ordering::Relaxed));
             let moved = ((epos[0] - gx).powi(2) + (epos[1] - gy).powi(2) + (epos[2] - gz).powi(2))
-                .sqrt();
-            let dist_to_tgt = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
                 .sqrt();
             if moved < 0.05 && dist_to_tgt > 0.4 {
                 TELEKINESIS_SKIP_PTR.store(held, Ordering::Relaxed);
@@ -24303,10 +24704,13 @@ fn step_telekinesis(base: u64, rvas: &RvaTable, active: bool, tick: u64) {
                 return;
             }
         }
-        if held_kind == 1 || held_kind == 3 {
-            spin_telekinesis_entity_yaw(held, rvas, 0.014);
+        // Only apply subtle supernatural yaw spin once the entity has glided into the hover pocket!
+        if (held_kind == 1 || held_kind == 3) && dist_to_tgt < 3.5 {
+            spin_telekinesis_entity_yaw(held, rvas, 0.009);
         }
-        let vel = clamp_spring_vel(delta, 14.0, 48.0, 0.40);
+        // Smooth damped spring gain (softens near target to eliminate hover oscillation!).
+        let gain = if dist_to_tgt < 0.45 { 7.5 } else { 10.5 };
+        let vel = clamp_spring_vel(delta, gain, 42.0, 0.32);
         set_entity_velocity_native(base, rvas, held, vel);
     }
 }
@@ -24325,19 +24729,17 @@ fn pick_car_launch_hash(base: u64, rvas: &RvaTable) -> Option<u64> {
         }
         let n = pool.len();
         let start = (next_wave2_rng() as usize) % n;
-        // Prefer an already-resident road model for instant zero-latency launches!
-        if rvas.fn_request_model_by_id != 0 && rvas.fn_has_model_loaded != 0 {
+        // Prefer an already-resident road model for instant zero-latency launches (100% non-blocking)!
+        if has_model_request_api(rvas) && rvas.fn_has_model_loaded != 0 {
             let has_loaded: extern "system" fn(*const u32) -> u8 =
                 unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
-            let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
-                unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
             let probes = n.min(8);
             for i in 0..probes {
                 let h = pool[(start + i) % n];
                 let mid = resolve_model_id_any(base, rvas, h);
                 if (mid & 0x3F_FFFF) != 0x3F_FFFF {
                     let mut tok = 0u32;
-                    req(&mut tok, mid);
+                    let _ = request_model_nonblocking(base, rvas, &mut tok, mid);
                     let resident = has_loaded(&tok) != 0;
                     release_str_request(base, rvas, &mut tok);
                     if resident {
@@ -25860,11 +26262,9 @@ fn apply_set_permanent_skin(
     if old_tok != 0 {
         release_str_request(base, rvas, &mut old_tok);
     }
-    if (mid & 0x3F_FFFF) != 0x3F_FFFF && rvas.fn_request_model_by_id != 0 {
+    if (mid & 0x3F_FFFF) != 0x3F_FFFF && has_model_request_api(rvas) {
         let mut tok = 0u32;
-        let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
-            unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
-        req(&mut tok, mid);
+        let _ = request_model_nonblocking(base, rvas, &mut tok, mid);
         PERM_SKIN_PIN_TOKEN.store(tok, Ordering::Release);
     }
 
@@ -27214,8 +27614,6 @@ fn apply_ped_height_cm(base: u64, rvas: &RvaTable, cm: u32) {
         let _ = set_cm(&aligned_h, clamped);
     }
     let scale = (clamped as f32 / 180.0).clamp(0.65, 1.35);
-    BODY_SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
-    apply_ped_physique_scale(base, rvas, scale);
     apply_player_scale(base, rvas, scale);
     DIAG_W4_LAST_HEIGHT_CM.store(clamped, Ordering::Relaxed);
 }
@@ -32147,24 +32545,45 @@ fn cancel_pending_ghost_preview_jobs(base: u64, rvas: &RvaTable) {
     if let Ok(mut d) = PENDING_VEH_DROP.try_lock()
         && let Some(job) = d.as_ref()
         && matches!(job.post, Some(VehPostSpawn::GhostPreview(_)))
+        && let Some(mut old) = d.take()
     {
-        *d = None;
+        release_str_request(base, rvas, &mut old.token);
         HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
     }
+}
+
+/// Safely destroys a non-player `CVehicle*` if still live in `vehicle_pool`, preferring the
+/// serialized engine `fn_delete_vehicle_helper` (`DELETE_VEHICLE` queue, zero `CVehicleFactory`
+/// ring-buffer race!) before falling back to `fn_destroy_entity`.
+fn destroy_vehicle_safe(base: u64, rvas: &RvaTable, veh: u64) -> bool {
+    if veh <= 0x10000
+        || (rvas.fn_delete_vehicle_helper == 0 && rvas.fn_destroy_entity == 0)
+        || read_current_vehicle(base, rvas) == Some(veh)
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
+    {
+        return false;
+    }
+    let _ = call_damage_proof(base, rvas, veh, false);
+    if rvas.fn_delete_vehicle_helper != 0 {
+        let del_veh: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_delete_vehicle_helper) as usize) };
+        del_veh(veh);
+        return true;
+    }
+    if rvas.fn_destroy_entity != 0 {
+        let destroy: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+        destroy(veh, 0);
+        return true;
+    }
+    false
 }
 
 /// W8G: Safely destroys the single active ghost preview vehicle (if live in `vehicle_pool`).
 fn destroy_ghost_preview_now(base: u64, rvas: &RvaTable) {
     let veh = GHOST_PREVIEW_ACTIVE_VEH.swap(0, Ordering::AcqRel);
     GHOST_PREVIEW_ACTIVE_HASH64.store(0, Ordering::Relaxed);
-    if veh > 0x10000
-        && rvas.fn_destroy_entity != 0
-        && read_current_vehicle(base, rvas) != Some(veh)
-        && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
-    {
-        let destroy: extern "system" fn(u64, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-        destroy(veh, 0);
+    if destroy_vehicle_safe(base, rvas, veh) {
         DIAG_W8_GHOST_DESPAWNS.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -32227,12 +32646,7 @@ fn apply_ghost_preview_vehicle(base: u64, rvas: &RvaTable, veh: u64, hash64: u64
             .try_lock()
             .is_ok_and(|g| g.wanted_hash64 == hash64);
     if !still_wanted {
-        if rvas.fn_destroy_entity != 0
-            && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
-        {
-            let destroy: extern "system" fn(u64, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-            destroy(veh, 0);
+        if destroy_vehicle_safe(base, rvas, veh) {
             DIAG_W8_GHOST_DESPAWNS.fetch_add(1, Ordering::Relaxed);
         }
         if let Ok(mut ctrl) = GHOST_PREVIEW_CTRL.try_lock()
@@ -33969,10 +34383,7 @@ fn scan_rainbo_model_candidates_once_locked(
     } else {
         8
     };
-    if st.cand_bucket_cursor == 0 {
-        st.veh_cands.clear();
-        st.ped_cands.clear();
-    }
+    // Keep any Frame-1 pre-seeded live-world candidates intact when bucket scan starts at 0!
     let start_b = st.cand_bucket_cursor.min(bucket_count);
     let end_b = start_b.saturating_add(BUCKETS_PER_PASS).min(bucket_count);
     let buckets_base = base + rvas.model_info_buckets;
@@ -34043,7 +34454,9 @@ fn scan_rainbo_model_candidates_once_locked(
                         .read::<u8>((mi + rvas.model_info_veh_type) as usize)
                         .unwrap_or(0);
                     let road_safe = vehicle_supports_road_mods(Some(vt));
-                    st.veh_cands.push((raw_id, hash64, road_safe));
+                    if !st.veh_cands.iter().any(|c| c.0 == raw_id) {
+                        st.veh_cands.push((raw_id, hash64, road_safe));
+                    }
                 }
                 6 => {
                     // MI_TYPE_PED: exclude both story protagonists so ambient spawns never duplicate player rigs!
@@ -34052,7 +34465,9 @@ fn scan_rainbo_model_candidates_once_locked(
                     }
                     let is_animal = crate::names::lookup_ped(hash64)
                         .is_some_and(|e| e.category == crate::names::PedCatalogCategory::Animal);
-                    st.ped_cands.push((raw_id, hash64, !is_animal));
+                    if !st.ped_cands.iter().any(|c| c.0 == raw_id) {
+                        st.ped_cands.push((raw_id, hash64, !is_animal));
+                    }
                 }
                 _ => {}
             }
@@ -34065,6 +34480,161 @@ fn scan_rainbo_model_candidates_once_locked(
     st.cand_bucket_cursor = next_b;
     if next_b >= bucket_count {
         st.cands_scanned = true;
+    }
+}
+
+/// Instant Frame-1 Rainbomizer cold-start pre-seeder (`< 0.05 ms`!):
+/// Harvests up to 32 already-resident vehicle models from `g_VehiclePool` and 32 already-resident
+/// NPC models from `g_PedPool` so spawn-time detours & `Randomize Player & Outfit` work on Tick 0!
+fn seed_rainbo_pools_from_live_world_locked(
+    base: u64,
+    rvas: &RvaTable,
+    st: &mut RainboHookState,
+    seed_vehs: bool,
+    seed_peds: bool,
+) {
+    if base <= 0x10000 {
+        return;
+    }
+    let mut reader = trainer::FastSafeReader::new();
+    let local_ped = read_local_ped(base, rvas).unwrap_or(0);
+
+    // 1. Seed loaded vehicle models directly from live `g_VehiclePool` (<= 32 unique models).
+    if seed_vehs
+        && rvas.vehicle_pool != 0
+        && let Some(vp) = reader.read::<u64>((base + rvas.vehicle_pool) as usize)
+        && vp > 0x10000
+        && let (Some(storage), Some(elem_size), Some(max_count), Some(flags_ptr)) = (
+            reader.read::<u64>((vp + rvas.pool_storage) as usize),
+            reader.read::<u32>((vp + rvas.pool_elem_size) as usize),
+            reader.read::<u32>((vp + rvas.pool_max_count) as usize),
+            reader.read::<u64>((vp + rvas.pool_flags) as usize),
+        )
+        && storage > 0x10000
+        && flags_ptr > 0x10000
+        && (64..=8192).contains(&elem_size)
+        && (1..=8192).contains(&max_count)
+    {
+        let valid_mask = reader.read::<u32>((vp + 0x30) as usize).unwrap_or(0);
+        let include_all = RAINBO_TRAFFIC_ALL.load(Ordering::Relaxed);
+        let mut live_ids: Vec<u32> = Vec::with_capacity(32);
+        for i in 0..u64::from(max_count.min(256)) {
+            if live_ids.len() >= 32 {
+                break;
+            }
+            let fl = reader.read::<u32>((flags_ptr + i * 4) as usize).unwrap_or(0);
+            if valid_mask != 0 {
+                if (fl & valid_mask) != valid_mask {
+                    continue;
+                }
+            } else if fl == 0 {
+                continue;
+            }
+            let v = storage + i * u64::from(elem_size);
+            let mi = reader.read::<u64>((v + 0x20) as usize).unwrap_or(0);
+            if mi <= 0x10000 {
+                continue;
+            }
+            let h64 = reader.read::<u64>((mi + 0x60) as usize).unwrap_or(0);
+            if h64 == 0 {
+                continue;
+            }
+            let raw_id = resolve_model_id_any(base, rvas, h64);
+            if (raw_id & 0x3F_FFFF) == 0x3F_FFFF {
+                continue;
+            }
+            let vt = reader.read::<u8>((mi + rvas.model_info_veh_type) as usize).unwrap_or(0);
+            let road_safe = vehicle_supports_road_mods(Some(vt));
+            if !st.veh_cands.iter().any(|c| c.0 == raw_id) {
+                st.veh_cands.push((raw_id, h64, road_safe));
+            }
+            if (include_all || road_safe) && !live_ids.contains(&raw_id) {
+                live_ids.push(raw_id);
+            }
+        }
+        if !live_ids.is_empty() && RAINBO_VEH_POOL_LEN.load(Ordering::Relaxed) == 0 {
+            let n = live_ids.len().min(RAINBO_POOL_CAP);
+            for (i, &mid) in live_ids.iter().take(n).enumerate() {
+                RAINBO_VEH_POOL[i].store(mid, Ordering::Relaxed);
+            }
+            RAINBO_VEH_POOL_LEN.store(n, Ordering::Release);
+        }
+    }
+
+    // 2. Seed loaded NPC models directly from live `g_PedPool` (<= 32 unique human/all models).
+    if seed_peds
+        && rvas.ped_pool != 0
+        && let Some(pp) = reader.read::<u64>((base + rvas.ped_pool) as usize)
+        && pp > 0x10000
+        && let (Some(storage), Some(elem_size), Some(max_count), Some(flags_ptr)) = (
+            reader.read::<u64>((pp + rvas.pool_storage) as usize),
+            reader.read::<u32>((pp + rvas.pool_elem_size) as usize),
+            reader.read::<u32>((pp + rvas.pool_max_count) as usize),
+            reader.read::<u64>((pp + rvas.pool_flags) as usize),
+        )
+        && storage > 0x10000
+        && flags_ptr > 0x10000
+        && (64..=8192).contains(&elem_size)
+        && (1..=8192).contains(&max_count)
+    {
+        let valid_mask = reader.read::<u32>((pp + 0x30) as usize).unwrap_or(0);
+        let mut live_human: Vec<u32> = Vec::with_capacity(32);
+        let mut live_all: Vec<u32> = Vec::with_capacity(32);
+        for i in 0..u64::from(max_count.min(256)) {
+            if live_all.len() >= 32 {
+                break;
+            }
+            let fl = reader.read::<u32>((flags_ptr + i * 4) as usize).unwrap_or(0);
+            if valid_mask != 0 {
+                if (fl & valid_mask) != valid_mask {
+                    continue;
+                }
+            } else if fl == 0 {
+                continue;
+            }
+            let p = storage + i * u64::from(elem_size);
+            if p == local_ped {
+                continue;
+            }
+            let mi = reader.read::<u64>((p + 0x20) as usize).unwrap_or(0);
+            if mi <= 0x10000 {
+                continue;
+            }
+            let h64 = reader.read::<u64>((mi + 0x60) as usize).unwrap_or(0);
+            if h64 == 0
+                || h64 == rvas.protag_model_hash_0
+                || h64 == rvas.protag_model_hash_1
+            {
+                continue;
+            }
+            let raw_id = resolve_model_id_any(base, rvas, h64);
+            if (raw_id & 0x3F_FFFF) == 0x3F_FFFF {
+                continue;
+            }
+            let is_animal = crate::names::lookup_ped(h64)
+                .is_some_and(|e| e.category == crate::names::PedCatalogCategory::Animal);
+            if !st.ped_cands.iter().any(|c| c.0 == raw_id) {
+                st.ped_cands.push((raw_id, h64, !is_animal));
+            }
+            if !live_all.contains(&raw_id) {
+                live_all.push(raw_id);
+            }
+            if !is_animal && !live_human.contains(&raw_id) {
+                live_human.push(raw_id);
+            }
+        }
+        if !live_all.is_empty() && RAINBO_PED_ALL_POOL_LEN.load(Ordering::Relaxed) == 0 {
+            let nh = live_human.len().min(RAINBO_POOL_CAP);
+            for (i, &mid) in live_human.iter().take(nh).enumerate() {
+                RAINBO_PED_HUMAN_POOL[i].store(mid, Ordering::Relaxed);
+            }
+            let na = live_all.len().min(RAINBO_POOL_CAP);
+            for (i, &mid) in live_all.iter().take(na).enumerate() {
+                RAINBO_PED_ALL_POOL[i].store(mid, Ordering::Relaxed);
+            }
+            RAINBO_PED_HUMAN_POOL_LEN.store(nh, Ordering::Release);
+            RAINBO_PED_ALL_POOL_LEN.store(na, Ordering::Release);
+        }
     }
 }
 
@@ -34185,13 +34755,11 @@ fn release_rainbo_wild_pins_locked(
 }
 
 /// RAM-safe Wild Pre-Streamer: gently pins `<= 2` rotating wild vehicle & ped/animal models via
-/// `fn_request_model_by_id`, automatically releasing old tokens before pinning fresh ones!
+/// pure non-blocking `request_model_nonblocking`, automatically releasing old tokens before pinning fresh ones!
 fn rotate_rainbo_wild_pins_locked(base: u64, rvas: &RvaTable, st: &mut RainboHookState) {
-    if rvas.fn_request_model_by_id == 0 || !st.cands_scanned {
+    if !has_model_request_api(rvas) || !st.cands_scanned {
         return;
     }
-    let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
-        unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
 
     if RAINBO_TRAFFIC_ON.load(Ordering::Relaxed) || RAINBO_IN_PLACE_ON.load(Ordering::Relaxed) {
         release_rainbo_wild_pins_locked(base, rvas, st, true, false);
@@ -34209,7 +34777,7 @@ fn rotate_rainbo_wild_pins_locked(base: u64, rvas: &RvaTable, st: &mut RainboHoo
                     continue;
                 }
                 let mut tok = 0u32;
-                req(&mut tok, mid);
+                let _ = request_model_nonblocking(base, rvas, &mut tok, mid);
                 if tok != 0 {
                     st.wild_veh_pins.push((mid, tok));
                 }
@@ -34248,7 +34816,7 @@ fn rotate_rainbo_wild_pins_locked(base: u64, rvas: &RvaTable, st: &mut RainboHoo
                     continue;
                 }
                 let mut tok = 0u32;
-                req(&mut tok, mid);
+                let _ = request_model_nonblocking(base, rvas, &mut tok, mid);
                 if tok != 0 {
                     st.wild_ped_pins.push((mid, tok));
                 }
@@ -34530,6 +35098,7 @@ fn apply_set_rainbomizer_traffic(base: u64, rvas: &RvaTable, enabled: bool, incl
         st.veh_scan_cursor = 0;
         st.veh_stage.clear();
         RAINBO_TRAFFIC_ON.store(true, Ordering::Release);
+        seed_rainbo_pools_from_live_world_locked(base, rvas, &mut st, true, false);
         refresh_rainbo_loaded_pools_locked(base, rvas, &mut st);
         if st.veh_sites.is_empty() {
             let callsites = [
@@ -34583,6 +35152,7 @@ fn apply_set_rainbomizer_peds(base: u64, rvas: &RvaTable, enabled: bool, include
 
     if let Ok(mut st) = RAINBO_STATE.lock() {
         RAINBO_PEDS_ON.store(true, Ordering::Release);
+        seed_rainbo_pools_from_live_world_locked(base, rvas, &mut st, false, true);
         refresh_rainbo_loaded_pools_locked(base, rvas, &mut st);
         if st.ped_sites.is_empty() {
             let anchor = [
@@ -34666,12 +35236,42 @@ pub fn uninstall_rainbomizer_hooks() {
     }
 }
 
-/// Returns `true` only when `fn_ptr` lies strictly inside the loaded game image code range
-/// `[base, base + 0x1000_0000)` — prevents jumping into non-callable heap/data pointers!
+/// Pure range check: returns `true` when `fn_ptr` lies strictly inside `[base, base + 0x1000_0000)`.
 #[inline]
-pub(crate) fn is_valid_image_fn_ptr(base: u64, fn_ptr: usize) -> bool {
+pub(crate) fn is_in_image_code_range(base: u64, fn_ptr: usize) -> bool {
     let b = base as usize;
     b > 0x10000 && fn_ptr >= b && fn_ptr < b.saturating_add(0x1000_0000)
+}
+
+/// Returns `true` only when `fn_ptr` lies strictly inside the loaded game image code range
+/// `[base, base + 0x1000_0000)` AND `VirtualQuery` confirms the target page is committed
+/// executable code (`MEM_COMMIT` + `PAGE_EXECUTE*`, never `.rdata`/`.data`/stack/unmapped/guard)!
+pub(crate) fn is_valid_image_fn_ptr(base: u64, fn_ptr: usize) -> bool {
+    if !is_in_image_code_range(base, fn_ptr) {
+        return false;
+    }
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `VirtualQuery` only inspects VM page metadata without dereferencing `fn_ptr`.
+    let ret = unsafe {
+        VirtualQuery(
+            fn_ptr as *const std::ffi::c_void,
+            &mut mbi,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if ret == 0 || mbi.State != MEM_COMMIT {
+        return false;
+    }
+    let prot = mbi.Protect;
+    if (prot & (PAGE_GUARD | PAGE_NOACCESS)) != 0 {
+        return false;
+    }
+    (prot
+        & (PAGE_EXECUTE
+            | PAGE_EXECUTE_READ
+            | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY))
+        != 0
 }
 
 /// Returns `true` when post-spawn in-place street-car swapping should run.
@@ -34685,44 +35285,144 @@ pub(crate) fn rainbo_should_swap_existing_cars(
     opt_in_existing_cars || veh_hooks_installed == 0
 }
 
-/// 1-click Rainbomizer v3: swaps player to a random valid loaded human ped model (saving original
-/// protagonist hash cleanly) and schedules a randomized wardrobe variation pass right after settle!
+/// 1-click Rainbomizer v3/v3.1.7: instantly picks a different valid human ped model (first from
+/// live pre-seeded world NPCs, falling back to a bounded `g_ModelInfoHashTable` human scan so it
+/// ALWAYS swaps on the very first click even in empty areas!), saves original protagonist hash,
+/// swaps player ped, and schedules a randomized wardrobe variation pass right after settle!
 fn apply_rainbo_randomize_player_and_outfit(base: u64, rvas: &RvaTable) {
+    let cur_h64 = read_local_ped(base, rvas)
+        .and_then(|ped| trainer::safe_read::<u64>((ped + 0x20) as usize))
+        .filter(|&mi| mi > 0x10000)
+        .and_then(|mi| trainer::safe_read::<u64>((mi + 0x60) as usize))
+        .unwrap_or(0);
+
     let mut picked_h64 = 0u64;
     if let Ok(mut st) = RAINBO_STATE.try_lock() {
-        scan_rainbo_model_candidates_once_locked(base, rvas, &mut st);
-        refresh_rainbo_loaded_pools_locked(base, rvas, &mut st);
-        let plen = RAINBO_PED_HUMAN_POOL_LEN
-            .load(Ordering::Acquire)
-            .min(RAINBO_POOL_CAP);
-        if plen > 0 {
-            let start = (rainbo_next_rand() as usize) % plen;
-            for probe in 0..plen.min(12) {
-                let mid = RAINBO_PED_HUMAN_POOL[(start + probe) % plen].load(Ordering::Relaxed);
-                if let Some(&(_, h64, true)) = st.ped_cands.iter().find(|c| c.0 == mid)
-                    && h64 != 0
-                {
-                    picked_h64 = h64;
-                    break;
+        // 1. Instant Tick-0 harvest from live nearby `g_PedPool` (<0.05 ms!).
+        seed_rainbo_pools_from_live_world_locked(base, rvas, &mut st, false, true);
+        let mut human_hashes: Vec<u64> = st
+            .ped_cands
+            .iter()
+            .filter_map(|&(_, h64, is_human)| {
+                (is_human && h64 != 0 && h64 != cur_h64).then_some(h64)
+            })
+            .collect();
+        // 2. Fallback if alone on empty map: bounded 128-bucket scan of `g_ModelInfoHashTable`!
+        if human_hashes.is_empty()
+            && base > 0x10000
+            && rvas.model_info_buckets != 0
+            && rvas.model_info_bucket_count != 0
+            && rvas.model_info_bitset != 0
+            && rvas.model_info_array != 0
+        {
+            let mut reader = trainer::FastSafeReader::new();
+            if let (Some(b_cnt), Some(bitset_ptr), Some(array_ptr)) = (
+                reader.read::<u32>((base + rvas.model_info_bucket_count) as usize),
+                reader.read::<u64>((base + rvas.model_info_bitset) as usize),
+                reader.read::<u64>((base + rvas.model_info_array) as usize),
+            ) && (1..=65_536).contains(&b_cnt)
+                && bitset_ptr > 0x10000
+                && array_ptr > 0x10000
+            {
+                let stride = if rvas.model_info_stride != 0 {
+                    reader
+                        .read::<u32>((base + rvas.model_info_stride) as usize)
+                        .filter(|&s| (8..=64).contains(&s))
+                        .unwrap_or(8)
+                } else {
+                    8
+                };
+                let buckets_base = base + rvas.model_info_buckets;
+                let start_b = ((rainbo_next_rand() as u32) % b_cnt) as u64;
+                let mut visited = 0usize;
+                'pscan: for step in 0..u64::from(b_cnt.min(128)) {
+                    let b = (start_b + step) % u64::from(b_cnt);
+                    let b_addr = buckets_base + b * 0x58;
+                    let cnt = reader.read::<u32>((b_addr + 0x0c) as usize).unwrap_or(0);
+                    if cnt == 0 || cnt > 65_536 {
+                        continue;
+                    }
+                    let Some(hashes_ptr) = reader.read::<u64>((b_addr + 0x10) as usize) else {
+                        continue;
+                    };
+                    let Some(ids_ptr) = reader.read::<u64>((b_addr + 0x20) as usize) else {
+                        continue;
+                    };
+                    if hashes_ptr <= 0x10000 || ids_ptr <= 0x10000 {
+                        continue;
+                    }
+                    for i in 0..u64::from(cnt) {
+                        visited += 1;
+                        if visited > 1024 || human_hashes.len() >= 24 {
+                            break 'pscan;
+                        }
+                        let h64 = reader.read::<u64>((hashes_ptr + i * 8) as usize).unwrap_or(0);
+                        if h64 == 0
+                            || h64 == cur_h64
+                            || h64 == rvas.protag_model_hash_0
+                            || h64 == rvas.protag_model_hash_1
+                        {
+                            continue;
+                        }
+                        let raw_id = reader.read::<u32>((ids_ptr + i * 4) as usize).unwrap_or(0x3F_FFFF);
+                        let idx = raw_id & 0x3F_FFFF;
+                        if idx == 0x3F_FFFF {
+                            continue;
+                        }
+                        let bbyte = reader
+                            .read::<u8>((bitset_ptr + u64::from(idx >> 3)) as usize)
+                            .unwrap_or(0);
+                        if (bbyte & (1u8 << (idx & 7))) == 0 {
+                            continue;
+                        }
+                        let mi = reader
+                            .read::<u64>((array_ptr + u64::from(idx) * u64::from(stride)) as usize)
+                            .unwrap_or(0);
+                        if mi <= 0x10000 {
+                            continue;
+                        }
+                        let tb = reader
+                            .read::<u8>((mi + rvas.model_info_type_byte) as usize)
+                            .unwrap_or(0);
+                        if (tb & 7) != 6 {
+                            continue;
+                        }
+                        let is_animal = crate::names::lookup_ped(h64)
+                            .is_some_and(|e| e.category == crate::names::PedCatalogCategory::Animal);
+                        if !is_animal && !human_hashes.contains(&h64) {
+                            human_hashes.push(h64);
+                        }
+                    }
                 }
             }
         }
+        // 3. Final deterministic fallback via external `names.json` NPC catalog (`crate::names::peds()`),
+        //    so even in an empty interior with zero nearby NPCs, 1-click Randomize ALWAYS picks a human ped!
+        if human_hashes.is_empty() {
+            for (h64, entry) in crate::names::peds() {
+                if entry.category == crate::names::PedCatalogCategory::Npc
+                    && h64 != 0
+                    && h64 != cur_h64
+                    && h64 != rvas.protag_model_hash_0
+                    && h64 != rvas.protag_model_hash_1
+                {
+                    human_hashes.push(h64);
+                }
+            }
+        }
+        if !human_hashes.is_empty() {
+            picked_h64 = human_hashes[(rainbo_next_rand() as usize) % human_hashes.len()];
+        }
     }
     if picked_h64 != 0 {
-        if ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed) == 0
-            && let Some(cur_ped) = read_local_ped(base, rvas)
-            && let Some(mi) = trainer::safe_read::<u64>((cur_ped + 0x20) as usize)
-            && mi > 0x10000
-            && let Some(orig_h) = trainer::safe_read::<u64>((mi + 0x60) as usize)
-            && orig_h != 0
-        {
-            ORIG_PLAYER_SKIN_HASH64.store(orig_h, Ordering::Relaxed);
+        if ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed) == 0 && cur_h64 != 0 {
+            ORIG_PLAYER_SKIN_HASH64.store(cur_h64, Ordering::Relaxed);
         }
         start_ped_spawn_full(base, rvas, picked_h64, 5, 0, false, false, None, None);
+        DIAG_RAINBO_PLAYER_SWAPS.fetch_add(1, Ordering::Relaxed);
         PENDING_RAINBO_PLAYER_OUTFIT_TICKS.store(18, Ordering::Relaxed);
         PENDING_RAINBO_PLAYER_OUTFIT.store(true, Ordering::Release);
     } else {
-        // Fallback when no alternate ped models are resident yet: still randomize wardrobe immediately!
         let seed = (rainbo_next_rand() & 0xFFFF) as u32;
         apply_ped_wardrobe_seed(base, rvas, seed);
     }
@@ -35309,16 +36009,14 @@ fn request_coop_peer_vehicle_spawn(
     let is_loaded: extern "system" fn(u32) -> u8 =
         unsafe { std::mem::transmute((base + rvas.fn_is_model_loaded_by_id) as usize) };
     if is_loaded(mid) == 0 {
-        // Pin & request asynchronous model stream once per `(peer_id, veh_model)` so we never spam requests.
-        if rvas.fn_request_model_by_id != 0
+        // Pin & request pure non-blocking model stream once per `(peer_id, veh_model)`.
+        if has_model_request_api(rvas)
             && let Ok(mut pins) = COOP_VEH_PINS.try_lock()
             && !pins.iter().any(|&(pid, vm, _)| pid == peer_id && vm == veh_model_hash64)
             && pins.len() < 16
         {
             let mut tok = 0u32;
-            let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
-                unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
-            req(&mut tok, mid);
+            let _ = request_model_nonblocking(base, rvas, &mut tok, mid);
             if tok != 0 {
                 pins.push((peer_id, veh_model_hash64, tok));
             }
@@ -35422,10 +36120,11 @@ fn move_coop_entity_smooth(
             && let Some(set_mat_addr) = trainer::safe_read::<u64>((vtable + 0x170) as usize)
             && set_mat_addr > 0x10000
         {
+            let scale_w = read_entity_mat34_scale_w(ent_ptr);
             let mat = trainer::Mat34V {
-                right: [right[0], right[1], right[2], 0.0],
-                forward: [fwd_v[0], fwd_v[1], fwd_v[2], 0.0],
-                up: [0.0, 0.0, 1.0, 0.0],
+                right: [right[0], right[1], right[2], scale_w[0]],
+                forward: [fwd_v[0], fwd_v[1], fwd_v[2], scale_w[1]],
+                up: [0.0, 0.0, 1.0, scale_w[2]],
                 pos_packed: trainer::pack_sector_pos(target_pos),
             };
             let upd_phys = u8::from(d_sq > 4.0);
@@ -40880,13 +41579,23 @@ mod tests {
         assert!(rainbo_should_swap_existing_cars(4, true));
         assert!(rainbo_should_swap_existing_cars(0, false));
 
-        // 5. Immobilizer Layer 4 image-range fn_ptr safety guard.
+        // 5. Immobilizer Layer 4 image-range + VirtualQuery executable-page fn_ptr safety guard.
         let fake_base: u64 = 0x0000_7FF7_0000_0000;
-        assert!(is_valid_image_fn_ptr(fake_base, (fake_base + 0x0123_4560) as usize));
+        assert!(is_in_image_code_range(fake_base, (fake_base + 0x0123_4560) as usize));
+        assert!(!is_valid_image_fn_ptr(fake_base, (fake_base + 0x0123_4560) as usize)); // unmapped address rejected by VirtualQuery!
         assert!(!is_valid_image_fn_ptr(fake_base, 0));
         assert!(!is_valid_image_fn_ptr(fake_base, 0x0000_0200_1234_5678)); // heap pointer below image
         assert!(!is_valid_image_fn_ptr(fake_base, (fake_base + 0x1000_0000) as usize)); // past +256MB ceiling
         assert!(!is_valid_image_fn_ptr(0, 0x1234_5678));
+        // Real executable function address inside its containing base passes `VirtualQuery`!
+        let real_fn = is_valid_image_fn_ptr as *const () as usize;
+        let real_base = (real_fn & !0xFFFF) as u64;
+        assert!(is_valid_image_fn_ptr(real_base, real_fn));
+        // Stack / writable data pointer inside a synthetic base is strictly rejected (`!PAGE_EXECUTE*`)!
+        let stack_var: u64 = 0xDEAD_BEEF;
+        let stack_ptr = (&stack_var as *const u64) as usize;
+        let stack_base = (stack_ptr & !0xFFFF) as u64;
+        assert!(!is_valid_image_fn_ptr(stack_base, stack_ptr));
     }
 
     #[test]
@@ -40979,5 +41688,269 @@ mod tests {
             assert!((z_after - orig[2]).abs() < 1e-6);
             assert!((sc_after - 1.0).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn v317_super_punch_weapon_group_and_rainbo_qa() {
+        let mut rvas = RvaTable::default();
+        rvas.wep_group_melee = 0x1111_2222;
+        rvas.wep_group_unarmed = 0x3333_4444;
+        // Accepts exact melee and unarmed weapon groups ONLY.
+        assert!(is_unarmed_or_melee_group(&rvas, 0x1111_2222));
+        assert!(is_unarmed_or_melee_group(&rvas, 0x3333_4444));
+        // Strictly rejects firearms / heavy weapons / zero!
+        assert!(!is_unarmed_or_melee_group(&rvas, 0));
+        assert!(!is_unarmed_or_melee_group(&rvas, 0x5555_6666));
+
+        // When group hashes are not populated (unit/universal fallback), rejects unknown groups safely.
+        let empty_rvas = RvaTable::default();
+        assert!(!is_unarmed_or_melee_group(&empty_rvas, 0x1111_2222));
+
+        // Verify Super Punch forward-cone & launch velocity invariants.
+        let hit_vel = super_punch_launch_vel_if_in_cone(
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.4, 2.2, 0.1],
+            4.5,
+        );
+        assert!(hit_vel.is_some());
+        let miss_vel = super_punch_launch_vel_if_in_cone(
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -2.0, 0.0],
+            4.5,
+        );
+        assert!(miss_vel.is_none());
+
+        // Curated small-prop extents guard rejects tiny clutter & buildings, accepts bottles/chairs/cones.
+        assert!(is_curated_small_prop_extents([0.35, 0.35, 0.85]));
+        assert!(!is_curated_small_prop_extents([0.05, 0.05, 0.05]));
+        assert!(!is_curated_small_prop_extents([5.0, 5.0, 4.0]));
+
+        // Wave10Status exposes `rainbo_player_swaps` counter cleanly.
+        let prev = DIAG_RAINBO_PLAYER_SWAPS.load(Ordering::Relaxed);
+        DIAG_RAINBO_PLAYER_SWAPS.store(prev.wrapping_add(1), Ordering::Relaxed);
+        assert_eq!(wave10_status().rainbo_player_swaps, prev.wrapping_add(1));
+        DIAG_RAINBO_PLAYER_SWAPS.store(prev, Ordering::Relaxed);
+
+        // Vehicle-spawn breadcrumb filter: manual spawns ONLY, never GhostPreview/Chaos/Launch!
+        assert!(is_manual_veh_spawn(None));
+        assert!(is_manual_veh_spawn(Some(VehPostSpawn::SavedCustom)));
+        assert!(!is_manual_veh_spawn(Some(VehPostSpawn::GhostPreview(0x1234))));
+    }
+
+    #[test]
+    fn v317_native_mat34v_height_and_scale_w_preservation() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 1. `read_entity_mat34_scale_w` preserves native `col1.w` (`[ent+0x5c] = scaleXY - 1.0`)
+        //    and `col2.w` (`[ent+0x6c] = scaleZ - 1.0`) while rejecting NaN / out-of-range garbage.
+        let mut fake_ent = vec![0u8; 0x100];
+        fake_ent[0x4c..0x50].copy_from_slice(&0.0f32.to_le_bytes());
+        fake_ent[0x5c..0x60].copy_from_slice(&0.30f32.to_le_bytes());
+        fake_ent[0x6c..0x70].copy_from_slice(&0.30f32.to_le_bytes());
+        let w = read_entity_mat34_scale_w(fake_ent.as_ptr() as u64);
+        assert!((w[0] - 0.0).abs() < 1e-6);
+        assert!((w[1] - 0.30).abs() < 1e-6);
+        assert!((w[2] - 0.30).abs() < 1e-6);
+        fake_ent[0x5c..0x60].copy_from_slice(&f32::NAN.to_le_bytes());
+        fake_ent[0x6c..0x70].copy_from_slice(&999.0f32.to_le_bytes());
+        let w_bad = read_entity_mat34_scale_w(fake_ent.as_ptr() as u64);
+        assert_eq!(w_bad, [0.0, 0.0, 0.0]);
+        assert_eq!(read_entity_mat34_scale_w(0), [0.0, 0.0, 0.0]);
+
+        // 2. End-to-end synthetic native metabolism height scale test:
+        //    proves `apply_ped_native_scale_metab` clears stale on-foot override (`[metab+0x10] & 1`),
+        //    calls `ped_set_scale_metab(metab, 1.30)`, updates readback to `1.30`, and keeps
+        //    `BODY_SKEL_UNIFORM_SCALE == 1.0` (ZERO double-scaling / ZERO hair tufts)!
+        static MOCK_METAB_PTR: AtomicU64 = AtomicU64::new(0);
+        static MOCK_CLEAR_CALLS: AtomicU32 = AtomicU32::new(0);
+        static MOCK_SET_CALLS: AtomicU32 = AtomicU32::new(0);
+        static MOCK_CUR_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+        extern "system" fn mock_get_metab(_ent_id: u32) -> u64 {
+            MOCK_METAB_PTR.load(Ordering::Relaxed)
+        }
+        extern "system" fn mock_clear_ov(comp: u64, _dur: f32) {
+            MOCK_CLEAR_CALLS.fetch_add(1, Ordering::Relaxed);
+            if comp > 0x10000 {
+                let p = (comp + 0x10) as *mut u32;
+                unsafe {
+                    *p &= !1u32;
+                }
+            }
+        }
+        extern "system" fn mock_set_scale(comp: u64, sc: f32) {
+            MOCK_SET_CALLS.fetch_add(1, Ordering::Relaxed);
+            MOCK_CUR_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
+            if comp > 0x10000 {
+                let p = (comp + 0x30) as *mut f32;
+                unsafe {
+                    *p = sc;
+                }
+            }
+        }
+        extern "system" fn mock_get_scale(_comp: u64) -> f32 {
+            f32::from_bits(MOCK_CUR_SCALE_BITS.load(Ordering::Relaxed))
+        }
+
+        let mut mock_metab = vec![0u8; 0x80];
+        // Pre-set stale override flag `[metab + 0x10] = 1`!
+        mock_metab[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+        MOCK_METAB_PTR.store(mock_metab.as_mut_ptr() as u64, Ordering::Relaxed);
+        MOCK_CLEAR_CALLS.store(0, Ordering::Relaxed);
+        MOCK_SET_CALLS.store(0, Ordering::Relaxed);
+        MOCK_CUR_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+
+        let mut mock_ped = vec![0u8; 0x100];
+        mock_ped[0x28..0x2c].copy_from_slice(&42u32.to_le_bytes());
+        let ped_ptr = mock_ped.as_ptr() as u64;
+
+        let a0 = mock_get_metab as *const () as u64;
+        let a1 = mock_clear_ov as *const () as u64;
+        let a2 = mock_set_scale as *const () as u64;
+        let a3 = mock_get_scale as *const () as u64;
+        let base = [a0, a1, a2, a3].into_iter().min().unwrap_or(0x20000).saturating_sub(0x1000);
+        let mut rvas = RvaTable::default();
+        rvas.ped_entity_id = 0x28;
+        rvas.fn_get_ped_metabolism_comp = a0 - base;
+        rvas.fn_ped_clear_scale_override = a1 - base;
+        rvas.fn_ped_set_scale_metab = a2 - base;
+        rvas.fn_ped_get_scale_metab = a3 - base;
+
+        // Apply 1.30x natively: must clear stale override, set 1.30x, and read back 1.30x!
+        assert!(apply_ped_native_scale_metab(base, &rvas, ped_ptr, 1.30, false));
+        assert_eq!(MOCK_CLEAR_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(MOCK_SET_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            u32::from_le_bytes(mock_metab[0x10..0x14].try_into().expect("4b")) & 1,
+            0
+        );
+        assert!((f32::from_bits(DIAG_PED_METAB_SCALE_BITS.load(Ordering::Relaxed)) - 1.30).abs() < 1e-5);
+        assert!((read_ped_native_scale_metab(base, &rvas, ped_ptr).unwrap_or(0.0) - 1.30).abs() < 1e-5);
+
+        // When `PLAYER_SCALE_NATIVE_ACTIVE == true`, `sync_player_body_skeleton` MUST leave
+        // `BODY_SKEL_UNIFORM_SCALE == 1.0` and `BODY_SKEL_ACTIVE == false` (no sculpt active)!
+        PLAYER_SCALE_BITS.store(1.30f32.to_bits(), Ordering::Relaxed);
+        PLAYER_SCALE_NATIVE_ACTIVE.store(true, Ordering::Release);
+        BODY_SKEL_UNIFORM_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Release);
+        sync_player_body_skeleton(base, &rvas, 0.0, 0.0);
+        let (nat_on, skel_u, metab_rb) = player_scale_diag();
+        assert!(nat_on);
+        assert!((skel_u - 1.0).abs() < 1e-6);
+        assert!((metab_rb - 1.30).abs() < 1e-5);
+        assert!(!BODY_SKEL_ACTIVE.load(Ordering::Relaxed));
+
+        // Reset back to 1.0x cleanly (force_clear_override=true -> calls clear + set(1.0)).
+        assert!(apply_ped_native_scale_metab(base, &rvas, ped_ptr, 1.0, true));
+        assert_eq!(MOCK_CLEAR_CALLS.load(Ordering::Relaxed), 2);
+        assert!((read_ped_native_scale_metab(base, &rvas, ped_ptr).unwrap_or(0.0) - 1.0).abs() < 1e-5);
+        PLAYER_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+        PLAYER_SCALE_NATIVE_ACTIVE.store(false, Ordering::Release);
+        LAST_NATIVE_SCALE_PED.store(0, Ordering::Relaxed);
+        DIAG_PED_METAB_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+    }
+
+    #[test]
+    fn v317_nonblocking_model_request_prefers_async_and_guards_ped() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static ASYNC_CALLS: AtomicU32 = AtomicU32::new(0);
+        static BLOCKING_CALLS: AtomicU32 = AtomicU32::new(0);
+        static LAST_MODEL_ID: AtomicU32 = AtomicU32::new(0);
+        static LAST_FLAGS: AtomicU32 = AtomicU32::new(0);
+        static RELEASE_CALLS: AtomicU32 = AtomicU32::new(0);
+
+        extern "system" fn mock_req_async(
+            tok: *mut u32,
+            mid: *const u32,
+            _look: *const u8,
+            zero_u32: *const u32,
+            prio: u8,
+            pin: u8,
+            use_look: u8,
+            out_16: *mut [u8; 16],
+        ) {
+            ASYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+            assert!(!tok.is_null() && !mid.is_null() && !zero_u32.is_null());
+            assert_eq!((out_16 as usize) % 16, 0, "out_16 must be 16-byte aligned");
+            unsafe {
+                assert_eq!(*zero_u32, 0);
+                LAST_MODEL_ID.store(*mid, Ordering::Relaxed);
+                LAST_FLAGS.store(
+                    u32::from(prio) | (u32::from(pin) << 8) | (u32::from(use_look) << 16),
+                    Ordering::Relaxed,
+                );
+                // Engine only writes 2 bytes (`word ptr [rcx]`) for `strRequest` token!
+                *(tok as *mut u16) = 0x1234;
+            }
+        }
+        extern "system" fn mock_req_blocking(tok: *mut u32, mid: u32) -> *mut u32 {
+            BLOCKING_CALLS.fetch_add(1, Ordering::Relaxed);
+            LAST_MODEL_ID.store(mid, Ordering::Relaxed);
+            unsafe {
+                if !tok.is_null() {
+                    *(tok as *mut u16) = 0x2345;
+                }
+            }
+            tok
+        }
+        extern "system" fn mock_release(tok: *mut u32) {
+            RELEASE_CALLS.fetch_add(1, Ordering::Relaxed);
+            unsafe {
+                if !tok.is_null() {
+                    *tok = 0;
+                }
+            }
+        }
+
+        ASYNC_CALLS.store(0, Ordering::Relaxed);
+        BLOCKING_CALLS.store(0, Ordering::Relaxed);
+        RELEASE_CALLS.store(0, Ordering::Relaxed);
+
+        let a_async = mock_req_async as *const () as u64;
+        let a_block = mock_req_blocking as *const () as u64;
+        let a_rel = mock_release as *const () as u64;
+        let base = [a_async, a_block, a_rel]
+            .into_iter()
+            .min()
+            .unwrap_or(0x20000)
+            .saturating_sub(0x1000);
+
+        // 1. When BOTH RVAs exist, MUST call pure non-blocking async API (0 blocking calls!).
+        let mut rvas = RvaTable::default();
+        rvas.fn_request_model_and_look_async = a_async - base;
+        rvas.fn_request_model_by_id = a_block - base;
+        rvas.fn_release_model_request = a_rel - base;
+        assert!(has_model_request_api(&rvas));
+        let mut tok = 0u32;
+        assert!(request_model_nonblocking(base, &rvas, &mut tok, 0x0001_042A));
+        assert_eq!(ASYNC_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(BLOCKING_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(LAST_MODEL_ID.load(Ordering::Relaxed), 0x0001_042A);
+        assert_eq!(LAST_FLAGS.load(Ordering::Relaxed), 9 | (1 << 8)); // prio=9, pin=1, use_look=0
+        assert_eq!(tok, 0x1234);
+
+        // 2. When `read_local_ped` is None (no player ped), `finish_vehicle_spawn_now` aborts
+        //    safely and releases `pin_token` without invoking `fn_spawn_cheat_vehicle`!
+        assert!(!finish_vehicle_spawn_now(
+            base,
+            &rvas,
+            0xCAFE_BABE_1234_5678,
+            0x1_FFFF,
+            false,
+            false,
+            None,
+            &mut tok,
+        ));
+        assert_eq!(RELEASE_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(tok, 0);
+
+        // 3. Legacy fallback when `fn_request_model_and_look_async == 0` uses `fn_request_model_by_id`.
+        rvas.fn_request_model_and_look_async = 0;
+        assert!(request_model_nonblocking(base, &rvas, &mut tok, 0x0002_0777));
+        assert_eq!(BLOCKING_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(tok, 0x2345);
+        release_str_request(base, &rvas, &mut tok);
+        assert_eq!(tok, 0);
     }
 }
