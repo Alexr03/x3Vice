@@ -19410,12 +19410,20 @@ fn apply_ped_replenish_all_cores(base: u64, rvas: &RvaTable) {
 
 /// Clears blood, dirt, and wound decals from the local player ped via `ped_clean_damage`.
 fn apply_ped_clean_damage(base: u64, rvas: &RvaTable) {
-    if rvas.fn_ped_clean_damage == 0 {
+    let native = natives::prefer("ped_clean_damage", rvas.fn_ped_clean_damage);
+    if rvas.fn_ped_clean_damage == 0 && native.is_none() {
         return;
     }
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
+    if let Some(native) = native {
+        if let Some(h) = get_entity_script_handle(base, rvas, ped) {
+            let _ = natives::call(native, &[Arg::H(h.0)]); // PED::CLEAR_PED_BLOOD_DAMAGE
+            let _ = natives::call(0x597BAD5A9A7A26AA /* PED::CLEAR_PED_ENV_DIRT */, &[Arg::H(h.0)]);
+        }
+        return;
+    }
     let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
         return;
     };
@@ -22486,10 +22494,18 @@ fn apply_entity_alpha_value(base: u64, rvas: &RvaTable, ent: u64, alpha: u8) {
         return;
     }
     if alpha >= 250 {
-        if rvas.fn_reset_entity_alpha != 0 {
+        if let Some(native) = natives::prefer("reset_entity_alpha", rvas.fn_reset_entity_alpha) {
+            if let Some(h) = get_entity_script_handle(base, rvas, ent) {
+                let _ = natives::call(native, &[Arg::H(h.0)]);
+            }
+        } else if rvas.fn_reset_entity_alpha != 0 {
             let f: extern "system" fn(u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
             f(ent);
+        }
+    } else if let Some(native) = natives::prefer("set_entity_alpha", rvas.fn_set_entity_alpha) {
+        if let Some(h) = get_entity_script_handle(base, rvas, ent) {
+            let _ = natives::call(native, &[Arg::H(h.0), Arg::I(i64::from(alpha)), Arg::B(false)]);
         }
     } else if rvas.fn_set_entity_alpha != 0 {
         let f: extern "system" fn(u64, u32, u8) =
