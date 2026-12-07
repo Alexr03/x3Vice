@@ -427,7 +427,7 @@ pub const THEMES: &[X3ViceTheme] = &[
         optioncount: Rgba::new(138, 146, 160, 255),
         selectionhi: Rgba::new(36, 116, 255, 255),
         accent: Rgba::new(36, 116, 255, 255),
-        font_title: MenuFont::Arial,
+        font_title: MenuFont::Pricedown,
         font_options: MenuFont::Arial,
         font_selection: MenuFont::Arial,
         font_breaks: MenuFont::Arial,
