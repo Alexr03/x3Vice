@@ -7616,6 +7616,28 @@ fn apply_player_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
+    if let Some(native) = natives::prefer("feat_player_god", 0)
+        && let Some(h) = get_entity_script_handle(base, rvas, ped)
+    {
+        let _ = natives::call(native, &[Arg::H(h.0), Arg::B(enable)]);
+        let _ = natives::call(0x46F179E0F2F92ADD /* ENTITY::SET_ENTITY_CAN_BE_DAMAGED */, &[Arg::H(h.0), Arg::B(!enable)]);
+        if enable {
+            let max = natives::call(0x92E8F3C3EA28A89F /* ENTITY::GET_ENTITY_MAX_HEALTH */, &[Arg::H(h.0), Arg::B(false)])
+                .map_or(0, |r| r[0] as i32);
+            if max > 0 {
+                let _ = natives::call(
+                    0x742054EA53D89812, // ENTITY::SET_ENTITY_HEALTH
+                    &[Arg::H(h.0), Arg::I(i64::from(max)), Arg::H([0, 0]), Arg::B(false), Arg::B(false)],
+                );
+            }
+            if rvas.fn_ped_replenish_armor != 0 {
+                let f: extern "system" fn(u64) =
+                    unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_armor) as usize) };
+                f(ped);
+            }
+        }
+        return;
+    }
     let comp = call_damage_proof(base, rvas, ped, enable);
     if comp > 0x10000 {
         DIAG_PED_PROOF_COMP.store(comp, Ordering::Relaxed);
@@ -7677,12 +7699,22 @@ fn apply_player_reset_flags(base: u64, rvas: &RvaTable, mask: u8) {
 }
 
 fn apply_ped_no_ragdoll(base: u64, rvas: &RvaTable, no_ragdoll: bool) {
-    if rvas.fn_get_ped_ragdoll_comp == 0 {
+    let native = natives::prefer("feat_ped_can_ragdoll", 0);
+    if rvas.fn_get_ped_ragdoll_comp == 0 && native.is_none() {
         return;
     }
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
+    if let Some(native) = native
+        && let Some(h) = get_entity_script_handle(base, rvas, ped)
+    {
+        let _ = natives::call(native, &[Arg::H(h.0), Arg::B(!no_ragdoll)]);
+        return;
+    }
+    if rvas.fn_get_ped_ragdoll_comp == 0 {
+        return;
+    }
     let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
         return;
     };
@@ -22295,7 +22327,15 @@ fn apply_set_wanted_level_6star(base: u64, rvas: &RvaTable, stars: i32) {
                 }
             }
         }
-        if rvas.fn_set_wanted_level != 0 {
+        if let Some(native) = natives::prefer("set_wanted_level", rvas.fn_set_wanted_level)
+            && let Some(h) = get_entity_script_handle(base, rvas, ped)
+        {
+            // Kerosene's setWanted: clear first, then raise (the raise native only raises).
+            let _ = natives::call(0x6D738559B1B46693 /* PLAYER::CLEAR_PLAYER_WANTED_LEVEL */, &[Arg::H(h.0)]);
+            if clamped > 0 {
+                let _ = natives::call(native, &[Arg::H(h.0), Arg::I(i64::from(clamped))]);
+            }
+        } else if rvas.fn_set_wanted_level != 0 {
             let f: extern "system" fn(u64, i32, u8, u8, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_set_wanted_level) as usize) };
             let force_clear = u8::from(clamped == 0);
