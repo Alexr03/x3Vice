@@ -715,6 +715,7 @@ pub enum Action {
     ToggleGhostObserver,
     ToggleEsp,
     ToggleRadar,
+    ToggleInfoPanel,
     LoadoutAddLast,
     LoadoutGive,
     LoadoutClear,
@@ -13925,6 +13926,12 @@ impl X3ViceState {
                 let _ = std::fs::write(&path, saved);
                 self.my_loadout = Some(list);
                 self.push_toast("", "", &text, Duration::from_secs(4), false);
+            }
+            Action::ToggleInfoPanel => {
+                let on = !hook::esp::info_on();
+                hook::esp::set_info(on);
+                let text = if on { "Info panel on." } else { "Info panel off." };
+                self.push_toast("", "", text, Duration::from_secs(3), false);
             }
             Action::ToggleRadar => {
                 let on = !hook::esp::radar_on();

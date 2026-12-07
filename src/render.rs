@@ -3261,6 +3261,9 @@ impl X3ViceRenderer {
         if crate::hook::esp::radar_on() {
             self.draw_radar(state.cfg.accent);
         }
+        if crate::hook::esp::info_on() {
+            self.draw_info_panel(state.cfg.accent);
+        }
 
         // 4e. Experimental IPv6/UDP P2P Co-Op floating 3D peer nametag pills (0.00 ms when idle).
         if allow_ext && super::coop::should_draw_nametags() {
@@ -5956,6 +5959,42 @@ impl X3ViceRenderer {
                     );
                 }
             }
+        }
+    }
+
+    /// Info panel: four lines in the x3Vice look, beside the radar's place at the bottom left.
+    fn draw_info_panel(&mut self, accent: Rgba) {
+        let Some(info) = crate::hook::esp::info() else { return };
+        let lines = [
+            format!("YOU   health {}   {:.0} m/s", info.health, info.speed),
+            match info.ped {
+                Some((d, h)) => format!("NEAREST PED   {d:.0} m   health {h}"),
+                None => "NEAREST PED   none".to_owned(),
+            },
+            match info.vehicle {
+                Some((d, e, s)) => format!("NEAREST VEHICLE   {d:.0} m   engine {e:.0}   {s:.0} m/s"),
+                None => "NEAREST VEHICLE   none".to_owned(),
+            },
+            format!("WITHIN 120 M   {} peds   {} vehicles", info.peds, info.vehicles),
+        ];
+        let (w, h) = (360, 22 * lines.len() as i32 + 16);
+        let x = if crate::hook::esp::radar_on() { 36 + 190 + 12 } else { 36 };
+        let y = CANVAS_H as i32 - h - 150;
+        self.canvas.fill_rect(x, y, w, h, Rgba::new(8, 12, 22, 205));
+        self.canvas.fill_rect(x, y, 3, h, Rgba::new(accent.r, accent.g, accent.b, 255));
+        self.canvas.cut_corner(x + w, y, 12, true);
+        for (i, line) in lines.iter().enumerate() {
+            self.text.draw_volatile(
+                &mut self.canvas,
+                line,
+                x + 14,
+                y + 8 + 22 * i as i32,
+                MenuFont::Arial,
+                14,
+                i == 0,
+                Rgba::new(235, 240, 250, 240),
+                None,
+            );
         }
     }
 

@@ -22,6 +22,34 @@ struct Snapshot {
 
 static ON: AtomicBool = AtomicBool::new(false);
 static RADAR: AtomicBool = AtomicBool::new(false);
+static INFO_ON: AtomicBool = AtomicBool::new(false);
+static INFO: Mutex<Option<Info>> = Mutex::new(None);
+
+/// What the info panel shows, read on the game tick.
+#[derive(Clone, Copy, Default)]
+pub struct Info {
+    pub health: i32,
+    pub speed: f32,
+    pub peds: usize,
+    pub vehicles: usize,
+    /// Nearest ped: metres away and health.
+    pub ped: Option<(f32, i32)>,
+    /// Nearest vehicle: metres away, engine health and speed.
+    pub vehicle: Option<(f32, f32, f32)>,
+}
+
+pub fn info_on() -> bool {
+    INFO_ON.load(Ordering::Relaxed)
+}
+
+pub fn set_info(on: bool) {
+    INFO_ON.store(on, Ordering::Relaxed);
+    DIRTY.store(true, Ordering::Release);
+}
+
+pub fn info() -> Option<Info> {
+    *INFO.try_lock().ok()?
+}
 static DIRTY: AtomicBool = AtomicBool::new(false);
 static SEEN: Mutex<Option<(Snapshot, Vec<([f32; 3], bool)>)>> = Mutex::new(None);
 
@@ -50,7 +78,7 @@ pub fn set_radar(on: bool) {
 
 /// ESP markers or the radar are showing: the snapshot is being taken.
 pub fn active() -> bool {
-    is_on() || radar_on()
+    is_on() || radar_on() || info_on()
 }
 
 /// True once after each new snapshot: the overlay redraws then.
@@ -93,11 +121,41 @@ pub(super) fn tick(tick: u64) {
     let Some((_, _, _, me)) = trainer::read_entity_basis_and_pos(ped, &rvas) else { return };
     let own_vehicle = read_current_vehicle(base, &rvas).unwrap_or(0);
     let mut marks = Vec::new();
+    let mut nearest: [Option<(f32, u64)>; 2] = [None, None];
+    let mut counts = [0usize; 2];
     for (pool, vehicle, limit) in [(rvas.ped_pool, false, 24), (rvas.vehicle_pool, true, 16)] {
-        for (_, ent) in trainer::find_nearby_entities_in_pool(base, &rvas, pool, me, RANGE_M, &[ped, own_vehicle], limit) {
+        for (dist, ent) in trainer::find_nearby_entities_in_pool(base, &rvas, pool, me, RANGE_M, &[ped, own_vehicle], limit) {
             if let Some((_, _, _, pos)) = trainer::read_entity_basis_and_pos(ent, &rvas) {
                 marks.push((pos, vehicle));
+                let slot = usize::from(vehicle);
+                counts[slot] += 1;
+                if nearest[slot].is_none_or(|(d, _)| dist < d) {
+                    nearest[slot] = Some((dist, ent));
+                }
             }
+        }
+    }
+    if info_on() {
+        // Health and speed through natives: this runs on the game tick.
+        let handle = |ent: u64| get_entity_script_handle(base, &rvas, ent).map(|h| h.0);
+        let health = |h: [u64; 2]| natives::call(0x158C3F087DC97878 /* ENTITY::GET_ENTITY_HEALTH */, &[Arg::H(h)]).map_or(0, |r| r[0] as i32);
+        let speed = |h: [u64; 2]| natives::call(0x5ACC207E04945AEF /* ENTITY::GET_ENTITY_SPEED */, &[Arg::H(h)]).map_or(0.0, natives::ret_f32);
+        let own = handle(if own_vehicle != 0 { own_vehicle } else { ped });
+        let info = Info {
+            health: handle(ped).map_or(0, health),
+            speed: own.map_or(0.0, speed),
+            peds: counts[0],
+            vehicles: counts[1],
+            ped: nearest[0].and_then(|(d, e)| Some((d, health(handle(e)?)))),
+            vehicle: nearest[1].and_then(|(d, e)| {
+                let h = handle(e)?;
+                let engine = natives::call(0xBC4DDF7E6F240053 /* VEHICLE::GET_VEHICLE_ENGINE_HEALTH */, &[Arg::H(h)])
+                    .map_or(0.0, natives::ret_f32);
+                Some((d, engine, speed(h)))
+            }),
+        };
+        if let Ok(mut slot) = INFO.try_lock() {
+            *slot = Some(info);
         }
     }
     let snap = Snapshot { cam, vfov: read_live_camera_vfov_deg(base, &rvas) };

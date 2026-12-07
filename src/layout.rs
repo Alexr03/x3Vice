@@ -574,6 +574,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Own("ESP", Action::ToggleEsp, "Marks peds and vehicles within 120 metres, with their distance.", Some(|_| crate::hook::esp::is_on())),
             Extra(&[24]),
             Own("Radar", Action::ToggleRadar, "A small top-down view of peds and vehicles within 120 metres, turning with the camera.", Some(|_| crate::hook::esp::radar_on())),
+            Own("Info Panel", Action::ToggleInfoPanel, "Your health and speed, the nearest ped and vehicle, and how many are within 120 metres.", Some(|_| crate::hook::esp::info_on())),
         ] },
         // 47 SYSTEM
         Page { title: "System", like: S::Settings, rows: &[
