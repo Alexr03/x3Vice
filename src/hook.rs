@@ -13243,7 +13243,20 @@ fn give_single_weapon(
 
 /// Grants an entire built-in engine weapon loadout from `g_LoadoutTable` via `give_weapon_inner`.
 fn give_weapon_loadout(base: u64, rvas: &RvaTable, loadout_hash32: u32) {
-    if loadout_hash32 == 0 || rvas.fn_give_weapon_inner == 0 {
+    if loadout_hash32 == 0 {
+        return;
+    }
+    if let Some(native) = natives::prefer("feat_give_weapon_collection", 0)
+        && let Some(me) = natives::call(0x6471F11FF69D8A77 /* PLAYER::PLAYER_PED_ID */, &[])
+            .map(natives::ret_handle)
+            .filter(|h| h[0] != 0 || h[1] != 0)
+        // WEAPON::_GIVE_WEAPON_COLLECTION_TO_PED(ped, collection, 0x066532DD "LoadOut"), as the game's scripts call it.
+        && natives::call(native, &[Arg::H(me), Arg::I(i64::from(loadout_hash32)), Arg::I(0x066532DD)]).is_some()
+    {
+        WEAPONS_GIVEN.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if rvas.fn_give_weapon_inner == 0 {
         return;
     }
     let Some(ped) = read_local_ped(base, rvas) else {
@@ -14765,7 +14778,49 @@ fn apply_remove_all_weapons(base: u64, rvas: &RvaTable) {
     }
 }
 
+/// Native refill: the held weapon, then every ammo type up to its maximum, then the best handgun's clip.
+/// `native` is `WEAPON::SET_PED_AMMO_BY_TYPE`; false when the first call failed (the caller falls back).
+fn refill_all_ammo_native(native: u64) -> bool {
+    // Ammo type hashes of this build (ScriptHook VI trainer data).
+    const AMMO_TYPES: [u32; 17] = [
+        0x743D4F54, 0x0D05319F, 0x6C7D23B8, 0x90083D3B, 0x4C98087B, 0xF84B15C2, 0x64356159, 0x8328416B, 0x57BD498F,
+        0x6AA1343F, 0x6D3194F3, 0x2144350E, 0x5633F9D5, 0x785B097B, 0x7BCB8955, 0x7EE6CAA1, 0x9AAA64AC,
+    ];
+    let Some(me) = natives::call(0x6471F11FF69D8A77 /* PLAYER::PLAYER_PED_ID */, &[])
+        .map(natives::ret_handle)
+        .filter(|h| h[0] != 0 || h[1] != 0)
+    else {
+        return false;
+    };
+    let _ = natives::call(0x543FAA0BF5D54848 /* WEAPON::_REFILL_AMMO_IN_CURRENT_PED_WEAPON */, &[Arg::H(me)]);
+    for (i, ty) in AMMO_TYPES.iter().enumerate() {
+        // The engine stops at the type's maximum, so a large count is a full refill.
+        let r = natives::call(native, &[Arg::H(me), Arg::I(i64::from(*ty)), Arg::I(9999), Arg::I(0)]);
+        if r.is_none() && i == 0 {
+            return false;
+        }
+    }
+    let mut guid = [0u64; 4];
+    let _ = natives::call(
+        0xB83308C90AD426B4, /* WEAPON::GET_BEST_PED_SHORTARM_GUID */
+        &[Arg::H(me), Arg::P(&mut guid as *mut _ as usize), Arg::B(true), Arg::B(true)],
+    );
+    if guid[0] != 0 || guid[1] != 0 {
+        // SET_AMMO_IN_CLIP reads a pointer to the 16-byte inventory id; the engine keeps what the clip holds.
+        let _ = natives::call(
+            0x29A34B68232D56CB, /* WEAPON::SET_AMMO_IN_CLIP */
+            &[Arg::H(me), Arg::P(&mut guid as *mut _ as usize), Arg::I(999)],
+        );
+    }
+    true
+}
+
 fn apply_refill_all_ammo(base: u64, rvas: &RvaTable) {
+    if let Some(native) = natives::prefer("feat_refill_all_ammo", 0)
+        && refill_all_ammo_native(native)
+    {
+        return;
+    }
     DIAG_LAST_AMMO_ADD_TX.store(0, Ordering::Relaxed);
     DIAG_REFILL_CLIPS_FILLED.store(0, Ordering::Relaxed);
     let mut refill_hashes = Vec::<u32>::with_capacity(24);
