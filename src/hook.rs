@@ -17236,7 +17236,8 @@ fn issue_task_follow_offset(
     leader: u64,
     offset: [f32; 3],
 ) -> bool {
-    if rvas.fn_task_follow_to_offset == 0
+    if (rvas.fn_task_follow_to_offset == 0
+        && natives::prefer("task_follow_to_offset", 0).is_none())
         || ped < 0x10000
         || leader < 0x10000
         || ped == leader
@@ -17251,6 +17252,26 @@ fn issue_task_follow_offset(
     ) else {
         return false;
     };
+    if let Some(native) = natives::prefer("task_follow_to_offset", rvas.fn_task_follow_to_offset) {
+        // TASK::TASK_FOLLOW_TO_OFFSET_OF_ENTITY: h,h,v3,f32,i32,f32,b,b,b,b,b (VISE re-shards, Kerosene bodyguards).
+        let _ = natives::call(
+            native,
+            &[
+                Arg::H(ped_h.0),
+                Arg::H(ldr_h.0),
+                Arg::V(offset),
+                Arg::F(2.5),
+                Arg::I(-1),
+                Arg::F(2.2),
+                Arg::B(true),
+                Arg::B(false),
+                Arg::B(false),
+                Arg::B(false),
+                Arg::B(false),
+            ],
+        );
+        return true;
+    }
     let off_v = trainer::Vec4A([offset[0], offset[1], offset[2], 0.0]);
     // SAFETY: verified 8-arg `TASK_FOLLOW_TO_OFFSET_OF_ENTITY(&ped_h, &ldr_h, &Vec4A, mbr=2.5, timeout=-1, stop_range=2.2, persist=1, unk=0)`.
     let task_follow: extern "system" fn(
