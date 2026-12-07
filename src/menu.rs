@@ -711,6 +711,8 @@ pub enum Action {
     UndoLastTeleport,
     /// A native-only feature, by its index in `hook::extras::EXTRAS`.
     Extra(u16),
+    ToggleCleanRecording,
+    ToggleGhostObserver,
     TeleportWaypoint,
     TeleportNearestVehicle,
     TeleportPreset(usize),
@@ -2436,6 +2438,10 @@ pub struct X3ViceState {
     pub teleport_bookmarks: Vec<trainer::TeleportBookmark>,
     pub bookmark_delete_mode: bool,
     pub atlas_locations: Vec<crate::names::LocationEntry>,
+    /// Recording mode: nothing of x3Vice is drawn until the menu is opened again.
+    pub clean_recording: bool,
+    /// Ghost Observer: invisible, ignored and on the drone camera, switched together.
+    pub ghost_observer: bool,
     pub atlas_categories: Vec<String>,
     pub atlas_category_idx: usize,
     pub cam_roll_deg: f32,
@@ -2965,6 +2971,8 @@ impl X3ViceState {
             teleport_bookmarks,
             bookmark_delete_mode: false,
             atlas_locations: Vec::new(),
+            clean_recording: false,
+            ghost_observer: false,
             atlas_categories: vec!["All".to_string()],
             atlas_category_idx: 0,
             cam_roll_deg: 0.0,
@@ -6452,6 +6460,7 @@ impl X3ViceState {
 
     pub fn open_menu(&mut self) {
         self.is_open = true;
+        self.clean_recording = false;
         self.current_sub = self.looc_sub;
         if self.current_sub == SubmenuId::MainMenu {
             self.current_op = 0;
@@ -6470,7 +6479,7 @@ impl X3ViceState {
             self.push_toast(
                 "",
                 "",
-                "x3Vice Overlay — Pure-Rust DirectX 12 Mod Menu",
+                "x3Vice is ready.",
                 Duration::from_secs(7),
                 true,
             );
@@ -13833,6 +13842,31 @@ impl X3ViceState {
             }
 
             // --- Teleport (Real Main-Thread `CEntity::SetMatrix` + `UpdateWorldPosition` — Zero Snap-Back!) ---
+            Action::ToggleCleanRecording => {
+                // Nothing is drawn while it is on, so there is no toast: the menu key ends it.
+                self.toasts.clear();
+                self.close_menu();
+                self.clean_recording = true;
+            }
+            Action::ToggleGhostObserver => {
+                let on = !self.ghost_observer;
+                self.ghost_observer = on;
+                if self.player_invisible != on {
+                    self.execute(Action::TogglePlayerInvisible, 0);
+                }
+                if self.player_ignored != on {
+                    self.execute(Action::ToggleIgnored, 0);
+                }
+                if self.detached_cam_mode != on {
+                    self.execute(Action::ToggleDetachedCam, 0);
+                }
+                let text = if on {
+                    "Ghost Observer on: invisible, ignored, on the drone camera."
+                } else {
+                    "Ghost Observer off."
+                };
+                self.push_toast("", "", text, Duration::from_secs(4), false);
+            }
             Action::Extra(id) => {
                 if let Some(extra) = hook::extras::EXTRAS.get(id as usize) {
                     let text = match hook::extras::choose(id) {

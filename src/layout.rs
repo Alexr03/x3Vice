@@ -19,8 +19,11 @@ pub(super) enum Row {
     Take(SubmenuId, &'static [&'static str]),
     /// Native-only features, by their index in `hook::extras::EXTRAS`.
     Extra(&'static [u16]),
+    /// A row of x3Vice's own: label, action, description, and how to read its on/off state
+    /// (`None` for a plain action).
+    Own(&'static str, Action, &'static str, Option<fn(&X3ViceState) -> bool>),
 }
-use Row::{Extra, Head, Open, Take};
+use Row::{Extra, Head, Open, Own, Take};
 
 pub(super) struct Page {
     pub title: &'static str,
@@ -533,6 +536,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
                 "ToggleDetachedCam", "AdjustNoclipSpeed", "ToggleFreeCamMouseLook", "AdjustFreeCamMouseSens",
                 "TeleportPlayerToPhotoCam", "ToggleFreezeWorldPhoto", "OpenSub(SettingsFreeCamBinds)",
             ]),
+            Own("Ghost Observer", Action::ToggleGhostObserver, "Invisible, ignored by everyone and on the drone camera, in one switch.", Some(|s| s.ghost_observer)),
         ] },
         // 45 CAM_CINEMATIC
         Page { title: "Cinematic", like: S::PlayerControls, rows: &[
@@ -558,6 +562,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Head("Messages"),
             Take(S::HudOptions, &["ToggleShowNotifications", "ToggleStartupToast", "ToggleShowInstructional"]),
             Extra(&[16]),
+            Own("Recording Mode", Action::ToggleCleanRecording, "Hides everything x3Vice draws, for clean footage. Press the menu key to bring it back.", None),
         ] },
         // 47 SYSTEM
         Page { title: "System", like: S::Settings, rows: &[
@@ -912,6 +917,10 @@ pub(super) fn build(state: &X3ViceState, sub: SubmenuId) -> Vec<MenuItem> {
                     out.extend(rows.iter().filter(|it| wanted(it, want)).cloned().map(finish));
                 }
             }
+            Own(label, action, desc, on) => out.push(match on {
+                Some(on) => MenuItem::toggle(label, on(state), action.clone(), desc, true),
+                None => MenuItem::option(label, action.clone(), desc, true),
+            }),
             Extra(ids) => {
                 use crate::hook::extras::{EXTRAS, Kind, is_on};
                 for &id in *ids {

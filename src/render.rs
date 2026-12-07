@@ -3186,6 +3186,12 @@ impl X3ViceRenderer {
             self.canvas.clear_rect(r);
         }
         self.canvas.dirty_rect = None;
+        // Recording mode: leave the frame empty until the menu is opened again.
+        if state.clean_recording && !state.is_open {
+            self.last_upload_rect = union_rects(prev_rect, None);
+            self.prev_dirty_rect = None;
+            return;
+        }
         let now = Instant::now();
         let phase = now.duration_since(state.start_time).as_secs_f32();
 
