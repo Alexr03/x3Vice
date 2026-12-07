@@ -21182,8 +21182,17 @@ fn apply_launch_nearby_vehicles(base: u64, rvas: &RvaTable, radius: f32, upward:
     }
     let vehs =
         trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, ppos, radius, &exclude, 16);
+    let up = upward.clamp(5.0, 45.0);
+    let native = natives::prefer("set_entity_velocity", rvas.fn_set_entity_velocity);
     for (_d, v) in vehs {
-        set_entity_velocity_native(base, rvas, v, [0.0, 0.0, upward.clamp(5.0, 45.0)]);
+        // ENTITY::SET_ENTITY_VELOCITY(vehicle, 0, 0, up), as the ScriptHook VI trainer launches vehicles.
+        if native.is_some()
+            && let Some(h) = get_entity_script_handle(base, rvas, v)
+            && natives::call(0x91692E90E3664484 /* ENTITY::SET_ENTITY_VELOCITY */, &[Arg::H(h.0), Arg::V([0.0, 0.0, up])]).is_some()
+        {
+            continue;
+        }
+        set_entity_velocity_native(base, rvas, v, [0.0, 0.0, up]);
     }
 }
 
@@ -34880,7 +34889,9 @@ fn apply_time_scale(base: u64, rvas: &RvaTable, scale: f32) {
     if rvas.time_scale_max_mode != 0 {
         let _ = trainer::safe_write::<u32>((base + rvas.time_scale_max_mode) as usize, max_mode);
     }
-    if rvas.fn_world_set_wind_or_scale != 0 {
+    let native_done = natives::prefer("world_set_wind_or_scale", rvas.fn_world_set_wind_or_scale)
+        .is_some_and(|n| natives::call(n, &[Arg::F(clamped)]).is_some());
+    if !native_done && rvas.fn_world_set_wind_or_scale != 0 {
         // SAFETY: verified pure leaf `SET_TIME_SCALE(f32)` (main-thread safe).
         let f: extern "system" fn(f32) =
             unsafe { std::mem::transmute((base + rvas.fn_world_set_wind_or_scale) as usize) };
