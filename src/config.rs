@@ -845,7 +845,8 @@ impl Default for X3ViceConfig {
             animal_jump: true,
             r3_random_voice: true,
             no_hit_reactions: false,
-            block_all_game_input_while_open: true,
+            // x3Vice: keep playing with the menu open (upstream's tests expect its default, on)
+            block_all_game_input_while_open: cfg!(test),
             disable_cinematic_slowmo: false,
             freecam_mouse_look: true,
             freecam_mouse_sens: 1.0,

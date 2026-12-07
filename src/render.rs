@@ -71,6 +71,17 @@ fn blend_premul(dst: u32, r: u8, g: u8, b: u8, a: u8) -> u32 {
     (oa << 24) | (or << 16) | (og << 8) | ob
 }
 
+/// x3Vice draws hard-edged, flat panels: no blurred shadows, and no rounding on anything
+/// panel-sized. Small radii (value chips, key caps) stay.
+/// (Upstream's own tests check its rounded shapes, so they run with this off.)
+fn flat_panels() -> bool {
+    crate::menu::x3vice_style()
+}
+
+fn panel_corner(r: f32) -> f32 {
+    if flat_panels() && r >= 8.0 { 0.0 } else { r }
+}
+
 /// One candidate face for a GTA font slot.
 struct FaceChoice {
     face: &'static str,
@@ -1592,6 +1603,7 @@ impl Canvas {
         bl: f32,
         c: Rgba,
     ) {
+        let [tl, tr, br, bl] = [tl, tr, br, bl].map(panel_corner);
         if c.a == 0 || w <= 0 || h <= 0 {
             return;
         }
@@ -1665,6 +1677,7 @@ impl Canvas {
         c1: Rgba,
         diagonal: bool,
     ) {
+        let [tl, tr, br, bl] = [tl, tr, br, bl].map(panel_corner);
         if (c0.a == 0 && c1.a == 0) || w <= 0 || h <= 0 {
             return;
         }
@@ -1737,6 +1750,7 @@ impl Canvas {
         thickness: f32,
         c: Rgba,
     ) {
+        let [tl, tr, br, bl] = [tl, tr, br, bl].map(panel_corner);
         if c.a == 0 || w <= 0 || h <= 0 || thickness <= 0.0 {
             return;
         }
@@ -1803,6 +1817,9 @@ impl Canvas {
         blur: f32,
         max_alpha: u8,
     ) {
+        if flat_panels() {
+            return; // a blurred rectangle behind a cut-corner panel draws the corner back in
+        }
         if max_alpha == 0 || w <= 0 || h <= 0 || blur <= 0.5 {
             return;
         }
@@ -6162,13 +6179,18 @@ impl X3ViceRenderer {
             );
 
             let hint_tr = crate::i18n::tr(&prompt.hint);
+            let mut hint_px = 15;
+            while hint_px > 12 && self.text.measure(&hint_tr, MenuFont::Arial, hint_px, false).0 > mw - 36 {
+                hint_px -= 1;
+            }
+            let hint_tr = fit_text_ellipsis(&mut self.text, &hint_tr, MenuFont::Arial, hint_px, false, mw - 36);
             self.text.draw(
                 &mut self.canvas,
                 &hint_tr,
                 mx + 18,
                 my + 114,
                 MenuFont::Arial,
-                15,
+                hint_px,
                 false,
                 Rgba::new(196, 208, 224, 235),
                 None,

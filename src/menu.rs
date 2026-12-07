@@ -21179,6 +21179,11 @@ pub fn filter_tattoo_indices(
 #[path = "layout.rs"]
 mod layout;
 
+/// Whether x3Vice's own layout and look are in force: always, except in upstream's tests.
+pub fn x3vice_style() -> bool {
+    layout::on()
+}
+
 /// The upstream page whose row icon a page shows.
 pub fn icon_page(sub: SubmenuId) -> SubmenuId {
     match sub {

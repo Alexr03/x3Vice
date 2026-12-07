@@ -853,7 +853,7 @@ fn finish(mut item: MenuItem) -> MenuItem {
 #[cfg(test)]
 thread_local!(static ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
-fn on() -> bool {
+pub(super) fn on() -> bool {
     #[cfg(test)]
     return ON.get();
     #[cfg(not(test))]
@@ -1035,6 +1035,7 @@ mod tests {
         let mut s = state();
         s.is_open = true;
         s.player_invincible = true;
+        s.cfg.show_description_bar = true;
         let mut r = crate::render::X3ViceRenderer::new();
         for (name, sub, op) in [
             ("main", S::MainMenu, 1),
@@ -1070,6 +1071,24 @@ mod tests {
         }
         ON.set(true);
         std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn cut_corners_stay_cut_on_every_frame() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = state();
+        s.is_open = true;
+        let mut r = crate::render::X3ViceRenderer::new();
+        for frame in 0..3 {
+            s.current_op = frame; // moving the selection is what a real frame does
+            r.render(&s);
+            // the card's top edge: first row with any pixel in the menu's column band
+            let w = crate::CANVAS_W;
+            let top = (0..crate::CANVAS_H).find(|y| (130..480).any(|x| r.canvas.pixels[y * w + x] >> 24 > 200)).unwrap();
+            let right = (0..w).rev().find(|x| r.canvas.pixels[(top + 60) * w + x] >> 24 > 200).unwrap();
+            let corner = r.canvas.pixels[(top + 2) * w + right - 2];
+            assert_eq!(corner >> 24, 0, "frame {frame}: top-right corner not cut (pixel {corner:08x}, top {top}, right {right})");
+        }
     }
 
     /// `X3VICE_TREE=<file>` writes the whole menu as text, to read it in one go.
