@@ -208,231 +208,85 @@ impl AudioEngine {
 }
 
 // ---------------------------------------------------------------------------
-// Studio-tuned classic sandbox / x3Vice frontend sound synthesis (44.1 kHz stereo)
+// x3Vice menu sounds (44.1 kHz stereo)
+//
+// A menu that is open for hours is heard thousands of times, so every cue is a short, soft,
+// pure tone: no noise bursts, no high pings, and scrolling is the quietest of all.
 // ---------------------------------------------------------------------------
 
-/// Deterministic xorshift PRNG for clean repeatable percussive click transients.
-fn next_noise(seed: &mut u32) -> f32 {
-    let mut x = *seed;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    *seed = x;
-    ((x as i32) as f32) / (i32::MAX as f32)
+/// One sine partial of a cue: glides from `from` Hz to `to` Hz, at relative level `amp`,
+/// starting `delay` seconds in.
+struct Partial {
+    from: f32,
+    to: f32,
+    amp: f32,
+    delay: f32,
 }
 
-/// `HintCamSounds` / `"FocusIn"` — soft cinematic low-mid camera focus whoosh-thump.
+const fn note(hz: f32, amp: f32) -> Partial {
+    Partial { from: hz, to: hz, amp, delay: 0.0 }
+}
+
+/// Sums the partials under a 3 ms attack and an exponential decay that reaches silence at
+/// `secs`, scaled so the loudest sample is `peak`.
+fn tone(secs: f32, peak: f32, partials: &[Partial]) -> Vec<[f32; 2]> {
+    let n = (SAMPLE_RATE as f32 * secs) as usize;
+    let mut phases = vec![0.0f32; partials.len()];
+    let mut out: Vec<f32> = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let mut s = 0.0;
+        for (p, phase) in partials.iter().zip(&mut phases) {
+            let pt = t - p.delay;
+            if pt < 0.0 {
+                continue;
+            }
+            let len = secs - p.delay;
+            let hz = p.from + (p.to - p.from) * (pt / len);
+            *phase += TAU * hz / SAMPLE_RATE as f32;
+            // attack, then a decay that is 60 dB down at the end, then a short fade to exact zero
+            let env = (pt / 0.003).min(1.0) * (-6.9 * pt / len).exp() * ((len - pt) / 0.004).min(1.0);
+            s += phase.sin() * p.amp * env;
+        }
+        out.push(s);
+    }
+    let loudest = out.iter().fold(0.0f32, |m, s| m.max(s.abs())).max(1e-6);
+    out.into_iter().map(|s| [s * peak / loudest; 2]).collect()
+}
+
+/// Menu opened: two soft rising notes.
 fn synth_focus_in() -> Vec<[f32; 2]> {
-    let n = (SAMPLE_RATE as f32 * 0.195) as usize;
-    let mut out = Vec::with_capacity(n);
-    let mut phase1 = 0.0f32;
-    let mut phase2 = 0.0f32;
-    let mut lp = 0.0f32;
-    let mut lp2 = 0.0f32;
-    let mut seed = 0x51A7_9C31u32;
-
-    for i in 0..n {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        let u = i as f32 / n as f32;
-        // Rising warm resonant sweep (135 Hz -> 270 Hz) with smooth bell envelope.
-        let freq1 = 135.0 + 135.0 * (1.0 - (-t * 18.0).exp());
-        let freq2 = 310.0 + 210.0 * (1.0 - (-t * 14.0).exp());
-        phase1 += TAU * freq1 / SAMPLE_RATE as f32;
-        phase2 += TAU * freq2 / SAMPLE_RATE as f32;
-
-        let attack = (t / 0.012).min(1.0);
-        let decay = (-t * 17.5).exp() * (1.0 - u * u * 0.35);
-        let env = attack * decay;
-
-        // Subtle airy focus swoosh (two-pole low-passed noise).
-        let raw_noise = next_noise(&mut seed);
-        lp += 0.075 * (raw_noise - lp);
-        lp2 += 0.095 * (lp - lp2);
-        let air_env = (t / 0.025).min(1.0) * (-t * 14.0).exp();
-
-        // Crisp initial mechanical focus lock click.
-        let click = (phase2 * 2.2).sin() * (-t * 180.0).exp() * 0.14;
-
-        let body = phase1.sin() * 0.44 + phase2.sin() * 0.16;
-        let sample = (body * env + lp2 * air_env * 0.36 + click) * 0.65;
-        let l = (sample * 1.02).clamp(-0.95, 0.95);
-        let r = (sample * 0.98).clamp(-0.95, 0.95);
-        out.push([l, r]);
-    }
-    out
+    tone(0.16, 0.14, &[note(392.0, 1.0), Partial { from: 587.0, to: 587.0, amp: 0.9, delay: 0.05 }])
 }
 
-/// `HUD_FRONTEND_DEFAULT_SOUNDSET` / `"NAV_UP_DOWN"` — iconic short tactile target engine scroll tick.
+/// Scroll up/down: the cue heard most, so the shortest and quietest.
 fn synth_nav_up_down() -> Vec<[f32; 2]> {
-    let n = (SAMPLE_RATE as f32 * 0.036) as usize;
-    let mut out = Vec::with_capacity(n);
-    let mut p_body = 0.0f32;
-    let mut p_ping = 0.0f32;
-    let mut seed = 0x1B87_3593u32;
-    let mut hp_prev = 0.0f32;
-
-    for i in 0..n {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        // Quick downward-settling woody/tactile resonant body (~860 Hz -> 620 Hz).
-        let f_body = 620.0 + 260.0 * (-t * 95.0).exp();
-        let f_ping = 2180.0 + 420.0 * (-t * 240.0).exp();
-        p_body += TAU * f_body / SAMPLE_RATE as f32;
-        p_ping += TAU * f_ping / SAMPLE_RATE as f32;
-
-        let att = (t / 0.0012).min(1.0);
-        let body = p_body.sin() * (-t * 115.0).exp() * 0.46;
-        let ping = p_ping.sin() * (-t * 260.0).exp() * 0.24;
-
-        let noise = next_noise(&mut seed);
-        let hp = noise - hp_prev * 0.72;
-        hp_prev = noise;
-        let tap = hp * (-t * 420.0).exp() * 0.16;
-
-        let s = (body + ping + tap) * att * 0.72;
-        out.push([s, s]);
-    }
-    out
+    tone(0.022, 0.07, &[note(520.0, 1.0)])
 }
 
-/// `HUD_FRONTEND_DEFAULT_SOUNDSET` / `"NAV_LEFT_RIGHT"` — crisp slightly higher side-step tick.
+/// Slider step: the scroll tick, a little higher.
 fn synth_nav_left_right() -> Vec<[f32; 2]> {
-    let n = (SAMPLE_RATE as f32 * 0.032) as usize;
-    let mut out = Vec::with_capacity(n);
-    let mut p_body = 0.0f32;
-    let mut p_ping = 0.0f32;
-    let mut seed = 0x9E37_79B9u32;
-
-    for i in 0..n {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        let f_body = 880.0 + 280.0 * (-t * 110.0).exp();
-        let f_ping = 2640.0 + 360.0 * (-t * 280.0).exp();
-        p_body += TAU * f_body / SAMPLE_RATE as f32;
-        p_ping += TAU * f_ping / SAMPLE_RATE as f32;
-
-        let att = (t / 0.0010).min(1.0);
-        let body = p_body.sin() * (-t * 130.0).exp() * 0.42;
-        let ping = p_ping.sin() * (-t * 290.0).exp() * 0.26;
-        let tap = next_noise(&mut seed) * (-t * 500.0).exp() * 0.10;
-
-        let s = (body + ping + tap) * att * 0.68;
-        out.push([s, s]);
-    }
-    out
+    tone(0.022, 0.07, &[note(660.0, 1.0)])
 }
 
-/// `HUD_FRONTEND_DEFAULT_SOUNDSET` / `"SELECT"` — punchy target engine confirmation blip.
+/// Confirm / toggle: a soft two-partial pop.
 fn synth_select() -> Vec<[f32; 2]> {
-    let n = (SAMPLE_RATE as f32 * 0.095) as usize;
-    let mut out = Vec::with_capacity(n);
-    let mut p1 = 0.0f32;
-    let mut p2 = 0.0f32;
-    let mut p3 = 0.0f32;
-    let mut seed = 0xC2B2_AE35u32;
-
-    for i in 0..n {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        // Subtle upward confirm lift (960 Hz -> 1180 Hz) + bright fifth harmonic.
-        let f1 = 960.0 + 220.0 * (1.0 - (-t * 85.0).exp());
-        let f2 = 1440.0 + 280.0 * (1.0 - (-t * 75.0).exp());
-        let f3 = 2880.0;
-        p1 += TAU * f1 / SAMPLE_RATE as f32;
-        p2 += TAU * f2 / SAMPLE_RATE as f32;
-        p3 += TAU * f3 / SAMPLE_RATE as f32;
-
-        let att = (t / 0.0014).min(1.0);
-        let main_env = (-t * 48.0).exp();
-        let hi_env = (-t * 110.0).exp();
-        let click = next_noise(&mut seed) * (-t * 460.0).exp() * 0.14;
-
-        let s = (p1.sin() * 0.44 * main_env
-            + p2.sin() * 0.28 * main_env
-            + p3.sin() * 0.12 * hi_env
-            + click)
-            * att
-            * 0.72;
-        out.push([s, s]);
-    }
-    out
+    tone(0.06, 0.13, &[note(700.0, 1.0), note(1050.0, 0.35)])
 }
 
-/// `HUD_FRONTEND_DEFAULT_SOUNDSET` / `"BACK"` — lower descending dismiss click.
+/// Back / close: a short falling note.
 fn synth_back() -> Vec<[f32; 2]> {
-    let n = (SAMPLE_RATE as f32 * 0.082) as usize;
-    let mut out = Vec::with_capacity(n);
-    let mut p1 = 0.0f32;
-    let mut p2 = 0.0f32;
-    let mut seed = 0x85EB_CA6Bu32;
-
-    for i in 0..n {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        // Descending pitch (710 Hz -> 425 Hz) with soft muted decay.
-        let f1 = 425.0 + 285.0 * (-t * 58.0).exp();
-        let f2 = 640.0 + 360.0 * (-t * 75.0).exp();
-        p1 += TAU * f1 / SAMPLE_RATE as f32;
-        p2 += TAU * f2 / SAMPLE_RATE as f32;
-
-        let att = (t / 0.0018).min(1.0);
-        let env = (-t * 52.0).exp();
-        let click = next_noise(&mut seed) * (-t * 440.0).exp() * 0.11;
-
-        let s = (p1.sin() * 0.50 * env + p2.sin() * 0.18 * (-t * 95.0).exp() + click) * att * 0.72;
-        out.push([s, s]);
-    }
-    out
+    tone(0.07, 0.11, &[Partial { from: 470.0, to: 330.0, amp: 1.0, delay: 0.0 }])
 }
 
-/// `Phone_SoundSet_Default` / `"Text_Arrive_Tone"` — clean two-note feed chime.
+/// Notification: a quiet bell. Most toggles raise one, right after their own cue.
 fn synth_text_arrive() -> Vec<[f32; 2]> {
-    let n = (SAMPLE_RATE as f32 * 0.19) as usize;
-    let mut out = Vec::with_capacity(n);
-    let mut p1 = 0.0f32;
-    let mut p2 = 0.0f32;
-
-    for i in 0..n {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        // First soft bell note at t=0 (A5 = 880 Hz), second note at t=0.055s (E6 = 1318.5 Hz).
-        p1 += TAU * 880.0 / SAMPLE_RATE as f32;
-        p2 += TAU * 1318.5 / SAMPLE_RATE as f32;
-
-        let n1 = (t / 0.003).min(1.0) * (-t * 28.0).exp() * (p1.sin() * 0.7 + (p1 * 2.0).sin() * 0.15);
-        let t2 = (t - 0.055).max(0.0);
-        let n2 = if t >= 0.055 {
-            (t2 / 0.003).min(1.0) * (-t2 * 24.0).exp() * (p2.sin() * 0.75 + (p2 * 2.0).sin() * 0.16)
-        } else {
-            0.0
-        };
-        let s = (n1 * 0.34 + n2 * 0.42) * 0.72;
-        out.push([s * 0.96, s * 1.04]);
-    }
-    out
+    tone(0.14, 0.06, &[note(880.0, 1.0), note(1320.0, 0.25)])
 }
 
-/// `HUD_FRONTEND_DEFAULT_SOUNDSET` / `"ERROR"` — muted double low-buzz.
+/// Invalid / locked: two low notes.
 fn synth_error() -> Vec<[f32; 2]> {
-    let n = (SAMPLE_RATE as f32 * 0.155) as usize;
-    let mut out = Vec::with_capacity(n);
-    let mut p1 = 0.0f32;
-    let mut p2 = 0.0f32;
-
-    for i in 0..n {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        p1 += TAU * 185.0 / SAMPLE_RATE as f32;
-        p2 += TAU * 277.0 / SAMPLE_RATE as f32;
-
-        // Two short bursts: [0..0.052s] and [0.070..0.145s].
-        let pulse = if t < 0.052 {
-            (t / 0.003).min(1.0) * (-t * 42.0).exp()
-        } else if t >= 0.070 {
-            let t2 = t - 0.070;
-            (t2 / 0.003).min(1.0) * (-t2 * 38.0).exp()
-        } else {
-            0.0
-        };
-        let raw = (p1.sin() * 0.65 + p2.sin() * 0.35 + (p1 * 3.0).sin() * 0.20).tanh();
-        let s = raw * pulse * 0.55;
-        out.push([s, s]);
-    }
-    out
+    tone(0.16, 0.14, &[note(220.0, 1.0), Partial { from: 196.0, to: 196.0, amp: 1.0, delay: 0.08 }])
 }
 
 // ---------------------------------------------------------------------------
