@@ -496,6 +496,8 @@ pub enum SubmenuId {
     Scripts,
     CoopOnline,
     VipNightlifeHub,
+    /// A page composed in `layout.rs`.
+    Page(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5354,7 +5356,9 @@ impl X3ViceState {
             SubmenuId::SettingsSound,
             SubmenuId::SettingsFreeCamBinds,
         ];
-        let subs = if has_trainer { TRAINER_SUBS } else { UNIVERSAL_SUBS };
+        let _ = TRAINER_SUBS;
+        let reachable = layout::reachable(self);
+        let subs: &[SubmenuId] = if has_trainer { &reachable } else { UNIVERSAL_SUBS };
         let saved_sub = self.current_sub;
         let saved_search_flag = self.global_search_active;
         self.global_search_active = false;
@@ -6780,7 +6784,11 @@ impl X3ViceState {
     }
 
     pub fn current_title(&self) -> String {
+        if let Some(title) = layout::title(self.current_sub) {
+            return title.into();
+        }
         match self.current_sub {
+            SubmenuId::Page(_) => String::new(),
             SubmenuId::MainMenu => "x3Vice".into(),
             SubmenuId::Players => "Players".into(),
             SubmenuId::PlayerOptions => "Player Options".into(),
@@ -6867,10 +6875,20 @@ impl X3ViceState {
 
     /// Builds the full item list for the active submenu (1:1 MAFINS MenyooSP structure!).
     pub fn build_items(&self) -> Vec<MenuItem> {
+        layout::build(self, self.current_sub)
+    }
+
+    fn has_trainer(&self) -> bool {
+        !crate::is_proxy_mode() || hook::is_installed()
+    }
+
+    /// Upstream's rows for `sub`, before `layout.rs` arranges them.
+    fn build_items_raw(&self, sub: SubmenuId) -> Vec<MenuItem> {
         let mut items = Vec::with_capacity(24);
         let proxy = crate::is_proxy_mode();
-        let has_trainer = !proxy || hook::is_installed();
-        match self.current_sub {
+        let has_trainer = self.has_trainer();
+        match sub {
+            SubmenuId::Page(_) => {}
             // Exact 1:1 original `MainMenu.cpp` order when game trainer hooks are active;
             // clean zero-dead-button Universal DX12 menu on any other DX12 game!
             SubmenuId::MainMenu => {
@@ -21197,6 +21215,17 @@ pub fn filter_tattoo_indices(
         out.push(idx);
     }
     out
+}
+
+#[path = "layout.rs"]
+mod layout;
+
+/// The upstream page whose row icon a page shows.
+pub fn icon_page(sub: SubmenuId) -> SubmenuId {
+    match sub {
+        SubmenuId::Page(n) => layout::page(n).map_or(sub, |p| p.like),
+        _ => sub,
+    }
 }
 
 #[cfg(test)]
