@@ -6676,6 +6676,8 @@ fn feature_test_tick(tick: u64) {
     let in_vehicle = || {
         HOOK_STATE.try_lock().ok().and_then(|g| g.as_ref().map(|h| read_current_vehicle(h.base, &h.rvas).is_some()))
     };
+    let pos = natives::call(0x6C660BB25792A0F9 /* ENTITY::GET_ENTITY_COORDS */, &[Arg::H(ped), Arg::B(true)])
+        .map_or([0.0; 3], natives::ret_v3);
     use MainThreadCmd as C;
     let steps: &[(&str, C)] = &[
         ("clock 15:00", C::SetClockTime { hour: 15, minute: 0, second: 0 }),
@@ -6693,8 +6695,17 @@ fn feature_test_tick(tick: u64) {
         ("night vision on", C::SetNativeVisionFx { kind: 0, enable: true }),
         ("night vision off", C::SetNativeVisionFx { kind: 0, enable: false }),
         ("lod scale 1.0", C::SetLodScale(1.0)),
+        ("teleport 1.5 m up", C::Teleport([pos[0], pos[1], pos[2] + 1.5])),
+        ("waypoint 150 m away", C::SetNewWaypoint([pos[0], pos[1] + 150.0, pos[2]])),
         ("clear waypoint", C::ClearWaypoint),
+        ("alpha 128", C::SetPlayerAlpha(128)),
+        ("alpha 255", C::SetPlayerAlpha(255)),
+        ("thermal on", C::SetNativeVisionFx { kind: 1, enable: true }),
+        ("thermal off", C::SetNativeVisionFx { kind: 1, enable: false }),
+        ("clock 5000 ms per minute", C::SetClockMsPerMinute(5000)),
         ("into nearest vehicle", C::TeleportIntoNearestVehicle),
+        ("vehicle god on", C::SetVehicleGodMode(true)),
+        ("vehicle god off", C::SetVehicleGodMode(false)),
         ("door 0 open", C::VehicleDoors { mode: 0, door_idx: 0 }),
         ("door 0 shut", C::VehicleDoors { mode: 1, door_idx: 0 }),
         ("headlights on", C::SetVehicleHeadlights(true)),
@@ -6718,10 +6729,12 @@ fn feature_test_tick(tick: u64) {
     }
     // What the previous step left behind.
     log(format!(
-        "  state: clock hour {}, in vehicle {:?}, player handle {:x?}",
+        "  state: clock hour {}, in vehicle {:?}, position {:.1} {:.1} {:.1}",
         hours(),
         in_vehicle(),
-        ped
+        pos[0],
+        pos[1],
+        pos[2]
     ));
     match steps.get(step) {
         Some((label, cmd)) => {
@@ -17255,6 +17268,14 @@ fn get_entity_script_handle(base: u64, rvas: &RvaTable, ent: u64) -> Option<trai
 fn delete_entity_native(base: u64, rvas: &RvaTable, generic: u64, ent: u64, kind: u8) -> bool {
     #[repr(align(16))]
     struct Cell(#[allow(dead_code)] [u64; 2]); // read and zeroed by the native through the pointer
+    // VEHICLE::DELETE_VEHICLE faults on a vehicle with anyone in it, the player or a traffic
+    // driver (seen in game, twice, same address). Vehicles go by address whenever there is one.
+    if kind == 2 && rvas.fn_destroy_entity != 0 {
+        let destroy: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+        destroy(ent, 0);
+        return true;
+    }
     let Some(h) = get_entity_script_handle(base, rvas, ent) else {
         // No handle for it: callers do not check the result, so delete by address as before.
         if rvas.fn_destroy_entity != 0 {
@@ -18205,7 +18226,8 @@ fn finish_ped_spawn_now(
         // PLAYER::_CHANGE_PLAYER_TO_PED (player 0, ped handle, p2 true as Kerosene, p3 false, p4 false as VISE).
         let native_swap = natives::prefer("change_player_ped", rvas.fn_change_player_ped).and_then(|native| {
             let h = get_entity_script_handle(base, rvas, new_ped)?;
-            natives::call(native, &[Arg::I(0), Arg::H(h.0), Arg::B(true), Arg::B(false), Arg::B(false)])
+            // Third cell is bKeepTasks (VISE): false, as the address path passes 0 and tasks were just cleared.
+            natives::call(native, &[Arg::I(0), Arg::H(h.0), Arg::B(false), Arg::B(false), Arg::B(false)])
         });
         if let Some(r) = native_swap {
             ok = natives::ret_bool(r) as u8;
