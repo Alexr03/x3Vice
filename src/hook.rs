@@ -7642,7 +7642,7 @@ fn apply_vehicle_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
     if comp > 0x10000 {
         DIAG_VEH_PROOF_COMP.store(comp, Ordering::Relaxed);
     }
-    if enable && rvas.fn_vehicle_repair_silent != 0 {
+    if enable && !repair_vehicle_native(base, rvas, veh) && rvas.fn_vehicle_repair_silent != 0 {
         let f: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_vehicle_repair_silent) as usize) };
         f(veh);
@@ -8493,7 +8493,8 @@ fn step_extra_powers_and_photo_freeze(
     if (loops_ex & LOOP_EX_NO_CINEMATIC_SLOWMO) != 0
         && tick % 6 == 0
         && rvas.fw_timer_time_scale != 0
-        && rvas.fn_world_set_wind_or_scale != 0
+        && (rvas.fn_world_set_wind_or_scale != 0
+            || natives::prefer("world_set_wind_or_scale", 0).is_some())
     {
         let target = f32::from_bits(TIME_SCALE_TARGET_BITS.load(Ordering::Relaxed));
         if (target - 1.0).abs() <= 0.02
@@ -8504,9 +8505,13 @@ fn step_extra_powers_and_photo_freeze(
             if rvas.time_scale_max_mode != 0 {
                 let _ = trainer::safe_write::<u32>((base + rvas.time_scale_max_mode) as usize, 1);
             }
-            let set_ts: extern "system" fn(f32) =
-                unsafe { std::mem::transmute((base + rvas.fn_world_set_wind_or_scale) as usize) };
-            set_ts(1.0);
+            if let Some(native) = natives::prefer("world_set_wind_or_scale", rvas.fn_world_set_wind_or_scale) {
+                let _ = natives::call(native, &[Arg::F(1.0)]);
+            } else {
+                let set_ts: extern "system" fn(f32) =
+                    unsafe { std::mem::transmute((base + rvas.fn_world_set_wind_or_scale) as usize) };
+                set_ts(1.0);
+            }
             TIME_SCALE_LIVE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
         }
     }
@@ -9369,8 +9374,10 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             }
         }
         MainThreadCmd::VehicleRepairSilent => {
-            if rvas.fn_vehicle_repair_silent != 0
+            if (rvas.fn_vehicle_repair_silent != 0
+                || natives::prefer("vehicle_repair_silent", 0).is_some())
                 && let Some(veh) = active_or_last_vehicle(base, rvas)
+                && !repair_vehicle_native(base, rvas, veh)
             {
                 let f: extern "system" fn(u64) =
                     unsafe { std::mem::transmute((base + rvas.fn_vehicle_repair_silent) as usize) };
@@ -15757,7 +15764,7 @@ fn step_fun_gun(base: u64, rvas: &RvaTable) {
             if let Some((_, veh)) = trainer::find_entity_along_ray(
                 base, rvas, rvas.vehicle_pool, ray_origin, ray_dir, 95.0, 2.6, &[ped],
             ) {
-                if rvas.fn_vehicle_repair_silent != 0 {
+                if !repair_vehicle_native(base, rvas, veh) && rvas.fn_vehicle_repair_silent != 0 {
                     let f: extern "system" fn(u64) =
                         unsafe { std::mem::transmute((base + rvas.fn_vehicle_repair_silent) as usize) };
                     f(veh);
@@ -16953,6 +16960,18 @@ fn get_entity_script_handle(base: u64, rvas: &RvaTable, ent: u64) -> Option<trai
         unsafe { std::mem::transmute((base + rvas.fn_get_script_handle_for_entity) as usize) };
     get_h(ent, &mut handle, 2);
     handle.is_valid().then_some(handle)
+}
+
+/// `VEHICLE::SET_VEHICLE_FIXED` when the native route is on; true if the native path was taken
+/// (even when no handle could be made), false if the caller should use the address-table function.
+fn repair_vehicle_native(base: u64, rvas: &RvaTable, veh: u64) -> bool {
+    let Some(native) = natives::prefer("vehicle_repair_silent", rvas.fn_vehicle_repair_silent) else {
+        return false;
+    };
+    if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+        let _ = natives::call(native, &[Arg::H(h.0)]);
+    }
+    true
 }
 
 /// `TASK::CLEAR_PED_TASKS` by native when the route is on, else the address-table function.
@@ -21235,7 +21254,7 @@ fn apply_max_upgrade_vehicle(base: u64, rvas: &RvaTable) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
-    if rvas.fn_vehicle_repair_silent != 0 {
+    if !repair_vehicle_native(base, rvas, veh) && rvas.fn_vehicle_repair_silent != 0 {
         let f: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_vehicle_repair_silent) as usize) };
         f(veh);
