@@ -14136,7 +14136,8 @@ fn spooner_toggle_god(base: u64, rvas: &RvaTable) {
 }
 
 fn spooner_delete_selected(base: u64, rvas: &RvaTable) {
-    if rvas.fn_destroy_entity == 0 {
+    let native = natives::prefer("destroy_entity", rvas.fn_destroy_entity);
+    if rvas.fn_destroy_entity == 0 && native.is_none() {
         return;
     }
     let Ok(mut s) = SPOONER_STATE.try_lock() else {
@@ -14148,24 +14149,37 @@ fn spooner_delete_selected(base: u64, rvas: &RvaTable) {
     }
     let sel = s.selected;
     let ent = s.entities.remove(sel);
-    let destroy: extern "system" fn(u64, u8) =
-        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-    destroy(ent.ptr, 0);
+    if let Some(native) = native {
+        delete_entity_native(base, rvas, native, ent.ptr, 0);
+    } else {
+        let destroy: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+        destroy(ent.ptr, 0);
+    }
     sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
 }
 
 fn spooner_clear_all(base: u64, rvas: &RvaTable) {
-    if rvas.fn_destroy_entity == 0 {
+    let native = natives::prefer("destroy_entity", rvas.fn_destroy_entity);
+    if rvas.fn_destroy_entity == 0 && native.is_none() {
         return;
     }
     let Ok(mut s) = SPOONER_STATE.try_lock() else {
         return;
     };
-    let destroy: extern "system" fn(u64, u8) =
-        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-    for ent in s.entities.drain(..) {
-        if ent.ptr > 0x10000 && trainer::safe_read::<u64>(ent.ptr as usize).is_some_and(|v| v > 0x10000) {
-            destroy(ent.ptr, 0);
+    if let Some(native) = native {
+        for ent in s.entities.drain(..) {
+            if ent.ptr > 0x10000 && trainer::safe_read::<u64>(ent.ptr as usize).is_some_and(|v| v > 0x10000) {
+                delete_entity_native(base, rvas, native, ent.ptr, 0);
+            }
+        }
+    } else {
+        let destroy: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+        for ent in s.entities.drain(..) {
+            if ent.ptr > 0x10000 && trainer::safe_read::<u64>(ent.ptr as usize).is_some_and(|v| v > 0x10000) {
+                destroy(ent.ptr, 0);
+            }
         }
     }
     sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
@@ -14881,7 +14895,8 @@ fn apply_clear_area_budgeted(
     radius: f32,
     max_per_pool: usize,
 ) {
-    if rvas.fn_destroy_entity == 0 || max_per_pool == 0 {
+    let native = natives::prefer("destroy_entity", rvas.fn_destroy_entity);
+    if (rvas.fn_destroy_entity == 0 && native.is_none()) || max_per_pool == 0 {
         return;
     }
     let Some(ped) = read_local_ped(base, rvas) else {
@@ -14902,11 +14917,11 @@ fn apply_clear_area_budgeted(
     let mut deleted = 0u64;
     let cap = max_per_pool.clamp(1, 32);
     let pools = [
-        (vehicles, rvas.vehicle_pool, cap, Some(&POOL_CUR_CLEAR_V)),
-        (peds, rvas.ped_pool, cap, Some(&POOL_CUR_CLEAR_P)),
-        (props, rvas.object_pool, cap, None),
+        (vehicles, rvas.vehicle_pool, cap, Some(&POOL_CUR_CLEAR_V), 2u8),
+        (peds, rvas.ped_pool, cap, Some(&POOL_CUR_CLEAR_P), 1u8),
+        (props, rvas.object_pool, cap, None, 0u8),
     ];
-    for (enabled, pool_rva, pool_cap, cursor_opt) in pools {
+    for (enabled, pool_rva, pool_cap, cursor_opt, del_kind) in pools {
         if !enabled || pool_rva == 0 {
             continue;
         }
@@ -14937,7 +14952,11 @@ fn apply_clear_area_budgeted(
             )
         };
         for (_d, ent) in ents {
-            destroy(ent, 0);
+            if let Some(native) = native {
+                delete_entity_native(base, rvas, native, ent, del_kind);
+            } else {
+                destroy(ent, 0);
+            }
             deleted += 1;
         }
     }
@@ -15026,7 +15045,8 @@ fn apply_flip_vehicle_upright(base: u64, rvas: &RvaTable) {
 }
 
 fn apply_delete_current_vehicle(base: u64, rvas: &RvaTable) {
-    if rvas.fn_destroy_entity == 0 {
+    let native = natives::prefer("destroy_entity", rvas.fn_destroy_entity);
+    if rvas.fn_destroy_entity == 0 && native.is_none() {
         return;
     }
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
@@ -15040,9 +15060,13 @@ fn apply_delete_current_vehicle(base: u64, rvas: &RvaTable) {
         let exit_pos = [pos[0] - right[0] * 2.4, pos[1] - right[1] * 2.4, pos[2] + 0.5];
         let _ = teleport_entity_native(base, rvas, ped, exit_pos, None, true);
     }
-    let destroy: extern "system" fn(u64, u8) =
-        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-    destroy(veh, 0);
+    if let Some(native) = native {
+        delete_entity_native(base, rvas, native, veh, 2);
+    } else {
+        let destroy: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+        destroy(veh, 0);
+    }
     if DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed) == veh {
         DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
     }
@@ -16962,6 +16986,29 @@ fn get_entity_script_handle(base: u64, rvas: &RvaTable, ent: u64) -> Option<trai
     handle.is_valid().then_some(handle)
 }
 
+/// Deletes a non-player entity through natives, the way Kerosene does: mission entity first, then
+/// the delete native on a handle passed by reference. `kind` 1 = ped (PED::DELETE_PED), 2 = vehicle
+/// (VEHICLE::DELETE_VEHICLE), else `generic` (ENTITY::DELETE_ENTITY). False if no handle could be made.
+fn delete_entity_native(base: u64, rvas: &RvaTable, generic: u64, ent: u64, kind: u8) -> bool {
+    #[repr(align(16))]
+    struct Cell([u64; 2]);
+    let Some(h) = get_entity_script_handle(base, rvas, ent) else {
+        return false;
+    };
+    let _ = natives::call(
+        0xF7D1A79123E63D77, /* ENTITY::SET_ENTITY_AS_MISSION_ENTITY */
+        &[Arg::H(h.0), Arg::B(true), Arg::B(true)],
+    );
+    let mut by_ref = Cell(h.0);
+    let native = match kind {
+        1 => 0x066C9A3A33F10EBF, /* PED::DELETE_PED */
+        2 => 0x73B58F071DF56F62, /* VEHICLE::DELETE_VEHICLE */
+        _ => generic,            /* ENTITY::DELETE_ENTITY */
+    };
+    let _ = natives::call(native, &[Arg::P(&mut by_ref as *mut Cell as usize)]);
+    true
+}
+
 /// `VEHICLE::SET_VEHICLE_FIXED` when the native route is on; true if the native path was taken
 /// (even when no handle could be made), false if the caller should use the address-table function.
 fn repair_vehicle_native(base: u64, rvas: &RvaTable, veh: u64) -> bool {
@@ -18347,7 +18394,16 @@ fn apply_clear_bodyguards(base: u64, rvas: &RvaTable) {
     let Ok(mut bgs) = BODYGUARDS.try_lock() else {
         return;
     };
-    if rvas.fn_destroy_entity != 0 {
+    if let Some(native) = natives::prefer("destroy_entity", rvas.fn_destroy_entity) {
+        for bg in bgs.drain(..) {
+            if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, bg) {
+                if read_ped_vehicle_ptr(base, rvas, bg).is_some() {
+                    detach_ped_from_vehicle(base, rvas, bg);
+                }
+                delete_entity_native(base, rvas, native, bg, 1);
+            }
+        }
+    } else if rvas.fn_destroy_entity != 0 {
         let destroy: extern "system" fn(u64, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
         for bg in bgs.drain(..) {
@@ -18367,7 +18423,13 @@ fn apply_clear_attackers(base: u64, rvas: &RvaTable) {
     let Ok(mut atks) = ATTACKERS.try_lock() else {
         return;
     };
-    if rvas.fn_destroy_entity != 0 {
+    if let Some(native) = natives::prefer("destroy_entity", rvas.fn_destroy_entity) {
+        for atk in atks.drain(..) {
+            if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, atk) {
+                delete_entity_native(base, rvas, native, atk, 1);
+            }
+        }
+    } else if rvas.fn_destroy_entity != 0 {
         let destroy: extern "system" fn(u64, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
         for atk in atks.drain(..) {
@@ -18963,7 +19025,11 @@ fn apply_photobooth_stage(
 ) {
     if kind == 4 {
         let veh = DIAG_LAST_SPAWNED_VEH.swap(0, Ordering::Relaxed);
-        if veh > 0x10000 && rvas.fn_destroy_entity != 0 {
+        if let Some(native) = natives::prefer("destroy_entity", rvas.fn_destroy_entity) {
+            if veh > 0x10000 {
+                delete_entity_native(base, rvas, native, veh, 2);
+            }
+        } else if veh > 0x10000 && rvas.fn_destroy_entity != 0 {
             let destroy: extern "system" fn(u64, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
             destroy(veh, 0);
@@ -25788,7 +25854,16 @@ fn apply_clear_launched_vehicles(base: u64, rvas: &RvaTable) {
         .map(|mut ring| ring.drain(..).collect())
         .unwrap_or_default();
     LAUNCHED_VEH_COUNT.store(0, Ordering::Relaxed);
-    if rvas.fn_destroy_entity == 0 {
+    let native = natives::prefer("destroy_entity", rvas.fn_destroy_entity);
+    if rvas.fn_destroy_entity == 0 && native.is_none() {
+        return;
+    }
+    if let Some(native) = native {
+        for v in vehs {
+            if Some(v) != cur_v && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v) {
+                delete_entity_native(base, rvas, native, v, 2);
+            }
+        }
         return;
     }
     let destroy: extern "system" fn(u64, u8) =
@@ -26188,7 +26263,16 @@ fn apply_clear_zombie_horde(base: u64, rvas: &RvaTable) {
         set.clear();
     }
     ZOMBIE_CONVERTED_COUNT.store(0, Ordering::Relaxed);
-    if rvas.fn_destroy_entity == 0 {
+    let native = natives::prefer("destroy_entity", rvas.fn_destroy_entity);
+    if rvas.fn_destroy_entity == 0 && native.is_none() {
+        return;
+    }
+    if let Some(native) = native {
+        for p in horde {
+            if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p) {
+                delete_entity_native(base, rvas, native, p, 1);
+            }
+        }
         return;
     }
     let destroy: extern "system" fn(u64, u8) =
@@ -33156,7 +33240,16 @@ fn apply_clear_chaos_vehicles(base: u64, rvas: &RvaTable) {
         ids.clear();
     }
     DIAG_W5_CHAOS_RING_LEN.store(0, Ordering::Relaxed);
-    if rvas.fn_destroy_entity == 0 {
+    let native = natives::prefer("destroy_entity", rvas.fn_destroy_entity);
+    if rvas.fn_destroy_entity == 0 && native.is_none() {
+        return;
+    }
+    if let Some(native) = native {
+        for v in vehs {
+            if Some(v) != cur_v && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v) {
+                delete_entity_native(base, rvas, native, v, 2);
+            }
+        }
         return;
     }
     let destroy: extern "system" fn(u64, u8) =
@@ -33469,13 +33562,18 @@ fn cancel_pending_ghost_preview_jobs(base: u64, rvas: &RvaTable) {
 /// ring-buffer race!) before falling back to `fn_destroy_entity`.
 fn destroy_vehicle_safe(base: u64, rvas: &RvaTable, veh: u64) -> bool {
     if veh <= 0x10000
-        || (rvas.fn_delete_vehicle_helper == 0 && rvas.fn_destroy_entity == 0)
+        || (rvas.fn_delete_vehicle_helper == 0
+            && rvas.fn_destroy_entity == 0
+            && natives::prefer("delete_vehicle_helper", 0).is_none())
         || read_current_vehicle(base, rvas) == Some(veh)
         || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
     {
         return false;
     }
     let _ = call_damage_proof(base, rvas, veh, false);
+    if let Some(native) = natives::prefer("delete_vehicle_helper", rvas.fn_delete_vehicle_helper) {
+        return delete_entity_native(base, rvas, native, veh, 2);
+    }
     if rvas.fn_delete_vehicle_helper != 0 {
         let del_veh: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_delete_vehicle_helper) as usize) };
@@ -33888,7 +33986,13 @@ fn apply_stop_wave_survival(base: u64, rvas: &RvaTable) {
         .map(|mut v| v.drain(..).collect())
         .unwrap_or_default();
     WAVE_SURVIVAL_ALIVE.store(0, Ordering::Relaxed);
-    if rvas.fn_destroy_entity != 0 {
+    if let Some(native) = natives::prefer("destroy_entity", rvas.fn_destroy_entity) {
+        for p in doomed {
+            if Some(p) != local_ped && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p) {
+                delete_entity_native(base, rvas, native, p, 1);
+            }
+        }
+    } else if rvas.fn_destroy_entity != 0 {
         let destroy: extern "system" fn(u64, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
         for p in doomed {
