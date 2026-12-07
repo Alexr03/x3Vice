@@ -7029,10 +7029,14 @@ extern "system" fn x3vice_main_tick_trampoline() {
     if need_density {
         let pt0 = prof.then(Instant::now);
         if ped_dens_bits != one_bits {
-            let _ = trainer::direct_set_ped_density(base, &rvas, f32::from_bits(ped_dens_bits));
+            if !native_ped_density(f32::from_bits(ped_dens_bits)) {
+                let _ = trainer::direct_set_ped_density(base, &rvas, f32::from_bits(ped_dens_bits));
+            }
         }
         if veh_dens_bits != one_bits {
-            let _ = trainer::direct_set_veh_density(base, &rvas, f32::from_bits(veh_dens_bits));
+            if !native_veh_density(f32::from_bits(veh_dens_bits)) {
+                let _ = trainer::direct_set_veh_density(base, &rvas, f32::from_bits(veh_dens_bits));
+            }
         }
         if lod_scale_bits != one_bits
             && (rvas.fn_override_lodscale_this_frame != 0
@@ -8237,10 +8241,14 @@ fn step_extra_powers_and_photo_freeze(
             if entered {
                 apply_freeze_nearby_vehicles_cached(base, rvas, 95.0, true, 6);
                 apply_freeze_nearby_peds_cached(base, rvas, 95.0, true, 6);
-                let _ = trainer::direct_set_clock_paused(base, rvas, true);
+                if !native_clock_paused(rvas, true) {
+                    let _ = trainer::direct_set_clock_paused(base, rvas, true);
+                }
             } else if tick % 30 == 0 {
                 apply_freeze_nearby_vehicles_cached(base, rvas, 95.0, true, 4);
-                let _ = trainer::direct_set_clock_paused(base, rvas, true);
+                if !native_clock_paused(rvas, true) {
+                    let _ = trainer::direct_set_clock_paused(base, rvas, true);
+                }
             } else {
                 apply_freeze_nearby_peds_cached(base, rvas, 95.0, true, 4);
             }
@@ -8253,7 +8261,9 @@ fn step_extra_powers_and_photo_freeze(
         unfreeze_tracked_world_entities(base, rvas);
         apply_freeze_nearby_vehicles(base, rvas, 140.0, false);
         apply_freeze_nearby_peds(base, rvas, 140.0, false);
-        let _ = trainer::direct_set_clock_paused(base, rvas, false);
+        if !native_clock_paused(rvas, false) {
+            let _ = trainer::direct_set_clock_paused(base, rvas, false);
+        }
         if let Some(t0) = pt0 {
             record_loop_profile_us(PROF_FREEZE_WORLD, t0.elapsed().as_micros() as u64);
         }
@@ -8264,13 +8274,17 @@ fn step_extra_powers_and_photo_freeze(
     if (loops_ex & (LOOP_EX_DISABLE_NPCS | LOOP_EX_DISABLE_TRAFFIC)) != 0 {
         let pt0 = prof.then(Instant::now);
         if (loops_ex & LOOP_EX_DISABLE_NPCS) != 0 {
-            let _ = trainer::direct_set_ped_density(base, rvas, 0.0);
+            if !native_ped_density(0.0) {
+                let _ = trainer::direct_set_ped_density(base, rvas, 0.0);
+            }
             if tick % 24 == 0 {
                 apply_clear_area_budgeted(base, rvas, false, true, false, 115.0, 1);
             }
         }
         if (loops_ex & LOOP_EX_DISABLE_TRAFFIC) != 0 {
-            let _ = trainer::direct_set_veh_density(base, rvas, 0.0);
+            if !native_veh_density(0.0) {
+                let _ = trainer::direct_set_veh_density(base, rvas, 0.0);
+            }
             if tick % 24 == 12 {
                 apply_clear_area_budgeted(base, rvas, true, false, false, 115.0, 1);
             }
@@ -9504,7 +9518,9 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             }
         }
         MainThreadCmd::SetClockPaused(paused) => {
-            let _ = trainer::direct_set_clock_paused(base, rvas, paused);
+            if !native_clock_paused(rvas, paused) {
+                let _ = trainer::direct_set_clock_paused(base, rvas, paused);
+            }
         }
         MainThreadCmd::SetClockMsPerMinute(ms) => {
             if let Some(native) = natives::prefer("clock_set_ms_per_minute", rvas.fn_clock_set_ms_per_minute)
@@ -34212,6 +34228,42 @@ pub(crate) fn compute_time_scale_params(scale: f32) -> (f32, u32) {
 
 /// W9E: True native `SET_TIME_SCALE` (`0.10x..=2.00x`, Slow-Mo & Fast-Mo!) via pure leaf `world_set_wind_or_scale`
 /// paired with `time_scale_max_mode` (`0` = min-combiner, `1` = max-combiner -> `fw_timer_time_scale`).
+/// Native clock pause (`CLOCK::PAUSE_CLOCK(b)`, one cell per VISE's disassembly). Returns false when the fallback must run.
+fn native_clock_paused(rvas: &RvaTable, paused: bool) -> bool {
+    let Some(native) = natives::prefer("feat_clock_pause", rvas.clock_pause_flag) else {
+        return false;
+    };
+    let _ = natives::call(native, &[Arg::B(paused)]);
+    true
+}
+
+/// Native ped density for this frame (`PED::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME` is unclamped; the
+/// scenario one only reduces). Held every tick by the callers. False means run the fallback.
+fn native_ped_density(mult: f32) -> bool {
+    let Some(native) = natives::prefer("feat_ped_density", 0) else {
+        return false;
+    };
+    let v = mult.clamp(0.0, 3.0);
+    let _ = natives::call(native, &[Arg::F(v)]);
+    let _ = natives::call(0x5E3FC76785AA9EBC /* PED::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME */, &[Arg::F(v)]);
+    true
+}
+
+/// Native traffic density for this frame; above 1.0 the persistent cap must be raised too.
+fn native_veh_density(mult: f32) -> bool {
+    let Some(native) = natives::prefer("feat_veh_density", 0) else {
+        return false;
+    };
+    let v = mult.clamp(0.0, 3.0);
+    if v > 1.0 {
+        let _ = natives::call(0x5500241FDEFFE663 /* VEHICLE::_SET_VEHICLE_DENSITY_MULTIPLIER_CAP */, &[Arg::F(v)]);
+    }
+    let _ = natives::call(native, &[Arg::F(v)]); // 0x03D84ECC9F9C8B14 VEHICLE::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME
+    let _ = natives::call(0x6F1E15F3E06E2BBB /* VEHICLE::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME */, &[Arg::F(v)]);
+    let _ = natives::call(0xC729E2B501205689 /* VEHICLE::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME */, &[Arg::F(v)]);
+    true
+}
+
 fn apply_time_scale(base: u64, rvas: &RvaTable, scale: f32) {
     let (clamped, max_mode) = compute_time_scale_params(scale);
     TIME_SCALE_TARGET_BITS.store(clamped.to_bits(), Ordering::Relaxed);
