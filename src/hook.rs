@@ -9654,14 +9654,16 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             let _ = trainer::direct_set_veh_density(base, rvas, v);
         }
         MainThreadCmd::WantedUp => {
-            if rvas.fn_cheat_wanted_up != 0 {
+            if step_wanted_native(base, rvas, 1) {
+            } else if rvas.fn_cheat_wanted_up != 0 {
                 let f: extern "system" fn() =
                     unsafe { std::mem::transmute((base + rvas.fn_cheat_wanted_up) as usize) };
                 f();
             }
         }
         MainThreadCmd::WantedDown => {
-            if rvas.fn_cheat_wanted_down != 0 {
+            if step_wanted_native(base, rvas, -1) {
+            } else if rvas.fn_cheat_wanted_down != 0 {
                 let f: extern "system" fn() =
                     unsafe { std::mem::transmute((base + rvas.fn_cheat_wanted_down) as usize) };
                 f();
@@ -12658,7 +12660,16 @@ fn apply_seatbelt(base: u64, rvas: &RvaTable, on: bool, loops: u64) {
     set_ped_config_flag(base, rvas, ped, 90, on);
     set_ped_config_flag(base, rvas, ped, 125, on);
     set_ped_config_flag(base, rvas, ped, 1107, on);
-    if rvas.fn_set_ped_can_be_knocked_off_vehicle != 0 {
+    if natives::prefer("feat_ped_knock_off", 0).is_some()
+        && let Some(h) = get_entity_script_handle(base, rvas, ped)
+        && natives::call(
+            0xE4B883B7859ACA96, // PED::SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE
+            &[Arg::H(h.0), Arg::I(i64::from(on))],
+        )
+        .is_some()
+    {
+        // native done
+    } else if rvas.fn_set_ped_can_be_knocked_off_vehicle != 0 {
         // SAFETY: verified 2-arg `SetPedCanBeKnockedOffVehicle(ped, state)` (`1=NEVER`, `0=DEFAULT`).
         // Short-circuits BOTH motorbike/quadbike knock-off AND car windscreen fly-through cleanly!
         let set_knockoff: extern "system" fn(u64, u32) = unsafe {
@@ -19601,6 +19612,16 @@ fn apply_ped_replenish_stamina_only(base: u64, rvas: &RvaTable) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
+    if natives::prefer("feat_ped_stamina", 0).is_some()
+        && let Some(h) = get_entity_script_handle(base, rvas, ped)
+        && let Some(max) = natives::call(0x49EC11AA34BD501D /* PED::_GET_PED_MAX_STAMINA */, &[Arg::H(h.0)])
+            .map(natives::ret_f32)
+        && max.is_finite()
+        && max > 0.0
+        && natives::call(0x76405DE098A97F2F /* PED::_RESTORE_PED_STAMINA */, &[Arg::H(h.0), Arg::F(max)]).is_some()
+    {
+        return;
+    }
     if let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
         && rvas.fn_get_ped_stamina_comp != 0
         && rvas.fn_ped_replenish_stamina != 0
@@ -19746,6 +19767,31 @@ fn apply_ped_clean_damage(base: u64, rvas: &RvaTable) {
     clean(ent_id);
 }
 
+/// One star up or down through the wanted natives (the raise native only raises, so clear first).
+/// False when the native path is unavailable, so the caller falls back to the cheat function.
+fn step_wanted_native(base: u64, rvas: &RvaTable, delta: i32) -> bool {
+    let Some(raise) = natives::prefer("set_wanted_level", rvas.fn_set_wanted_level) else {
+        return false;
+    };
+    let Some(h) = read_local_ped(base, rvas).and_then(|p| get_entity_script_handle(base, rvas, p)) else {
+        return false;
+    };
+    let Some(cur) = natives::call(0xF6740262543ACD06 /* PLAYER::GET_PLAYER_WANTED_LEVEL */, &[Arg::H(h.0)])
+        .map(|r| r[0] as i32)
+    else {
+        return false;
+    };
+    let next = (cur + delta).clamp(0, 6);
+    if next == cur {
+        return true;
+    }
+    let _ = natives::call(0x6D738559B1B46693 /* PLAYER::CLEAR_PLAYER_WANTED_LEVEL */, &[Arg::H(h.0)]);
+    if next > 0 {
+        let _ = natives::call(raise, &[Arg::H(h.0), Arg::I(i64::from(next))]);
+    }
+    true
+}
+
 /// Clears global bounty state, ped `PCF_HasBounty` (`5`), and current wanted level to 0!
 fn apply_clear_bounty_and_heat(base: u64, rvas: &RvaTable) {
     if rvas.fn_clear_bounty_global != 0 {
@@ -19755,6 +19801,12 @@ fn apply_clear_bounty_and_heat(base: u64, rvas: &RvaTable) {
     }
     if let Some(ped) = read_local_ped(base, rvas) {
         set_ped_config_flag(base, rvas, ped, 5, false);
+        if natives::prefer("set_wanted_level", rvas.fn_set_wanted_level).is_some()
+            && let Some(h) = get_entity_script_handle(base, rvas, ped)
+            && natives::call(0x6D738559B1B46693 /* PLAYER::CLEAR_PLAYER_WANTED_LEVEL */, &[Arg::H(h.0)]).is_some()
+        {
+            return;
+        }
         if rvas.fn_set_wanted_level != 0 {
             let set_w: extern "system" fn(u64, i32, u8, u8, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_set_wanted_level) as usize) };
