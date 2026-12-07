@@ -15239,8 +15239,8 @@ fn apply_vehicle_doors(base: u64, rvas: &RvaTable, mode: u8, door_idx: i32) {
                             &[
                                 crate::natives::Arg::H(h.0),
                                 crate::natives::Arg::I(i64::from(d)),
-                                crate::natives::Arg::B(true),
-                                crate::natives::Arg::B(false),
+                                crate::natives::Arg::B(false), // loose
+                                crate::natives::Arg::B(true), // open instantly
                             ],
                         );
                     }

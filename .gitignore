@@ -10,3 +10,4 @@ x3viceStuff/Outfits/*.json
 x3viceStuff/Vehicles/*.json
 x3viceStuff/Spooner/*.json
 !config/rvas.example.json
+/.claude
