@@ -12803,17 +12803,39 @@ fn add_inventory_item_by_hash(base: u64, rvas: &RvaTable, inv: u64, item_hash32:
 }
 
 fn force_equip_weapon_in_hand(base: u64, rvas: &RvaTable, ped: u64, hash32: u32) -> bool {
-    if ped < 0x10000 || hash32 == 0 || rvas.fn_equip_ped_weapon == 0 {
+    let native = natives::prefer("equip_ped_weapon", rvas.fn_equip_ped_weapon);
+    if ped < 0x10000 || hash32 == 0 || (rvas.fn_equip_ped_weapon == 0 && native.is_none()) {
         return false;
     }
     if !has_ped_got_weapon_native(base, rvas, ped, hash32) {
         return false;
     }
     DIAG_HAS_WEP_HITS.fetch_add(1, Ordering::Relaxed);
-    // SAFETY: verified 7-arg `EquipPedWeapon(ped, hash32, bEquipNow=1, attachPoint=0, bForceInHand=1, bSkipCheck=1, reason=0)`.
-    let equip_fn: extern "system" fn(u64, u32, u8, i32, u8, u8, u32) =
-        unsafe { std::mem::transmute((base + rvas.fn_equip_ped_weapon) as usize) };
-    equip_fn(ped, hash32, 1, 0, 1, 1, 0);
+    // Callers pass the local player's ped; arguments as Kerosene's checked SET_CURRENT_PED_WEAPON(ped, w, TRUE, 0, FALSE, FALSE, 0).
+    let me = natives::call(0x6471F11FF69D8A77 /* PLAYER::PLAYER_PED_ID */, &[])
+        .map(natives::ret_handle)
+        .filter(|h| h[0] != 0 || h[1] != 0);
+    if let (Some(native), Some(me)) = (native, me) {
+        let _ = natives::call(
+            native,
+            &[
+                Arg::H(me),
+                Arg::I(hash32 as i64),
+                Arg::B(true),
+                Arg::I(0),
+                Arg::B(false),
+                Arg::B(false),
+                Arg::I(0),
+            ],
+        );
+    } else if rvas.fn_equip_ped_weapon != 0 {
+        // SAFETY: verified 7-arg `EquipPedWeapon(ped, hash32, bEquipNow=1, attachPoint=0, bForceInHand=1, bSkipCheck=1, reason=0)`.
+        let equip_fn: extern "system" fn(u64, u32, u8, i32, u8, u8, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_equip_ped_weapon) as usize) };
+        equip_fn(ped, hash32, 1, 0, 1, 1, 0);
+    } else {
+        return false;
+    }
     if let Some((_mgr, cur)) = get_active_weapon_mgr_and_cur(base, rvas)
         && cur > 0x10000
     {
