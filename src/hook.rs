@@ -17276,6 +17276,38 @@ fn clear_ped_tasks_both_native(base: u64, rvas: &RvaTable, ped: u64) -> bool {
     true
 }
 
+/// Native path for the relationship group + default group of one ped.
+fn native_set_rel_group(ped: trainer::ScriptHandle, grp: u32) {
+    // PED::SET_PED_RELATIONSHIP_GROUP_HASH h,u32 and ..._DEFAULT_HASH h,u32 (VISE re-shards, Kerosene makeOurs).
+    let _ = natives::call(0x7D62226D37F58B53, &[Arg::H(ped.0), Arg::I(i64::from(grp))]);
+    let _ = natives::call(0xAE786617524C0DF9, &[Arg::H(ped.0), Arg::I(i64::from(grp))]);
+}
+
+/// Native path: puts `ped` on the player's side and into the player's ped group (Kerosene `enlist`).
+fn native_join_player_side(
+    base: u64,
+    rvas: &RvaTable,
+    native: u64,
+    player: u64,
+    ped: trainer::ScriptHandle,
+    grp: u32,
+) {
+    if grp != 0 {
+        native_set_rel_group(ped, grp);
+    }
+    let Some(player_h) = get_entity_script_handle(base, rvas, player) else {
+        return;
+    };
+    // PED::GET_PED_GROUP_INDEX h->h (16-byte group handle); `native` = PED::SET_PED_AS_GROUP_MEMBER h,h.
+    let Some(r) = natives::call(0x4B18598A0E9D1ECC, &[Arg::H(player_h.0)]) else {
+        return;
+    };
+    let group = natives::ret_handle(r);
+    if group != [0, 0] {
+        let _ = natives::call(native, &[Arg::H(ped.0), Arg::H(group)]);
+    }
+}
+
 /// Arms ANY `CPed*` (bodyguard, attacker, or riot NPC) with a firearm + ammo & equips it in hand!
 fn arm_ped_with_weapon(base: u64, rvas: &RvaTable, npc: u64, weapon_hash32: u32) -> bool {
     if npc < 0x10000 {
@@ -17645,30 +17677,41 @@ fn configure_ped_role(
         set_ped_config_flag(base, rvas, npc, 464, false); // PCF_CanBeAttackedByFriendlyPed = false
         set_ped_config_flag(base, rvas, npc, 183, false); // PCF_PedIsEnemyToPlayer = false
         set_ped_config_flag(base, rvas, npc, 232, true); // PCF_TreatDislikeAsHateWhenInCombat
-        if let Some(h) = npc_h {
+        if let Some(native) = natives::prefer("feat_bodyguard_group", 0) {
             let grp = if rvas.rel_group_companion != 0 {
                 rvas.rel_group_companion
             } else {
                 rvas.rel_group_player
             };
-            if grp != 0 {
-                if rvas.fn_set_ped_rel_group_hash != 0 {
-                    let set_rel: extern "system" fn(*const trainer::ScriptHandle, u32) =
-                        unsafe { std::mem::transmute((base + rvas.fn_set_ped_rel_group_hash) as usize) };
-                    set_rel(&h, grp);
-                }
-                if rvas.fn_set_ped_rel_group_default != 0 {
-                    let set_def: extern "system" fn(*const trainer::ScriptHandle, u32) =
-                        unsafe { std::mem::transmute((base + rvas.fn_set_ped_rel_group_default) as usize) };
-                    set_def(&h, grp);
+            if let Some(h) = npc_h {
+                native_join_player_side(base, rvas, native, player, h, grp);
+            }
+        } else {
+            if let Some(h) = npc_h {
+                let grp = if rvas.rel_group_companion != 0 {
+                    rvas.rel_group_companion
+                } else {
+                    rvas.rel_group_player
+                };
+                if grp != 0 {
+                    if rvas.fn_set_ped_rel_group_hash != 0 {
+                        let set_rel: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                            unsafe { std::mem::transmute((base + rvas.fn_set_ped_rel_group_hash) as usize) };
+                        set_rel(&h, grp);
+                    }
+                    if rvas.fn_set_ped_rel_group_default != 0 {
+                        let set_def: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                            unsafe { std::mem::transmute((base + rvas.fn_set_ped_rel_group_default) as usize) };
+                        set_def(&h, grp);
+                    }
                 }
             }
-        }
-        if rvas.fn_add_ped_to_player_group != 0 {
-            // SAFETY: verified 4-arg `AddPedToPlayerGroup(player_ped, npc_ped, flag1=1, flag2=0)`.
-            let add_grp: extern "system" fn(u64, u64, u8, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_add_ped_to_player_group) as usize) };
-            add_grp(player, npc, 1, 0);
+            if rvas.fn_add_ped_to_player_group != 0 {
+                // SAFETY: verified 4-arg `AddPedToPlayerGroup(player_ped, npc_ped, flag1=1, flag2=0)`.
+                let add_grp: extern "system" fn(u64, u64, u8, u8) =
+                    unsafe { std::mem::transmute((base + rvas.fn_add_ped_to_player_group) as usize) };
+                add_grp(player, npc, 1, 0);
+            }
         }
         if let Ok(mut atks) = ATTACKERS.try_lock() {
             atks.retain(|&p| p != npc);
@@ -17712,18 +17755,26 @@ fn configure_ped_role(
         set_ped_config_flag(base, rvas, npc, 232, true); // PCF_TreatDislikeAsHateWhenInCombat
         set_ped_config_flag(base, rvas, npc, 233, true); // PCF_TreatNonFriendlyAsHateWhenInCombat
         set_ped_config_flag(base, rvas, npc, 33, true); // PCF_CanAttackFriendly
-        if let Some(h) = npc_h
-            && rvas.rel_group_hates_player != 0
-        {
-            if rvas.fn_set_ped_rel_group_hash != 0 {
-                let set_rel: extern "system" fn(*const trainer::ScriptHandle, u32) =
-                    unsafe { std::mem::transmute((base + rvas.fn_set_ped_rel_group_hash) as usize) };
-                set_rel(&h, rvas.rel_group_hates_player);
+        if natives::prefer("feat_attacker_group", 0).is_some() {
+            if let Some(h) = npc_h
+                && rvas.rel_group_hates_player != 0
+            {
+                native_set_rel_group(h, rvas.rel_group_hates_player);
             }
-            if rvas.fn_set_ped_rel_group_default != 0 {
-                let set_def: extern "system" fn(*const trainer::ScriptHandle, u32) =
-                    unsafe { std::mem::transmute((base + rvas.fn_set_ped_rel_group_default) as usize) };
-                set_def(&h, rvas.rel_group_hates_player);
+        } else {
+            if let Some(h) = npc_h
+                && rvas.rel_group_hates_player != 0
+            {
+                if rvas.fn_set_ped_rel_group_hash != 0 {
+                    let set_rel: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                        unsafe { std::mem::transmute((base + rvas.fn_set_ped_rel_group_hash) as usize) };
+                    set_rel(&h, rvas.rel_group_hates_player);
+                }
+                if rvas.fn_set_ped_rel_group_default != 0 {
+                    let set_def: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                        unsafe { std::mem::transmute((base + rvas.fn_set_ped_rel_group_default) as usize) };
+                    set_def(&h, rvas.rel_group_hates_player);
+                }
             }
         }
         if let Ok(mut bgs) = BODYGUARDS.try_lock() {
