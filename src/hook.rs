@@ -23729,7 +23729,9 @@ fn apply_wind_speed(base: u64, rvas: &RvaTable, speed_opt: Option<f32>) {
                 let gust = (speed * 0.45).clamp(0.0, 20.0);
                 let _ = trainer::safe_write::<f32>((base + rvas.wind_gust_force) as usize, gust);
             }
-            if rvas.fn_set_wind_speed != 0 {
+            if let Some(native) = crate::natives::prefer("set_wind_speed", rvas.fn_set_wind_speed) {
+                let _ = crate::natives::call(native, &[crate::natives::Arg::F(speed)]);
+            } else if rvas.fn_set_wind_speed != 0 {
                 let set_w: extern "system" fn(f32) =
                     unsafe { std::mem::transmute((base + rvas.fn_set_wind_speed) as usize) };
                 set_w(speed);
@@ -26383,7 +26385,13 @@ fn apply_set_sea_level_offset(base: u64, rvas: &RvaTable, offset: f32) {
 fn apply_set_water_sea_state(base: u64, rvas: &RvaTable, state: i32) {
     let clamped = if state < 0 { -1 } else { state.clamp(0, 12) };
     WATER_SEA_STATE.store(clamped, Ordering::Relaxed);
-    if rvas.fn_set_water_sea_state != 0 {
+    if let Some(native) = crate::natives::prefer("set_water_sea_state", rvas.fn_set_water_sea_state) {
+        // `_OVERRIDE_OCEAN_BEAUFORT_SCALE(i32 scale, bool immediate)`
+        let _ = crate::natives::call(
+            native,
+            &[crate::natives::Arg::I(i64::from(clamped)), crate::natives::Arg::B(true)],
+        );
+    } else if rvas.fn_set_water_sea_state != 0 {
         // SAFETY: verified 1-arg `SET_SEA_STATE(state: i32)` (`-1` reset, `0..=12` calm..hurricane).
         let set_state: extern "system" fn(i32) =
             unsafe { std::mem::transmute((base + rvas.fn_set_water_sea_state) as usize) };
