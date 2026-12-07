@@ -1439,6 +1439,24 @@ impl Canvas {
     }
 
     /// Anti-aliased solid filled triangle (exact `CommonMenu/arrowleft`, `arrowright`, `shop_arrows_upANDdown`).
+    /// Cuts a corner off whatever is drawn: clears a right triangle to transparent. `(x, y)` is
+    /// the corner itself, the panel's top-right (`top_right`) or bottom-left.
+    pub fn cut_corner(&mut self, x: i32, y: i32, size: i32, top_right: bool) {
+        for dy in 0..size {
+            for dx in 0..size - dy {
+                let (px, py) = if top_right { (x - 1 - dx, y + dy) } else { (x + dx, y - 1 - dy) };
+                if px >= 0 && py >= 0 && (px as usize) < CANVAS_W && (py as usize) < CANVAS_H {
+                    self.pixels[py as usize * CANVAS_W + px as usize] = 0;
+                }
+            }
+        }
+        if top_right {
+            self.mark_dirty(x - size, y, x, y + size);
+        } else {
+            self.mark_dirty(x, y - size, x + size, y);
+        }
+    }
+
     pub fn fill_triangle(&mut self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), c: Rgba) {
         if c.a == 0 {
             return;
@@ -3715,7 +3733,7 @@ impl X3ViceRenderer {
         let row_h = 38i32;
         let list_h = (visible_rows as i32) * row_h;
 
-        let card_r = 14.0f32;
+        let card_r = 0.0f32; // x3Vice: a hard-edged panel with two cut corners
         let pad_v = 8i32;
         let banner_h = 84i32;
         let footer_h = 38i32;
@@ -3890,6 +3908,26 @@ impl X3ViceRenderer {
         };
         let _ = used_card_cache;
 
+        // x3Vice panel: a faint diagonal slab across the header, an accent rule under it, and
+        // the top-right and bottom-left corners cut off with an accent edge.
+        {
+            let (l, r) = (menu_x as f32, (menu_x + menu_w) as f32);
+            let (t, b) = (header_y as f32, (header_y + banner_h) as f32);
+            let slab = Rgba::new(255, 255, 255, 10);
+            let (x_top, x_bot) = (l + menu_w as f32 * 0.50, l + menu_w as f32 * 0.38);
+            self.canvas.fill_triangle((x_top, t), (r, t), (r, b), slab);
+            self.canvas.fill_triangle((x_top, t), (r, b), (x_bot, b), slab);
+            self.canvas.fill_rect(menu_x, header_y + banner_h - 2, menu_w * 2 / 5, 2, cfg.accent);
+
+            const CUT: i32 = 20;
+            let bottom = header_y + card_h;
+            self.canvas.cut_corner(menu_x + menu_w, header_y, CUT, true);
+            self.canvas.cut_corner(menu_x, bottom, CUT, false);
+            let cut = CUT as f32;
+            self.canvas.draw_line(r - cut, t, r, t + cut, 2.0, cfg.accent);
+            self.canvas.draw_line(l, bottom as f32 - cut, l + cut, bottom as f32, 2.0, cfg.accent);
+        }
+
         // 3b. Shop subtitle badge & optional animated header glare.
         let shop_sub_badge: Option<&str> = if cfg.category_banners && !cfg.rainbow_mode {
             match state.current_sub {
@@ -3915,7 +3953,12 @@ impl X3ViceRenderer {
         // Crisp title text (auto-fit horizontally & balanced inside usable header span
         // so long titles NEVER collide with the top-right Magnifying Glass Search Button).
         let raw_title = state.current_title();
-        let title = crate::i18n::tr(&raw_title);
+        let on_main = state.current_sub == SubmenuId::MainMenu;
+        let title: std::borrow::Cow<str> = if on_main {
+            crate::i18n::tr(&raw_title)
+        } else {
+            crate::i18n::tr(&raw_title).to_uppercase().into()
+        };
         let (search_bx, _, _, _) = state.header_search_button_rect_for(visible_rows);
         let title_lay = layout_header_title(
             &mut self.text,
@@ -3929,7 +3972,11 @@ impl X3ViceRenderer {
         );
         let title_right_limit = search_bx - 10;
         let title_shift_y = if shop_sub_badge.is_some() { -6 } else { 2 };
-        let ty = header_y + (banner_h - title_lay.th) / 2 + title_shift_y;
+        let ty = header_y + (banner_h - title_lay.th) / 2 + title_shift_y + if on_main { 0 } else { 7 };
+        if !on_main && !cfg.centre_title {
+            self.text
+                .draw(&mut self.canvas, "x3VICE", menu_x + 17, ty - 16, MenuFont::Arial, 12, true, cfg.accent, None);
+        }
         let head_luma = 0.5 * (color_luma(pal.head_top) + color_luma(pal.head_bot));
         let title_outline = if head_luma < 40.0 {
             None // light type on a flat dark header needs no outline
@@ -4113,7 +4160,15 @@ impl X3ViceRenderer {
                 let py = ry + 2;
                 let pw = menu_w - 20;
                 let ph = row_h - 4;
-                self.canvas.fill_rounded_rect(px, py, pw, ph, 8.0, pal.sel_bg);
+                let _ = (px, pw);
+                let bar_r = menu_x + menu_w - 18;
+                self.canvas.fill_rect(menu_x, py, bar_r - menu_x, ph, pal.sel_bg);
+                self.canvas.fill_triangle(
+                    (bar_r as f32, py as f32),
+                    (bar_r as f32 + 12.0, py as f32),
+                    (bar_r as f32, (py + ph) as f32),
+                    pal.sel_bg,
+                );
                 if pal.sel_is_light {
                     // Subtle specular top lip on the bright pill
                     self.canvas.fill_rounded_rect_corners(
