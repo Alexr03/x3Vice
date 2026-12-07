@@ -14347,6 +14347,17 @@ fn apply_remove_all_weapons(base: u64, rvas: &RvaTable) {
     } else {
         rvas.add_item_reason
     };
+    if let Some(native) = natives::prefer("remove_all_ped_weapons", rvas.fn_remove_all_ped_weapons) {
+        // `WEAPON::_REMOVE_ALL_PED_WEAPONS_OF_CATEGORY(ped, carryClass, reason)` for carry classes 1..3 (VISE's replacement
+        // for the removed REMOVE_ALL_PED_WEAPONS); the stub never reads the reason.
+        if let Some(h) = natives::call(0x6471F11FF69D8A77 /* PLAYER::PLAYER_PED_ID */, &[]).map(natives::ret_handle) {
+            for class in 1..=3i64 {
+                let _ = natives::call(native, &[Arg::H(h), Arg::I(class), Arg::I(0)]);
+            }
+        }
+        DIAG_REMOVE_WEPS_CALLS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let mut tx_out: u32 = 0;
     let mut removed_items: u32 = 0;
 
@@ -34676,7 +34687,12 @@ fn apply_instant_refill_weapon_ammo(base: u64, rvas: &RvaTable) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
-    if rvas.fn_wep_refill_instant_native != 0 {
+    if let Some(native) = natives::prefer("wep_refill_instant_native", rvas.fn_wep_refill_instant_native) {
+        // `WEAPON::_REFILL_AMMO_IN_CURRENT_PED_WEAPON(ped)`
+        if let Some(h) = natives::call(0x6471F11FF69D8A77 /* PLAYER::PLAYER_PED_ID */, &[]).map(natives::ret_handle) {
+            let _ = natives::call(native, &[Arg::H(h)]);
+        }
+    } else if rvas.fn_wep_refill_instant_native != 0 {
         // SAFETY: verified 1-arg `wep_refill_instant_native(ped_ptr: *mut u8) -> u8` (main-thread safe).
         let f: extern "system" fn(*mut u8) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_wep_refill_instant_native) as usize) };
