@@ -24768,7 +24768,11 @@ fn is_player_aiming_live(base: u64, rvas: &RvaTable, ped: u64) -> bool {
     if input_aim_held() {
         return true;
     }
-    if rvas.fn_is_player_free_aiming != 0 {
+    if let Some(native) = natives::prefer("is_player_free_aiming", rvas.fn_is_player_free_aiming) {
+        if natives::call(native, &[Arg::I(0)]).is_some_and(natives::ret_bool) {
+            return true;
+        }
+    } else if rvas.fn_is_player_free_aiming != 0 {
         let is_aim: extern "system" fn(i32) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_is_player_free_aiming) as usize) };
         if is_aim(0) != 0 {
