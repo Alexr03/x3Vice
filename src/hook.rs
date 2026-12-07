@@ -17066,8 +17066,15 @@ fn get_entity_script_handle(base: u64, rvas: &RvaTable, ent: u64) -> Option<trai
 /// (VEHICLE::DELETE_VEHICLE), else `generic` (ENTITY::DELETE_ENTITY). False if no handle could be made.
 fn delete_entity_native(base: u64, rvas: &RvaTable, generic: u64, ent: u64, kind: u8) -> bool {
     #[repr(align(16))]
-    struct Cell([u64; 2]);
+    struct Cell(#[allow(dead_code)] [u64; 2]); // read and zeroed by the native through the pointer
     let Some(h) = get_entity_script_handle(base, rvas, ent) else {
+        // No handle for it: callers do not check the result, so delete by address as before.
+        if rvas.fn_destroy_entity != 0 {
+            let destroy: extern "system" fn(u64, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+            destroy(ent, 0);
+            return true;
+        }
         return false;
     };
     let _ = natives::call(
