@@ -4772,7 +4772,7 @@ pub fn enqueue_give_weapon_list(items: &[(u32, u32, u32)]) -> bool {
     true
 }
 
-/// Refreshes the cached `RvaTable` inside the active hook (e.g. after `Ctrl+F7` hot-reload).
+/// Refreshes the cached `RvaTable` inside the active hook (e.g. after `Ctrl+Menu` hot-reload).
 pub fn refresh_rvas(rvas: &RvaTable) {
     if let Ok(mut g) = HOOK_STATE.lock()
         && let Some(h) = g.as_mut()

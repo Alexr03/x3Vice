@@ -3243,7 +3243,7 @@ impl X3ViceState {
     }
 
     /// Hot-reloads `x3viceConfig.ini`, `rvas.json`, `Favourites.ini`, and `Sounds/*.wav`
-    /// without restarting the game (`Ctrl+F7`).
+    /// without restarting the game (`Ctrl+Menu`).
     pub fn hot_reload_all(&mut self) {
         self.cfg = X3ViceConfig::load(&self.stuff_dir);
         self.rvas = RvaTable::load(&self.stuff_dir);
@@ -3325,7 +3325,7 @@ impl X3ViceState {
         let names_tot = np + nv + nw + no;
         self.push_toast(
             "x3Vice Hot-Reload",
-            "Ctrl+F7 Live Reload",
+            "Ctrl+Menu Live Reload",
             &format!("Reloaded INI, Favourites, {n} RVAs & {names_tot} Names."),
             Duration::from_secs(4),
             true,
@@ -7073,7 +7073,7 @@ impl X3ViceState {
                         true,
                     ));
                 }
-                items.push(MenuItem::tag("RVA Trainer Map", if has_trainer && self.rvas.loaded { format!("{} RVAs (Ctrl+F7)", self.rvas.populated_count()) } else { "None (Universal Mode)".into() }, "Drop a matching x3viceStuff/rvas.json to unlock game trainer tabs", true));
+                items.push(MenuItem::tag("RVA Trainer Map", if has_trainer && self.rvas.loaded { format!("{} RVAs (Ctrl+Menu)", self.rvas.populated_count()) } else { "None (Universal Mode)".into() }, "Drop a matching x3viceStuff/rvas.json to unlock game trainer tabs", true));
                 items.push(MenuItem::tag("x3Vice Version", concat!("v", env!("CARGO_PKG_VERSION")).into(), "The x3Vice version you are running", true));
             }
 
@@ -7292,7 +7292,7 @@ impl X3ViceState {
                     items.push(MenuItem::tag(
                         "No Inventory Items Matched",
                         "0 Found".into(),
-                        "Ensure x3viceStuff/names.json (Schema v5) is present (Ctrl+F7 to reload) or clear search.",
+                        "Ensure x3viceStuff/names.json (Schema v5) is present (Ctrl+Menu to reload) or clear search.",
                         true,
                     ));
                 }
@@ -8311,7 +8311,7 @@ impl X3ViceState {
                     items.push(MenuItem::tag(
                         "No Body Morphs Loaded",
                         "Schema v4 names.json".into(),
-                        "Deploy Schema v4 names.json to x3viceStuff/ and press Ctrl+F7.",
+                        "Deploy Schema v4 names.json to x3viceStuff/ and press Ctrl+Menu.",
                         false,
                     ));
                 } else {
@@ -8405,7 +8405,7 @@ impl X3ViceState {
                     items.push(MenuItem::tag(
                         "No Tattoos Loaded",
                         "Schema v4 names.json".into(),
-                        "Deploy Schema v4 names.json to x3viceStuff/ and press Ctrl+F7.",
+                        "Deploy Schema v4 names.json to x3viceStuff/ and press Ctrl+Menu.",
                         false,
                     ));
                 } else {
@@ -8977,7 +8977,7 @@ impl X3ViceState {
                     items.push(MenuItem::tag(
                         "No Items Loaded / Matched",
                         "0 Found".into(),
-                        "Ensure x3viceStuff/names.json is present (Ctrl+F7 to reload) or adjust Gender/Slot filters.",
+                        "Add x3viceStuff/names.json (Ctrl+Menu to reload) or adjust Gender/Slot filters.",
                         true,
                     ));
                 }
@@ -9082,7 +9082,7 @@ impl X3ViceState {
                     items.push(MenuItem::tag(
                         "No Animations Loaded / Matched",
                         "0 Found".into(),
-                        "Ensure x3viceStuff/names.json is present (Ctrl+F7 to reload) or clear search.",
+                        "Ensure x3viceStuff/names.json is present (Ctrl+Menu to reload) or clear search.",
                         true,
                     ));
                 }
@@ -10487,7 +10487,7 @@ impl X3ViceState {
                     items.push(MenuItem::tag(
                         "World Atlas",
                         "No locations in names.json".into(),
-                        "Populate locations[] in x3viceStuff/names.json (Schema v6) & press Ctrl+F7 to hot-reload!",
+                        "Populate locations[] in x3viceStuff/names.json (Schema v6) & press Ctrl+Menu to hot-reload!",
                         true,
                     ));
                 } else if matching.is_empty() {
@@ -11020,7 +11020,7 @@ impl X3ViceState {
                     items.push(MenuItem::tag(
                         "No Missions Loaded",
                         "Schema v3 names.json".into(),
-                        "Place names.json in x3viceStuff/ and press Ctrl+F7 to populate Mission Launcher!",
+                        "Place names.json in x3viceStuff/ and press Ctrl+Menu to populate Mission Launcher!",
                         true,
                     ));
                 } else if self.filtered_mission_indices.is_empty() {
@@ -12311,7 +12311,7 @@ impl X3ViceState {
                 let cap_label = FPS_CAPS
                     .get(self.cfg.fps_cap_idx)
                     .map_or("Uncapped", |&(_, l)| l);
-                items.push(MenuItem::option("Hot-Reload Config & RVAs (Ctrl+F7)", Action::HotReloadAll, "Reloads x3viceConfig.ini, rvas.json, Favourites.ini & WAVs live", true));
+                items.push(MenuItem::option("Hot-Reload Config & RVAs (Ctrl+Menu)", Action::HotReloadAll, "Reloads x3viceConfig.ini, rvas.json, Favourites.ini & WAVs live", true));
                 items.push(MenuItem::submenu("Live Memory Scanner", SubmenuId::MemoryScanner, "Scan & edit Float32/Int32 values in live game RAM", true));
                 items.push(MenuItem::submenu("RVA Bridge Inspector", SubmenuId::RvaInspector, "Inspect hot-loaded rvas.json pointers & main-thread cheat hook", true));
                 if proxy {
@@ -12379,7 +12379,7 @@ impl X3ViceState {
                 items.push(MenuItem::tag("RVA Config", status, "Loaded dynamically outside git from x3viceStuff/rvas.json", true));
                 items.push(MenuItem::toggle("Main-Thread Cheat Hook", hook::is_installed(), Action::ToggleMainHook, "Installs/uninstalls self-validating 5-byte CALL rel32 main-thread dispatcher", true));
                 items.push(MenuItem::tag("Main-Thread Ticks", format!("{} / {}", hook::tick_count(), hook::executed_count()), "Frames & executed cheat calls on game simulation thread", true));
-                items.push(MenuItem::option("Hot-Reload rvas.json (Ctrl+F7)", Action::HotReloadAll, "Reload RVAs, Favourites, Themes, INI & Sounds live", true));
+                items.push(MenuItem::option("Hot-Reload rvas.json (Ctrl+Menu)", Action::HotReloadAll, "Reload RVAs, Favourites, Themes, INI & Sounds live", true));
                 items.push(MenuItem::option("Detach Last Spawned Car", Action::UnlockBuiltinCheats, "Detaches g_LastSpawnedCheatVehicleHandle so next spawn won't despawn it", true));
                 items.push(MenuItem::sep("---Resolved Pointers---"));
                 items.push(MenuItem::tag("LocalPlayerPed*", format!("0x{:X}", self.world.ped_ptr), "Dereferenced CPed pointer", true));
@@ -15218,7 +15218,7 @@ impl X3ViceState {
                     self.push_toast(
                         "Inventory",
                         "Catalog Empty",
-                        "Ensure x3viceStuff/names.json (Schema v5) is loaded (Ctrl+F7).",
+                        "Ensure x3viceStuff/names.json (Schema v5) is loaded (Ctrl+Menu).",
                         Duration::from_secs(3),
                         false,
                     );
@@ -17610,7 +17610,7 @@ impl X3ViceState {
                     self.push_toast(
                         "Mission Launcher",
                         "Catalog Empty",
-                        "Load Schema v3 names.json in x3viceStuff/ and press Ctrl+F7.",
+                        "Load Schema v3 names.json in x3viceStuff/ and press Ctrl+Menu.",
                         Duration::from_secs(4),
                         false,
                     );

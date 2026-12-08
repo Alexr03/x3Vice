@@ -327,7 +327,7 @@
     ("GiveTacticalLoadout", "Gives you 12 weapons across pistols, SMGs, rifles, shotguns, heavy and melee, and equips them."),
     ("GrabLiveCoords", "Copies your current position into the X, Y and Z sliders."),
     ("GrantPedKeyCloner", "Gives your character the Key Cloner and Lockpick abilities."),
-    ("HotReloadAll", "Reloads the config, address table, favourites and sounds without restarting. Shortcut: Ctrl+F7."),
+    ("HotReloadAll", "Reloads the config, address table, favourites and sounds without restarting. Shortcut: Ctrl with the menu key."),
     ("HulkGroundSlamNow", "Slams the ground with a 44 metre shockwave that throws cars and characters into the air."),
     ("IgniteSelfOrNearby(false)", "Sets you on fire. Turn on God Mode first or you will take damage."),
     ("IgniteSelfOrNearby(true)", "Sets fire to up to 8 hostile characters within 32 metres."),

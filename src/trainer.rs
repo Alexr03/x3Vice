@@ -2,7 +2,7 @@
 //! and bounded Live Memory Scanner for x3Vice.
 //!
 //! Zero game-specific RVAs or hashes are hardcoded in source: all addresses are
-//! dynamically loaded (and hot-reloaded on `Ctrl+F7`) from `<x3viceStuff>/rvas.json`.
+//! dynamically loaded (and hot-reloaded on `Ctrl+Menu`) from `<x3viceStuff>/rvas.json`.
 //! Every guest memory access is guarded by Win32 `VirtualQuery` protection checks.
 
 use std::path::Path;

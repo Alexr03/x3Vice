@@ -2,7 +2,7 @@
 //!
 //! Zero game-specific names or hashes are embedded in source: all human-readable
 //! labels for peds, vehicles, weapons, and outfits are loaded dynamically (and
-//! hot-reloaded on `Ctrl+F7`) from `<x3viceStuff>/names.json`.
+//! hot-reloaded on `Ctrl+Menu`) from `<x3viceStuff>/names.json`.
 //!
 //! Uses a small self-contained std-only JSON parser so compile times stay fast
 //! and zero extra crate dependencies are required.

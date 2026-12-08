@@ -865,7 +865,7 @@ fn relabel(key: &str) -> Option<&'static str> {
         ("ResetAllToVanilla", "Reset Everything"),
         ("ResetMenuSettings", "Reset Menu Settings"),
         ("CoopRefreshLanHosts", "Find Nearby Hosts"),
-        ("HotReloadAll", "Reload Settings (Ctrl+F7)"),
+        ("HotReloadAll", "Reload Settings"),
         ("OpenSub(MemoryScanner)", "Memory Scanner"),
         ("OpenSub(RvaInspector)", "Address Table"),
         ("StopCatalogAnim(true)", "Stop Animation Now"),

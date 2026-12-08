@@ -3148,7 +3148,7 @@ pub fn shutdown() {
     plugins::unload_all_plugins();
 }
 
-/// Asks the menu to reload its config and address table, as Ctrl+F7 does.
+/// Asks the menu to reload its config and address table, as Ctrl+Menu does.
 /// The feature test: opens the menu on page `n` of a fixed list, or closes it when there is no
 /// such page. `false` when the menu was busy.
 pub fn test_show_page(n: usize) -> bool {
