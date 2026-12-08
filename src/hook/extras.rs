@@ -56,10 +56,10 @@ pub const EXTRAS: &[Extra] = &[
     /* 26 */ Extra { label: "Bring Second Character", desc: "Moves the story's other lead to just in front of you.", kind: Kind::Action },
     /* 27 */ Extra { label: "Fast Health Recharge", desc: "Your health comes back five times faster.", kind: Kind::Hold(60) },
     /* 28 */ Extra { label: "Sweaty", desc: "Covers your character in sweat. Turn it off to dry.", kind: Kind::Toggle },
-    /* 29 */ Extra { label: "Spawn Ped (Script Route)", desc: "Experimental. Copies the nearest ped (or you) 3 m ahead through the game's own script. Does nothing until enabled in natives.txt; see script_spawn.log.", kind: Kind::Action },
-    /* 30 */ Extra { label: "Switch Character (Script Route)", desc: "Experimental. Switches between Jason and Lucia through the game's own script. Does nothing until enabled in natives.txt; see script_spawn.log.", kind: Kind::Action },
-    /* 31 */ Extra { label: "Give Weapon (Script Route)", desc: "Experimental. Gives you one fixed weapon, the Vom Feuer VF5, through a script function written at run time. Does nothing until enabled in natives.txt; see script_spawn.log.", kind: Kind::Action },
-    /* 32 */ Extra { label: "Spawn Vehicle (Script Route)", desc: "Experimental. Copies the vehicle you are in (or the menu's last one) 5 m ahead through a script function written at run time. Does nothing until enabled in natives.txt; see script_spawn.log.", kind: Kind::Action },
+    /* 29 */ Extra { label: "Spawn Ped (Script Route)", desc: "Experimental. Copies the nearest ped in front of you. Off until enabled for testing.", kind: Kind::Action },
+    /* 30 */ Extra { label: "Switch Character (Script Route)", desc: "Experimental. Switches between Jason and Lucia. Off until enabled for testing.", kind: Kind::Action },
+    /* 31 */ Extra { label: "Give Weapon (Script Route)", desc: "Experimental. Gives you a Vom Feuer VF5. Off until enabled for testing.", kind: Kind::Action },
+    /* 32 */ Extra { label: "Spawn Vehicle (Script Route)", desc: "Experimental. Copies your vehicle 5 m ahead. Off until enabled for testing.", kind: Kind::Action },
 ];
 
 /// The game's blips made by Minimap Blips: entity pointer and blip id.
