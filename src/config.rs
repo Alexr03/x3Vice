@@ -451,9 +451,10 @@ pub const PRESET_COLOURS: &[(&str, [u8; 3])] = &[
     ("Warm Daylight", [255, 248, 235]),
 ];
 
-/// Available open/close hotkeys (default: F7 = 0x76, keeping F8 free for Host shader capture).
+/// Available open/close hotkeys (default: Page Down = 0x22, keeping F8 free for Host shader capture).
 pub const OPEN_KEYS: &[(&str, u8)] = &[
-    ("F7 (Default)", 0x76),
+    ("Page Down (Default)", 0x22),
+    ("F7", 0x76),
     ("F8 (Classic x3Vice)", 0x77),
     ("F4", 0x73),
     ("F5", 0x74),
@@ -760,7 +761,7 @@ impl Default for X3ViceConfig {
         let t = &THEMES[THEMES.len() - 1]; // x3Vice
         Self {
             sync_with_config: true,
-            open_key_vk: 0x76, // VK_F7
+            open_key_vk: 0x22, // Page Down
             menu_pos_x: 0.0,
             menu_pos_y: 0.0,
             titlebox_globe: false,
@@ -820,7 +821,7 @@ impl Default for X3ViceConfig {
             freecam_up_vk: 0x20,     // Space
             freecam_down_vk: 0x11,   // Ctrl
             freecam_turbo_vk: 0x10,  // Shift
-            freecam_toggle_vk: 0x00, // None
+            freecam_toggle_vk: 0x21, // Page Up
             disable_all_npcs: false,
             disable_all_traffic: false,
             ped_density: 1.0,

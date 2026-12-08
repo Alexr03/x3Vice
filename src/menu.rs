@@ -150,7 +150,7 @@ impl LiveBridge {
     pub const fn new() -> Self {
         Self {
             menu_open: AtomicBool::new(false),
-            open_vk: AtomicU32::new(0x76), // VK_F7
+            open_vk: AtomicU32::new(0x22), // Page Down
             ambient_override: AtomicBool::new(false),
             ambient_level_bits: AtomicU32::new(0.22f32.to_bits()),
             ambient_r_bits: AtomicU32::new(0.84f32.to_bits()),
@@ -20530,7 +20530,7 @@ impl X3ViceState {
                 self.cfg.freecam_up_vk = 0x20;
                 self.cfg.freecam_down_vk = 0x11;
                 self.cfg.freecam_turbo_vk = 0x10;
-                self.cfg.freecam_toggle_vk = 0x00;
+                self.cfg.freecam_toggle_vk = 0x21;
                 self.pending_rebind = None;
                 self.sync_bridge();
                 if self.cfg.sync_with_config {

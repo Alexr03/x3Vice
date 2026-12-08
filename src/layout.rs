@@ -1005,7 +1005,7 @@ pub(super) fn build(state: &X3ViceState, sub: SubmenuId) -> Vec<MenuItem> {
     for row in pg.rows {
         match row {
             Head(label) => out.push(MenuItem::sep(&format!("---{label}---"))),
-            Open(label, to) => out.push(MenuItem::submenu(label, *to, "", true)),
+            Open(label, to) => out.push(MenuItem::submenu(label, *to, redescribe(&format!("OpenSub({to:?})")).unwrap_or(""), true)),
             Take(src, keys) => {
                 if !cache.iter().any(|(s, _)| s == src) {
                     cache.push((*src, state.build_items_raw(*src)));

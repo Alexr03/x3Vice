@@ -30,7 +30,7 @@ captured. Turn "Block ALL Game Input While Menu Open" on in System > Settings to
 1. Download the zip from [Releases](https://github.com/Alexr03/x3Vice/releases) and unzip it.
 2. Drag `x3Vice.dll` and the `x3viceStuff` folder into larp's mods folder,
    `%LOCALAPPDATA%\larp\mods` (make it if it is not there).
-3. Start the game and press F7. The key is `open_key` in `x3viceStuff/x3viceConfig.ini`, and can
+3. Start the game and press Page Down (Page Up toggles no-clip). The key is `open_key` in `x3viceStuff/x3viceConfig.ini`, and can
    be changed in System > Settings.
 
 That is the whole install, and updating is the same drag: your settings and saved data are not

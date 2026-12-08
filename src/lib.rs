@@ -4513,7 +4513,7 @@ mod tests {
         );
         clear_capture_close_latch();
         BRIDGE.awaiting_rebind.store(false, Ordering::Relaxed);
-        BRIDGE.open_vk.store(0x76, Ordering::Relaxed); // VK_F7
+        BRIDGE.open_vk.store(0x22, Ordering::Relaxed); // Page Down
         PAD_TOGGLE_CHORD_ACTIVE.store(false, Ordering::Relaxed);
 
         // Verify unhooked OS input resolver succeeds on Windows.
@@ -4525,7 +4525,7 @@ mod tests {
             s.pending_rebind = None;
             s.close_menu();
         });
-        assert!(blocks_game_vk(0x76));
+        assert!(blocks_game_vk(0x22));
         for vk in [0x25u32, 0x26, 0x27, 0x28, 0x57, 0x41, 0x53, 0x44, 0x0D, 0x08, 0x20, 0x1B] {
             assert!(!blocks_game_vk(vk), "expected vk {vk:#x} unblocked while closed");
         }
@@ -4537,7 +4537,7 @@ mod tests {
         set_block_all_game_input_while_open(true);
         with_state_mut(|s| s.open_menu());
         assert!(blocks_game_all_analog_and_mouse());
-        for vk in [0x01u32, 0x02, 0x25, 0x26, 0x27, 0x28, 0x57, 0x41, 0x53, 0x44, 0x0D, 0x1B, 0x76] {
+        for vk in [0x01u32, 0x02, 0x25, 0x26, 0x27, 0x28, 0x57, 0x41, 0x53, 0x44, 0x0D, 0x1B, 0x22] {
             assert!(blocks_game_vk(vk), "expected vk {vk:#x} blocked in default-ON mode while open");
         }
         assert!(blocks_game_char());
@@ -4545,7 +4545,7 @@ mod tests {
 
         // 2b. Optional OFF mode (`block_all_game_input_while_open = false`): ONLY Arrow Keys (0x25..=0x28) + open_vk are blocked!
         set_block_all_game_input_while_open(false);
-        for vk in [0x25u32, 0x26, 0x27, 0x28, 0x76] {
+        for vk in [0x25u32, 0x26, 0x27, 0x28, 0x22] {
             assert!(blocks_game_vk(vk), "expected arrow/open vk {vk:#x} blocked while open");
             assert!(blocks_key(vk), "blocks_key must match blocks_game_vk for {vk:#x}");
         }
