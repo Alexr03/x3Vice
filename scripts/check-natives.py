@@ -69,7 +69,8 @@ def key_of(var, line):
     return None
 
 
-for name in ("src/hook.rs", "src/hook/extras.rs", "src/hook/esp.rs", "src/hook/script_spawn.rs"):
+for name in ("src/hook.rs", "src/hook/extras.rs", "src/hook/esp.rs", "src/hook/script_spawn.rs",
+             "src/hook/script_calls.rs"):
     text = (ROOT / name).read_text(encoding="utf-8")
     lines = text.split("\n")
     for m in re.finditer(r"natives::call\(", text):

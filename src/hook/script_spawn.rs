@@ -30,11 +30,11 @@ const BUILD_SCOPE_EXIT: u64 = 0x64_4920;
 /// to set that byte by hand before its call (gta6_profile.cpp:871-873, TRAINER.md:287).
 const BUILD_VM_INVOKE: u64 = 0x5_1860;
 /// Name hash of script module `native` (SHVI samples/trainer/trainer.hpp:921, TRAINER.md:282).
-const NATIVE_PROGRAM: u32 = 0x4839_1B87;
+pub(super) const NATIVE_PROGRAM: u32 = 0x4839_1B87;
 /// Where a program keeps its own name hash, u32 (SHVI src/games/gta6/vi_script.h:524).
 const PROGRAM_NAME_HASH_AT: u64 = 0x10;
 /// Code offset of the ped wrapper in that program (trainer.hpp:921, TRAINER.md:282).
-const PED_WRAPPER_PC: u32 = 0x1_8247;
+pub(super) const PED_WRAPPER_PC: u32 = 0x1_8247;
 /// Its argument cells, returning one (trainer.hpp:916 and 1105-1113; gta6_profile.cpp:2170).
 const PED_WRAPPER_ARGS: usize = 13;
 /// Engine helper `pin(holder[4], object)`: a strong handle (table 2) owned by the current
@@ -58,13 +58,17 @@ const TASK_RESULT_AT: u64 = 0x28;
 // ===== end of build-specific constants =====
 
 /// How long a task is watched (it completes in about 200 ms, TRAINER.md:334).
-const WATCH: Duration = Duration::from_secs(3);
+pub(super) const WATCH: Duration = Duration::from_secs(3);
 
 /// The 16 bytes the pin helper fills: handle, instance id, registration, second handle.
 #[repr(C, align(16))]
 struct Holder([u32; 4]);
 
-struct Job {
+pub(super) struct Job {
+    what: &'static str,
+    /// The finished task holds an entity; otherwise it is only kept alive for `hold`.
+    entity: bool,
+    hold: Duration,
     task: u64,
     /// Boxed so its address never moves while the engine may hold it.
     holder: Box<Holder>,
@@ -142,16 +146,51 @@ fn task_state(task: u64) -> (Option<u8>, [u64; 2]) {
     )
 }
 
+/// One call of a script function of module `native` that returns a task.
+pub(super) struct Request<'a> {
+    pub what: &'static str,
+    /// Code offset of the function in the program.
+    pub pc: u32,
+    pub argv: &'a [u64],
+    /// It creates an entity: a script instance must be able to own one, and the finished task
+    /// holds it. Otherwise the task is only pinned for `hold`.
+    pub entity: bool,
+    pub hold: Duration,
+}
+
+/// The start of every request: the title line, the build gate, and the one job slot (free).
+pub(super) fn begin(base: u64, rvas: &RvaTable, title: &str) -> Option<std::sync::MutexGuard<'static, Option<Job>>> {
+    log(&format!("--- {title}"));
+    if let Err(why) = gate(base, rvas) {
+        log(&format!("stopped: {why}"));
+        return None;
+    }
+    let job = JOB.try_lock().ok()?;
+    if job.is_some() {
+        log("stopped: the last request is still being watched");
+        return None;
+    }
+    Some(job)
+}
+
+/// Module `native` of the running story script, logged.
+pub(super) fn find_native(base: u64, rvas: &RvaTable) -> Option<u64> {
+    let mut reader = trainer::FastSafeReader::new();
+    let Some(thread) = find_main_story_script_thread(base, rvas, &mut reader) else {
+        log("stopped: the main story script is not running");
+        return None;
+    };
+    let Some(prog) = native_program(rvas, thread, &mut reader) else {
+        log("stopped: program 0x48391B87 (native) is not among the story program's imports");
+        return None;
+    };
+    log(&format!("story thread {thread:#x}, native program {prog:#x}"));
+    Some(prog)
+}
+
 /// The menu action, on the game tick: makes the request and leaves a job for [`tick`].
 pub(super) fn start(base: u64, rvas: &RvaTable) {
-    log("--- Spawn Ped (Script Route)");
-    if let Err(why) = gate(base, rvas) {
-        return log(&format!("stopped: {why}"));
-    }
-    let Ok(mut job) = JOB.try_lock() else { return };
-    if job.is_some() {
-        return log("stopped: the last request is still being watched");
-    }
+    let Some(mut job) = begin(base, rvas, "Spawn Ped (Script Route)") else { return };
     let Some(me) = read_local_ped(base, rvas) else { return log("stopped: no player ped") };
     let (Some((_, fwd, _, pos)), Some(me_h)) =
         (trainer::read_entity_basis_and_pos(me, rvas), get_entity_script_handle(base, rvas, me))
@@ -176,14 +215,14 @@ pub(super) fn start(base: u64, rvas: &RvaTable) {
         at[2]
     ));
 
-    let mut reader = trainer::FastSafeReader::new();
-    let Some(thread) = find_main_story_script_thread(base, rvas, &mut reader) else {
-        return log("stopped: the main story script is not running");
-    };
-    let Some(prog) = native_program(rvas, thread, &mut reader) else {
-        return log("stopped: program 0x48391B87 (native) is not among the story program's imports");
-    };
-    log(&format!("story thread {thread:#x}, native program {prog:#x}; entering the story script scope"));
+    let Some(prog) = find_native(base, rvas) else { return };
+    run(base, rvas, &mut job, prog, &Request { what: "ped", pc: PED_WRAPPER_PC, argv: &argv, entity: true, hold: WATCH });
+}
+
+/// Calls the function inside the story script's scope, pins the task it returns and leaves it
+/// in `job` for [`tick`]. `job` is the free slot [`begin`] returned.
+pub(super) fn run(base: u64, rvas: &RvaTable, job: &mut Option<Job>, prog: u64, req: &Request) {
+    log("entering the story script scope");
     let Some(scope) = story_script_scope(base, rvas) else {
         return log("stopped: the story script scope could not be entered");
     };
@@ -192,27 +231,31 @@ pub(super) fn start(base: u64, rvas: &RvaTable) {
         return log("stopped: no VM pointer in the scope");
     }
 
-    log(&format!("vm {vm:#x}; asking the engine which script instance would own the ped"));
-    // SAFETY: `gate` saw a function start at this fixed address of the one build it accepts;
-    // it takes one pointer and writes a u32 through it (SHVI gta6_profile.cpp:1502).
-    let owner_of: extern "system" fn(*mut u32) -> u8 = unsafe { std::mem::transmute((base + RVA_OWNER) as usize) };
-    let mut owner = 0u32;
-    owner_of(&mut owner);
-    if owner == 0 {
-        return log("stopped: owner instance 0, no script instance here may own a ped (nothing was called)");
+    log(&format!("vm {vm:#x}"));
+    if req.entity {
+        log("asking the engine which script instance would own the entity");
+        // SAFETY: `gate` saw a function start at this fixed address of the one build it accepts;
+        // it takes one pointer and writes a u32 through it (SHVI gta6_profile.cpp:1502).
+        let owner_of: extern "system" fn(*mut u32) -> u8 = unsafe { std::mem::transmute((base + RVA_OWNER) as usize) };
+        let mut owner = 0u32;
+        owner_of(&mut owner);
+        if owner == 0 {
+            return log("stopped: owner instance 0, no script instance here may own an entity (nothing was called)");
+        }
+        log(&format!("owner instance {owner}"));
     }
 
-    log(&format!("owner instance {owner}; calling the wrapper at {PED_WRAPPER_PC:#x}"));
-    let desc = ScrFnDesc16 { fn_pc: PED_WRAPPER_PC, flags: 0, prog_ptr: prog };
+    log(&format!("calling the {} function at {:#x} with cells {:x?}", req.what, req.pc, req.argv));
+    let desc = ScrFnDesc16 { fn_pc: req.pc, flags: 0, prog_ptr: prog };
     // SAFETY: `gate` matched this address to the build whose function it is; same signature
     // as the mission launcher's call, which runs the same way inside this scope.
     let invoke: extern "system" fn(*mut std::ffi::c_void, *const ScrFnDesc16, u32, *const u64, *mut u64, u32) =
         unsafe { std::mem::transmute((base + rvas.fn_scr_vm_invoke_method) as usize) };
     let mut task = 0u64;
-    invoke(vm as *mut std::ffi::c_void, &desc, PED_WRAPPER_ARGS as u32, argv.as_ptr(), &mut task, 1);
-    log(&format!("the wrapper returned {task:#x}"));
+    invoke(vm as *mut std::ffi::c_void, &desc, req.argv.len() as u32, req.argv.as_ptr(), &mut task, 1);
+    log(&format!("the function returned {task:#x}"));
     // A call that did not run hands the first argument back (TRAINER.md:287).
-    if task <= 0x10000 || task == model {
+    if task <= 0x10000 || Some(&task) == req.argv.first() {
         return log("stopped: no task came back");
     }
     let (status, made) = task_state(task);
@@ -220,7 +263,10 @@ pub(super) fn start(base: u64, rvas: &RvaTable) {
     if status.is_none() {
         return log("stopped: the task cannot be read");
     }
-    if status == Some(TASK_DONE) {
+    if status == Some(TASK_DONE) && !req.entity {
+        // For an item this is the engine's refusal (SHVI trainer.hpp:700); pinned all the same, as there.
+        log("the task came back already complete (status 5): refused at once, or done within the call");
+    } else if status == Some(TASK_DONE) {
         return if made == [0, 0] {
             log("REFUSED at once: the task is complete with no entity (owner, model or pool); choose it again to retry")
         } else {
@@ -239,7 +285,7 @@ pub(super) fn start(base: u64, rvas: &RvaTable) {
     if holder.0[0] != 0 && !pinned {
         unpin(base, &mut holder);
     }
-    *job = Some(Job { task, holder, pinned, since: Instant::now(), last: status });
+    *job = Some(Job { what: req.what, entity: req.entity, hold: req.hold, task, holder, pinned, since: Instant::now(), last: status });
     PENDING.store(true, Ordering::Relaxed);
     drop(scope);
     log("left the scope; watching the task");
@@ -272,8 +318,9 @@ pub(super) fn tick() {
         job.last = status;
         log(&format!("task status {status:?} after {} ms", job.since.elapsed().as_millis()));
     }
-    let timed_out = job.since.elapsed() > WATCH;
-    if status.is_some() && status != Some(TASK_DONE) && !timed_out {
+    let timed_out = job.since.elapsed() > job.hold;
+    // A task with no entity to read is held for the whole time, done or not (SHVI trainer.hpp:742-745).
+    if status.is_some() && !timed_out && !(job.entity && status == Some(TASK_DONE)) {
         return;
     }
     if job.pinned {
@@ -288,10 +335,13 @@ pub(super) fn tick() {
         }
     }
     match status {
+        _ if !job.entity => {
+            log(&format!("{}: released after {} ms, last status {status:?}", job.what, job.since.elapsed().as_millis()));
+        }
         Some(TASK_DONE) if made != [0, 0] => report(made),
         Some(TASK_DONE) => log("FAILED: the task completed with no entity"),
         None => log("FAILED: the task is no longer readable"),
-        Some(s) => log(&format!("FAILED: still status {s} after 3 s")),
+        Some(s) => log(&format!("FAILED: still status {s} after {} s", job.hold.as_secs())),
     }
     *slot = None;
     PENDING.store(false, Ordering::Relaxed);

@@ -57,6 +57,9 @@ pub const EXTRAS: &[Extra] = &[
     /* 27 */ Extra { label: "Fast Health Recharge", desc: "Your health comes back five times faster.", kind: Kind::Hold(60) },
     /* 28 */ Extra { label: "Sweaty", desc: "Covers your character in sweat. Turn it off to dry.", kind: Kind::Toggle },
     /* 29 */ Extra { label: "Spawn Ped (Script Route)", desc: "Experimental. Copies the nearest ped (or you) 3 m ahead through the game's own script. Does nothing until enabled in natives.txt; see script_spawn.log.", kind: Kind::Action },
+    /* 30 */ Extra { label: "Switch Character (Script Route)", desc: "Experimental. Switches between Jason and Lucia through the game's own script. Does nothing until enabled in natives.txt; see script_spawn.log.", kind: Kind::Action },
+    /* 31 */ Extra { label: "Give Weapon (Script Route)", desc: "Experimental. Gives you one fixed weapon, the Vom Feuer VF5, through a script function written at run time. Does nothing until enabled in natives.txt; see script_spawn.log.", kind: Kind::Action },
+    /* 32 */ Extra { label: "Spawn Vehicle (Script Route)", desc: "Experimental. Copies the vehicle you are in (or the menu's last one) 5 m ahead through a script function written at run time. Does nothing until enabled in natives.txt; see script_spawn.log.", kind: Kind::Action },
 ];
 
 /// The game's blips made by Minimap Blips: entity pointer and blip id.
@@ -402,6 +405,19 @@ pub(super) fn apply(base: u64, rvas: &RvaTable, id: u16, on: bool) {
                 script_spawn::start(base, rvas);
             } else {
                 script_spawn::log("Spawn Ped (Script Route) is switched off: no feat_script_spawn_ped route in natives.txt");
+            }
+        }
+        30..=32 => {
+            // Dormant like 29: each has its own key, which natives.txt ships without.
+            let (key, start): (_, fn(u64, &RvaTable)) = match id {
+                30 => ("feat_script_switch_character", script_calls::switch_character),
+                31 => ("feat_script_give_weapon", script_calls::give_weapon),
+                _ => ("feat_script_spawn_vehicle", script_calls::spawn_vehicle),
+            };
+            if natives::prefer(key, 0).is_some() {
+                start(base, rvas);
+            } else {
+                script_spawn::log(&format!("{} is switched off: no {key} route in natives.txt", EXTRAS[id as usize].label));
             }
         }
         _ => {}

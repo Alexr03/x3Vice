@@ -230,7 +230,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
                 "FlipVehicleUpright", "ToggleVehEnginePower", "ToggleVehRadioMute", "OpenSub(VehicleDoors)",
                 "WarpIntoLastVehicle", "StealNearestVehicle", "DeleteCurrentVehicle",
             ]),
-            Extra(&[4, 6, 7, 17]),
+            Extra(&[4, 6, 7, 17, 32]),
         ] },
         // 12 V_PROTECT
         Page { title: "Protection & Security", like: S::VehicleOptions, rows: &[
@@ -353,6 +353,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
                 "OpenTextPrompt(WeaponSearch)", "ClearWeaponSearch", "CycleWeaponCategory", "ScanLiveWeapons",
                 "GiveLiveWeapon", "=No Weapons",
             ]),
+            Extra(&[31]),
             Head("My Loadout"),
             Own("Give My Loadout", Action::LoadoutGive, "Gives you every weapon you added to My Loadout. It is kept between sessions.", None),
             Own("Add Last Weapon", Action::LoadoutAddLast, "Adds the weapon you last took from the list to My Loadout.", None),
@@ -446,7 +447,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Head("Nearest Ped"),
             Extra(&[18, 19, 20, 21, 22, 23]),
             Head("Second Character"),
-            Extra(&[25, 26]),
+            Extra(&[25, 26, 30]),
         ] },
         // 35 PED_SPAWN
         Page { title: "Spawn Ped", like: S::PedSpawner, rows: &[

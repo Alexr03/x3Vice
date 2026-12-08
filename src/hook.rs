@@ -39,6 +39,7 @@ use crate::natives::{self, Arg};
 
 pub mod esp;
 pub mod extras;
+mod script_calls;
 mod script_spawn;
 
 /// Bitmask flags for continuous per-frame / periodic main-thread trainer loops.
