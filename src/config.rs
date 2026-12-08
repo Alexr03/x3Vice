@@ -894,11 +894,12 @@ impl X3ViceConfig {
             && self.font_options == theme.font_options
     }
 
-    pub fn open_key_label(&self) -> &'static str {
+    /// The open key's name; a key set in the config file need not be one the row cycles through.
+    pub fn open_key_label(&self) -> String {
         OPEN_KEYS
             .iter()
             .find(|&&(_, vk)| vk == self.open_key_vk)
-            .map_or("F7", |&(label, _)| label)
+            .map_or_else(|| vk_name(self.open_key_vk), |&(label, _)| label.to_owned())
     }
 
     pub fn open_key_short(&self) -> &'static str {

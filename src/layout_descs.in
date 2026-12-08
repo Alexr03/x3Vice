@@ -352,6 +352,7 @@
     ("OpenSub(LiveStatsBrowser)", "Opens a list of every game stat found, which you can search and edit."),
     ("OpenSub(MemoryScanner)", "Search for and edit decimal and whole-number values in the game's memory."),
     ("OpenSub(MissionLauncher)", "Start story missions, with a chapter filter, search, shuffle and abort."),
+    ("OpenSub(NpcWeaponAssign)", "Give a weapon to the nearest ped or all nearby peds, or disarm them. Animals are skipped."),
     ("OpenSub(PlayerProofs)", "Choose which damage types you are immune to: bullets, fire, collisions, melee, explosions and projectiles."),
     ("OpenSub(RvaInspector)", "Shows the loaded game address table and the state of the menu's cheat updates."),
     ("OpenSub(SavedOutfits)", "Save, load and delete whole outfits, including height and body shape."),

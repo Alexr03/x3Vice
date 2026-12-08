@@ -12602,7 +12602,7 @@ impl X3ViceState {
                 if has_trainer {
                     items.push(MenuItem::submenu("FreeCam Keybinds", SubmenuId::SettingsFreeCamBinds, "Rebind FreeCam movement, Up/Down, Turbo & Quick Toggle (WASD / ZQSD / Arrows / Custom)", true));
                 }
-                items.push(MenuItem::slider("Open Keybind", self.cfg.open_key_label().into(), Action::CycleOpenKey, "Keyboard toggle hotkey (Gamepad: RB/R1 + D-Pad Left)", true));
+                items.push(MenuItem::slider("Open Keybind", self.cfg.open_key_label(), Action::CycleOpenKey, "Keyboard toggle hotkey (Gamepad: RB/R1 + D-Pad Left)", true));
                 items.push(MenuItem::slider("Controller Prompts", self.cfg.controller_glyphs_label().into(), Action::CycleControllerGlyphs, "Auto-detect or force Xbox vs PlayStation (PS5 DualSense) button glyphs!", true));
                 items.push(MenuItem::slider(
                     "Menu Language",
