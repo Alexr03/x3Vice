@@ -58,8 +58,8 @@ pub const EXTRAS: &[Extra] = &[
     /* 28 */ Extra { label: "Sweaty", desc: "Covers your character in sweat. Turn it off to dry.", kind: Kind::Toggle },
     /* 29 */ Extra { label: "Spawn Ped (Script Route)", desc: "Experimental. Copies the nearest ped in front of you, through the game's own script.", kind: Kind::Action },
     /* 30 */ Extra { label: "Switch Character (Script Route)", desc: "Experimental. Switches between Jason and Lucia, through the game's own script.", kind: Kind::Action },
-    /* 31 */ Extra { label: "Give Weapon (Script Route)", desc: "Experimental. Gives you a Vom Feuer VF5. Off until enabled for testing.", kind: Kind::Action },
-    /* 32 */ Extra { label: "Spawn Vehicle (Script Route)", desc: "Experimental. Copies your vehicle 5 m ahead. Off until enabled for testing.", kind: Kind::Action },
+    /* 31 */ Extra { label: "Give Weapon (Script Route)", desc: "Experimental. Gives you a Vom Feuer VF5, through the game's own script.", kind: Kind::Action },
+    /* 32 */ Extra { label: "Spawn Vehicle (Script Route)", desc: "Experimental. Copies your vehicle, or the nearest one, 5 m ahead of you.", kind: Kind::Action },
 ];
 
 /// The game's blips made by Minimap Blips: entity pointer and blip id.

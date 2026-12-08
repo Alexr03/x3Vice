@@ -3149,6 +3149,11 @@ pub fn shutdown() {
 }
 
 /// Asks the menu to reload its config and address table, as Ctrl+F7 does.
+/// Opens or closes the menu at the next input poll, as the open key would (the feature test).
+pub fn request_toggle() {
+    PENDING_WNDPROC_OPEN.store(true, Ordering::Release);
+}
+
 pub fn request_reload() {
     PENDING_WNDPROC_RELOAD.store(true, Ordering::Release);
 }

@@ -264,6 +264,59 @@ fn place(code: u64, slot: u64, bytes: &[u8]) -> Result<u32, String> {
     Ok((to - code) as u32)
 }
 
+/// Where the function goes when no page is free after the code, which is the case under an
+/// emulator that reserves the whole window (seen under larp, 2026-12-08): the last 256 bytes of
+/// the committed read-write view that holds the program's end, as ScriptHook VI does
+/// (gta6_profile.cpp:520-544). Those bytes and 4 KiB before them must be zero (or hold this same
+/// function already), and the view must reach at least 4 KiB past the program's end, so nothing
+/// the game uses is overwritten. This is the one place x3Vice writes into the script program's
+/// own allocation.
+fn place_in_tail(prog: u64, rvas: &RvaTable, code: u64, slot: u64, bytes: &[u8]) -> Result<u32, String> {
+    use windows_sys::Win32::System::Memory::MEM_COMMIT;
+    const TAIL: u64 = 0x100;
+    let mut last = code + u64::from(NATIVE_CODE_SIZE);
+    let imports = trainer::safe_read::<u64>((prog + rvas.scr_prog_imports_ptr) as usize).unwrap_or(0);
+    let count = trainer::safe_read::<u32>((prog + rvas.scr_prog_imports_cnt) as usize).unwrap_or(0);
+    if imports > last && count < 4096 {
+        last = last.max(imports + u64::from(count) * 24);
+    }
+    // SAFETY: plain data, all zero is a valid value.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: only fills `info`, whose size is passed.
+    if unsafe { VirtualQuery(last as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0
+        || info.State != MEM_COMMIT
+        || info.Protect != PAGE_READWRITE
+    {
+        return Err("the program's end is not in a committed read-write view".into());
+    }
+    let end = info.BaseAddress as u64 + info.RegionSize as u64;
+    let stub = end - TAIL;
+    if stub < last + PAGE_SIZE || end - code > 0x8000_0000 {
+        return Err("the view does not reach 4 KiB past the program's end, or lies beyond 2 GiB".into());
+    }
+    assert!(bytes.len() as u64 <= SLOT && (slot + 1) * SLOT <= TAIL);
+    let to = stub + slot * SLOT;
+    let Some(tail) = trainer::safe_read::<[u8; 0x1100]>((stub - PAGE_SIZE) as usize) else {
+        return Err("the view's tail cannot be read".into());
+    };
+    // Each 64-byte slot is either still zero or already holds what an earlier call put there.
+    let slot_at = |s: u64| &tail[(PAGE_SIZE + s * SLOT) as usize..(PAGE_SIZE + (s + 1) * SLOT) as usize];
+    let ours = slot_at(slot)[..bytes.len()] == *bytes;
+    let clean = tail[..PAGE_SIZE as usize].iter().all(|b| *b == 0)
+        && (0..TAIL / SLOT).all(|s| s == slot && ours || s != slot && s < 2 || slot_at(s).iter().all(|b| *b == 0))
+        && (ours || slot_at(slot).iter().all(|b| *b == 0));
+    if !clean {
+        return Err("the view's tail is in use".into());
+    }
+    if !ours {
+        log(&format!("no free page: writing the function into the zero tail of the program's view at {to:#x}"));
+        // SAFETY: `to..to + len` lies in the last 256 bytes of a committed read-write view,
+        // checked zero just above and 4 KiB clear of the program's end; `bytes` is our buffer.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, bytes.len()) };
+    }
+    Ok((to - code) as u32)
+}
+
 /// Switch to the other story character: the game's own `native.func_029143` with the other
 /// lead's hash, no cancellation token and the flags 0, 1, 0 that scripts pass (trainer.hpp:1388-1396).
 pub(super) fn switch_character(base: u64, rvas: &RvaTable) {
@@ -320,7 +373,7 @@ pub(super) fn give_weapon(base: u64, rvas: &RvaTable) {
         Err(why) => return log(&format!("stopped: {why}")),
     };
     log(&format!("item {WEAPON_VOM_FEUER_VF5:#010x}; writing {} bytes of script function {function:02x?} to a page of our own", function.len()));
-    let pc = match place(code, 0, &function) {
+    let pc = match place(code, 0, &function).or_else(|_| place_in_tail(prog, rvas, code, 0, &function)) {
         Ok(pc) => pc,
         Err(why) => return log(&format!("stopped: {why} (nothing was written or called)")),
     };
@@ -341,9 +394,12 @@ pub(super) fn spawn_vehicle(base: u64, rvas: &RvaTable) {
     let Some(heading) = natives::call(0x91D0AAF83DCF226A /* ENTITY::GET_ENTITY_HEADING */, &[Arg::H(me_h.0)]) else {
         return log("stopped: GET_ENTITY_HEADING failed");
     };
-    let model = active_or_last_vehicle(base, rvas).map_or(0, read_entity_model_hash64);
+    // Your vehicle, else the nearest one within 120 m.
+    let model = active_or_last_vehicle(base, rvas)
+        .or_else(|| trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, pos, 120.0, &[me], 16).into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, v)| v))
+        .map_or(0, read_entity_model_hash64);
     if model == 0 {
-        return log("stopped: no vehicle to copy (get in one first)");
+        return log("stopped: no vehicle to copy (none within 120 m)");
     }
     let at = [pos[0] + fwd[0] * 5.0, pos[1] + fwd[1] * 5.0, pos[2]];
     let argv = vehicle_args(model, at, natives::ret_f32(heading));
@@ -358,7 +414,7 @@ pub(super) fn spawn_vehicle(base: u64, rvas: &RvaTable) {
     };
     let function = vehicle_function(ped_fn, VEHICLE_NATIVE_RVA);
     log(&format!("writing {} bytes of script function {function:02x?} to a page of our own", function.len()));
-    let pc = match place(code, 1, &function) {
+    let pc = match place(code, 1, &function).or_else(|_| place_in_tail(prog, rvas, code, 1, &function)) {
         Ok(pc) => pc,
         Err(why) => return log(&format!("stopped: {why} (nothing was written or called)")),
     };

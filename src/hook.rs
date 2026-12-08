@@ -6693,8 +6693,12 @@ fn feature_test_tick(tick: u64) {
         if n % 4 == 0 && let Some(&id) = only.get(n / 4) {
             log(format!("only: extra {id}"));
             let state = HOOK_STATE.try_lock().ok().and_then(|g| g.as_ref().map(|h| (h.base, Arc::clone(&h.rvas))));
-            if let Some((base, rvas)) = state {
-                extras::apply(base, &rvas, id, true);
+            match (id, state) {
+                // Not extras: 9999 opens or closes the menu, 9998 writes a picture of the frame.
+                (9999, _) => crate::request_toggle(),
+                (9998, _) => crate::gpu::request_composited_png(std::env::temp_dir().join("x3vice-menu.png")),
+                (_, Some((base, rvas))) => extras::apply(base, &rvas, id, true),
+                _ => {}
             }
             log("  returned".into());
         }
