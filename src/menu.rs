@@ -1413,6 +1413,7 @@ fn plain_toast(body: &str) -> String {
     // A sentence that lost its first word starts lower-case: put the capital back.
     if let Some(first) = out.chars().next()
         && first.is_lowercase()
+        && !out.starts_with("x3Vice")
     {
         out.replace_range(..first.len_utf8(), &first.to_uppercase().to_string());
     }
