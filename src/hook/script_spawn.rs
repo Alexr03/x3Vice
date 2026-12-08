@@ -72,6 +72,8 @@ pub(super) enum After {
     Vehicle { warp: bool, keep_prev: bool },
     /// An item: make it the weapon in hand.
     Equip(u32),
+    /// A ped with a job: what the internal spawn does after creating one.
+    Ped { hash64: u64, role: u8, weapon: u32, invincible: bool, add_to_spooner: bool },
 }
 
 /// The last vehicle the script route made, as its two handle cells.
@@ -207,18 +209,18 @@ pub(super) fn find_native(base: u64, rvas: &RvaTable) -> Option<u64> {
 
 /// The menu action, on the game tick: makes the request and leaves a job for [`tick`].
 pub(super) fn start(base: u64, rvas: &RvaTable) {
-    spawn_ped(base, rvas, 0);
+    spawn_ped(base, rvas, 0, After::Nothing);
 }
 
 /// A ped of `model` (0: a copy of the nearest ped, else of the player) 3 m ahead. `false` when
 /// no request was made, so the caller can use another way.
-pub(super) fn spawn_ped(base: u64, rvas: &RvaTable, wanted: u64) -> bool {
+pub(super) fn spawn_ped(base: u64, rvas: &RvaTable, wanted: u64, after: After) -> bool {
     let before = STARTED.load(Ordering::Relaxed);
-    spawn_ped_inner(base, rvas, wanted);
+    spawn_ped_inner(base, rvas, wanted, after);
     STARTED.load(Ordering::Relaxed) != before
 }
 
-fn spawn_ped_inner(base: u64, rvas: &RvaTable, wanted: u64) {
+fn spawn_ped_inner(base: u64, rvas: &RvaTable, wanted: u64, after: After) {
     let Some(mut job) = begin(base, rvas, "Spawn Ped (Script Route)") else { return };
     let Some(me) = read_local_ped(base, rvas) else { return log("stopped: no player ped") };
     let (Some((_, fwd, _, pos)), Some(me_h)) =
@@ -245,7 +247,7 @@ fn spawn_ped_inner(base: u64, rvas: &RvaTable, wanted: u64) {
     ));
 
     let Some(prog) = find_native(base, rvas) else { return };
-    run(base, rvas, &mut job, prog, &Request { what: "ped", pc: PED_WRAPPER_PC, argv: &argv, entity: true, hold: WATCH, after: After::Nothing });
+    run(base, rvas, &mut job, prog, &Request { what: "ped", pc: PED_WRAPPER_PC, argv: &argv, entity: true, hold: WATCH * 3, after });
 }
 
 /// Calls the function inside the story script's scope, pins the task it returns and leaves it
@@ -340,6 +342,18 @@ fn report(base: u64, rvas: &RvaTable, made: [u64; 2], after: After) {
     let at = natives::call(0x6C660BB25792A0F9 /* ENTITY::GET_ENTITY_COORDS */, &[Arg::H(made), Arg::B(false)])
         .map(natives::ret_v3);
     log(&format!("SPAWNED: entity reference {:#x}:{:#x}, at {at:.1?}", made[0], made[1]));
+    if let After::Ped { hash64, role, weapon, invincible, add_to_spooner } = after {
+        // The follow-up works on the entity itself: find the one this reference names, among
+        // the peds around where it was made.
+        let (Some(at), Some(me)) = (at, read_local_ped(base, rvas)) else { return log("no follow-up: the ped's place or the player is unknown") };
+        let near = trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, at, 10.0, &[me], 24);
+        let found = near.iter().find(|(_, e)| get_entity_script_handle(base, rvas, *e).is_some_and(|h| h.0 == made)).map(|(_, e)| *e);
+        let Some(new_ped) = found else { return log(&format!("no follow-up: none of the {} peds nearby has this reference", near.len())) };
+        log(&format!("the ped is entity {new_ped:#x}; giving it its role ({role}) and outfit"));
+        let model_id = resolve_model_id_any(base, rvas, hash64);
+        setup_spawned_ped(base, rvas, me, new_ped, at, hash64, model_id, role, weapon, invincible, add_to_spooner, None);
+        return log("follow-up done");
+    }
     let After::Vehicle { warp, keep_prev } = after else { return };
     let me = natives::call(0x6471F11FF69D8A77 /* PLAYER::PLAYER_PED_ID */, &[]).map(natives::ret_handle);
     if let (true, Some(me)) = (warp, me) {

@@ -6701,6 +6701,8 @@ fn feature_test_tick(tick: u64) {
                 // a sledgehammer in hand, a named ped, a car to sit in, then another in its place.
                 (9001, _) => drop(enqueue(MainThreadCmd::GiveWeapon { hash32: 0x027D_F103, award_hash32: 0, ammo_award_hash32: 0, equip: true })),
                 (9002, _) => drop(enqueue(MainThreadCmd::SpawnPed { hash64: 0xB829_B6F9_4CBE_B681, bodyguard: false, add_to_spooner: false })),
+                (9005, _) => drop(enqueue(MainThreadCmd::SpawnPed { hash64: 0xB829_B6F9_4CBE_B681, bodyguard: true, add_to_spooner: false })),
+                (9006, _) => drop(enqueue(MainThreadCmd::SpawnPed { hash64: 0xEA44_AB74_8947_8542, bodyguard: false, add_to_spooner: true })),
                 (9003, _) => drop(enqueue(MainThreadCmd::SpawnVehicleHash64 { hash64: 0x01A1_AE9A_B238_0F78, keep_prev: false, warp_inside: true })),
                 (9004, _) => drop(enqueue(MainThreadCmd::SpawnVehicleHash64 { hash64: 0x006F_B871_5D52_8CAE, keep_prev: false, warp_inside: true })),
                 (_, Some((base, rvas))) => extras::apply(base, &rvas, id, true),
@@ -10017,14 +10019,19 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         } => {
             // A plain ped comes from the game's own script; a bodyguard or a spooner ped needs
             // what the internal spawn does afterwards.
-            if !bodyguard
-                && !add_to_spooner
-                && natives::prefer("feat_script_spawn_ped", rvas.fn_ped_factory_create_ped).is_some()
-                && script_spawn::spawn_ped(base, rvas, hash64)
+            let def_wep = DEFAULT_PED_WEAPON_HASH.load(Ordering::Relaxed);
+            // The game's own script creates the ped; a bodyguard or a spooner ped then gets the
+            // same follow-up as one from the internal spawn, which stays as the fallback.
+            let after = if bodyguard || add_to_spooner {
+                script_spawn::After::Ped { hash64, role: u8::from(bodyguard), weapon: if bodyguard { def_wep } else { 0 }, invincible: bodyguard, add_to_spooner }
+            } else {
+                script_spawn::After::Nothing
+            };
+            if natives::prefer("feat_script_spawn_ped", rvas.fn_ped_factory_create_ped).is_some()
+                && script_spawn::spawn_ped(base, rvas, hash64, after)
             {
                 return;
             }
-            let def_wep = DEFAULT_PED_WEAPON_HASH.load(Ordering::Relaxed);
             start_ped_spawn_ex(
                 base,
                 rvas,
@@ -18430,7 +18437,26 @@ fn finish_ped_spawn_now(
     let add_world: extern "system" fn(u64, u32, u32, u32, u64, u8) =
         unsafe { std::mem::transmute((base + rvas.fn_add_ped_to_world) as usize) };
     add_world(new_ped, 0, 0, 0, 0, 0);
+    setup_spawned_ped(base, rvas, ped, new_ped, spawn_pos, hash64, model_id, role, weapon_hash32, invincible, add_to_spooner, escort_seat);
+}
 
+/// Everything a spawned ped gets after it exists: its outfit, and what its role asks for
+/// (bodyguard, attacker, spooner entry, escort seat). `ped` is the player, `new_ped` the new one.
+#[allow(clippy::too_many_arguments)]
+fn setup_spawned_ped(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    new_ped: u64,
+    spawn_pos: [f32; 3],
+    hash64: u64,
+    model_id: u32,
+    role: u8,
+    weapon_hash32: u32,
+    invincible: bool,
+    add_to_spooner: bool,
+    escort_seat: Option<(u64, i32)>,
+) {
     // Guarantee spawned MetaPeds (including Player Clones & Story NPC Bodyguards!) are 100%
     // dressed & visible — NEVER invisible ghosts with an empty CPedMetaPedComp stack!
     let player_model_id = trainer::safe_read::<u64>((ped + 0x20) as usize)
