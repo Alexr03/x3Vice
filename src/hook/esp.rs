@@ -55,6 +55,36 @@ static SEEN: Mutex<Option<(Snapshot, Vec<([f32; 3], bool)>)>> = Mutex::new(None)
 
 const RANGE_M: f32 = 120.0;
 
+/// Sample data for the offline render (`X3VICE_SHOTS`): a camera at the origin looking along +Y,
+/// a few peds and vehicles around it, and a filled info panel.
+#[cfg(test)]
+pub fn set_sample() {
+    let cam = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.7]);
+    let marks = vec![
+        ([-6.0, 18.0, 1.0], false),
+        ([4.0, 30.0, 1.0], false),
+        ([14.0, 55.0, 1.0], true),
+        ([-25.0, 80.0, 1.0], true),
+        ([30.0, -40.0, 1.0], false),
+    ];
+    *SEEN.lock().unwrap() = Some((Snapshot { cam, vfov: 50.0 }, marks));
+    *INFO.lock().unwrap() =
+        Some(Info { health: 187, speed: 12.4, peds: 3, vehicles: 2, ped: Some((18.9, 200)), vehicle: Some((56.7, 940.0, 8.0)) });
+    for flag in [&ON, &RADAR, &INFO_ON] {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Undo `set_sample`.
+#[cfg(test)]
+pub fn clear_sample() {
+    for flag in [&ON, &RADAR, &INFO_ON] {
+        flag.store(false, Ordering::Relaxed);
+    }
+    *SEEN.lock().unwrap() = None;
+    *INFO.lock().unwrap() = None;
+}
+
 pub fn is_on() -> bool {
     ON.load(Ordering::Relaxed)
 }

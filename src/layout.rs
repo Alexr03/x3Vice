@@ -1108,6 +1108,12 @@ mod tests {
             r.render(&s);
             let _ = crate::render::write_preview_bmp_over(&r.canvas, None, Default::default(), &dir.join(format!("{name}.bmp")));
         }
+        // The HUD overlays with sample data: ESP marks, the radar and the info panel.
+        crate::hook::esp::set_sample();
+        s.is_open = false;
+        r.render(&s);
+        let _ = crate::render::write_preview_bmp_over(&r.canvas, None, Default::default(), &dir.join("hud.bmp"));
+        crate::hook::esp::clear_sample();
     }
 
     /// `X3VICE_HIDDEN=<file>` lists upstream options that no page of ours shows: after an

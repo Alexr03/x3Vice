@@ -5211,7 +5211,8 @@ impl X3ViceRenderer {
     fn draw_toasts(&mut self, state: &X3ViceState, now: Instant) {
         let card_w = 348i32;
         // Keep toasts clear of the menu panel/footer while x3Vice is open; classic bottom-left when closed.
-        let (base_x, mut cur_y) = if state.is_open {
+        // The radar and the info panel own the bottom left: toasts go right while either shows.
+        let (base_x, mut cur_y) = if state.is_open || crate::hook::esp::radar_on() || crate::hook::esp::info_on() {
             (CANVAS_W as i32 - card_w - 34, CANVAS_H as i32 - 86)
         } else {
             (34i32, CANVAS_H as i32 - 224)
