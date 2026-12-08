@@ -3153,7 +3153,7 @@ pub fn shutdown() {
 /// such page. `false` when the menu was busy.
 pub fn test_show_page(n: usize) -> bool {
     use menu::SubmenuId as S;
-    let pages = [S::Settings, S::SettingsSound, S::ObjectSpooner, S::LiveStatsBrowser, S::EngineTools, S::VehicleSpawner, S::WeatherLighting, S::CashEditor];
+    let pages = [S::Settings, S::SettingsSound, S::ObjectSpooner, S::LiveStatsBrowser, S::EngineTools, S::VehicleSpawner, S::WeatherLighting, S::CashEditor, S::PedSpawner];
     let Ok(mut rt) = runtime().try_lock() else { return false };
     match pages.get(n) {
         Some(&sub) => {
