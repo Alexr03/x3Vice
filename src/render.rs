@@ -5973,7 +5973,7 @@ impl X3ViceRenderer {
                 None => "NEAREST PED   none".to_owned(),
             },
             match info.vehicle {
-                Some((d, e, s)) => format!("NEAREST VEHICLE   {d:.0} m   engine {e:.0}   {s:.0} m/s"),
+                Some((d, e, s)) => format!("NEAREST VEHICLE   {d:.0} m   engine {:.0}%   {s:.0} m/s", if e <= 1.0 { e * 100.0 } else { e }),
                 None => "NEAREST VEHICLE   none".to_owned(),
             },
             format!("WITHIN 120 M   {} peds   {} vehicles", info.peds, info.vehicles),

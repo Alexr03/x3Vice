@@ -6681,6 +6681,50 @@ fn feature_test_tick(tick: u64) {
     if SEEN.get_or_init(Instant::now).elapsed() < Duration::from_secs(100) {
         return;
     }
+    // `X3VICE_FEATURE_TEST_ONLY=<extra id>` runs that one extra once and nothing else: for the
+    // script-route rows, which are tried one at a time and can end the game.
+    // Several ids, comma-separated, run about 12 s apart.
+    static ONLY: OnceLock<Vec<u16>> = OnceLock::new();
+    let only = ONLY.get_or_init(|| {
+        std::env::var("X3VICE_FEATURE_TEST_ONLY").map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect()).unwrap_or_default()
+    });
+    if !only.is_empty() {
+        let n = STEP.fetch_add(1, Ordering::Relaxed) as usize;
+        if n % 4 == 0 && let Some(&id) = only.get(n / 4) {
+            log(format!("only: extra {id}"));
+            let state = HOOK_STATE.try_lock().ok().and_then(|g| g.as_ref().map(|h| (h.base, Arc::clone(&h.rvas))));
+            if let Some((base, rvas)) = state {
+                extras::apply(base, &rvas, id, true);
+            }
+            log("  returned".into());
+        }
+        return;
+    }
+    // The overlays stay on for the whole run, so a screenshot shows them over the real world.
+    static HUD: OnceLock<()> = OnceLock::new();
+    HUD.get_or_init(|| {
+        esp::set_on(true);
+        esp::set_radar(true);
+        esp::set_info(true);
+    });
+    // A few calls later: what the overlays hold, and a picture of the frame with them on it
+    // (a window screenshot can miss the overlay).
+    static SHOT: AtomicU32 = AtomicU32::new(0);
+    if SHOT.fetch_add(1, Ordering::Relaxed) == 4 {
+        let i = esp::info().unwrap_or_default();
+        log(format!(
+            "hud: {} marks, {} radar points, info health {} speed {:.1} peds {} vehicles {} nearest ped {:?} vehicle {:?}",
+            esp::marks(1920.0, 1080.0).len(),
+            esp::radar_points().len(),
+            i.health,
+            i.speed,
+            i.peds,
+            i.vehicles,
+            i.ped,
+            i.vehicle
+        ));
+        crate::gpu::request_composited_png(std::env::temp_dir().join("x3vice-hud.png"));
+    }
     let hours = || natives::call(0x3D4E6E6637D30DF7 /* CLOCK::GET_CLOCK_HOURS */, &[]).map_or(-1, |r| r[0] as i32);
     let in_vehicle = || {
         HOOK_STATE.try_lock().ok().and_then(|g| g.as_ref().map(|h| read_current_vehicle(h.base, &h.rvas).is_some()))

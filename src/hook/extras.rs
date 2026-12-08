@@ -56,8 +56,8 @@ pub const EXTRAS: &[Extra] = &[
     /* 26 */ Extra { label: "Bring Second Character", desc: "Moves the story's other lead to just in front of you.", kind: Kind::Action },
     /* 27 */ Extra { label: "Fast Health Recharge", desc: "Your health comes back five times faster.", kind: Kind::Hold(60) },
     /* 28 */ Extra { label: "Sweaty", desc: "Covers your character in sweat. Turn it off to dry.", kind: Kind::Toggle },
-    /* 29 */ Extra { label: "Spawn Ped (Script Route)", desc: "Experimental. Copies the nearest ped in front of you. Off until enabled for testing.", kind: Kind::Action },
-    /* 30 */ Extra { label: "Switch Character (Script Route)", desc: "Experimental. Switches between Jason and Lucia. Off until enabled for testing.", kind: Kind::Action },
+    /* 29 */ Extra { label: "Spawn Ped (Script Route)", desc: "Experimental. Copies the nearest ped in front of you, through the game's own script.", kind: Kind::Action },
+    /* 30 */ Extra { label: "Switch Character (Script Route)", desc: "Experimental. Switches between Jason and Lucia, through the game's own script.", kind: Kind::Action },
     /* 31 */ Extra { label: "Give Weapon (Script Route)", desc: "Experimental. Gives you a Vom Feuer VF5. Off until enabled for testing.", kind: Kind::Action },
     /* 32 */ Extra { label: "Spawn Vehicle (Script Route)", desc: "Experimental. Copies your vehicle 5 m ahead. Off until enabled for testing.", kind: Kind::Action },
 ];
