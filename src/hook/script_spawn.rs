@@ -64,7 +64,23 @@ pub(super) const WATCH: Duration = Duration::from_secs(3);
 #[repr(C, align(16))]
 struct Holder([u32; 4]);
 
+/// What to do with what a finished task gives, natives only.
+#[derive(Clone, Copy)]
+pub(super) enum After {
+    Nothing,
+    /// A vehicle: put the player in the driver's seat, and delete the last one made this way.
+    Vehicle { warp: bool, keep_prev: bool },
+    /// An item: make it the weapon in hand.
+    Equip(u32),
+}
+
+/// The last vehicle the script route made, as its two handle cells.
+static LAST_VEHICLE: Mutex<[u64; 2]> = Mutex::new([0, 0]);
+/// Counts requests that got as far as a task: how [`run`] knows it started one.
+static STARTED: AtomicU32 = AtomicU32::new(0);
+
 pub(super) struct Job {
+    after: After,
     what: &'static str,
     /// The finished task holds an entity; otherwise it is only kept alive for `hold`.
     entity: bool,
@@ -156,6 +172,7 @@ pub(super) struct Request<'a> {
     /// holds it. Otherwise the task is only pinned for `hold`.
     pub entity: bool,
     pub hold: Duration,
+    pub after: After,
 }
 
 /// The start of every request: the title line, the build gate, and the one job slot (free).
@@ -190,6 +207,18 @@ pub(super) fn find_native(base: u64, rvas: &RvaTable) -> Option<u64> {
 
 /// The menu action, on the game tick: makes the request and leaves a job for [`tick`].
 pub(super) fn start(base: u64, rvas: &RvaTable) {
+    spawn_ped(base, rvas, 0);
+}
+
+/// A ped of `model` (0: a copy of the nearest ped, else of the player) 3 m ahead. `false` when
+/// no request was made, so the caller can use another way.
+pub(super) fn spawn_ped(base: u64, rvas: &RvaTable, wanted: u64) -> bool {
+    let before = STARTED.load(Ordering::Relaxed);
+    spawn_ped_inner(base, rvas, wanted);
+    STARTED.load(Ordering::Relaxed) != before
+}
+
+fn spawn_ped_inner(base: u64, rvas: &RvaTable, wanted: u64) {
     let Some(mut job) = begin(base, rvas, "Spawn Ped (Script Route)") else { return };
     let Some(me) = read_local_ped(base, rvas) else { return log("stopped: no player ped") };
     let (Some((_, fwd, _, pos)), Some(me_h)) =
@@ -200,7 +229,7 @@ pub(super) fn start(base: u64, rvas: &RvaTable) {
     let Some(heading) = natives::call(0x91D0AAF83DCF226A /* ENTITY::GET_ENTITY_HEADING */, &[Arg::H(me_h.0)]) else {
         return log("stopped: GET_ENTITY_HEADING failed");
     };
-    let near = extras::nearest_ped(base, rvas).map_or(0, read_entity_model_hash64);
+    let near = if wanted != 0 { wanted } else { extras::nearest_ped(base, rvas).map_or(0, read_entity_model_hash64) };
     let model = if near != 0 { near } else { read_entity_model_hash64(me) };
     if model == 0 {
         return log("stopped: no model key could be read");
@@ -209,19 +238,25 @@ pub(super) fn start(base: u64, rvas: &RvaTable) {
     let argv = wrapper_args(model, at, natives::ret_f32(heading));
     log(&format!(
         "model {model:#018x} ({}), at {:.1} {:.1} {:.1}, cells {argv:x?}",
-        if near != 0 { "nearest ped" } else { "player" },
+        if wanted != 0 { "chosen" } else if near != 0 { "nearest ped" } else { "player" },
         at[0],
         at[1],
         at[2]
     ));
 
     let Some(prog) = find_native(base, rvas) else { return };
-    run(base, rvas, &mut job, prog, &Request { what: "ped", pc: PED_WRAPPER_PC, argv: &argv, entity: true, hold: WATCH });
+    run(base, rvas, &mut job, prog, &Request { what: "ped", pc: PED_WRAPPER_PC, argv: &argv, entity: true, hold: WATCH, after: After::Nothing });
 }
 
 /// Calls the function inside the story script's scope, pins the task it returns and leaves it
 /// in `job` for [`tick`]. `job` is the free slot [`begin`] returned.
-pub(super) fn run(base: u64, rvas: &RvaTable, job: &mut Option<Job>, prog: u64, req: &Request) {
+pub(super) fn run(base: u64, rvas: &RvaTable, job: &mut Option<Job>, prog: u64, req: &Request) -> bool {
+    let before = STARTED.load(Ordering::Relaxed);
+    run_inner(base, rvas, job, prog, req);
+    STARTED.load(Ordering::Relaxed) != before
+}
+
+fn run_inner(base: u64, rvas: &RvaTable, job: &mut Option<Job>, prog: u64, req: &Request) {
     log("entering the story script scope");
     let Some(scope) = story_script_scope(base, rvas) else {
         return log("stopped: the story script scope could not be entered");
@@ -263,6 +298,7 @@ pub(super) fn run(base: u64, rvas: &RvaTable, job: &mut Option<Job>, prog: u64, 
     if status.is_none() {
         return log("stopped: the task cannot be read");
     }
+    STARTED.fetch_add(1, Ordering::Relaxed);
     if status == Some(TASK_DONE) && !req.entity {
         // For an item this is the engine's refusal (SHVI trainer.hpp:700); pinned all the same, as there.
         log("the task came back already complete (status 5): refused at once, or done within the call");
@@ -270,7 +306,7 @@ pub(super) fn run(base: u64, rvas: &RvaTable, job: &mut Option<Job>, prog: u64, 
         return if made == [0, 0] {
             log("REFUSED at once: the task is complete with no entity (owner, model or pool); choose it again to retry")
         } else {
-            report(made)
+            report(base, rvas, made, req.after)
         };
     }
 
@@ -285,7 +321,7 @@ pub(super) fn run(base: u64, rvas: &RvaTable, job: &mut Option<Job>, prog: u64, 
     if holder.0[0] != 0 && !pinned {
         unpin(base, &mut holder);
     }
-    *job = Some(Job { what: req.what, entity: req.entity, hold: req.hold, task, holder, pinned, since: Instant::now(), last: status });
+    *job = Some(Job { after: req.after, what: req.what, entity: req.entity, hold: req.hold, task, holder, pinned, since: Instant::now(), last: status });
     PENDING.store(true, Ordering::Relaxed);
     drop(scope);
     log("left the scope; watching the task");
@@ -300,10 +336,36 @@ fn unpin(base: u64, holder: &mut Holder) {
     log("unpinned");
 }
 
-fn report(made: [u64; 2]) {
+fn report(base: u64, rvas: &RvaTable, made: [u64; 2], after: After) {
     let at = natives::call(0x6C660BB25792A0F9 /* ENTITY::GET_ENTITY_COORDS */, &[Arg::H(made), Arg::B(false)])
         .map(natives::ret_v3);
     log(&format!("SPAWNED: entity reference {:#x}:{:#x}, at {at:.1?}", made[0], made[1]));
+    let After::Vehicle { warp, keep_prev } = after else { return };
+    let me = natives::call(0x6471F11FF69D8A77 /* PLAYER::PLAYER_PED_ID */, &[]).map(natives::ret_handle);
+    if let (true, Some(me)) = (warp, me) {
+        // Seat -1 is the driver's, as Kerosene and ScriptHook VI pass it.
+        natives::call(0x61E3F9C208A4F29D /* PED::SET_PED_INTO_VEHICLE */, &[Arg::H(me), Arg::H(made), Arg::I(-1)]);
+        log("put the player in the driver's seat");
+    }
+    let prev = LAST_VEHICLE.lock().map(|mut last| std::mem::replace(&mut *last, made)).unwrap_or([0, 0]);
+    if !keep_prev && prev != [0, 0] && prev != made {
+        // Deleting acts for the calling script: inside the story scope, as `delete_entity_native`.
+        if let Some(_scope) = story_script_scope(base, rvas) {
+            let mut by_ref = prev;
+            natives::call(0x73B58F071DF56F62 /* VEHICLE::DELETE_VEHICLE */, &[Arg::P(&mut by_ref as *mut [u64; 2] as usize)]);
+            log("deleted the vehicle made before");
+        }
+    }
+}
+
+/// The item is in the inventory once its task is done: take it in hand (arguments as Kerosene's
+/// checked SET_CURRENT_PED_WEAPON(ped, w, TRUE, 0, FALSE, FALSE, 0)).
+fn equip(item: u32) {
+    let Some(me) = natives::call(0x6471F11FF69D8A77 /* PLAYER::PLAYER_PED_ID */, &[]).map(natives::ret_handle) else { return };
+    natives::call(
+        0xAB6883F352096D4D, /* WEAPON::SET_CURRENT_PED_WEAPON */
+        &[Arg::H(me), Arg::I(i64::from(item)), Arg::B(true), Arg::I(0), Arg::B(false), Arg::B(false), Arg::I(0)],
+    );
 }
 
 /// Watches the pending task. Called every game tick; does nothing while there is none.
@@ -317,18 +379,20 @@ pub(super) fn tick() {
     if status != job.last {
         job.last = status;
         log(&format!("task status {status:?} after {} ms", job.since.elapsed().as_millis()));
+        if let (Some(TASK_DONE), After::Equip(item)) = (status, job.after) {
+            equip(item);
+        }
     }
     let timed_out = job.since.elapsed() > job.hold;
     // A task with no entity to read is held for the whole time, done or not (SHVI trainer.hpp:742-745).
     if status.is_some() && !timed_out && !(job.entity && status == Some(TASK_DONE)) {
         return;
     }
+    let Some((base, rvas)) = HOOK_STATE.try_lock().ok().and_then(|g| g.as_ref().map(|h| (h.base, Arc::clone(&h.rvas)))) else {
+        return; // next tick
+    };
     if job.pinned {
         // The pin belongs to a script instance: release it in the same scope it was made in.
-        let Some((base, rvas)) = HOOK_STATE.try_lock().ok().and_then(|g| g.as_ref().map(|h| (h.base, Arc::clone(&h.rvas))))
-        else {
-            return; // next tick
-        };
         match story_script_scope(base, &rvas) {
             Some(_scope) => unpin(base, &mut job.holder),
             None => log("the story script is not running: the task stays pinned"),
@@ -337,8 +401,12 @@ pub(super) fn tick() {
     match status {
         _ if !job.entity => {
             log(&format!("{}: released after {} ms, last status {status:?}", job.what, job.since.elapsed().as_millis()));
+            // Again, for an item that reached the inventory after its task was done.
+            if let After::Equip(item) = job.after {
+                equip(item);
+            }
         }
-        Some(TASK_DONE) if made != [0, 0] => report(made),
+        Some(TASK_DONE) if made != [0, 0] => report(base, &rvas, made, job.after),
         Some(TASK_DONE) => log("FAILED: the task completed with no entity"),
         None => log("FAILED: the task is no longer readable"),
         Some(s) => log(&format!("FAILED: still status {s} after {} s", job.hold.as_secs())),

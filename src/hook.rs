@@ -6697,6 +6697,12 @@ fn feature_test_tick(tick: u64) {
                 // Not extras: 9999 opens or closes the menu, 9998 writes a picture of the frame.
                 (9999, _) => crate::request_toggle(),
                 (9998, _) => crate::gpu::request_composited_png(std::env::temp_dir().join("x3vice-menu.png")),
+                // The menu's own commands, which take the script route when it is routed:
+                // a sledgehammer in hand, a named ped, a car to sit in, then another in its place.
+                (9001, _) => drop(enqueue(MainThreadCmd::GiveWeapon { hash32: 0x027D_F103, award_hash32: 0, ammo_award_hash32: 0, equip: true })),
+                (9002, _) => drop(enqueue(MainThreadCmd::SpawnPed { hash64: 0xB829_B6F9_4CBE_B681, bodyguard: false, add_to_spooner: false })),
+                (9003, _) => drop(enqueue(MainThreadCmd::SpawnVehicleHash64 { hash64: 0x01A1_AE9A_B238_0F78, keep_prev: false, warp_inside: true })),
+                (9004, _) => drop(enqueue(MainThreadCmd::SpawnVehicleHash64 { hash64: 0x006F_B871_5D52_8CAE, keep_prev: false, warp_inside: true })),
                 (_, Some((base, rvas))) => extras::apply(base, &rvas, id, true),
                 _ => {}
             }
@@ -9832,7 +9838,13 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             warp_inside,
         } => {
             clear_ghost_vehicle_preview(base, rvas);
-            start_vehicle_spawn(base, rvas, hash64, keep_prev, warp_inside);
+            // The game's own script creates it; the internal spawn is the fallback.
+            let after = script_spawn::After::Vehicle { warp: warp_inside, keep_prev };
+            if natives::prefer("feat_script_spawn_vehicle", rvas.fn_spawn_cheat_vehicle).is_none()
+                || !script_calls::spawn_vehicle_model(base, rvas, hash64, after)
+            {
+                start_vehicle_spawn(base, rvas, hash64, keep_prev, warp_inside);
+            }
         }
         MainThreadCmd::SetClockTime { hour, minute, second } => {
             if let Some(native) = natives::prefer("clock_set_time", rvas.fn_clock_set_time) {
@@ -9906,7 +9918,11 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             {
                 return;
             }
-            give_single_weapon(base, rvas, hash32, award_hash32, ammo_award_hash32, equip);
+            if natives::prefer("feat_script_give_weapon", rvas.fn_give_weapon_to_ped).is_none()
+                || !script_calls::give_item(base, rvas, hash32, equip)
+            {
+                give_single_weapon(base, rvas, hash32, award_hash32, ammo_award_hash32, equip);
+            }
         }
         MainThreadCmd::GiveLoadout(loadout_hash32) => {
             if IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
@@ -9999,6 +10015,15 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             bodyguard,
             add_to_spooner,
         } => {
+            // A plain ped comes from the game's own script; a bodyguard or a spooner ped needs
+            // what the internal spawn does afterwards.
+            if !bodyguard
+                && !add_to_spooner
+                && natives::prefer("feat_script_spawn_ped", rvas.fn_ped_factory_create_ped).is_some()
+                && script_spawn::spawn_ped(base, rvas, hash64)
+            {
+                return;
+            }
             let def_wep = DEFAULT_PED_WEAPON_HASH.load(Ordering::Relaxed);
             start_ped_spawn_ex(
                 base,

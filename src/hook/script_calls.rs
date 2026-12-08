@@ -13,7 +13,7 @@
 //! Every fact is from ScriptHook VI (`Projects/_ext_mods/scripthook-vi`, GPL-3.0: read for facts,
 //! no code taken). Each step is logged to `x3viceStuff/script_spawn.log` before it is made.
 
-use super::script_spawn::{NATIVE_PROGRAM, PED_WRAPPER_PC, Request, WATCH, begin, find_native, log, run};
+use super::script_spawn::{After, NATIVE_PROGRAM, PED_WRAPPER_PC, Request, WATCH, begin, find_native, log, run};
 use super::*;
 use windows_sys::Win32::System::Memory::{MEM_FREE, PAGE_READWRITE};
 
@@ -342,16 +342,28 @@ pub(super) fn switch_character(base: u64, rvas: &RvaTable) {
         return log(&format!("stopped: no five-cell function starts at {SWITCH_PC:#x}: {head:02x?}"));
     }
     let argv = [u64::from(to), 0, 0, 1, 0];
-    run(base, rvas, &mut job, prog, &Request { what: "character switch", pc: SWITCH_PC, argv: &argv, entity: false, hold: SWITCH_HOLD });
+    run(base, rvas, &mut job, prog, &Request { what: "character switch", pc: SWITCH_PC, argv: &argv, entity: false, hold: SWITCH_HOLD, after: After::Nothing });
 }
 
 /// Give the player one fixed weapon through a script function written into our own page.
 pub(super) fn give_weapon(base: u64, rvas: &RvaTable) {
+    give_item(base, rvas, WEAPON_VOM_FEUER_VF5, false);
+}
+
+/// Give the player `item` (a weapon hash), and take it in hand if `equip`. `false` when no
+/// request was made, so the caller can use another way.
+pub(super) fn give_item(base: u64, rvas: &RvaTable, item: u32, equip: bool) -> bool {
+    let mut started = false;
+    give_item_inner(base, rvas, item, equip, &mut started);
+    started
+}
+
+fn give_item_inner(base: u64, rvas: &RvaTable, item: u32, equip: bool, started: &mut bool) {
     let Some(mut job) = begin(base, rvas, "Give Weapon (Script Route)") else { return };
     let Some(ped) = read_local_ped(base, rvas).and_then(|me| get_entity_script_handle(base, rvas, me)) else {
         return log("stopped: no player ped handle");
     };
-    let argv = give_args(ped.0, WEAPON_VOM_FEUER_VF5);
+    let argv = give_args(ped.0, item);
     let Some(prog) = find_native(base, rvas) else { return };
     let function = task_function(argv.len() as u64, GIVE_TYPE, GIVE_NATIVE_RVA);
     let checked = native_at(base, GIVE_NATIVE, GIVE_NATIVE_RVA)
@@ -372,18 +384,31 @@ pub(super) fn give_weapon(base: u64, rvas: &RvaTable) {
         Ok(code) => code,
         Err(why) => return log(&format!("stopped: {why}")),
     };
-    log(&format!("item {WEAPON_VOM_FEUER_VF5:#010x}; writing {} bytes of script function {function:02x?} to a page of our own", function.len()));
+    log(&format!("item {item:#010x}; writing {} bytes of script function {function:02x?} to a page of our own", function.len()));
     let pc = match place(code, 0, &function).or_else(|_| place_in_tail(prog, rvas, code, 0, &function)) {
         Ok(pc) => pc,
         Err(why) => return log(&format!("stopped: {why} (nothing was written or called)")),
     };
     log(&format!("the function is at {:#x}, offset {pc:#x} from the code at {code:#x}", code + u64::from(pc)));
-    run(base, rvas, &mut job, prog, &Request { what: "item give", pc, argv: &argv, entity: false, hold: GIVE_HOLD });
+    let after = if equip { After::Equip(item) } else { After::Nothing };
+    *started = run(base, rvas, &mut job, prog, &Request { what: "item give", pc, argv: &argv, entity: false, hold: GIVE_HOLD, after });
 }
 
 /// Spawn a copy of the vehicle the player is in (or the menu's last vehicle) 5 m ahead, through
 /// the ped function copied into our own page with the vehicle's task type and native.
 pub(super) fn spawn_vehicle(base: u64, rvas: &RvaTable) {
+    spawn_vehicle_model(base, rvas, 0, After::Vehicle { warp: false, keep_prev: true });
+}
+
+/// A vehicle of `model` (0: a copy of yours, else of the nearest one) 5 m ahead. `false` when no
+/// request was made, so the caller can use another way.
+pub(super) fn spawn_vehicle_model(base: u64, rvas: &RvaTable, wanted: u64, after: After) -> bool {
+    let mut started = false;
+    spawn_vehicle_inner(base, rvas, wanted, after, &mut started);
+    started
+}
+
+fn spawn_vehicle_inner(base: u64, rvas: &RvaTable, wanted: u64, after: After, started: &mut bool) {
     let Some(mut job) = begin(base, rvas, "Spawn Vehicle (Script Route)") else { return };
     let Some(me) = read_local_ped(base, rvas) else { return log("stopped: no player ped") };
     let (Some((_, fwd, _, pos)), Some(me_h)) =
@@ -395,9 +420,10 @@ pub(super) fn spawn_vehicle(base: u64, rvas: &RvaTable) {
         return log("stopped: GET_ENTITY_HEADING failed");
     };
     // Your vehicle, else the nearest one within 120 m.
-    let model = active_or_last_vehicle(base, rvas)
+    let model = if wanted != 0 { Some(wanted) } else { active_or_last_vehicle(base, rvas)
         .or_else(|| trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, pos, 120.0, &[me], 16).into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, v)| v))
-        .map_or(0, read_entity_model_hash64);
+        .map(read_entity_model_hash64) }
+    .unwrap_or(0);
     if model == 0 {
         return log("stopped: no vehicle to copy (none within 120 m)");
     }
@@ -419,7 +445,8 @@ pub(super) fn spawn_vehicle(base: u64, rvas: &RvaTable) {
         Err(why) => return log(&format!("stopped: {why} (nothing was written or called)")),
     };
     log(&format!("the function is at {:#x}, offset {pc:#x} from the code at {code:#x}", code + u64::from(pc)));
-    run(base, rvas, &mut job, prog, &Request { what: "vehicle", pc, argv: &argv, entity: true, hold: WATCH });
+    // A model that is not loaded yet takes longer than a copy of one that is.
+    *started = run(base, rvas, &mut job, prog, &Request { what: "vehicle", pc, argv: &argv, entity: true, hold: WATCH * 3, after });
 }
 
 #[cfg(test)]
