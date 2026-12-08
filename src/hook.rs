@@ -6696,6 +6696,13 @@ fn feature_test_tick(tick: u64) {
             match (id, state) {
                 // Not extras: 9999 opens or closes the menu, 9998 writes a picture of the frame.
                 (9999, _) => crate::request_toggle(),
+                // 9100 + n: the menu on test page n, and a picture of it; past the list, closed.
+                (9100..=9199, _) => {
+                    let n = usize::from(id - 9100);
+                    if crate::test_show_page(n) {
+                        crate::gpu::request_composited_png(std::env::temp_dir().join(format!("x3vice-page-{n}.png")));
+                    }
+                }
                 (9998, _) => crate::gpu::request_composited_png(std::env::temp_dir().join("x3vice-menu.png")),
                 // The menu's own commands, which take the script route when it is routed:
                 // a sledgehammer in hand, a named ped, a car to sit in, then another in its place.

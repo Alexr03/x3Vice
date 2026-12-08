@@ -524,7 +524,7 @@ impl ColourTarget {
             Self::OptionBreaks => "Option Breaks",
             Self::OptionCount => "Option Count",
             Self::SelectionBox => "Selection Box",
-            Self::Accent => "Sandbox Engine Accent",
+            Self::Accent => "Accent",
         }
     }
 }

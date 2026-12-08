@@ -69,7 +69,7 @@ pub fn set_sample() {
     ];
     *SEEN.lock().unwrap() = Some((Snapshot { cam, vfov: 50.0 }, marks));
     *INFO.lock().unwrap() =
-        Some(Info { health: 187, speed: 12.4, peds: 3, vehicles: 2, ped: Some((18.9, 200)), vehicle: Some((56.7, 940.0, 8.0)) });
+        Some(Info { health: 187, speed: 12.4, peds: 3, vehicles: 2, ped: Some((18.9, 200)), vehicle: Some((56.7, 0.94, 8.0)) });
     for flag in [&ON, &RADAR, &INFO_ON] {
         flag.store(true, Ordering::Relaxed);
     }

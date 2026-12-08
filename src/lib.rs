@@ -3149,6 +3149,25 @@ pub fn shutdown() {
 }
 
 /// Asks the menu to reload its config and address table, as Ctrl+F7 does.
+/// The feature test: opens the menu on page `n` of a fixed list, or closes it when there is no
+/// such page. `false` when the menu was busy.
+pub fn test_show_page(n: usize) -> bool {
+    use menu::SubmenuId as S;
+    let pages = [S::Settings, S::SettingsSound, S::ObjectSpooner, S::LiveStatsBrowser, S::EngineTools, S::VehicleSpawner, S::WeatherLighting, S::CashEditor];
+    let Ok(mut rt) = runtime().try_lock() else { return false };
+    match pages.get(n) {
+        Some(&sub) => {
+            rt.state.is_open = true;
+            rt.state.current_sub = sub;
+            rt.state.current_op = 1;
+        }
+        None => rt.state.is_open = false,
+    }
+    rt.state.dirty = true;
+    rt.state.sync_bridge();
+    true
+}
+
 /// Opens or closes the menu at the next input poll, as the open key would (the feature test).
 pub fn request_toggle() {
     PENDING_WNDPROC_OPEN.store(true, Ordering::Release);
