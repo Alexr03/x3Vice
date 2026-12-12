@@ -1,4 +1,4 @@
-//! EXPERIMENTAL, off by default, never run in the game: a ped created by the game's own script
+//! a ped created by the game's own script
 //! wrapper instead of the internal ped factory.
 //!
 //! The entity-creation natives return a task and need a task type of the calling script

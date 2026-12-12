@@ -1,4 +1,4 @@
-//! EXPERIMENTAL, off by default, never run in the game: three more requests by the route of
+//! three more requests by the route of
 //! `script_spawn.rs` (a script function of module `native`, called inside the story script's
 //! scope, its task pinned and watched).
 //!

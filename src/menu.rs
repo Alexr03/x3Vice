@@ -3106,11 +3106,14 @@ impl X3ViceState {
         crate::plugins::sync_rvas(&state.rvas);
         // Authentic Routine.cpp:94 compact Sandbox bottom-left load ticker (optional for zero frame-0 submits).
         if state.cfg.startup_toast {
-            let key = state.cfg.open_key_short().to_owned();
+            let key = match state.cfg.open_key_vk {
+                0 => String::new(),
+                vk => format!("{} or ", crate::config::vk_name(vk)),
+            };
             state.push_toast(
                 "",
                 "",
-                &format!("x3Vice loaded. Press {key} or RB + D-Pad Left to open."),
+                &format!("x3Vice loaded. Press {key}RB + D-Pad Left to open."),
                 Duration::from_secs(7),
                 false,
             );
@@ -6200,6 +6203,12 @@ impl X3ViceState {
         for (title, sub, body) in crate::scripts::drain_script_toasts() {
             self.push_toast(&title, &sub, &body, Duration::from_secs(4), true);
         }
+        // The roulette names each effect as it starts, unless its banner is hidden.
+        for name in hook::roulette::take_notices() {
+            if hook::roulette::banner().is_some() {
+                self.push_toast("Chaos Roulette", "", name, Duration::from_secs(4), false);
+            }
+        }
         // Mirror `.ms` script toggles into `X3ViceState` so `sync_loop_mask()` never clobbers them!
         let mut script_synced = false;
         for ev in crate::scripts::drain_ui_sync() {
@@ -7080,7 +7089,7 @@ impl X3ViceState {
             SubmenuId::PlayerOptions => {
                 items.push(MenuItem::sep("---Appearance, Wardrobe & Body---"));
                 items.push(MenuItem::submenu("Skin / Model Changer", SubmenuId::PlayerModelChanger, "Play as ANY live ped skin/model + Permanent Gameplay & Cutscene Skin Override!", true));
-                items.push(MenuItem::submenu("Play As Animals", SubmenuId::PlayAsAnimals, "Play as 261 live dogs, gators, sharks, birds & wildlife + Fur Variation & Flight Boost!", true));
+                items.push(MenuItem::submenu("Play As Animals", SubmenuId::PlayAsAnimals, "Play as 310 live dogs, gators, sharks, birds & wildlife + Fur Variation & Flight Boost!", true));
                 items.push(MenuItem::submenu("Wardrobe & Saved Outfits", SubmenuId::WardrobeOutfits, "Quick Strip, Saved Outfits, Clothing Part Saver, Hair/Accessories & Story Mode Outfits!", true));
                 items.push(MenuItem::submenu("VIP Nightlife & Party Hub", SubmenuId::VipNightlifeHub, "Strip Clothes, Dance/Nightlife animations, Club teleports & Quick Spawn shortcuts!", true));
                 items.push(MenuItem::submenu("Body, Nutrition & Profiles", SubmenuId::BodyProfiles, "Fitness, Fat/Muscle, Height, Relationship & Temperament Profiles + Live Stats!", true));
@@ -13966,10 +13975,26 @@ impl X3ViceState {
                 self.push_toast("", "", text, Duration::from_secs(4), false);
             }
             Action::Extra(id) => {
-                if let Some(extra) = hook::extras::EXTRAS.get(id as usize) {
+                if let Some(extra) = hook::extras::get(id)
+                    && (matches!(extra.kind, hook::extras::Kind::Slide { .. })
+                        || (matches!(extra.kind, hook::extras::Kind::Pick(_)) && dir != 0))
+                {
+                    hook::extras::slide(id, step_dir as i32);
+                } else if let Some(extra) = hook::extras::get(id) {
+                    if id == 103 {
+                        // Sober Up resets the game side itself; these are the menu's own records.
+                        self.player_drunk_mode = false;
+                        self.native_nightvision = false;
+                        self.native_thermalvision = false;
+                        self.timescale = 1.0;
+                        self.sync_hook_loops();
+                    }
                     let text = match hook::extras::choose(id) {
                         None => "Needs the game hook.".to_owned(),
                         Some(_) if extra.kind == hook::extras::Kind::Action => format!("{}: done.", extra.label),
+                        Some(_) if matches!(extra.kind, hook::extras::Kind::Pick(_)) => {
+                            format!("{}: {}.", extra.label, hook::extras::picked(id).map_or("", |(_, name)| name))
+                        }
                         Some(on) => format!("{} {}.", extra.label, if on { "on" } else { "off" }),
                     };
                     self.push_toast("", "", &text, Duration::from_secs(3), false);
@@ -21994,6 +22019,8 @@ mod tests {
 
         // v3.1.1 Mega-Wave: R3 Random Voice toggle, NPC Auto-Copy clears stale clipboard,
         // Anim Category rebuild, and WardrobeOutfits clean layout (Quick Strip & Saved Outfits at TOP!)
+        assert!(!s.cfg.r3_random_voice);
+        s.execute(Action::ToggleR3RandomVoice, 1);
         assert!(s.cfg.r3_random_voice);
         assert!(hook::r3_random_voice_enabled());
         s.enter_sub(SubmenuId::PlayAsAnimals);

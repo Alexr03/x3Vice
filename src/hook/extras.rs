@@ -10,7 +10,7 @@
 use super::*;
 use std::sync::atomic::AtomicU64;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
     /// Runs once when chosen.
     Action,
@@ -18,6 +18,11 @@ pub enum Kind {
     Toggle,
     /// On / off, applied again every this many game ticks while on (the game forgets it).
     Hold(u64),
+    /// A value stepped left and right. At `min` it is off; above it, applied every game tick.
+    Slide { min: f32, max: f32, step: f32 },
+    /// One of a list of names, changed left and right; choosing the row runs it with that one
+    /// (`picked`).
+    Pick(&'static [&'static str]),
 }
 
 pub struct Extra {
@@ -56,68 +61,367 @@ pub const EXTRAS: &[Extra] = &[
     /* 26 */ Extra { label: "Bring Second Character", desc: "Moves the story's other lead to just in front of you.", kind: Kind::Action },
     /* 27 */ Extra { label: "Fast Health Recharge", desc: "Your health comes back five times faster.", kind: Kind::Hold(60) },
     /* 28 */ Extra { label: "Sweaty", desc: "Covers your character in sweat. Turn it off to dry.", kind: Kind::Toggle },
-    /* 29 */ Extra { label: "Spawn Ped (Script Route)", desc: "Experimental. Copies the nearest ped in front of you, through the game's own script.", kind: Kind::Action },
-    /* 30 */ Extra { label: "Switch Character (Script Route)", desc: "Experimental. Switches between Jason and Lucia, through the game's own script.", kind: Kind::Action },
-    /* 31 */ Extra { label: "Give Weapon (Script Route)", desc: "Experimental. Gives you a Vom Feuer VF5, through the game's own script.", kind: Kind::Action },
-    /* 32 */ Extra { label: "Spawn Vehicle (Script Route)", desc: "Experimental. Copies your vehicle, or the nearest one, 5 m ahead of you.", kind: Kind::Action },
+    /* 29 */ Extra { label: "Copy Nearest Ped", desc: "Makes a copy of the nearest ped, in front of you.", kind: Kind::Action },
+    /* 30 */ Extra { label: "Switch Character", desc: "Switches between Jason and Lucia.", kind: Kind::Action },
+    /* 31 */ Extra { label: "Give Vom Feuer VF5", desc: "Gives you a Vom Feuer VF5.", kind: Kind::Action },
+    /* 32 */ Extra { label: "Copy Vehicle", desc: "Copies your vehicle, or the nearest one, 5 m ahead of you.", kind: Kind::Action },
+    /* 33 */ Extra { label: "Run Speed", desc: "How fast you walk, run and sprint on foot, up to 5x. Left and right change it.", kind: Kind::Slide { min: 1.0, max: 5.0, step: 0.25 } },
+    /* 34 */ Extra { label: "Next Character Look", desc: "Dresses you in the next of your model's own whole outfits, when it has more than one.", kind: Kind::Action },
+    /* 35 */ Extra { label: "Next Look For Nearest Ped", desc: "Dresses the nearest ped within 25 m in the next of its model's own outfits.", kind: Kind::Action },
+    /* 36 */ Extra { label: "Undress Nearest Ped", desc: "Takes the clothes and accessories off the nearest person within 25 m. Hair stays.", kind: Kind::Action },
+    /* 37 */ Extra { label: "Dress Nearest Ped Like Me", desc: "Puts your clothes on the nearest person within 25 m, where they fit that body.", kind: Kind::Action },
+    /* 38 */ Extra { label: "Dress Me Like Nearest Ped", desc: "Puts the clothes of the nearest person within 25 m on you.", kind: Kind::Action },
+    /* 39 */ Extra { label: "Animal Controls", desc: "As an animal: R or B bites, Space or A jumps, E or X calls. Birds take off with Space.", kind: Kind::Hold(1) },
+    /* 40 */ Extra { label: "Heal & Repair", desc: "Full health for you, and the vehicle you are in mended and washed.", kind: Kind::Action },
+    /* 41 */ Extra { label: "Wanted Lock (5 Stars)", desc: "Holds your wanted level at five stars until you turn it off.", kind: Kind::Hold(60) },
+    /* 42 */ Extra { label: "Time Moves When You Move", desc: "The world slows to a crawl while you stand still and speeds up as you move.", kind: Kind::Hold(1) },
+    /* 43 */ Extra { label: "Silence Alarm", desc: "Stops the alarm of the vehicle you are in.", kind: Kind::Action },
 ];
 
 /// The game's blips made by Minimap Blips: entity pointer and blip id.
 static BLIPS: Mutex<Vec<(u64, i32)>> = Mutex::new(Vec::new());
 
+/// A feature group in a file of its own: its first id, its rows, what a row does (by its index
+/// in the rows) and its own work on every game tick. Ids below 100 are `EXTRAS`.
+struct Group {
+    first: u16,
+    rows: &'static [Extra],
+    apply: fn(u64, &RvaTable, u16, bool),
+    tick: fn(u64, &RvaTable, u64),
+}
+const GROUPS: &[Group] = &[
+    Group { first: trips::FIRST, rows: trips::ROWS, apply: trips::apply, tick: trips::tick },
+    Group { first: street::FIRST, rows: street::ROWS, apply: street::apply, tick: street::tick },
+    Group { first: rides::FIRST, rows: rides::ROWS, apply: rides::apply, tick: rides::tick },
+    Group { first: cast::FIRST, rows: cast::ROWS, apply: cast::apply, tick: cast::tick },
+    Group { first: groom::FIRST, rows: groom::ROWS, apply: groom::apply, tick: groom::tick },
+    Group { first: roulette::FIRST, rows: roulette::ROWS, apply: roulette::apply, tick: roulette::tick },
+];
+
+/// One past the highest id there can be.
+const IDS: usize = 320;
+
+/// The row with this id, in `EXTRAS` or in a group.
+pub fn get(id: u16) -> Option<&'static Extra> {
+    EXTRAS.get(id as usize).or_else(|| GROUPS.iter().find_map(|g| g.rows.get(id.checked_sub(g.first)? as usize)))
+}
+
 /// Which toggles are on, one bit per id.
-static ON: AtomicU64 = AtomicU64::new(0);
+static ON: [AtomicU64; IDS / 64] = [const { AtomicU64::new(0) }; IDS / 64];
+
+fn bit(id: u16) -> (&'static AtomicU64, u64) {
+    (&ON[id as usize / 64 % ON.len()], 1 << (id % 64))
+}
 
 pub fn is_on(id: u16) -> bool {
-    ON.load(Ordering::Relaxed) & (1 << id) != 0
+    let (word, mask) = bit(id);
+    word.load(Ordering::Relaxed) & mask != 0
+}
+
+/// Sets a toggle's state without running it; the state before.
+pub(super) fn set_on(id: u16, on: bool) -> bool {
+    let (word, mask) = bit(id);
+    (if on { word.fetch_or(mask, Ordering::Relaxed) } else { word.fetch_and(!mask, Ordering::Relaxed) }) & mask != 0
 }
 
 /// The menu chose row `id`: flips a toggle (returning its new state) and queues the work.
 pub fn choose(id: u16) -> Option<bool> {
-    let extra = EXTRAS.get(id as usize)?;
-    let on = match extra.kind {
-        Kind::Action => true,
-        _ => ON.fetch_xor(1 << id, Ordering::Relaxed) & (1 << id) == 0,
+    let on = match get(id)?.kind {
+        Kind::Action | Kind::Pick(_) => true,
+        _ => !set_on(id, !is_on(id)),
     };
     enqueue(MainThreadCmd::Extra { id, on }).then_some(on)
 }
 
+/// How many steps above its minimum each `Slide` row stands, by id (`ON` has its bit while not
+/// 0), and which name a `Pick` row stands on.
+static STEPS: [AtomicU32; IDS] = [const { AtomicU32::new(0) }; IDS];
+
+/// The value of a `Slide` row.
+pub fn value(id: u16) -> Option<f32> {
+    match get(id)?.kind {
+        Kind::Slide { min, step, .. } => Some(min + STEPS[id as usize].load(Ordering::Relaxed) as f32 * step),
+        _ => None,
+    }
+}
+
+/// Which name a `Pick` row stands on: its index and the name.
+pub fn picked(id: u16) -> Option<(usize, &'static str)> {
+    let Kind::Pick(names) = get(id)?.kind else { return None };
+    let n = STEPS[id as usize].load(Ordering::Relaxed) as usize % names.len().max(1);
+    Some((n, names.get(n)?))
+}
+
+/// The menu stepped `Slide` or `Pick` row `id` left (-1) or right (1): a `Slide`'s new value.
+pub fn slide(id: u16, dir: i32) -> Option<f32> {
+    let (min, max, step) = match get(id)?.kind {
+        Kind::Slide { min, max, step } => (min, max, step),
+        Kind::Pick(names) => {
+            // Round and round the list; nothing runs until the row is chosen.
+            let len = names.len().max(1) as i64;
+            let n = (i64::from(STEPS[id as usize].load(Ordering::Relaxed)) + i64::from(dir)).rem_euclid(len);
+            STEPS[id as usize].store(n as u32, Ordering::Relaxed);
+            return None;
+        }
+        _ => return None,
+    };
+    let top = ((max - min) / step).round() as i64;
+    let n = (i64::from(STEPS[id as usize].load(Ordering::Relaxed)) + i64::from(dir)).clamp(0, top) as u32;
+    STEPS[id as usize].store(n, Ordering::Relaxed);
+    if n == 0 {
+        // Back at the minimum: the tick stops applying it, so undo it once.
+        if set_on(id, false) {
+            enqueue(MainThreadCmd::Extra { id, on: false });
+        }
+    } else {
+        set_on(id, true);
+    }
+    value(id)
+}
+
 /// Everything off again (Reset All).
 pub(super) fn reset(base: u64, rvas: &RvaTable) {
-    let was = ON.swap(0, Ordering::Relaxed);
-    for id in 0..EXTRAS.len() as u16 {
-        if was & (1 << id) != 0 {
+    for id in 0..IDS as u16 {
+        STEPS[id as usize].store(0, Ordering::Relaxed);
+        if set_on(id, false) {
             apply(base, rvas, id, false);
         }
     }
 }
 
-/// Re-applies the held toggles. Called every game tick; does nothing while none is on.
+/// Re-applies the held toggles and runs each group's own work. Called every game tick.
 pub(super) fn tick(tick: u64) {
-    let on = ON.load(Ordering::Relaxed);
-    if on == 0 {
-        return;
-    }
     let Some((base, rvas)) = HOOK_STATE.try_lock().ok().and_then(|g| g.as_ref().map(|h| (h.base, Arc::clone(&h.rvas))))
     else {
         return;
     };
-    for (id, extra) in EXTRAS.iter().enumerate() {
-        if let Kind::Hold(every) = extra.kind
-            && on & (1 << id) != 0
-            && tick % every == 0
-        {
-            apply(base, &rvas, id as u16, true);
+    for g in GROUPS {
+        (g.tick)(base, &rvas, tick);
+    }
+    for (w, word) in ON.iter().enumerate() {
+        let mut on = word.load(Ordering::Relaxed);
+        while on != 0 {
+            let id = (w * 64 + on.trailing_zeros() as usize) as u16;
+            on &= on - 1;
+            let every = match get(id).map(|e| e.kind) {
+                Some(Kind::Hold(every)) => every.max(1),
+                Some(Kind::Slide { .. }) => 1,
+                _ => continue,
+            };
+            if tick % every == 0 {
+                apply(base, &rvas, id, true);
+            }
         }
     }
 }
 
-fn player(base: u64, rvas: &RvaTable) -> Option<(u64, [u64; 2])> {
+/// A native that takes one ped or entity and answers yes or no (two argument cells, all of them).
+pub(super) fn is(hash: u64, h: [u64; 2]) -> bool {
+    natives::call(hash, &[Arg::H(h)]).is_some_and(natives::ret_bool)
+}
+
+/// Seconds since the previous call with this clock, at most 0.1.
+pub(super) fn lap(last: &mut Option<Instant>) -> f32 {
+    let now = Instant::now();
+    let dt = last.map_or(0.0, |t| now.duration_since(t).as_secs_f32());
+    *last = Some(now);
+    dt.min(0.1)
+}
+
+#[derive(Default)]
+struct Boost {
+    ped: u64,
+    integ: f32,
+    ramp: f32,
+    /// The speed to keep in a jump: the last speed on the ground, never above the target.
+    ground_speed: f32,
+    since_push: f32,
+    last: Option<Instant>,
+}
+static BOOST: Mutex<Boost> = Mutex::new(Boost { ped: 0, integ: 0.0, ramp: 0.0, ground_speed: 0.0, since_push: 99.0, last: None });
+
+/// Run Speed. A ped on foot is moved by its animation, so its speed cannot be set: the move
+/// rate is dropped above 1.15 and a set velocity is overwritten the next frame. What works is a
+/// relative force of type 1 every tick, about 0.8 m/s per unit; a controller finds the force that
+/// holds `mult` times the normal speed. Never in the air, where the push would add up: there,
+/// for 0.6 s after the last push, any speed above the one held on the ground is taken off.
+/// The method and its constants are Kerosene's (ACDevkit/Kerosene, MIT, `src/player.cpp` at
+/// ceb9154), measured in the game there.
+fn run_boost(ped: u64, me: [u64; 2], mult: f32) {
+    const PER_UNIT: f32 = 0.8;
+    const MAX_FORCE: f32 = 70.0;
+    let Ok(mut b) = BOOST.try_lock() else { return };
+    if b.ped != ped {
+        *b = Boost { ped, since_push: 99.0, ..Boost::default() };
+    }
+    let dt = lap(&mut b.last);
+    b.since_push += dt;
+    natives::call(0x5AF5C62EF7A407F0 /* PED::SET_PED_MOVE_RATE_OVERRIDE */, &[Arg::H(me), Arg::F(mult.min(1.15))]);
+    let Some(v) = natives::call(0x95BE623A0D24F67E /* ENTITY::GET_ENTITY_SPEED_VECTOR */, &[Arg::H(me), Arg::B(false)])
+        .map(natives::ret_v3)
+    else {
+        return;
+    };
+    let hs = v[0].hypot(v[1]);
+    let air = is(0xB68DFF497791C813 /* ENTITY::IS_ENTITY_IN_AIR */, me)
+        || is(0x0E3B205C046D5EFD /* PED::IS_PED_FALLING */, me)
+        || is(0xFF5F4068312543A6 /* PED::IS_PED_JUMPING */, me);
+    if air
+        || !is(0x4C80A64DFE011982 /* PED::IS_PED_ON_FOOT */, me)
+        || is(0xA7E3A4AAB81B1688 /* PED::IS_PED_RAGDOLL */, me)
+        || is(0xED6A4B3D621CD89C /* PED::IS_PED_SWIMMING */, me)
+        || is(0xB74019DCAC1734B0 /* PED::IS_PED_CLIMBING */, me)
+        || is(0x0A8CF4A1EE838F2E /* PED::IS_PED_VAULTING */, me)
+        || is(0x0D0FF113D58B1E2A /* TASK::IS_PED_GETTING_UP */, me)
+    {
+        (b.integ, b.ramp) = (0.0, 0.0);
+        if air && b.since_push < 0.6 && hs > b.ground_speed + 0.5 && hs > 0.1 {
+            let k = b.ground_speed / hs;
+            natives::call(0x91692E90E3664484 /* ENTITY::SET_ENTITY_VELOCITY */, &[Arg::H(me), Arg::V([v[0] * k, v[1] * k, v[2]])]);
+        }
+        return;
+    }
+    b.ground_speed = hs;
+    let base = if is(0xD3F03E97A81BA832 /* TASK::IS_PED_SPRINTING */, me) {
+        7.0
+    } else if is(0xE890D75D3AD79003 /* TASK::IS_PED_RUNNING */, me) {
+        4.5
+    } else if is(0xD464F8E521B3E7B4 /* TASK::IS_PED_WALKING */, me) {
+        1.6
+    } else {
+        0.0
+    };
+    // Standing, stopping, or blocked by a wall or a car: no push, so nothing is squeezed through.
+    if mult <= 1.001 || base <= 0.0 || hs < 0.5 * base {
+        (b.integ, b.ramp) = (0.0, 0.0);
+        return;
+    }
+    let target = base * mult;
+    b.ground_speed = hs.min(target);
+    let ff = (target - base) / PER_UNIT;
+    b.integ = (b.integ + 2.5 * (target - hs) * dt / PER_UNIT).clamp(-ff, MAX_FORCE);
+    b.ramp = (b.ramp + dt / 0.3).min(1.0);
+    let force = ((ff + b.integ) * b.ramp).clamp(0.0, MAX_FORCE);
+    let Some(fw) = natives::call(0xA44F6468DBED263F /* ENTITY::GET_ENTITY_FORWARD_VECTOR */, &[Arg::H(me)]).map(natives::ret_v3)
+    else {
+        return;
+    };
+    if force <= 0.0 {
+        return;
+    }
+    // The way the ped is moving, in its own frame (x right, y forward): the force is relative.
+    let (lx, ly) = ((v[0] * fw[1] - v[1] * fw[0]) / hs, (v[0] * fw[0] + v[1] * fw[1]) / hs);
+    natives::call(
+        0xCCC0F63B0EA170A2, /* ENTITY::APPLY_FORCE_TO_ENTITY */
+        &[
+            Arg::H(me),
+            Arg::I(1),
+            Arg::V([lx * force, ly * force, 0.0]),
+            Arg::V([0.0; 3]),
+            Arg::I(0),
+            Arg::B(true),
+            Arg::B(true),
+            Arg::B(true),
+            Arg::B(false),
+            Arg::B(true),
+        ],
+    );
+    b.since_push = 0.0;
+}
+
+#[derive(Default)]
+struct Fall {
+    ped: u64,
+    peak_z: f32,
+    anchor_z: f32,
+    prev_z: f32,
+    last_z: Option<f32>,
+    in_air: bool,
+    landed: Option<Instant>,
+    stuck: Option<Instant>,
+    quiet_until: Option<Instant>,
+}
+static FALL: Mutex<Fall> =
+    Mutex::new(Fall { ped: 0, peak_z: 0.0, anchor_z: 0.0, prev_z: 0.0, last_z: None, in_air: false, landed: None, stuck: None, quiet_until: None });
+
+/// Every cause the ragdoll blocking flags name, but the one that lets dead peds fall.
+const RAGDOLL_BLOCK: i64 = 0x3FFFF & !(1 << 12);
+
+/// No Ragdoll beyond the one switch: `SET_PED_CAN_RAGDOLL` alone does not hold against
+/// explosions, so the player's bumps and every blocking flag are held with it, every tick. With
+/// falling blocked the game's high-fall task never ends (it ends in a ragdoll) and the ped stays
+/// flailing on the ground, so a landing from 3.5 m or more, or a stop in mid-air on a ledge,
+/// stands it up. A move of more than 15 m in a tick is a teleport, not a fall.
+/// The method is Kerosene's (ACDevkit/Kerosene, MIT, `src/player.cpp` at ceb9154; by lemonteaau).
+pub(super) fn no_ragdoll(rvas: &RvaTable, ped: u64, me: [u64; 2], on: bool) {
+    natives::call(0x16F545DA2066C11A /* PED::SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT */, &[Arg::H(me), Arg::B(!on)]);
+    let Ok(mut f) = FALL.try_lock() else { return };
+    if !on {
+        natives::call(0x302FF5B42792EFE0 /* PED::CLEAR_RAGDOLL_BLOCKING_FLAGS */, &[Arg::H(me), Arg::I(RAGDOLL_BLOCK)]);
+        *f = Fall::default();
+        return;
+    }
+    natives::call(0x988D727BD996A138 /* PED::SET_RAGDOLL_BLOCKING_FLAGS */, &[Arg::H(me), Arg::I(RAGDOLL_BLOCK)]);
+    let Some((_, _, _, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else { return };
+    let z = pos[2];
+    let now = Instant::now();
+    let quiet = f.quiet_until.is_some_and(|t| now < t);
+    if f.ped != ped
+        || f.last_z.is_some_and(|l| (z - l).abs() > 15.0)
+        || !is(0x4C80A64DFE011982 /* PED::IS_PED_ON_FOOT */, me)
+        || is(0x18AFB44582A4E077 /* ENTITY::IS_ENTITY_DEAD */, me)
+        || is(0x53BB98DC221A3EDA /* ENTITY::IS_ENTITY_IN_WATER */, me)
+        || is(0xB74019DCAC1734B0 /* PED::IS_PED_CLIMBING */, me)
+        || is(0x0A8CF4A1EE838F2E /* PED::IS_PED_VAULTING */, me)
+        || is(0xF0E3EDFF82317425 /* PED::IS_PED_IN_PARACHUTE_FREE_FALL */, me)
+    {
+        *f = Fall { ped, last_z: Some(z), quiet_until: f.quiet_until, ..Fall::default() };
+        return;
+    }
+    f.last_z = Some(z);
+    let mut recover = false;
+    if is(0xB68DFF497791C813 /* ENTITY::IS_ENTITY_IN_AIR */, me) {
+        if !f.in_air {
+            // A short bounce right after a high landing keeps the earlier peak.
+            if f.landed.is_none() || z > f.peak_z {
+                f.peak_z = z;
+            }
+            (f.in_air, f.landed, f.stuck, f.prev_z, f.anchor_z) = (true, None, None, z, z);
+        } else {
+            f.peak_z = f.peak_z.max(z);
+            let step = (z - f.prev_z).abs();
+            f.prev_z = z;
+            if f.peak_z - z >= 3.5 {
+                match f.stuck {
+                    None if step < 0.03 => (f.stuck, f.anchor_z) = (Some(now), z),
+                    None => {}
+                    Some(_) if (z - f.anchor_z).abs() > 0.25 => f.stuck = None,
+                    Some(since) => recover = !quiet && now.duration_since(since).as_secs_f32() >= 0.25,
+                }
+            }
+        }
+    } else if f.in_air {
+        (f.in_air, f.stuck) = (false, None);
+        if f.peak_z - z >= 3.5 {
+            f.landed = Some(now);
+        }
+    }
+    if !f.in_air && !quiet && f.landed.is_some_and(|t| now.duration_since(t).as_secs_f32() >= 0.10) {
+        recover = true;
+    }
+    if recover {
+        natives::call(0x834CDF67555CB075 /* TASK::CLEAR_PED_TASKS_IMMEDIATELY */, &[Arg::H(me), Arg::B(false), Arg::B(false)]);
+        natives::call(0x91692E90E3664484 /* ENTITY::SET_ENTITY_VELOCITY */, &[Arg::H(me), Arg::V([0.0; 3])]);
+        *f = Fall { ped, last_z: Some(z), quiet_until: Some(now + Duration::from_millis(350)), ..Fall::default() };
+    }
+}
+
+pub(super) fn player(base: u64, rvas: &RvaTable) -> Option<(u64, [u64; 2])> {
     let ped = read_local_ped(base, rvas)?;
     Some((ped, get_entity_script_handle(base, rvas, ped)?.0))
 }
 
-fn vehicle(base: u64, rvas: &RvaTable) -> Option<[u64; 2]> {
+pub(super) fn vehicle(base: u64, rvas: &RvaTable) -> Option<[u64; 2]> {
     Some(get_entity_script_handle(base, rvas, read_current_vehicle(base, rvas)?)?.0)
 }
 
@@ -195,7 +499,7 @@ fn sync_blips(base: u64, rvas: &RvaTable, on: bool) {
 }
 
 /// Handles of the entities of `pool` within 30 m of the player, the player excluded.
-fn nearby(base: u64, rvas: &RvaTable, pool: u64) -> Vec<[u64; 2]> {
+pub(super) fn nearby(base: u64, rvas: &RvaTable, pool: u64) -> Vec<[u64; 2]> {
     let Some(ped) = read_local_ped(base, rvas) else { return Vec::new() };
     let Some((_, _, _, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else { return Vec::new() };
     trainer::find_nearby_entities_in_pool(base, rvas, pool, pos, 30.0, &[ped], 48)
@@ -399,27 +703,67 @@ pub(super) fn apply(base: u64, rvas: &RvaTable, id: u16, on: bool) {
                 );
             }
         }
-        29 => {
-            // Dormant unless x3viceStuff/natives.txt routes this key; it ships without it.
-            if natives::prefer("feat_script_spawn_ped", 0).is_some() {
-                script_spawn::start(base, rvas);
-            } else {
-                script_spawn::log("Spawn Ped (Script Route) is switched off: no feat_script_spawn_ped route in natives.txt");
+        33 => {
+            if let Some((ped, me)) = player(base, rvas) {
+                if on {
+                    run_boost(ped, me, value(33).unwrap_or(1.0));
+                } else {
+                    natives::call(0x5AF5C62EF7A407F0 /* PED::SET_PED_MOVE_RATE_OVERRIDE */, &[Arg::H(me), Arg::F(1.0)]);
+                }
             }
         }
-        30..=32 => {
-            // Dormant like 29: each has its own key, which natives.txt ships without.
-            let (key, start): (_, fn(u64, &RvaTable)) = match id {
-                30 => ("feat_script_switch_character", script_calls::switch_character),
-                31 => ("feat_script_give_weapon", script_calls::give_weapon),
-                _ => ("feat_script_spawn_vehicle", script_calls::spawn_vehicle),
+        40 => {
+            if let Some((_, me)) = player(base, rvas)
+                && let Some(max) = natives::call(0x92E8F3C3EA28A89F /* ENTITY::GET_ENTITY_MAX_HEALTH */, &[Arg::H(me), Arg::B(false)])
+                && max[0] as i32 > 0
+            {
+                natives::call(
+                    0x742054EA53D89812, /* ENTITY::SET_ENTITY_HEALTH */
+                    &[Arg::H(me), Arg::I(i64::from(max[0] as i32)), Arg::H(NONE), Arg::B(false), Arg::B(false)],
+                );
+            }
+            if let Some(veh) = vehicle(base, rvas) {
+                natives::call(0x562E51A9867EED7D /* VEHICLE::SET_VEHICLE_FIXED */, &[Arg::H(veh)]);
+                natives::call(0x116EA2F58A73CB9F /* VEHICLE::SET_VEHICLE_DIRT_LEVEL */, &[Arg::H(veh), Arg::F(0.0)]);
+            }
+        }
+        41 => {
+            // The menu's own wanted-level setter, again and again: the game has no lock of its own.
+            if on {
+                apply_set_wanted_level_6star(base, rvas, 5);
+            }
+        }
+        42 => {
+            // 0.1x standing still, full speed from 6 m/s (a run) up.
+            let scale = if on
+                && let Some((_, me)) = player(base, rvas)
+                && let Some(v) = natives::call(0x95BE623A0D24F67E /* ENTITY::GET_ENTITY_SPEED_VECTOR */, &[Arg::H(me), Arg::B(false)])
+                    .map(natives::ret_v3)
+            {
+                ((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() / 6.0).clamp(0.1, 1.0)
+            } else {
+                1.0
             };
-            if natives::prefer(key, 0).is_some() {
-                start(base, rvas);
-            } else {
-                script_spawn::log(&format!("{} is switched off: no {key} route in natives.txt", EXTRAS[id as usize].label));
+            natives::call(0xAF7AB7A9697D509F /* MISC::SET_TIME_SCALE */, &[Arg::F(scale)]);
+        }
+        43 => {
+            if let Some(veh) = vehicle(base, rvas) {
+                natives::call(0xAF1B44ADE11A2AB3 /* VEHICLE::SET_VEHICLE_ALARM */, &[Arg::H(veh), Arg::B(false)]);
             }
         }
-        _ => {}
+        34 | 35 => looks::start(base, rvas, id == 35),
+        36 => wear::undress_nearest(base, rvas),
+        39 => animal::tick(base, rvas, on),
+        37 => wear::dress_nearest_like_me(base, rvas),
+        38 => apply_take_nearest_npc_outfit(base, rvas, true),
+        29 => script_spawn::start(base, rvas),
+        30 => script_calls::switch_character(base, rvas),
+        31 => script_calls::give_weapon(base, rvas),
+        32 => script_calls::spawn_vehicle(base, rvas),
+        _ => {
+            if let Some(g) = GROUPS.iter().find(|g| id >= g.first && usize::from(id - g.first) < g.rows.len()) {
+                (g.apply)(base, rvas, id - g.first, on);
+            }
+        }
     }
 }

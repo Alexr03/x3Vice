@@ -85,7 +85,12 @@ const CAM_CINEMATIC: SubmenuId = p(45);
 const HUD: SubmenuId = p(46);
 const SYSTEM: SubmenuId = p(47);
 const INPUT: SubmenuId = p(48);
-pub(super) const PAGE_COUNT: u8 = 49;
+const TRIPS: SubmenuId = p(49);
+const STREET: SubmenuId = p(50);
+const ROULETTE: SubmenuId = p(51);
+const CAST: SubmenuId = p(52);
+const FIT: SubmenuId = p(53);
+pub(super) const PAGE_COUNT: u8 = 54;
 
 const MAIN: Page = Page {
     title: "x3Vice",
@@ -113,9 +118,11 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Open("Wanted & Heat", PL_WANTED),
             Open("Movement", PL_MOVE),
             Open("Powers", PL_POWERS),
+            Open("Trips", TRIPS),
             Open("Actions & Voice", PL_ACTIONS),
             Open("Money", S::CashEditor),
             Open("Inventory", S::InventoryItems),
+            Extra(&[104, 105]),
             Open("Stats & Profile", PL_STATS),
             Open("Behaviour Flags", PL_FLAGS),
         ] },
@@ -128,17 +135,19 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Take(S::SurvivalCores, &["ToggleInfCoresSpecial", "ToggleNeverDrown", "ToggleEagleEye", "ToggleBulletproofInVeh"]),
             Take(S::PlayerOptions, &["ToggleNoRagdoll", "ToggleNoHitReactions", "ToggleSeatbelt", "ToggleAutoClean"]),
             Extra(&[1]),
-            Extra(&[27]),
+            Extra(&[27, 40]),
         ] },
         // 2 PL_WANTED
         Page { title: "Wanted & Heat", like: S::SurvivalCores, rows: &[
             Take(S::PlayerOptions, &["AdjustWantedLevel", "WipeAllCrimeHeat", "ToggleNeverWanted", "ToggleIgnored"]),
             Take(S::SurvivalCores, &["ToggleNoWitnesses", "ToggleCctvStealthShield", "ToggleNoOpenCarryPanic"]),
+            Extra(&[41]),
         ] },
         // 3 PL_MOVE
         Page { title: "Movement", like: S::PlayerOptions, rows: &[
             Open("No-Clip & Free Camera", CAM_FREE),
             Take(S::PlayerOptions, &["ToggleSuperRun", "ToggleSuperJump", "ToggleSuperSwim"]),
+            Extra(&[33]),
             Take(S::PlayerControls, &["ToggleAutoSprint"]),
             Take(S::PlayerOptions, &["ToggleParachuteGlide", "ToggleScubaDive", "SkyLaunchParachute", "ToggleDrunkMode"]),
             Head("Visibility & Size"),
@@ -195,9 +204,13 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
         // 8 APPEARANCE
         Page { title: "Appearance", like: S::WardrobeOutfits, rows: &[
             Open("Model", S::PlayerModelChanger),
+            Open("Cast", CAST),
             Open("Animals", S::PlayAsAnimals),
+            Extra(&[39]),
             Open("Outfits", S::WardrobeOutfits),
+            Extra(&[34]),
             Open("Clothing & Hair", S::WardrobeItemsBrowser),
+            Open("Hair & Fit", FIT),
             Open("Tattoos", S::TattooStudio),
             Open("Body", BODY),
         ] },
@@ -209,7 +222,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Head("Presets"),
             Take(S::PlayerBodyPhysique, &["ApplyPhysiqueQuickPreset"]),
             Take(S::BodyProfiles, &["CycleOfficialBodyShape", "ApplyOfficialBodyShape"]),
-            Extra(&[28]),
+            Extra(&[28, 139]),
         ] },
         // 10 VEHICLE
         Page { title: "Vehicle", like: S::VehicleOptions, rows: &[
@@ -230,7 +243,9 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
                 "FlipVehicleUpright", "ToggleVehEnginePower", "ToggleVehRadioMute", "OpenSub(VehicleDoors)",
                 "WarpIntoLastVehicle", "StealNearestVehicle", "DeleteCurrentVehicle",
             ]),
-            Extra(&[4, 6, 7, 17, 32]),
+            Extra(&[4, 6, 7, 17, 43, 166, 32]),
+            Head("Cursed Rides"),
+            Extra(&[160, 161, 168]),
         ] },
         // 12 V_PROTECT
         Page { title: "Protection & Security", like: S::VehicleOptions, rows: &[
@@ -246,7 +261,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             ]),
             Head("Trackers"),
             Take(S::VehicleOptions, &["ToggleDisableVehTracker", "DisableCurrentVehTracker", "=Vehicle Tracker"]),
-            Extra(&[8]),
+            Extra(&[8, 167]),
         ] },
         // 13 V_HANDLING
         Page { title: "Handling", like: S::VehicleOptions, rows: &[
@@ -258,7 +273,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Head("Driving Aids"),
             Take(S::VehicleTechSystems, &["ToggleVehSuperBrake", "VehicleInstantStop", "ToggleVehCarJump", "VehicleHopNow"]),
             Take(S::VehicleOptions, &["ToggleVehSlipstream"]),
-            Extra(&[5]),
+            Extra(&[5, 162, 163, 164]),
         ] },
         // 14 V_ABILITIES
         Page { title: "Abilities & Stunts", like: S::VehicleOptions, rows: &[
@@ -325,6 +340,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
                 "OpenTextPrompt(CustomPlate)", "RandomizeVehiclePlate", "AdjustVehTintParam",
                 "AdjustVehDirtLevel", "AdjustVehAlpha",
             ]),
+            Extra(&[165]),
         ] },
         // 21 C_RAW
         Page { title: "Raw Mod Slots", like: S::VehicleTuningIds, rows: &[
@@ -353,7 +369,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
                 "OpenTextPrompt(WeaponSearch)", "ClearWeaponSearch", "CycleWeaponCategory", "ScanLiveWeapons",
                 "GiveLiveWeapon", "=No Weapons",
             ]),
-            Extra(&[31]),
+            Extra(&[31, 106, 107]),
             Head("My Loadout"),
             Own("Give My Loadout", Action::LoadoutGive, "Gives you every weapon you added to My Loadout. It is kept between sessions.", None),
             Own("Add Last Weapon", Action::LoadoutAddLast, "Adds the weapon you last took from the list to My Loadout.", None),
@@ -402,6 +418,8 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Open("Area Actions", WO_AREA),
             Open("Rainbomizer", S::Rainbomizer),
             Open("Chaos", S::ChaosRandomizer),
+            Open("Chaos Roulette", ROULETTE),
+            Open("Street Events", STREET),
             Open("Modes & Missions", WO_MODES),
         ] },
         // 30 WO_POPULATION
@@ -435,6 +453,7 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
         Page { title: "Modes & Missions", like: S::MissionLauncher, rows: &[
             Take(S::MiscOptions, &["OpenSub(MissionLauncher)", "OpenSub(ZombieApocalypse)", "ToggleMeteorShower", "ToggleJumpAround"]),
             Take(S::WeatherLighting, &["LaunchFireworkShow"]),
+            Extra(&[42]),
             Take(S::MiscOptions, &["OpenSub(StudioPresets)"]),
         ] },
         // 34 PEDS
@@ -446,8 +465,12 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
             Take(S::PedSpawner, &["ToggleRideNearestPed", "WarpToNearestTrain"]),
             Head("Nearest Ped"),
             Extra(&[18, 19, 20, 21, 22, 23]),
+            Head("Nearest Ped's Clothes"),
+            Extra(&[35, 36, 37, 38]),
             Head("Second Character"),
             Extra(&[25, 26, 30]),
+            Head("Florida Man"),
+            Extra(&[137, 138]),
         ] },
         // 35 PED_SPAWN
         Page { title: "Spawn Ped", like: S::PedSpawner, rows: &[
@@ -596,6 +619,39 @@ pub(super) fn page(n: u8) -> Option<&'static Page> {
                 "ToggleMouseLookLive", "AdjustMouseSens", "AdjustMouseDeadzone", "ToggleMouseInvertY",
                 "ToggleDisableRumble", "TestRumble",
             ]),
+        ] },
+        // 49 TRIPS
+        Page { title: "Trips", like: S::VisionHax, rows: &[
+            Extra(&[100, 101, 102, 103]),
+        ] },
+        // 50 STREET
+        Page { title: "Street Events", like: S::ChaosRandomizer, rows: &[
+            Extra(&[130, 131]),
+            Head("From The Sky"),
+            Extra(&[132, 133, 134, 135]),
+            Head("Crowd"),
+            Extra(&[136]),
+        ] },
+        // 51 ROULETTE
+        Page { title: "Chaos Roulette", like: S::ChaosRandomizer, rows: &[
+            Extra(&[250, 251, 252, 253]),
+            Head("Running Effects"),
+            Extra(&[254, 255, 256, 257]),
+        ] },
+        // 52 CAST
+        Page { title: "Cast", like: S::PlayerModelChanger, rows: &[
+            Extra(&[190, 191, 192, 193, 194]),
+            Head("How"),
+            Extra(&[195, 196, 197]),
+        ] },
+        // 53 FIT
+        Page { title: "Hair & Fit", like: S::WardrobeItemsBrowser, rows: &[
+            Head("Hair"),
+            Extra(&[220, 221, 222]),
+            Head("Fit"),
+            Extra(&[224, 225, 223, 226]),
+            Head("Cutscenes"),
+            Extra(&[227]),
         ] },
     ];
     PAGES.get(n as usize)
@@ -1020,11 +1076,19 @@ pub(super) fn build(state: &X3ViceState, sub: SubmenuId) -> Vec<MenuItem> {
                 None => MenuItem::option(label, action.clone(), desc, true),
             }),
             Extra(ids) => {
-                use crate::hook::extras::{EXTRAS, Kind, is_on};
+                use crate::hook::extras::{Kind, get, is_on, picked};
                 for &id in *ids {
-                    let Some(e) = EXTRAS.get(id as usize) else { continue };
+                    let Some(e) = get(id) else { continue };
                     out.push(match e.kind {
+                        Kind::Pick(_) => {
+                            let name = picked(id).map_or("", |(_, name)| name);
+                            MenuItem::slider(e.label, name.to_owned(), Action::Extra(id), e.desc, true)
+                        }
                         Kind::Action => MenuItem::option(e.label, Action::Extra(id), e.desc, true),
+                        Kind::Slide { .. } => {
+                            let v = crate::hook::extras::value(id).unwrap_or(0.0);
+                            MenuItem::slider(e.label, format!("{v:.2}x"), Action::Extra(id), e.desc, true)
+                        }
                         _ => MenuItem::toggle(e.label, is_on(id), Action::Extra(id), e.desc, true),
                     });
                 }

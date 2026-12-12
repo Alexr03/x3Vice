@@ -122,7 +122,8 @@ pub fn volume() -> u32 {
 
 /// Triggers a x3Vice frontend cue asynchronously on the polyphonic mixer.
 pub fn play(sound: MenuSound) {
-    if !SOUND_ENABLED.load(Ordering::Relaxed) {
+    // The tests drive the menu, and each run played its chimes out loud.
+    if cfg!(test) || !SOUND_ENABLED.load(Ordering::Relaxed) {
         return;
     }
     let vol = SOUND_VOLUME.load(Ordering::Relaxed);

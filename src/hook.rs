@@ -38,9 +38,18 @@ use super::trainer::{self, RvaTable};
 use crate::natives::{self, Arg};
 
 pub mod esp;
+mod animal;
+mod cast;
 pub mod extras;
+mod groom;
+mod looks;
+mod rides;
+pub mod roulette;
+mod street;
+mod trips;
 mod script_calls;
 mod script_spawn;
+mod wear;
 
 /// Bitmask flags for continuous per-frame / periodic main-thread trainer loops.
 pub const LOOP_PLAYER_GOD: u64 = 1 << 0;
@@ -3803,7 +3812,8 @@ fn step_animal_jump_hotkey(base: u64, rvas: &RvaTable, bird_boost_holding_jump: 
     }
 }
 
-static R3_RANDOM_VOICE_ON: AtomicBool = AtomicBool::new(true);
+// Off by default: on, R3 (crouch on a pad) spoke a random line in ordinary play.
+static R3_RANDOM_VOICE_ON: AtomicBool = AtomicBool::new(false);
 static R3_VOICE_PREV_BTN: AtomicBool = AtomicBool::new(false);
 static R3_VOICE_LAST_MS: AtomicU64 = AtomicU64::new(0);
 static R3_VOICE_LAST_IDX: AtomicU8 = AtomicU8::new(0xFF);
@@ -6712,7 +6722,11 @@ fn feature_test_tick(tick: u64) {
                 (9006, _) => drop(enqueue(MainThreadCmd::SpawnPed { hash64: 0xEA44_AB74_8947_8542, bodyguard: false, add_to_spooner: true })),
                 (9003, _) => drop(enqueue(MainThreadCmd::SpawnVehicleHash64 { hash64: 0x01A1_AE9A_B238_0F78, keep_prev: false, warp_inside: true })),
                 (9004, _) => drop(enqueue(MainThreadCmd::SpawnVehicleHash64 { hash64: 0x006F_B871_5D52_8CAE, keep_prev: false, warp_inside: true })),
-                (_, Some((base, rvas))) => extras::apply(base, &rvas, id, true),
+                // A stepped row goes up two steps first, so its work runs (Run Speed at 1.5x).
+                (_, Some((base, rvas))) => {
+                    extras::slide(id, 2);
+                    extras::apply(base, &rvas, id, true);
+                }
                 _ => {}
             }
             log("  returned".into());
@@ -7046,6 +7060,7 @@ extern "system" fn x3vice_main_tick_trampoline() {
     feature_test_tick(tick);
     extras::tick(tick);
     script_spawn::tick();
+    looks::tick();
     esp::tick(tick);
     if tick % 1800 == 0 {
         trainer::bump_safe_mem_epoch();
@@ -7984,6 +7999,7 @@ fn apply_ped_no_ragdoll(base: u64, rvas: &RvaTable, no_ragdoll: bool) {
         && let Some(h) = get_entity_script_handle(base, rvas, ped)
     {
         let _ = natives::call(native, &[Arg::H(h.0), Arg::B(!no_ragdoll)]);
+        extras::no_ragdoll(rvas, ped, h.0, no_ragdoll);
         return;
     }
     if rvas.fn_get_ped_ragdoll_comp == 0 {
@@ -8824,7 +8840,8 @@ fn step_extra_powers_and_photo_freeze(
     }
     if ACTIVE_MELEE_BURST_TICKS.load(Ordering::Relaxed) > 0
         || (NPC_ANIMAL_ATTACK_HOTKEY.load(Ordering::Relaxed)
-            && IS_ANIMAL_PLAYER.load(Ordering::Relaxed))
+            && IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+            && !extras::is_on(39))
     {
         step_transformed_melee_burst(base, rvas, menu_open);
     }
@@ -9031,10 +9048,11 @@ fn step_extra_powers_and_photo_freeze(
         step_car_launch_gun(base, rvas);
     }
     let bird_boost_holding_jump = (loops_ex & LOOP_EX_BIRD_FLIGHT_BOOST) != 0 && input_jump_held();
-    if (loops_ex & LOOP_EX_BIRD_FLIGHT_BOOST) != 0 {
+    // Animal Controls (natives) takes these keys over while it is on.
+    if (loops_ex & LOOP_EX_BIRD_FLIGHT_BOOST) != 0 && !extras::is_on(39) {
         step_bird_flight_boost(base, rvas);
     }
-    if ANIMAL_JUMP_ON.load(Ordering::Relaxed) && IS_ANIMAL_PLAYER.load(Ordering::Relaxed) {
+    if ANIMAL_JUMP_ON.load(Ordering::Relaxed) && IS_ANIMAL_PLAYER.load(Ordering::Relaxed) && !extras::is_on(39) {
         step_animal_jump_hotkey(base, rvas, bird_boost_holding_jump);
     }
     if R3_RANDOM_VOICE_ON.load(Ordering::Relaxed) {
@@ -12369,7 +12387,16 @@ pub fn resolve_ped_expr_map_ptr(base: u64, rvas: &RvaTable, ped: u64) -> u64 {
 }
 
 fn rebind_ped_metaped_exprs(base: u64, rvas: &RvaTable, ped: u64) {
-    if ped > 0x10000 && rvas.fn_apply_ped_metaped_exprs != 0 {
+    // The game's routine calls through `[[ped + 0x28]] + 0x120` and indexes the ped's expression
+    // map without checking either: a ped with no drawable yet crashed it.
+    let ptr = |at: u64| trainer::safe_read::<u64>(at as usize).filter(|&p| p > 0x10000);
+    if ped > 0x10000
+        && rvas.fn_apply_ped_metaped_exprs != 0
+        && ptr(ped + 0x28).and_then(ptr).and_then(|vt| ptr(vt + 0x120)).is_some()
+        && (rvas.fn_get_ped_expr_slot == 0
+            || rvas.expr_slot_idx_global == 0
+            || resolve_ped_expr_map_ptr(base, rvas, ped) > 0x10000)
+    {
         // Mark ped expression graph dirty (`[ped + 0x32] |= 1`, matching native caller convention)
         // so `apply_ped_metaped_exprs` rebinds corrective/wrinkle/flex observers cleanly!
         if let Some(flags_32) = trainer::safe_read::<u8>((ped + 0x32) as usize) {
@@ -28224,7 +28251,8 @@ fn apply_inspect_equipped_metaped_parts(base: u64, rvas: &RvaTable, nearest_npc:
         let Some(cat_hash) = reader.read::<u32>((item_ptr + 0x54) as usize) else {
             continue;
         };
-        if item_hash == 0 {
+        // Part of the person (a story model's skin parts are in no table of the game's): not a piece.
+        if item_hash == 0 || wear::class(cat_hash) == wear::Class::Body {
             continue;
         }
         if rvas.fn_is_base_body_cat != 0 {
@@ -28378,22 +28406,29 @@ fn apply_become_nearest_npc(base: u64, rvas: &RvaTable) {
 }
 
 fn apply_remove_metaped_category(base: u64, rvas: &RvaTable, cat_hash: u32, nearest_npc: bool) {
-    if cat_hash == 0 || rvas.fn_remove_shop_item_by_cat == 0 {
+    if cat_hash == 0 {
         return;
     }
     let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
         return;
     };
-    if !ped_has_metaped(base, rvas, ped) {
+    if !ped_has_metaped(base, rvas, ped) || wear::class(cat_hash) == wear::Class::Body {
         return;
     }
-    let Some(ped_h) = get_entity_script_handle(base, rvas, ped) else {
-        return;
-    };
-    // SAFETY: verified 2-arg `remove_shop_item_by_cat(&ped_h, cat_or_item_hash)` (main-thread safe).
-    let rem: extern "system" fn(*const trainer::ScriptHandle, u32) =
-        unsafe { std::mem::transmute((base + rvas.fn_remove_shop_item_by_cat) as usize) };
-    rem(&ped_h, cat_hash);
+    // The routine is the handler of the game's take-off script command and takes an item, not a
+    // category: it is given each item worn in the category. It only knows items of the ped's
+    // type in the item database, so a ped's own pieces go with the category removal after it.
+    if rvas.fn_remove_shop_item_by_cat != 0
+        && let Some(ped_h) = get_entity_script_handle(base, rvas, ped)
+    {
+        // SAFETY: verified 2-arg `remove_shop_item_by_cat(&ped_h, item_hash)` (main-thread safe).
+        let rem: extern "system" fn(*const trainer::ScriptHandle, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_remove_shop_item_by_cat) as usize) };
+        for (_, item) in wear::worn(base, rvas, ped).into_iter().filter(|&(cat, _)| cat == cat_hash) {
+            rem(&ped_h, item);
+        }
+    }
+    wear::remove_categories(base, rvas, ped, &[cat_hash]);
 }
 
 fn enqueue_metaped_item_on_main(

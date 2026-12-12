@@ -844,7 +844,7 @@ impl Default for X3ViceConfig {
             reveal_full_map: false,
             npc_animal_attack_hotkey: true,
             animal_jump: true,
-            r3_random_voice: true,
+            r3_random_voice: false,
             no_hit_reactions: false,
             // x3Vice: keep playing with the menu open (upstream's tests expect its default, on)
             block_all_game_input_while_open: cfg!(test),
@@ -901,28 +901,6 @@ impl X3ViceConfig {
             .iter()
             .find(|&&(_, vk)| vk == self.open_key_vk)
             .map_or_else(|| vk_name(self.open_key_vk), |&(label, _)| label.to_owned())
-    }
-
-    pub fn open_key_short(&self) -> &'static str {
-        match self.open_key_vk {
-            0x70 => "F1",
-            0x71 => "F2",
-            0x72 => "F3",
-            0x73 => "F4",
-            0x74 => "F5",
-            0x75 => "F6",
-            0x76 => "F7",
-            0x77 => "F8",
-            0x78 => "F9",
-            0x79 => "F10",
-            0x7A => "F11",
-            0x7B => "F12",
-            0x2D => "INS",
-            0x24 => "HOME",
-            0x23 => "END",
-            0x6A => "NUM*",
-            _ => "KEY",
-        }
     }
 
     pub fn controller_glyphs_label(&self) -> &'static str {
@@ -2534,10 +2512,11 @@ mod tests {
     fn v310_animal_jump_and_freecam_mouse_look_round_trip_and_clamp() {
         let mut cfg = X3ViceConfig::default();
         assert!(cfg.animal_jump);
-        assert!(cfg.r3_random_voice);
+        assert!(!cfg.r3_random_voice);
         assert!(!cfg.no_hit_reactions);
         assert!(cfg.freecam_mouse_look);
         assert!((cfg.freecam_mouse_sens - 1.0).abs() < 1e-6);
+        assert!(X3ViceConfig::parse_ini("[gameplay]\nr3_random_voice = true\n").r3_random_voice);
 
         cfg.animal_jump = false;
         cfg.r3_random_voice = false;
