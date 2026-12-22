@@ -3334,7 +3334,7 @@ impl X3ViceRenderer {
         };
 
         let raw_title = state.current_title();
-        let title = crate::i18n::tr(&raw_title);
+        let title = tr_cased(&raw_title, cfg.font_title);
         let header_y = if let Some(kind) = shop_banner {
             // Shop artwork sits at y_center = 0.0989 (top = list_y - 112, h = 90)
             let shop_y = list_y - banner_h - lower_stripe_h;
@@ -3471,7 +3471,7 @@ impl X3ViceRenderer {
 
             if item.is_break {
                 // Exact `AddBreak` (`Menu.cpp` lines 1407-1445): HouseScript italic, no heavy outline.
-                let brk_lbl = crate::i18n::tr(&item.label);
+                let brk_lbl = tr_cased(&item.label, cfg.font_breaks);
                 let max_brk_w = (menu_w - 20).max(60);
                 let mut brk_px = 21i32;
                 let (mut bw, mut bh) = self.text.measure(&brk_lbl, cfg.font_breaks, brk_px, false);
@@ -3574,7 +3574,7 @@ impl X3ViceRenderer {
             let span_left = menu_x + 12;
             let span_right = (right_edge - right_reserved - 6).max(span_left + 48);
             let max_label_w = (span_right - span_left).max(48);
-            let tr_label = crate::i18n::tr(&item.label);
+            let tr_label = tr_cased(&item.label, row_font);
             let label_shown = fit_text_ellipsis(
                 &mut self.text,
                 &tr_label,
@@ -4037,7 +4037,13 @@ impl X3ViceRenderer {
         let title: std::borrow::Cow<str> = if on_main {
             crate::i18n::tr(&raw_title)
         } else {
-            crate::i18n::tr(&raw_title).to_uppercase().into()
+            // Untranslated titles stay English, so they keep English casing.
+            let shown = crate::i18n::tr(&raw_title);
+            if shown.as_ref() == raw_title.as_str() {
+                shown.to_uppercase().into()
+            } else {
+                crate::i18n::to_upper(&shown).into()
+            }
         };
         let (search_bx, _, _, _) = state.header_search_button_rect_for(visible_rows);
         let title_lay = layout_header_title(
@@ -4167,6 +4173,13 @@ impl X3ViceRenderer {
                         clean_lbl
                     };
                     crate::i18n::tr(raw_key).into_owned()
+                };
+                // Section breaks are drawn all caps: case translated ones by their language.
+                let english = item.label.trim().trim_matches('-').trim();
+                let show_raw = if show_raw == english || show_raw == item.label.trim() {
+                    show_raw
+                } else {
+                    crate::i18n::to_upper(&show_raw)
                 };
                 let max_brk_w = (menu_w - 44).max(80);
                 let mut brk_px = 12i32;
@@ -4332,7 +4345,7 @@ impl X3ViceRenderer {
             };
             let span_right = (right_edge - right_reserved - 6).max(span_left + 60);
             let max_label_w = (span_right - span_left).max(60);
-            let tr_label = crate::i18n::tr(&item.label);
+            let tr_label = tr_cased(&item.label, row_font);
             let label_shown = fit_text_ellipsis(
                 &mut self.text,
                 &tr_label,
@@ -6378,7 +6391,7 @@ impl X3ViceRenderer {
         self.canvas.fill_gradient_nav(mx, my, mw, 42, cfg.titlebox, cfg.gradients);
         self.canvas.fill_rect(mx, my, mw, 3, cfg.accent);
 
-        let title_tr = crate::i18n::tr(&prompt.title);
+        let title_tr = tr_cased(&prompt.title, MenuFont::Caps);
         self.text.draw(
             &mut self.canvas,
             &title_tr,
@@ -6429,7 +6442,10 @@ impl X3ViceRenderer {
             Rgba::new(185, 198, 215, 235),
             None,
         );
-        let foot_tr = crate::i18n::tr("ENTER = Confirm    |    BKSP = Delete    |    ESC = Cancel");
+        let foot_tr = tr_cased(
+            "ENTER = Confirm    |    BKSP = Delete    |    ESC = Cancel",
+            MenuFont::Caps,
+        );
         self.text.draw(
             &mut self.canvas,
             &foot_tr,
@@ -6750,6 +6766,17 @@ fn compute_toast_header_layout(
         sender_text,
         sender_x,
         subtitle: subtitle_out,
+    }
+}
+
+/// Translates a label drawn in `style`. The all-caps face would otherwise uppercase a
+/// translation by English rules ("i" to "I").
+fn tr_cased(key: &str, style: MenuFont) -> std::borrow::Cow<'_, str> {
+    let shown = crate::i18n::tr(key);
+    if matches!(style, MenuFont::Caps) && shown.as_ref() != key {
+        crate::i18n::to_upper(&shown).into()
+    } else {
+        shown
     }
 }
 
