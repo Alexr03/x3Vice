@@ -12,6 +12,7 @@ INCLUDED STARTER PACKS:
 - pt-BR.json  -> Português (BR)
 - fr-FR.json  -> Français
 - es-ES.json  -> Español
+- tr-TR.json  -> Türkçe
 
 HOW TO CREATE YOUR OWN LANGUAGE PACK:
 1. Copy any *.json file in this folder (for example, es-ES.json) to `<code>.json`

@@ -1,5 +1,7 @@
 # x3Vice
 
+**English** | [Türkçe](README.tr.md)
+
 A DirectX 12 in-game mod menu and trainer: one DLL and one folder, dropped into a mods folder.
 Open source, MIT.
 
