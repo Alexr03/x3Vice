@@ -190,6 +190,22 @@ fn is_all_caps_phrase(s: &str) -> bool {
     letters >= 2
 }
 
+/// Uppercases text already translated into `code`. Turkish and Azeri keep the dot: "i" is "İ".
+fn upper_for(code: &str, s: &str) -> String {
+    let lang = code.split(['-', '_']).next().unwrap_or_default();
+    if lang.eq_ignore_ascii_case("tr") || lang.eq_ignore_ascii_case("az") {
+        s.replace('i', "İ").to_uppercase()
+    } else {
+        s.to_uppercase()
+    }
+}
+
+/// Uppercases translated text by the active language's casing rules. Do not call it on
+/// untranslated English: under Turkish that would dot every "I".
+pub fn to_upper(s: &str) -> String {
+    upper_for(&active_language(), s)
+}
+
 fn lookup_in_pack(pack: &LanguagePack, key: &str) -> Option<String> {
     if let Some(exact) = pack.strings.get(key) {
         return Some(exact.clone());
@@ -197,7 +213,7 @@ fn lookup_in_pack(pack: &LanguagePack, key: &str) -> Option<String> {
     let lower = key.to_lowercase();
     if let Some(ci) = pack.strings_ci.get(&lower) {
         return Some(if is_all_caps_phrase(key) {
-            ci.to_uppercase()
+            upper_for(&pack.code, ci)
         } else {
             ci.clone()
         });
@@ -734,5 +750,12 @@ mod tests {
         assert!(matches!(tr("Main Menu"), Cow::Borrowed("Main Menu")));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn turkish_casing_keeps_the_dot() {
+        assert_eq!(upper_for("tr-TR", "Bölge İşlemleri ışık"), "BÖLGE İŞLEMLERİ IŞIK");
+        assert_eq!(upper_for("az", "bir"), "BİR");
+        assert_eq!(upper_for("fr-FR", "Recherche divine"), "RECHERCHE DIVINE");
     }
 }
